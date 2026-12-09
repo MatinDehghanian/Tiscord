@@ -98,12 +98,37 @@ fn remote_input(agent: State<'_, Agent>, event: InputEvent) {
     let _ = agent.tx.send(Cmd::Input(event));
 }
 
+/// Push-to-talk: register `code` (a DOM `KeyboardEvent.code`, e.g. "KeyV") as a system-wide hotkey
+/// that emits `ptt` events (true on press, false on release) so it works while a game has focus.
+/// Pass null to unregister.
+#[tauri::command]
+fn ptt_set(app: AppHandle, state: State<'_, PttKey>, code: Option<String>) -> Result<(), String> {
+    let gs = app.global_shortcut();
+    let mut current = state.0.lock().map_err(|e| e.to_string())?;
+    if let Some(old) = current.take() {
+        let _ = gs.unregister(old);
+    }
+    let Some(code) = code else { return Ok(()) };
+    let shortcut: Shortcut = code.parse().map_err(|e| format!("unsupported key {code}: {e}"))?;
+    let handle = app.clone();
+    gs.on_shortcut(shortcut, move |_app, _sc, ev| {
+        let _ = handle.emit("ptt", ev.state == ShortcutState::Pressed);
+    })
+    .map_err(|e| e.to_string())?;
+    *current = Some(shortcut);
+    Ok(())
+}
+
+#[derive(Default)]
+struct PttKey(std::sync::Mutex<Option<Shortcut>>);
+
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .manage(spawn_agent())
-        .invoke_handler(tauri::generate_handler![remote_grant, remote_revoke, remote_input])
+        .manage(PttKey::default())
+        .invoke_handler(tauri::generate_handler![remote_grant, remote_revoke, remote_input, ptt_set])
         .setup(|app| {
             // Panic button: works even if the window is hidden or unresponsive.
             let kill = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyQ);

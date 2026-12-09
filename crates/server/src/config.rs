@@ -24,7 +24,7 @@ impl Config {
                 "LIVEKIT_API_SECRET",
                 "devsecretdevsecretdevsecretdevsecret",
             ),
-            web_dir: get("TISCORD_WEB_DIR", "apps/web"),
+            web_dir: get("TISCORD_WEB_DIR", "apps/ui/dist"),
         }
     }
 }

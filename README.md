@@ -11,7 +11,9 @@ for Close Friends. Windows, macOS and web.
 | Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + livekit-client / Rust SDK | Apache-2.0 |
 | API + realtime | axum, tokio, sqlx (SQLite) | MIT / Apache-2.0 |
 | Auth | argon2 password hashes, JWT | MIT / Apache-2.0 |
-| Desktop app | Tauri 2 wrapping `apps/web` | MIT / Apache-2.0 |
+| UI | React + [Glisse](https://github.com/0kzh/glisse) (Liquid Glass components, MIT) | MIT |
+| Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (runs on-device) | MIT / BSD-3 |
+| Desktop app | Tauri 2 wrapping `apps/ui` | MIT / Apache-2.0 |
 | Remote input injection | enigo | MIT |
 
 RustDesk was evaluated and not embedded: it is AGPL-3.0.
@@ -25,13 +27,14 @@ docker compose up --build
 # open http://localhost:8080
 ```
 
+The web UI is built with `cd apps/ui && npm ci && npm run build` (Docker does this for you).
 For development: run a LiveKit server (`livekit-server --dev`, key `devkey`, secret `secret`; then set
 `LIVEKIT_API_SECRET=secret`) and `cargo run -p tiscord-server`.
 Browsers only expose the microphone and screen capture on `https://` or `localhost`, so put a TLS
 reverse proxy (and `wss://` LiveKit URL) in front for real deployments.
 
 Config (env): `TISCORD_BIND`, `DATABASE_URL`, `TISCORD_JWT_SECRET`, `LIVEKIT_URL`,
-`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `TISCORD_WEB_DIR`.
+`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `TISCORD_WEB_DIR` (default `apps/ui/dist`).
 
 ## Ask to Remote Desktop: rules enforced by the server
 
@@ -55,11 +58,11 @@ elevated/UAC windows and the macOS login screen cannot be controlled.
 
 ```sh
 sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev   # Linux only
-cd apps/desktop && npm i && npx tauri dev
+cd apps/desktop && npm i && npx tauri dev   # builds apps/ui automatically
 ```
 Enter your server URL on the login screen. On macOS grant Screen Recording and Accessibility when asked.
-`livekit-client` is vendored in `apps/web/vendor` (rebuild with `scripts/vendor-web.sh`) so the app
-never loads code from a CDN.
+The UI is bundled by Vite (`apps/ui`), including `livekit-client`, so the app never loads code from a CDN.
+For UI development: run the server on :8080, then `cd apps/ui && npm i && npm run dev` (proxies /api and /ws).
 
 ## Roadmap
 

@@ -70,6 +70,17 @@ pub async fn login(State(s): State<AppState>, Json(c): Json<Credentials>) -> Api
     Ok(Json(json!({ "token": token, "user": { "id": id, "username": username } })))
 }
 
+/// Roll the session forward so an active client never has to log in again.
+pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+    let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
+        .bind(&me)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or(ApiError::Unauthorized)?;
+    let token = issue_token(&s.config.jwt_secret, &me)?;
+    Ok(Json(json!({ "token": token, "user": { "id": me, "username": username } })))
+}
+
 pub async fn me(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
     let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
         .bind(&me)
@@ -239,6 +250,39 @@ pub async fn create_channel(
         .execute(&s.db)
         .await?;
     Ok(Json(Channel { id, guild_id: guild, name: name.to_string(), kind: b.kind }))
+}
+
+pub async fn list_members(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !is_member(&s, &guild, &me).await? {
+        return Err(ApiError::Forbidden("not a member"));
+    }
+    let rows: Vec<(String, String)> = sqlx::query_as(
+        "SELECT u.id, u.username FROM guild_members m JOIN users u ON u.id = m.user_id
+         WHERE m.guild_id = ? ORDER BY u.username",
+    )
+    .bind(&guild)
+    .fetch_all(&s.db)
+    .await?;
+    let mut out = Vec::new();
+    for (id, username) in rows {
+        out.push(json!({ "id": id, "username": username, "online": s.hub.is_online(&id).await }));
+    }
+    Ok(Json(Value::Array(out)))
+}
+
+pub async fn voice_snapshot(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+) -> ApiResult<Json<Vec<crate::hub::VoiceState>>> {
+    if !is_member(&s, &guild, &me).await? {
+        return Err(ApiError::Forbidden("not a member"));
+    }
+    Ok(Json(s.hub.voice_in_guild(&guild).await))
 }
 
 async fn channel_info(s: &AppState, channel: &str, user: &str) -> ApiResult<Channel> {
@@ -580,7 +624,70 @@ pub async fn ws(State(s): State<AppState>, Query(q): Query<WsQuery>, upgrade: We
     Ok(upgrade.on_upgrade(move |socket| handle_socket(s, user, socket)))
 }
 
+static SOCKET_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Deserialize)]
+struct ClientMsg {
+    t: String,
+    #[serde(default)]
+    d: Value,
+}
+
+async fn broadcast_voice(s: &AppState, guild_id: &str, v: &crate::hub::VoiceState, joined: bool) {
+    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
+        .bind(guild_id)
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default();
+    let payload = json!({
+        "user_id": v.user_id, "username": v.username,
+        "guild_id": v.guild_id, "channel_id": v.channel_id, "joined": joined
+    });
+    for (uid,) in members {
+        s.hub.send(&uid, "voice.state", &payload).await;
+    }
+}
+
+pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, text: &str) {
+    let Ok(msg) = serde_json::from_str::<ClientMsg>(text) else { return };
+    match msg.t.as_str() {
+        "voice.join" => {
+            let Some(channel) = msg.d.get("channel_id").and_then(Value::as_str) else { return };
+            let Ok(c) = channel_info(s, channel, user).await else { return };
+            if c.kind != "voice" {
+                return;
+            }
+            let Ok((username,)) = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
+                .bind(user)
+                .fetch_one(&s.db)
+                .await
+            else {
+                return;
+            };
+            if let Some(old) = s.hub.voice_leave(user, None).await {
+                broadcast_voice(s, &old.guild_id.clone(), &old, false).await;
+            }
+            let v = crate::hub::VoiceState {
+                user_id: user.to_string(),
+                username,
+                guild_id: c.guild_id.clone(),
+                channel_id: c.id,
+                socket: socket_id,
+            };
+            s.hub.voice_join(v.clone()).await;
+            broadcast_voice(s, &c.guild_id, &v, true).await;
+        }
+        "voice.leave" => {
+            if let Some(old) = s.hub.voice_leave(user, Some(socket_id)).await {
+                broadcast_voice(s, &old.guild_id.clone(), &old, false).await;
+            }
+        }
+        _ => {}
+    }
+}
+
 async fn handle_socket(s: AppState, user: String, mut socket: WebSocket) {
+    let socket_id = SOCKET_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let mut rx = s.hub.register(&user).await;
     loop {
         tokio::select! {
@@ -589,6 +696,7 @@ async fn handle_socket(s: AppState, user: String, mut socket: WebSocket) {
                 None => break,
             },
             incoming = socket.recv() => match incoming {
+                Some(Ok(Message::Text(t))) => handle_client_msg(&s, &user, socket_id, t.as_str()).await,
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
                 _ => {}
             },
@@ -596,4 +704,8 @@ async fn handle_socket(s: AppState, user: String, mut socket: WebSocket) {
     }
     drop(rx);
     s.hub.prune(&user).await;
+    // A dropped connection leaves the voice channel.
+    if let Some(old) = s.hub.voice_leave(&user, Some(socket_id)).await {
+        broadcast_voice(&s, &old.guild_id.clone(), &old, false).await;
+    }
 }

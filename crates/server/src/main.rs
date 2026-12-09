@@ -36,10 +36,13 @@ pub fn router(state: AppState) -> Router {
     Router::new()
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
+        .route("/api/auth/refresh", post(api::refresh))
         .route("/api/me", get(api::me))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
         .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
+        .route("/api/guilds/{id}/members", get(api::list_members))
+        .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))
@@ -234,5 +237,51 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
         assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn voice_presence_and_refresh() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "erin").await;
+        let (tb, _) = register(&app, "frank").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "G"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let voice = chans.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap()["id"].as_str().unwrap().to_string();
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        let mut watcher = hub.register(&ida).await;
+        // joining a text channel as voice is ignored
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.join","d":{"channel_id":text}}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.join","d":{"channel_id":voice}}).to_string()).await;
+        let evt: Value = serde_json::from_str(&watcher.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["t"], "voice.state");
+        assert_eq!(evt["d"]["joined"], true);
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap[0]["username"], "erin");
+
+        // an older socket closing must not drop the newer connection's state
+        api::handle_client_msg(&state, &ida, 0, &json!({"t":"voice.leave"}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 1);
+        api::handle_client_msg(&state, &ida, 1, &json!({"t":"voice.leave"}).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        // outsiders cannot read voice presence; refresh returns a working token
+        let (tc, _) = register(&app, "gina").await;
+        let (st, _) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tc), Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, r) = call(&app, "POST", "/api/auth/refresh", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, me) = call(&app, "GET", "/api/me", Some(r["token"].as_str().unwrap()), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(me["username"], "erin");
     }
 }

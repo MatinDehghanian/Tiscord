@@ -1,0 +1,60 @@
+import { useCallback, useEffect, useState } from "react";
+
+import { AuthScreen, ConnectScreen, Offline, Splash } from "./components/AuthScreens";
+import { Shell } from "./components/Shell";
+import { Toasts } from "./components/Toasts";
+import { ApiError, api, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
+import * as events from "./lib/events";
+import { voice } from "./lib/voice";
+import { getToken, isDesktop, needsServer, setToken } from "./lib/session";
+
+type Phase = "boot" | "connect" | "auth" | "offline" | "app";
+
+export default function App() {
+  const [phase, setPhase] = useState<Phase>(needsServer() ? "connect" : "boot");
+  const [user, setUser] = useState<User | null>(null);
+
+  const enter = useCallback((r: AuthResult) => {
+    setToken(r.token);
+    setUser(r.user);
+    events.connect(r.token);
+    setPhase("app");
+  }, []);
+
+  const logout = useCallback(() => {
+    void voice.leave();
+    events.disconnect();
+    setToken(null);
+    setUser(null);
+    setPhase("auth");
+  }, []);
+
+  // Silent sign-in: a saved session goes straight into the app (and is refreshed so it never expires while you use it).
+  const boot = useCallback(async () => {
+    if (!getToken()) return setPhase("auth");
+    setPhase("boot");
+    try {
+      enter(await api<AuthResult>("/auth/refresh", "POST"));
+    } catch (e) {
+      if (e instanceof ApiError && e.status === 0) setPhase("offline");
+      else { setToken(null); setPhase("auth"); }
+    }
+  }, [enter]);
+
+  useEffect(() => { setUnauthorizedHandler(logout); }, [logout]);
+  useEffect(() => { if (phase === "boot") void boot(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return (
+    <>
+      <div className="backdrop" data-glisse-backdrop aria-hidden="true">
+        <i className="orb o1" /><i className="orb o2" /><i className="orb o3" /><i className="orb o4" />
+      </div>
+      {phase === "boot" && <Splash />}
+      {phase === "connect" && <ConnectScreen onDone={() => void boot()} />}
+      {phase === "auth" && <AuthScreen onAuthed={enter} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
+      {phase === "offline" && <Offline onRetry={() => void boot()} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
+      {phase === "app" && user && <Shell user={user} onLogout={logout} onChangeServer={() => { logout(); setPhase("connect"); }} />}
+      <Toasts />
+    </>
+  );
+}

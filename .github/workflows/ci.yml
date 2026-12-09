@@ -9,6 +9,14 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - run: sudo apt-get update && sudo apt-get install -y libxdo-dev
       - run: cargo test -p tiscord-server -p tiscord-remote
+  ui:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with: { node-version: 22, cache: npm, cache-dependency-path: apps/ui/package-lock.json }
+      - run: npm ci && npm run build
+        working-directory: apps/ui
   desktop:
     runs-on: ubuntu-latest
     steps:
