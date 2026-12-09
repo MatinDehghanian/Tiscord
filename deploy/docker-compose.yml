@@ -1,0 +1,29 @@
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    network_mode: host   # WebRTC needs the UDP/TCP port range reachable; host networking is simplest
+    volumes:
+      - ./livekit.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  tiscord:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    network_mode: host
+    environment:
+      TISCORD_BIND: 0.0.0.0:8080
+      DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc
+      TISCORD_JWT_SECRET: ${TISCORD_JWT_SECRET:?set a long random secret}
+      # URL browsers/clients use to reach LiveKit (use wss:// behind TLS)
+      LIVEKIT_URL: ${LIVEKIT_URL:-ws://localhost:7880}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecretdevsecretdevsecretdevsecret}
+    volumes:
+      - tiscord-data:/data
+    depends_on: [livekit]
+    restart: unless-stopped
+
+volumes:
+  tiscord-data:

@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tiscord</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div id="auth" class="card">
+  <h1>Tiscord</h1>
+  <input id="u" placeholder="username" autocomplete="username">
+  <input id="p" type="password" placeholder="password (8+ chars)" autocomplete="current-password">
+  <div class="row"><button id="login">Log in</button><button id="register" class="ghost">Register</button></div>
+  <p id="autherr" class="err"></p>
+</div>
+
+<div id="app" hidden>
+  <aside id="guilds"></aside>
+  <aside id="side">
+    <div id="guildname"></div>
+    <div id="channels"></div>
+    <div id="voicebar" hidden>
+      <div id="voiceinfo"></div>
+      <button id="mute">Mute</button>
+      <button id="share">Share screen</button>
+      <button id="leave" class="danger">Leave</button>
+    </div>
+    <div id="me"></div>
+  </aside>
+  <main>
+    <div id="messages"></div>
+    <form id="composer"><input id="msg" placeholder="Message" autocomplete="off"></form>
+    <div id="stage"></div>
+  </main>
+  <aside id="friends">
+    <h3>Friends</h3>
+    <form id="addfriend"><input id="fname" placeholder="add by username"><button>Add</button></form>
+    <div id="friendlist"></div>
+  </aside>
+</div>
+<div id="modal" hidden></div>
+<audio id="audiosink" autoplay></audio>
+<script type="module" src="app.js"></script>
+</body>
+</html>
