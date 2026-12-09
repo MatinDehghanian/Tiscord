@@ -85,6 +85,14 @@ impl InputBackend for EnigoBackend {
             }
             InputEvent::Key { key, down } => {
                 let Some(k) = map_key(key) else { return Ok(()) }; // unknown keys are ignored
+                if let Key::Unicode(_) = k {
+                    // Printable characters are sent as one click on key-down and nothing on key-up.
+                    // When the character has no virtual key in the host's keyboard layout, enigo
+                    // falls back to typing it as text for *both* Press and Release, which typed
+                    // every character twice on Windows. Modifiers (Ctrl/Alt/Shift) are separate
+                    // press/release events, so shortcuts like Ctrl+C still work.
+                    return if *down { self.enigo.key(k, Direction::Click).map_err(be) } else { Ok(()) };
+                }
                 if *down {
                     self.keys_down.insert(key.clone());
                 } else {
