@@ -26,3 +26,5 @@ main { display:flex; flex-direction:column; min-width:0; }
 #modal { position:fixed; inset:0; background:#000a; display:flex; align-items:center; justify-content:center; }
 #modal[hidden] { display:none; } #modal .card { margin:0; }
 #banner { position:fixed; top:0; left:0; right:0; background:var(--red); padding:8px; text-align:center; z-index:9; }
+#sharebar { position:fixed; top:0; left:0; right:0; background:var(--red); padding:8px; text-align:center; z-index:9; }
+#serverrow[hidden] { display:none; }

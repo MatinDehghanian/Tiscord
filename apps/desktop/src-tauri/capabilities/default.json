@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "default",
+  "description": "Main window: core APIs only. Dialogs and shortcuts are used from Rust, not exposed to the page.",
+  "windows": ["main"],
+  "permissions": ["core:default"]
+}

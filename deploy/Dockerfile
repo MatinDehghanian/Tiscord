@@ -2,6 +2,7 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates ./crates
+COPY apps ./apps
 RUN cargo build --release -p tiscord-server
 
 FROM debian:bookworm-slim

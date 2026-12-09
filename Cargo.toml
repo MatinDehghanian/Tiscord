@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/server"]
+members = ["crates/server", "crates/remote", "apps/desktop/src-tauri"]
 
 [workspace.package]
 license = "MIT"

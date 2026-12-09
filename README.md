@@ -11,8 +11,8 @@ for Close Friends. Windows, macOS and web.
 | Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + livekit-client / Rust SDK | Apache-2.0 |
 | API + realtime | axum, tokio, sqlx (SQLite) | MIT / Apache-2.0 |
 | Auth | argon2 password hashes, JWT | MIT / Apache-2.0 |
-| Desktop app (planned) | Tauri 2 wrapping `apps/web` | MIT / Apache-2.0 |
-| Remote input injection (planned) | enigo | MIT |
+| Desktop app | Tauri 2 wrapping `apps/web` | MIT / Apache-2.0 |
+| Remote input injection | enigo | MIT |
 
 RustDesk was evaluated and not embedded: it is AGPL-3.0.
 
@@ -41,21 +41,36 @@ Config (env): `TISCORD_BIND`, `DATABASE_URL`, `TISCORD_JWT_SECRET`, `LIVEKIT_URL
    events (data channel) only in `control` mode.
 4. Either side can end the session; removing the Close Friend flag ends open sessions instantly.
 
-Status: server policy, API, tests and the web **view-only** flow are done. Host-side input
-injection (enigo) and capture require the Tauri desktop app and are the next milestone.
-Server-side participant eviction through LiveKit's RoomService is also still to do; today ending a
-session notifies both clients and stops new tokens being issued.
+Host side (desktop app only): control mode needs a **second, native confirmation dialog** that web
+content cannot click, input is injected only while that grant is active, only from the session's
+authenticated peer, and `Ctrl/Cmd+Alt+Shift+Q` revokes it instantly (also releases held keys/buttons).
+The browser can host view-only sessions and can act as controller.
+
+Known gaps: server-side eviction via LiveKit RoomService when a session ends (today the tokens are
+5 minutes and the clients disconnect); screen capture uses the webview's `getDisplayMedia`, which
+may not work in macOS's WKWebView, so a native capture path (xcap) may be needed there; Windows
+elevated/UAC windows and the macOS login screen cannot be controlled.
+
+## Desktop app
+
+```sh
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev   # Linux only
+cd apps/desktop && npm i && npx tauri dev
+```
+Enter your server URL on the login screen. On macOS grant Screen Recording and Accessibility when asked.
+`livekit-client` is vendored in `apps/web/vendor` (rebuild with `scripts/vendor-web.sh`) so the app
+never loads code from a CDN.
 
 ## Roadmap
 
-1. Tauri 2 desktop shell, push-to-talk global hotkey, tray.
-2. Desktop host agent: screen capture + enigo input, control mode, always-visible banner.
+1. Push-to-talk global hotkey, tray, native screen capture fallback for macOS.
+2. Server-side session eviction through LiveKit RoomService.
 3. DMs, roles/permissions, file upload, presence, reconnection polish.
 4. Installers, code signing, auto-update.
 
 ## Tests
 
-`cargo test` covers the policy: mutual Close Friend requirement, host consent, view/control token
-scoping, revocation, plus the guild/text/voice-token flow.
+`cargo test -p tiscord-server -p tiscord-remote` covers the policy: mutual Close Friend requirement, host consent, view/control token
+scoping, revocation, the guild/text/voice-token flow, and the host-side input gate (no injection without a control grant).
 
 License: MIT.

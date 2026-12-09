@@ -1,11 +1,16 @@
 // Tiscord web client. LiveKit's JS SDK (Apache-2.0) handles all media; this file is UI + API glue.
-import { Room, RoomEvent, Track } from "https://esm.sh/livekit-client@2";
+import { Room, RoomEvent, Track } from "./vendor/livekit-client.js";
 
 const $ = (id) => document.getElementById(id);
 const state = { token: localStorage.token, user: null, guild: null, channel: null, room: null, remote: null, ws: null };
 
+// Desktop (Tauri) build: the UI is bundled, so the server address is user-configured.
+const tauri = window.__TAURI__;
+const BASE = () => (localStorage.server || "").replace(/\/$/, "");
+if (tauri) { $("serverrow").hidden = false; $("server").value = localStorage.server || ""; }
+
 async function api(path, method = "GET", body) {
-  const res = await fetch("/api" + path, {
+  const res = await fetch(BASE() + "/api" + path, {
     method,
     headers: { "content-type": "application/json", ...(state.token ? { authorization: "Bearer " + state.token } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -18,6 +23,7 @@ async function api(path, method = "GET", body) {
 // ---------- auth ----------
 async function authenticate(kind) {
   try {
+    if (tauri) localStorage.server = $("server").value.trim();
     const r = await api("/auth/" + kind, "POST", { username: $("u").value, password: $("p").value });
     state.token = localStorage.token = r.token;
     await boot();
@@ -40,14 +46,15 @@ const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&
 
 // ---------- realtime events ----------
 function connectWs() {
-  const ws = new WebSocket(`${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/ws?token=${state.token}`);
+  const base = new URL(BASE() || location.origin);
+  const ws = new WebSocket(`${base.protocol === "https:" ? "wss" : "ws"}://${base.host}/ws?token=${state.token}`);
   state.ws = ws;
   ws.onmessage = (e) => {
     const { t, d } = JSON.parse(e.data);
     if (t === "message" && d.channel_id === state.channel?.id) addMessage(d);
     else if (t.startsWith("friend.")) loadFriends();
     else if (t === "remote.request") promptRemote(d);
-    else if (t === "remote.accepted") startRemote(d.id, "controller");
+    else if (t === "remote.accepted") startRemote(d.id, "controller", d.mode);
     else if (t === "remote.denied") { banner("Remote request was declined"); }
     else if (t === "remote.ended") endRemote(true);
   };
@@ -173,30 +180,80 @@ $("addfriend").onsubmit = async (e) => {
 // Host side: explicit per-session consent. The browser can share the screen (view only);
 // injecting mouse/keyboard needs the desktop app (planned), so the web host only offers "view".
 function promptRemote(d) {
-  modal(`<h3>${esc(d.from)} wants to see your screen</h3>
-    <p>Nothing starts unless you accept. You can stop at any time.</p>
-    <button id="rview">Allow view only</button><button id="rdeny" class="danger">Decline</button>`);
-  $("rview").onclick = async () => { closeModal(); await api(`/remote/${d.id}/respond`, "POST", { accept: true, mode: "view" }); startRemote(d.id, "host"); };
+  const control = tauri ? '<button id="rctl">Allow control</button>' : "";
+  modal(`<h3>${esc(d.from)} wants to see ${tauri ? "and control " : ""}your screen</h3>
+    <p>Nothing starts unless you accept. You can stop at any time${tauri ? " (or press Ctrl/Cmd+Alt+Shift+Q)" : ""}.</p>
+    <button id="rview">Allow view only</button>${control}<button id="rdeny" class="danger">Decline</button>`);
+  const accept = async (mode) => {
+    closeModal();
+    if (mode === "control") {
+      // The desktop shell asks again in a native dialog the web page cannot spoof or auto-click.
+      const ok = await tauri.core.invoke("remote_grant", { sessionId: d.id, controller: d.from, mode });
+      if (!ok) { await api(`/remote/${d.id}/respond`, "POST", { accept: false }); return; }
+    }
+    await api(`/remote/${d.id}/respond`, "POST", { accept: true, mode });
+    startRemote(d.id, "host", mode, d.from_id);
+  };
+  $("rview").onclick = () => accept("view");
+  $("rctl")?.addEventListener("click", () => accept("control"));
   $("rdeny").onclick = async () => { closeModal(); await api(`/remote/${d.id}/respond`, "POST", { accept: false }); };
 }
-async function startRemote(id, role) {
+async function startRemote(id, role, mode, peerId) {
   const t = await api(`/remote/${id}/token`, "POST");
   const room = new Room();
   if (role === "controller") wireMedia(room, $("stage"));
+  state.remote = { id, room, role, mode: t.mode, peerId };
+  if (role === "host" && t.mode === "control") {
+    // Only input from the authenticated peer, on the input topic, is ever forwarded to the OS.
+    room.on(RoomEvent.DataReceived, (payload, participant, _kind, topic) => {
+      if (topic !== "input" || participant?.identity !== state.remote?.peerId) return;
+      try { tauri.core.invoke("remote_input", { event: JSON.parse(new TextDecoder().decode(payload)) }); } catch {}
+    });
+  }
+  if (role === "controller" && t.mode === "control") room.on(RoomEvent.TrackSubscribed, (track) => {
+    if (track.kind === Track.Kind.Video) setTimeout(() => captureInput(room, $("stage").querySelector("video")), 0);
+  });
   await room.connect(t.url, t.token);
-  state.remote = { id, room, role };
   if (role === "host") {
     await room.localParticipant.setScreenShareEnabled(true);
-    const bar = document.createElement("div"); bar.id = "banner";
-    bar.innerHTML = `🔴 Your screen is being shared <button class="small" id="rstop">Stop</button>`;
+    const bar = document.createElement("div"); bar.id = "sharebar";
+    bar.innerHTML = `🔴 Your screen is being shared${t.mode === "control" ? " and CONTROLLED" : ""} <button class="small" id="rstop">Stop</button>`;
     document.body.prepend(bar);
     $("rstop").onclick = () => api(`/remote/${id}/end`, "POST").then(() => endRemote(false));
-  } else banner("Remote session started (view only)");
+  } else banner(t.mode === "control" ? "Remote control started" : "Remote session started (view only)");
 }
 async function endRemote(byPeer) {
   if (!state.remote) return;
-  await state.remote.room.disconnect(); state.remote = null;
-  $("banner")?.remove(); if (byPeer) banner("Remote session ended");
+  const { room } = state.remote; state.remote = null;
+  if (tauri) tauri.core.invoke("remote_revoke");
+  await room.disconnect();
+  $("sharebar")?.remove(); if (byPeer) banner("Remote session ended");
+}
+if (tauri) tauri.event.listen("remote-revoked", () => {
+  const r = state.remote; if (r) api(`/remote/${r.id}/end`, "POST").catch(() => {}).then(() => endRemote(false));
+});
+
+// Controller: turn local mouse/keyboard on the shared video into input events (data channel).
+function captureInput(room, video) {
+  if (!video) return;
+  video.tabIndex = 0; video.focus(); video.style.outline = "2px solid #e5484d";
+  const send = (ev, lossy) => room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(ev)), { reliable: !lossy, topic: "input" });
+  const norm = (e) => { // map pointer to the video content box (object-fit: contain letterboxing)
+    const r = video.getBoundingClientRect(), ar = video.videoWidth / video.videoHeight || r.width / r.height;
+    let w = r.width, h = r.height;
+    if (w / h > ar) w = h * ar; else h = w / ar;
+    const ox = r.left + (r.width - w) / 2, oy = r.top + (r.height - h) / 2;
+    return { x: Math.min(1, Math.max(0, (e.clientX - ox) / w)), y: Math.min(1, Math.max(0, (e.clientY - oy) / h)) };
+  };
+  let last = 0;
+  const btn = (b) => ["left", "middle", "right"][b] || "left";
+  video.addEventListener("mousemove", (e) => { const n = performance.now(); if (n - last < 16) return; last = n; send({ type: "mouse_move", ...norm(e) }, true); });
+  video.addEventListener("mousedown", (e) => { video.focus(); send({ type: "mouse_move", ...norm(e) }, false); send({ type: "mouse_button", button: btn(e.button), down: true }, false); e.preventDefault(); });
+  video.addEventListener("mouseup", (e) => { send({ type: "mouse_button", button: btn(e.button), down: false }, false); e.preventDefault(); });
+  video.addEventListener("contextmenu", (e) => e.preventDefault());
+  video.addEventListener("wheel", (e) => { send({ type: "scroll", dx: Math.sign(e.deltaX), dy: -Math.sign(e.deltaY) }, false); e.preventDefault(); }, { passive: false });
+  video.addEventListener("keydown", (e) => { send({ type: "key", key: e.key, down: true }, false); e.preventDefault(); });
+  video.addEventListener("keyup", (e) => { send({ type: "key", key: e.key, down: false }, false); e.preventDefault(); });
 }
 
 // ---------- helpers ----------
