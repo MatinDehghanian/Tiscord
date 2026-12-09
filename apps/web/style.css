@@ -1,5 +1,6 @@
 :root { color-scheme: dark; --bg:#1e1f26; --panel:#272833; --hi:#323445; --acc:#5865f2; --txt:#e6e7ee; --mut:#8b8fa3; --red:#e5484d; --grn:#3ba55d; }
 * { box-sizing: border-box; }
+[hidden] { display:none !important; } /* author display rules (e.g. .card flex) must not un-hide elements */
 body { margin:0; font:14px system-ui,sans-serif; background:var(--bg); color:var(--txt); height:100vh; }
 input,button { font:inherit; color:inherit; border:0; border-radius:6px; padding:8px 10px; background:var(--hi); }
 button { cursor:pointer; background:var(--acc); } button.ghost { background:var(--hi); } button.danger { background:var(--red); }
