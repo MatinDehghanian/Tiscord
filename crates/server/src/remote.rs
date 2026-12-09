@@ -87,16 +87,27 @@ pub async fn request(
     if !state.hub.is_online(&body.host_id).await {
         return Err(ApiError::Conflict("friend is offline"));
     }
-    let open: Option<(String,)> = sqlx::query_as(
+    // A new request supersedes any session still open between the pair. Otherwise a session
+    // left open by a crash, a page reload or an unanswered prompt blocked the pair forever:
+    // neither client remembers its id after a restart, so nobody could end it.
+    // Either party may end a session at any time, so ending it here grants nothing new.
+    let open: Vec<(String,)> = sqlx::query_as(
         "SELECT id FROM remote_sessions WHERE status IN ('pending','active')
          AND ((controller_id = ?1 AND host_id = ?2) OR (controller_id = ?2 AND host_id = ?1))",
     )
     .bind(&me)
     .bind(&body.host_id)
-    .fetch_optional(&state.db)
+    .fetch_all(&state.db)
     .await?;
-    if open.is_some() {
-        return Err(ApiError::Conflict("a session is already open with this friend"));
+    for (old,) in open {
+        sqlx::query("UPDATE remote_sessions SET status = 'ended', ended_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(&old)
+            .execute(&state.db)
+            .await?;
+        for who in [&me, &body.host_id] {
+            state.hub.send(who, "remote.ended", json!({ "id": old })).await;
+        }
     }
     let id = new_id();
     let room = format!("remote-{id}");

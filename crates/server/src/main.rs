@@ -198,6 +198,16 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(t["role"], "host");
 
+        // a fresh request (e.g. after a client restart) supersedes the open session
+        let (st, r2) = call(&app, "POST", "/api/remote/request", Some(&ta), json!({"host_id": idb})).await;
+        assert_eq!(st, StatusCode::OK, "{r2}");
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "superseded session is ended");
+        let sid = r2["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT, "new session still needs consent");
+        call(&app, "POST", &format!("/api/remote/{sid}/respond"), Some(&tb), json!({"accept": true, "mode": "view"})).await;
+
         // revoking Close Friend kills the session immediately
         call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": false})).await;
         let (st, _) = call(&app, "POST", &format!("/api/remote/{sid}/token"), Some(&ta), Value::Null).await;
