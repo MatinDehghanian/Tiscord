@@ -50,6 +50,10 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     this.input = opts.track;
     // RNNoise needs a 48 kHz context regardless of what the page is using.
     this.ctx ??= new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    // One destination for the processor's whole life: LiveKit publishes `processedTrack`
+    // once, so a rebuild must rewire into the same node, never swap the track underneath it.
+    this.dest ??= this.ctx.createMediaStreamDestination();
+    this.processedTrack = this.dest.stream.getAudioTracks()[0];
     await this.ctx.resume().catch(() => {});
     await this.build();
   }
@@ -63,6 +67,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     this.teardown();
     await this.ctx?.close().catch(() => {});
     this.ctx = undefined;
+    this.dest = undefined;
     this.processedTrack = undefined;
   }
 
@@ -85,7 +90,6 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
     this.nodes = [];
     this.gainNode?.disconnect();
-    this.dest?.disconnect();
   }
 
   private build() {
@@ -96,10 +100,10 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
 
   private async buildNow() {
     const ctx = this.ctx;
-    if (!ctx || !this.input) return;
+    const dest = this.dest;
+    if (!ctx || !dest || !this.input) return;
     this.teardown();
     this.source = ctx.createMediaStreamSource(new MediaStream([this.input]));
-    this.dest = ctx.createMediaStreamDestination();
     let tail: AudioNode = this.source;
 
     if (this.chain.denoise) {
@@ -124,7 +128,6 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     this.gainNode = ctx.createGain();
     this.gainNode.gain.value = this.chain.gain;
     tail.connect(this.gainNode);
-    this.gainNode.connect(this.dest);
-    this.processedTrack = this.dest.stream.getAudioTracks()[0];
+    this.gainNode.connect(dest);
   }
 }

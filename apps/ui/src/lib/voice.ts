@@ -47,6 +47,7 @@ class VoiceEngine {
   private audioHost: HTMLDivElement;
   private locallyMuted = new Set<string>();
   private userVolume = new Map<string, number>();
+  private appliedCapture = "";
 
   constructor() {
     this.audioHost = document.createElement("div");
@@ -85,6 +86,7 @@ class VoiceEngine {
       await room.connect(t.url, t.token);
       const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
       this.processor = processor;
+      this.appliedCapture = JSON.stringify(this.captureOptions());
       const pub = await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
       if (pub?.track) await (pub.track as LocalAudioTrack).setProcessor(processor);
       this.set({ status: "connected" });
@@ -217,7 +219,14 @@ class VoiceEngine {
     await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
     const pub = this.room.localParticipant.getTrackPublication(Track.Source.Microphone);
     const track = pub?.track as LocalAudioTrack | undefined;
-    if (track) await track.restartTrack(this.captureOptions()).catch(() => {});
+    // Re-open the mic only when a capture option changed. Volume/sensitivity/RNNoise are
+    // applied inside the processor; restarting the device on every slider tick made the
+    // mic drop out (and overlapping restarts could leave it silent).
+    const capture = JSON.stringify(this.captureOptions());
+    if (track && capture !== this.appliedCapture) {
+      this.appliedCapture = capture;
+      await track.restartTrack(this.captureOptions()).catch(() => {});
+    }
     if (s.outputDeviceId) await this.room.switchActiveDevice("audiooutput", s.outputDeviceId).catch(() => {});
     await this.syncMic();
   }
