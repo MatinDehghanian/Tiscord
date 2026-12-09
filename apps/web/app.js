@@ -131,11 +131,18 @@ async function leaveVoice() {
   $("voicebar").hidden = true; $("stage").innerHTML = "";
 }
 function wireMedia(room, stage) {
+  // Track the elements we create ourselves: LiveKit may already have detached a track by the
+  // time TrackUnsubscribed fires, so detach() can return nothing and leave a dead <video>
+  // (for a remote session, a frozen screen that still captured input) on the page.
+  const els = new Map(); // track sid -> element
+  const drop = (sid) => { els.get(sid)?.remove(); els.delete(sid); };
   room.on(RoomEvent.TrackSubscribed, (track) => {
     const el = track.attach();
+    els.set(track.sid, el);
     if (track.kind === Track.Kind.Video) { el.dataset.sid = track.sid; stage.append(el); } else document.body.append(el);
   });
-  room.on(RoomEvent.TrackUnsubscribed, (track) => track.detach().forEach((el) => el.remove()));
+  room.on(RoomEvent.TrackUnsubscribed, (track) => { track.detach().forEach((el) => el.remove()); drop(track.sid); });
+  room.on(RoomEvent.Disconnected, () => { for (const sid of [...els.keys()]) drop(sid); });
 }
 $("mute").onclick = async () => {
   const lp = state.room.localParticipant, on = lp.isMicrophoneEnabled;
@@ -237,7 +244,7 @@ if (tauri) tauri.event.listen("remote-revoked", () => {
 function captureInput(room, video) {
   if (!video) return;
   video.tabIndex = 0; video.focus(); video.style.outline = "2px solid #e5484d";
-  const send = (ev, lossy) => room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(ev)), { reliable: !lossy, topic: "input" });
+  const send = (ev, lossy) => state.remote?.room === room && room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(ev)), { reliable: !lossy, topic: "input" });
   const norm = (e) => { // map pointer to the video content box (object-fit: contain letterboxing)
     const r = video.getBoundingClientRect(), ar = video.videoWidth / video.videoHeight || r.width / r.height;
     let w = r.width, h = r.height;
