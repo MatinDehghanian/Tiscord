@@ -1,10 +1,31 @@
-import { MicOff, Monitor, Volume2, VolumeX } from "lucide-react";
+import {
+  ArrowRightLeft,
+  HeadphoneOff,
+  MicOff,
+  Monitor,
+  PhoneOff,
+  ShieldAlert,
+  Star,
+  User as UserIcon,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Track } from "livekit-client";
 
+import { type Channel, type Member, type VoiceMember } from "../lib/api";
+import { hasPerm, PERM } from "../lib/permissions";
 import { type Peer, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
+import { type CtxItem, openContextMenu } from "./ContextMenu";
 import { Button, Slider } from "./ui";
+
+export interface VoiceModPayload {
+  server_muted?: boolean;
+  server_deafened?: boolean;
+  disconnect?: boolean;
+  move_channel_id?: string;
+}
 
 export function TrackView({
   track,
@@ -29,45 +50,171 @@ export function TrackView({
   return <video ref={ref} className={className} autoPlay playsInline />;
 }
 
-function PeerTile({ peer }: { peer: Peer }) {
+function PeerTile({
+  peer,
+  member,
+  vstate,
+  voiceChannels,
+  currentChannelId,
+  myPerms,
+  onModerate,
+  onOpenProfile,
+}: {
+  peer: Peer;
+  member?: Member;
+  vstate?: VoiceMember;
+  voiceChannels: Channel[];
+  currentChannelId: string;
+  myPerms: number;
+  onModerate: (userId: string, body: VoiceModPayload) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+}) {
   useVoice();
-  const muted = voice.isUserMuted(peer.identity);
+  const localMuted = voice.isUserMuted(peer.identity);
   const vol = voice.getUserVolume(peer.identity);
+  const serverMuted = Boolean(vstate?.server_muted ?? member?.server_muted);
+  const serverDeafened = Boolean(vstate?.server_deafened ?? member?.server_deafened);
+  const selfDeafened = Boolean(vstate?.self_deafened);
+  const priority = Boolean(vstate?.priority);
+
+  const canMute = hasPerm(myPerms, PERM.VOICE_MUTE_MEMBERS);
+  const canDeafen = hasPerm(myPerms, PERM.VOICE_DEAFEN_MEMBERS);
+  const canMove = hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
+  const otherVoice = voiceChannels.filter((c) => c.id !== currentChannelId);
+
+  function openMenu(e: React.MouseEvent) {
+    const items: CtxItem[] = [{ kind: "header", label: peer.name }];
+    items.push({
+      label: "View Profile",
+      icon: <UserIcon size={14} strokeWidth={1.8} />,
+      onSelect: () => onOpenProfile(peer.identity, peer.name, { x: e.clientX, y: e.clientY }),
+    });
+    if (!peer.isLocal) {
+      items.push(
+        "separator",
+        {
+          label: localMuted ? "Unmute for Me" : "Mute for Me (Local)",
+          icon: localMuted ? <Volume2 size={14} strokeWidth={1.8} /> : <VolumeX size={14} strokeWidth={1.8} />,
+          onSelect: () => voice.setUserMuted(peer.identity, !localMuted),
+        },
+        {
+          label: `Volume: 50%${vol === 50 && !localMuted ? " ✓" : ""}`,
+          icon: <Volume2 size={14} strokeWidth={1.8} />,
+          onSelect: () => { voice.setUserMuted(peer.identity, false); voice.setUserVolume(peer.identity, 50); },
+        },
+        {
+          label: `Volume: 100%${vol === 100 && !localMuted ? " ✓" : ""}`,
+          icon: <Volume2 size={14} strokeWidth={1.8} />,
+          onSelect: () => { voice.setUserMuted(peer.identity, false); voice.setUserVolume(peer.identity, 100); },
+        },
+        {
+          label: `Volume: 150%${vol === 150 && !localMuted ? " ✓" : ""}`,
+          icon: <Volume2 size={14} strokeWidth={1.8} />,
+          onSelect: () => { voice.setUserMuted(peer.identity, false); voice.setUserVolume(peer.identity, 150); },
+        },
+        {
+          label: `Volume: 200% (Boost)${vol === 200 && !localMuted ? " ✓" : ""}`,
+          icon: <Volume2 size={14} strokeWidth={1.8} />,
+          onSelect: () => { voice.setUserMuted(peer.identity, false); voice.setUserVolume(peer.identity, 200); },
+        },
+      );
+      if (canMute || canDeafen || canMove) {
+        items.push("separator");
+        if (canMute) {
+          items.push({
+            label: serverMuted ? "Remove Server Mute" : "Server Mute",
+            icon: <MicOff size={14} strokeWidth={1.8} />,
+            destructive: !serverMuted,
+            onSelect: () => onModerate(peer.identity, { server_muted: !serverMuted }),
+          });
+        }
+        if (canDeafen) {
+          items.push({
+            label: serverDeafened ? "Remove Server Deafen" : "Server Deafen",
+            icon: <HeadphoneOff size={14} strokeWidth={1.8} />,
+            destructive: !serverDeafened,
+            onSelect: () => onModerate(peer.identity, { server_deafened: !serverDeafened }),
+          });
+        }
+        if (canMove) {
+          for (const ch of otherVoice) {
+            items.push({
+              label: `Move to ${ch.name}`,
+              icon: <ArrowRightLeft size={14} strokeWidth={1.8} />,
+              onSelect: () => onModerate(peer.identity, { move_channel_id: ch.id }),
+            });
+          }
+          items.push({
+            label: "Disconnect from Voice",
+            icon: <PhoneOff size={14} strokeWidth={1.8} />,
+            destructive: true,
+            onSelect: () => onModerate(peer.identity, { disconnect: true }),
+          });
+        }
+      }
+    }
+    openContextMenu(e, items);
+  }
 
   return (
-    <div className={"v-tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")}>
+    <div
+      className={"v-tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")}
+      onContextMenu={openMenu}
+    >
       {peer.camera ? (
         <TrackView track={peer.camera} className="v-tile-video" />
       ) : (
-        <Avatar name={peer.name} size={76} speaking={peer.speaking} />
+        <Avatar
+          name={peer.name}
+          userId={peer.identity}
+          avatarUpdatedAt={member?.avatar_updated_at}
+          size={76}
+          speaking={peer.speaking}
+        />
       )}
       <div className="v-tile-footer">
-        <span className="v-tile-name">
-          {(peer.micMuted || muted) && <MicOff size={13} strokeWidth={2} aria-label="Muted" />}
-          {peer.name}
+        <div className="v-tile-name">
+          {priority && (
+            <span className="v-badge-prio" title="Priority Speaker">
+              <Star size={12} strokeWidth={2} fill="currentColor" />
+            </span>
+          )}
+          {serverMuted ? (
+            <span className="v-flag danger" title="Server Muted"><MicOff size={13} strokeWidth={2} /></span>
+          ) : peer.micMuted ? (
+            <span className="v-flag" title="Muted"><MicOff size={13} strokeWidth={2} /></span>
+          ) : null}
+          {serverDeafened ? (
+            <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={13} strokeWidth={2} /></span>
+          ) : selfDeafened ? (
+            <span className="v-flag" title="Deafened"><HeadphoneOff size={13} strokeWidth={2} /></span>
+          ) : null}
+          <span className="nav-label">{peer.name}</span>
           {peer.isLocal && <span className="you-tag">You</span>}
-        </span>
+          {!peer.isLocal && localMuted && <span className="v-flag danger" title="Muted for you"><VolumeX size={13} strokeWidth={2} /></span>}
+        </div>
         {!peer.isLocal && (
           <div className="v-tile-vol">
             <button
               type="button"
-              className={"v-mute-btn" + (muted ? " on" : "")}
-              title={muted ? "Unmute for me" : "Mute for me"}
-              aria-label={muted ? `Unmute ${peer.name}` : `Mute ${peer.name}`}
-              onClick={() => voice.setUserMuted(peer.identity, !muted)}
+              className={"v-mute-btn" + (localMuted ? " on" : "")}
+              title={localMuted ? "Unmute for me" : "Mute for me (local)"}
+              aria-label={localMuted ? `Unmute ${peer.name} for me` : `Mute ${peer.name} for me`}
+              onClick={() => voice.setUserMuted(peer.identity, !localMuted)}
             >
-              {muted ? <VolumeX size={14} strokeWidth={1.8} /> : <Volume2 size={14} strokeWidth={1.8} />}
+              {localMuted ? <VolumeX size={14} strokeWidth={1.8} /> : <Volume2 size={14} strokeWidth={1.8} />}
             </button>
             <Slider
               aria-label={`${peer.name} volume`}
               min={0}
-              max={100}
-              value={muted ? 0 : vol}
+              max={200}
+              value={localMuted ? 0 : vol}
               onValueChange={(n) => {
-                if (muted && n > 0) voice.setUserMuted(peer.identity, false);
+                if (localMuted && n > 0) voice.setUserMuted(peer.identity, false);
                 voice.setUserVolume(peer.identity, n);
               }}
             />
+            <span className="v-vol-pct">{localMuted ? "Muted" : `${vol}%`}</span>
           </div>
         )}
       </div>
@@ -75,7 +222,21 @@ function PeerTile({ peer }: { peer: Peer }) {
   );
 }
 
-export function VoiceView() {
+export function VoiceView({
+  voiceChannels,
+  presence,
+  members,
+  myPerms,
+  onModerate,
+  onOpenProfile,
+}: {
+  voiceChannels: Channel[];
+  presence: VoiceMember[];
+  members: Member[];
+  myPerms: number;
+  onModerate: (userId: string, body: VoiceModPayload) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+}) {
   const v = useVoice();
   const [focus, setFocus] = useState<string | null>(null);
   const screens = v.peers.filter((p) => p.screen);
@@ -92,6 +253,18 @@ export function VoiceView() {
             {v.status === "connecting" ? "Connecting…" : `${v.peers.length} connected`}
           </span>
         </div>
+        {(v.serverMuted || v.serverDeafened || !v.canSpeak) && (
+          <div className="v-enforced-pill">
+            <ShieldAlert size={14} strokeWidth={2} />
+            <span>
+              {v.serverDeafened
+                ? "Server Deafened"
+                : v.serverMuted
+                  ? "Server Muted"
+                  : "Listen-only role"}
+            </span>
+          </div>
+        )}
       </header>
 
       <div className="voice-body">
@@ -115,7 +288,17 @@ export function VoiceView() {
         )}
         <div className={"v-grid" + (focused ? " compact" : "")}>
           {v.peers.map((p) => (
-            <PeerTile key={p.identity} peer={p} />
+            <PeerTile
+              key={p.identity}
+              peer={p}
+              member={members.find((m) => m.id === p.identity)}
+              vstate={presence.find((x) => x.user_id === p.identity)}
+              voiceChannels={voiceChannels}
+              currentChannelId={v.channel!.id}
+              myPerms={myPerms}
+              onModerate={onModerate}
+              onOpenProfile={onOpenProfile}
+            />
           ))}
         </div>
       </div>

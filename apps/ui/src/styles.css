@@ -633,11 +633,15 @@ a { color: var(--acc); }
   align-items: center;
   gap: 8px;
   padding: 4px 10px 4px 28px;
+  border-radius: 6px;
   font-size: 13px;
   line-height: 1.25;
   color: var(--txt-2);
+  cursor: pointer;
 }
+.vmember:hover { background: var(--bg-hover); color: var(--txt); }
 .vmember.speaking { color: var(--txt); font-weight: 500; }
+.vmember-flags { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }
 
 .badge {
   min-width: 18px;
@@ -789,27 +793,29 @@ a { color: var(--acc); }
 }
 .mem-row:hover { background: var(--bg-hover); }
 .mem-row.off { opacity: 0.55; }
-.mem-stack { flex: 1; min-width: 0; display: grid; gap: 1px; }
-.mem-info { min-width: 0; display: flex; align-items: center; gap: 6px; }
-.mem-info b { font-size: 13.5px; font-weight: 500; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.mem-stack { flex: 1; min-width: 0; display: grid; gap: 2px; }
+.mem-info { min-width: 0; display: flex; align-items: center; flex-wrap: wrap; gap: 3px 5px; }
+.mem-info b { font-size: 13.5px; font-weight: 500; line-height: 1.25; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 100%; }
 .mem-status { font-size: 11.5px; color: var(--mut); line-height: 1.2; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.role-pill { font-size: 10.5px; font-weight: 700; line-height: 1; padding: 3px 6px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.03em; display: inline-flex; align-items: center; flex: none; }
+.role-pill { font-size: 10px; font-weight: 700; line-height: 1; padding: 2.5px 5px; border-radius: 4px; text-transform: uppercase; letter-spacing: 0.03em; display: inline-flex; align-items: center; flex: none; }
 .role-pill.owner { background: var(--acc-soft); color: var(--acc); }
 .role-pill.admin { background: var(--ok-soft); color: var(--ok); }
+.role-pill.custom { background: transparent; border: 1px solid currentColor; text-transform: none; letter-spacing: 0; font-weight: 600; max-width: 96px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .row-more {
-  width: 26px;
-  height: 26px;
+  width: 24px;
+  height: 24px;
   padding: 0;
   border: 0;
   border-radius: 5px;
   background: transparent;
   color: var(--mut);
-  display: inline-flex;
+  display: none;
   align-items: center;
   justify-content: center;
   flex: none;
   cursor: pointer;
 }
+.mem-row:hover .row-more, .mem-row:focus-within .row-more { display: inline-flex; }
 .row-more:hover { background: var(--bg-active); color: var(--txt); }
 
 /* ---------- Friends Dashboard ---------- */
@@ -1924,6 +1930,194 @@ a { color: var(--acc); }
   background: var(--bg-rail);
 }
 
+/* ---------- Roles & Permissions Manager ---------- */
+.roles-layout {
+  display: grid;
+  grid-template-columns: 205px minmax(0, 1fr);
+  gap: 18px;
+  min-height: 430px;
+  max-height: 68vh;
+}
+.roles-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  border-right: 1px solid var(--border);
+  padding-right: 14px;
+  min-height: 0;
+}
+.roles-list {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  overflow-y: auto;
+  flex: 1;
+}
+.role-nav-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 7px;
+  background: transparent;
+  color: var(--txt-2);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.role-nav-item:hover { background: var(--bg-hover); color: var(--txt); }
+.role-nav-item.active { background: var(--bg-active); color: var(--txt); }
+.role-dot { width: 9px; height: 9px; border-radius: 50%; flex: none; display: inline-block; }
+
+.roles-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+  min-height: 0;
+  overflow-y: auto;
+  padding-right: 4px;
+}
+.role-head-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.role-preview-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 11px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1;
+}
+.role-head-acts { display: flex; align-items: center; gap: 6px; }
+.color-swatches { display: flex; flex-wrap: wrap; gap: 7px; }
+.swatch {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 2px solid transparent;
+  border-radius: 6px;
+  color: #fff;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+}
+.swatch.active { border-color: #fff; box-shadow: 0 0 0 2px var(--acc); }
+
+.perm-groups { display: flex; flex-direction: column; gap: 16px; }
+.perm-group {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 14px;
+  border-radius: var(--radius-md);
+  background: var(--bg-main);
+  border: 1px solid var(--border);
+}
+.perm-group-title {
+  font-size: 11px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--mut);
+}
+
+.assign-role-list { display: flex; flex-direction: column; gap: 6px; max-height: 280px; overflow-y: auto; }
+.assign-role-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-main);
+  color: var(--txt);
+  font-size: 13.5px;
+  font-weight: 500;
+  text-align: left;
+  cursor: pointer;
+}
+.assign-role-row:hover { background: var(--bg-hover); }
+.assign-role-row.active { border-color: var(--acc); background: var(--acc-soft); }
+.role-check {
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1px solid var(--border-strong);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  flex: none;
+  color: #fff;
+}
+.role-check.on { background: var(--acc); border-color: var(--acc); }
+
+/* ---------- Mini Profile Roles & Voice Controls ---------- */
+.mp-roles { display: flex; flex-wrap: wrap; gap: 5px; }
+.mp-role-tag {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  border: 1px solid currentColor;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.1;
+}
+.mp-audio {
+  padding: 10px;
+  border-radius: 9px;
+  background: var(--bg-main);
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+.mp-audio-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  font-size: 11.5px;
+  color: var(--mut);
+}
+.mp-audio-head b { color: var(--txt); font-weight: 600; }
+.mp-audio-ctl { display: flex; align-items: center; gap: 8px; }
+.mp-audio-ctl > .ui-slider { flex: 1; }
+.mp-mod-row { display: flex; gap: 6px; padding-top: 4px; border-top: 1px solid var(--border); }
+.mp-mod-row > * { flex: 1; }
+
+/* ---------- Voice Flags, Priority & Server Enforcement ---------- */
+.v-flag { display: inline-flex; align-items: center; justify-content: center; color: var(--mut); flex: none; }
+.v-flag.danger { color: var(--bad); }
+.v-badge-prio { color: var(--warn); flex: none; }
+.v-vol-pct { font-size: 11px; font-weight: 600; color: rgba(255, 255, 255, 0.8); min-width: 36px; text-align: right; flex: none; }
+.v-enforced-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: var(--bad-soft);
+  border: 1px solid rgba(218, 55, 60, 0.4);
+  color: var(--bad);
+  font-size: 12px;
+  font-weight: 600;
+}
+
 /* ---------- Responsive ---------- */
 .mobile-only { display: none; }
 .scrim { display: none; }
@@ -1940,4 +2134,6 @@ a { color: var(--acc); }
   .set-nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 0 0 10px; }
   .set-nav-sep { display: none; }
   .set-grid-2 { grid-template-columns: 1fr; }
+  .roles-layout { grid-template-columns: 1fr; max-height: none; }
+  .roles-sidebar { border-right: 0; border-bottom: 1px solid var(--border); padding-right: 0; padding-bottom: 10px; }
 }

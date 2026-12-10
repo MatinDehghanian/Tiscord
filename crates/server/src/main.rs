@@ -9,6 +9,7 @@ mod hub;
 mod livekit;
 mod remote;
 mod rich;
+mod roles;
 mod unfurl;
 mod uploads;
 
@@ -73,7 +74,11 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/members", get(api::list_members))
         .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
         .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
+        .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
+        .route("/api/guilds/{id}/roles", get(roles::list_roles).post(roles::create_role))
+        .route("/api/guilds/{id}/roles/{rid}", patch(roles::update_role).delete(roles::delete_role))
         .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
+        .route("/api/guilds/{id}/voice/{uid}", post(roles::moderate_voice))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
         .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
         .route("/api/channels/{id}/messages/{mid}/reactions", put(rich::toggle_channel_reaction))
@@ -119,6 +124,7 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     games::seed_games(&pool).await?;
+    roles::backfill_guild_roles(&pool).await?;
     Ok(pool)
 }
 
@@ -756,5 +762,107 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
         assert_eq!(st, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn custom_roles_permissions_and_voice_moderation() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (to, ido) = register(&app, "rb_owner").await;
+        let (tm, idm) = register(&app, "rb_mod").await;
+        let (tu, idu) = register(&app, "rb_user").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "RBAC Guild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let code = g["invite_code"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": code})).await;
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&to), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let voice1 = chans.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap()["id"].as_str().unwrap().to_string();
+        let (_, v2) = call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&to), json!({"name": "AFK", "kind": "voice"})).await;
+        let voice2 = v2["id"].as_str().unwrap().to_string();
+
+        // Default roles seeded (@everyone + Moderator)
+        let (st, rlist) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let roles_arr = rlist.as_array().unwrap();
+        let everyone = roles_arr.iter().find(|r| r["is_default"] == true).unwrap();
+        let everyone_id = everyone["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/guilds/{gid}/roles/{everyone_id}"), Some(&to), Value::Null).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Create custom "Voice Mod" role with VOICE_MUTE_MEMBERS | VOICE_DEAFEN_MEMBERS | VOICE_MOVE_MEMBERS
+        let vm_perms = roles::PERM_VOICE_MUTE_MEMBERS | roles::PERM_VOICE_DEAFEN_MEMBERS | roles::PERM_VOICE_MOVE_MEMBERS;
+        let (st, custom_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&to),
+            json!({"name": "Voice Mod", "color": "#f0b232", "permissions": vm_perms}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{custom_role}");
+        let vmid = custom_role["id"].as_str().unwrap().to_string();
+
+        // Assign Voice Mod to rb_mod -> can server-mute/deafen/move rb_user, cannot create channels or moderate owner
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idm}/roles"), Some(&to), json!({"role_ids": [vmid]})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&tm), json!({"name": "nope", "kind": "text"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/voice/{ido}"), Some(&tm), json!({"server_muted": true})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // rb_user joins voice, then rb_mod server-mutes, server-deafens, moves, and disconnects rb_user
+        let mut wsu = hub.register(&idu).await;
+        api::handle_client_msg(&state, &idu, 1, &json!({"t": "voice.join", "d": {"channel_id": voice1}}).to_string()).await;
+        while wsu.try_recv().is_ok() {}
+
+        let (st, res) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"server_muted": true, "server_deafened": true})).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        assert_eq!(res["server_muted"], true);
+        assert_eq!(res["server_deafened"], true);
+
+        let (_, tok) = call(&app, "POST", &format!("/api/channels/{voice1}/voice-token"), Some(&tu), Value::Null).await;
+        assert_eq!(tok["server_muted"], true);
+        assert_eq!(tok["server_deafened"], true);
+
+        // Move to AFK voice channel
+        let (st, moved) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"move_channel_id": voice2})).await;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert_eq!(moved["moved_to"], voice2);
+
+        // Disconnect from voice
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/voice/{idu}"), Some(&tm), json!({"disconnect": true})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&to), Value::Null).await;
+        assert_eq!(snap.as_array().unwrap().len(), 0);
+
+        // Strip SEND_MESSAGES from @everyone -> rb_user can still READ channel, cannot SEND message
+        let (st, _) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}/roles/{everyone_id}"),
+            Some(&to),
+            json!({"permissions": roles::PERM_VOICE_CONNECT}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tu), json!({"content": "blocked"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&tu), Value::Null).await.0,
+            StatusCode::OK
+        );
     }
 }

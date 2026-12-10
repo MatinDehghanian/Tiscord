@@ -1,4 +1,5 @@
 import {
+  ArrowRightLeft,
   Ban,
   ChevronDown,
   Copy,
@@ -31,6 +32,7 @@ import {
   Video,
   VideoOff,
   Volume2,
+  VolumeX,
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
@@ -43,6 +45,7 @@ import {
   type GameActivity,
   gameIconUrl,
   type Guild,
+  type GuildRole,
   type Member,
   type Message,
   type User,
@@ -51,6 +54,7 @@ import {
 import { callEngine } from "../lib/call";
 import { connectionStatus, on, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
+import { hasPerm, PERM } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { getSettings, updateSettings } from "../lib/settings";
 import { notifyDesktop, playMessageSound } from "../lib/sound";
@@ -63,8 +67,9 @@ import { type CtxItem, openContextMenu, setContextMenuFallback } from "./Context
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
 import { RemoteLayer } from "./RemoteLayer";
+import { MemberRolesModal, RolesModal } from "./RolesModal";
 import { SettingsModal } from "./SettingsModal";
-import { VoiceView } from "./VoiceView";
+import { type VoiceModPayload, VoiceView } from "./VoiceView";
 import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented } from "./ui";
 
 const EMPTY_FRIENDS: FriendsResponse = { friends: [], incoming: [], outgoing: [], blocked: [] };
@@ -99,6 +104,7 @@ export function Shell({
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
   const [channels, setChannels] = useState<Channel[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
+  const [roles, setRoles] = useState<GuildRole[]>([]);
   const [textId, setTextId] = useState<string | null>(null);
   const [dmPeer, setDmPeer] = useState<User | null>(null);
   const [homeTab, setHomeTab] = useState<"friends" | "dm">("friends");
@@ -112,7 +118,8 @@ export function Shell({
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
 
-  const [dialog, setDialog] = useState<null | "guild" | "channel" | "settings">(null);
+  const [dialog, setDialog] = useState<null | "guild" | "channel" | "settings" | "roles">(null);
+  const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
   const [channelDefaultKind, setChannelDefaultKind] = useState<"text" | "voice">("text");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [rename, setRename] = useState<RenameState>(null);
@@ -126,8 +133,23 @@ export function Shell({
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
   const textChannel = textChannels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
-  const myRole = members.find((m) => m.id === user.id)?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
-  const canManage = myRole === "owner" || myRole === "admin";
+  const myMember = members.find((m) => m.id === user.id);
+  const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
+  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? (1 << 14) - 1 : 0);
+  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
+  const canManageRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
+  const canManageChannels = hasPerm(myPerms, PERM.MANAGE_CHANNELS);
+  const canManageMessages = hasPerm(myPerms, PERM.MANAGE_MESSAGES);
+  const canKickPerm = hasPerm(myPerms, PERM.KICK_MEMBERS);
+  const canBanPerm = hasPerm(myPerms, PERM.BAN_MEMBERS);
+  const canVoiceMute = hasPerm(myPerms, PERM.VOICE_MUTE_MEMBERS);
+  const canVoiceDeafen = hasPerm(myPerms, PERM.VOICE_DEAFEN_MEMBERS);
+  const canVoiceMove = hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
+
+  const memberRank = (m: Member) =>
+    m.role === "owner" ? Number.MAX_SAFE_INTEGER : m.role === "admin" ? 1_000_000 : Math.max(0, ...(m.roles ?? []).map((r) => r.position));
+  const myRank = myMember ? memberRank(myMember) : guild?.owner_id === user.id ? Number.MAX_SAFE_INTEGER : 0;
+  const canActOn = (m: Member) => !!guild && (m.id === user.id || myRank === Number.MAX_SAFE_INTEGER || memberRank(m) < myRank);
 
   const loadGuilds = useCallback(async () => {
     const gs = await api<Guild[]>("/guilds");
@@ -145,14 +167,16 @@ export function Shell({
   }, []);
 
   const loadChannels = useCallback(async (id: string) => {
-    const [ch, mem, vs] = await Promise.all([
+    const [ch, mem, vs, rl] = await Promise.all([
       api<Channel[]>(`/guilds/${id}/channels`),
       api<Member[]>(`/guilds/${id}/members`),
       api<VoiceMember[]>(`/guilds/${id}/voice`),
+      api<GuildRole[]>(`/guilds/${id}/roles`).catch(() => [] as GuildRole[]),
     ]);
     setChannels(ch);
     setMembers(mem);
     setPresence(vs);
+    setRoles(rl);
   }, []);
 
   useEffect(() => {
@@ -170,6 +194,7 @@ export function Shell({
       setChannels([]);
       setMembers([]);
       setPresence([]);
+      setRoles([]);
     }
   }, [guildId, guilds.length, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -332,7 +357,29 @@ export function Shell({
   useEffect(
     () =>
       on("guild.member_role", (d: { guild_id: string; user_id: string; role: Member["role"] }) => {
-        if (d.guild_id === guildId) setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, role: d.role } : m)));
+        if (d.guild_id === guildId) {
+          setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, role: d.role } : m)));
+          loadChannels(guildId).catch(() => {});
+        }
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.roles_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.voice_mod", (d: { guild_id: string; user_id: string; server_muted: boolean; server_deafened: boolean }) => {
+        if (d.guild_id !== guildId) return;
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === d.user_id ? { ...m, server_muted: d.server_muted, server_deafened: d.server_deafened } : m,
+          ),
+        );
       }),
     [guildId],
   );
@@ -414,8 +461,37 @@ export function Shell({
   }, [v.error]);
 
   useEffect(() => {
+    if (v.notice) {
+      toast(v.notice);
+      voice.clearNotice();
+    }
+  }, [v.notice]);
+
+  useEffect(() => {
+    voice.setPriorityUsers(presence.filter((p) => p.priority).map((p) => p.user_id));
+  }, [presence]);
+
+  useEffect(() => {
     if (v.status === "idle" && guildView === "voice") setGuildView("chat");
   }, [v.status, guildView]);
+
+  const moderateVoice = useCallback(
+    (targetId: string, body: VoiceModPayload) => {
+      if (!guildId) return;
+      api<{ server_muted?: boolean; server_deafened?: boolean }>(`/guilds/${guildId}/voice/${targetId}`, "POST", body)
+        .then((res) => {
+          if (body.disconnect) toast("Disconnected user from voice");
+          else if (body.move_channel_id) toast("Moved user to voice channel");
+          else if (typeof body.server_deafened === "boolean") {
+            toast(res.server_deafened ? "User server deafened" : "User server undeafened");
+          } else if (typeof body.server_muted === "boolean") {
+            toast(res.server_muted ? "User server muted" : "User server unmuted");
+          }
+        })
+        .catch((e) => toast((e as Error).message, "error"));
+    },
+    [guildId],
+  );
 
   const byChannel = useMemo(() => {
     const m = new Map<string, VoiceMember[]>();
@@ -495,7 +571,21 @@ export function Shell({
         },
       },
     ];
-    if (canManage) {
+    if (canManageRoles) {
+      items.push({
+        label: "Roles & Permissions",
+        icon: <Shield size={14} strokeWidth={1.8} />,
+        onSelect: () => setDialog("roles"),
+      });
+    }
+    if (canManageChannels) {
+      items.push({
+        label: "Create channel",
+        icon: <Plus size={14} strokeWidth={1.8} />,
+        onSelect: () => openCreateChannel("text"),
+      });
+    }
+    if (canManageServer) {
       items.push(
         {
           label: "Regenerate invite",
@@ -508,11 +598,6 @@ export function Shell({
               })
               .catch((e) => toast((e as Error).message, "error"));
           },
-        },
-        {
-          label: "Create channel",
-          icon: <Plus size={14} strokeWidth={1.8} />,
-          onSelect: () => openCreateChannel("text"),
         },
         {
           label: "Rename server",
@@ -566,7 +651,7 @@ export function Shell({
       });
     }
     return items;
-  }, [canManage, guild, user.id]);
+  }, [canManageChannels, canManageRoles, canManageServer, guild, user.id]);
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
@@ -582,11 +667,17 @@ export function Shell({
       const isSelf = targetId === user.id;
       const mem = members.find((m) => m.id === targetId);
       const fr = friends.friends.find((f) => f.id === targetId);
+      const canTarget = Boolean(mem && !isSelf && canActOn(mem));
       setMiniProfile({
         id: targetId,
         username: isSelf ? user.username : (mem?.username ?? fr?.username ?? fallbackName),
         online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? false),
         role: mem?.role,
+        roles: mem?.roles,
+        serverMuted: mem?.server_muted,
+        serverDeafened: mem?.server_deafened,
+        canVoiceMute: canTarget && canVoiceMute,
+        canVoiceDeafen: canTarget && canVoiceDeafen,
         statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
         avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
         activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
@@ -597,16 +688,47 @@ export function Shell({
         anchor,
       });
     },
-    [act.current, conn, friends.friends, members, user.avatar_updated_at, user.id, user.status_text, user.username],
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [act.current, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, myRank, user.avatar_updated_at, user.id, user.status_text, user.username],
   );
 
+  const resolvedMiniProfile = useMemo<MiniProfileData | null>(() => {
+    if (!miniProfile) return null;
+    const isSelf = miniProfile.id === user.id;
+    const mem = members.find((m) => m.id === miniProfile.id);
+    const fr = friends.friends.find((f) => f.id === miniProfile.id);
+    const canTarget = Boolean(mem && !isSelf && canActOn(mem));
+    return {
+      ...miniProfile,
+      online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? miniProfile.online),
+      role: mem?.role ?? miniProfile.role,
+      roles: mem?.roles ?? miniProfile.roles,
+      serverMuted: mem?.server_muted ?? false,
+      serverDeafened: mem?.server_deafened ?? false,
+      canVoiceMute: canTarget && canVoiceMute,
+      canVoiceDeafen: canTarget && canVoiceDeafen,
+      statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
+      avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+      activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
+      isFriend: Boolean(fr),
+      isClose: Boolean(fr?.close),
+      isMutualClose: Boolean(fr && fr.close && fr.close_back),
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [act.current, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.id, user.status_text]);
+
   const renderMember = (m: Member) => {
-    const canKick =
-      guild &&
-      m.id !== user.id &&
-      ((myRole === "owner" && m.role !== "owner") || (myRole === "admin" && m.role === "member"));
+    const canTarget = canActOn(m);
     const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
+    const inVoice = presence.find((p) => p.user_id === m.id);
     const items: MenuItem[] = [];
+    if (guild && canManageRoles && canTarget) {
+      items.push({
+        label: "Assign Roles",
+        icon: <Shield size={14} strokeWidth={1.8} />,
+        onSelect: () => setAssignRolesFor(m),
+      });
+    }
     if (canPromote && guild) {
       const nextRole = m.role === "admin" ? "member" : "admin";
       items.push({
@@ -619,10 +741,35 @@ export function Shell({
         },
       });
     }
-    if (canKick && guild) {
+    if (guild && m.id !== user.id && canTarget && (canVoiceMute || canVoiceDeafen || (canVoiceMove && inVoice))) {
       if (items.length) items.push("separator");
-      items.push(
-        {
+      if (canVoiceMute) {
+        items.push({
+          label: m.server_muted ? "Remove Server Mute" : "Server Mute",
+          icon: <MicOff size={14} strokeWidth={1.8} />,
+          onSelect: () => moderateVoice(m.id, { server_muted: !m.server_muted }),
+        });
+      }
+      if (canVoiceDeafen) {
+        items.push({
+          label: m.server_deafened ? "Remove Server Deafen" : "Server Deafen",
+          icon: <HeadphoneOff size={14} strokeWidth={1.8} />,
+          onSelect: () => moderateVoice(m.id, { server_deafened: !m.server_deafened }),
+        });
+      }
+      if (canVoiceMove && inVoice) {
+        items.push({
+          label: "Disconnect from Voice",
+          icon: <PhoneOff size={14} strokeWidth={1.8} />,
+          destructive: true,
+          onSelect: () => moderateVoice(m.id, { disconnect: true }),
+        });
+      }
+    }
+    if (guild && m.id !== user.id && canTarget && (canKickPerm || canBanPerm)) {
+      if (items.length) items.push("separator");
+      if (canKickPerm) {
+        items.push({
           label: "Kick member",
           icon: <UserMinus size={14} strokeWidth={1.8} />,
           destructive: true,
@@ -637,8 +784,10 @@ export function Shell({
                 toast(`Kicked ${m.username}`);
               },
             }),
-        },
-        {
+        });
+      }
+      if (canBanPerm) {
+        items.push({
           label: "Ban member",
           icon: <Ban size={14} strokeWidth={1.8} />,
           destructive: true,
@@ -653,12 +802,14 @@ export function Shell({
                 toast(`Banned ${m.username}`);
               },
             }),
-        },
-      );
+        });
+      }
     }
 
     const fr = friends.friends.find((f) => f.id === m.id);
     const mutualClose = Boolean(fr && fr.close && fr.close_back);
+    const topRole = m.roles?.[0];
+    const localMuted = m.id !== user.id && voice.isUserMuted(m.id);
 
     return (
       <div
@@ -677,6 +828,15 @@ export function Shell({
               icon: <UserIcon size={14} strokeWidth={1.8} />,
               onSelect: () => openProfileFor(m.id, m.username, { x: e.clientX, y: e.clientY }),
             },
+            ...(m.id !== user.id
+              ? [
+                  {
+                    label: localMuted ? "Unmute for Me" : "Mute for Me (Local)",
+                    icon: localMuted ? <Volume2 size={14} strokeWidth={1.8} /> : <VolumeX size={14} strokeWidth={1.8} />,
+                    onSelect: () => voice.setUserMuted(m.id, !localMuted),
+                  },
+                ]
+              : []),
             ...(fr
               ? [
                   {
@@ -717,10 +877,17 @@ export function Shell({
         <Avatar name={m.username} userId={m.id} avatarUpdatedAt={m.avatar_updated_at} size={32} online={m.online} />
         <div className="mem-stack">
           <div className="mem-info">
-            <b>{m.username}</b>
+            <b style={topRole ? { color: topRole.color } : undefined}>{m.username}</b>
             {m.role !== "member" && (
               <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
             )}
+            {topRole && (
+              <span className="role-pill custom" style={{ borderColor: topRole.color, color: topRole.color }}>
+                {topRole.name}
+              </span>
+            )}
+            {m.server_muted && <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>}
+            {m.server_deafened && <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>}
           </div>
           {m.activity ? (
             <small className="game-line">
@@ -784,6 +951,14 @@ export function Shell({
                     },
                     ...(isOwner
                       ? [
+                          {
+                            label: "Roles & Permissions",
+                            icon: <Shield size={14} strokeWidth={1.8} />,
+                            onSelect: () => {
+                              selectGuild(g.id);
+                              setDialog("roles");
+                            },
+                          },
                           {
                             label: "Rename Server",
                             icon: <Pencil size={14} strokeWidth={1.8} />,
@@ -970,7 +1145,7 @@ export function Shell({
             <div className="side-scroll">
               <div className="sec-head">
                 <span>Text Channels</span>
-                {canManage && (
+                {canManageChannels && (
                   <button type="button" className="sec-add" title="Create text channel" aria-label="Create text channel" onClick={() => openCreateChannel("text")}>
                     <Plus size={14} strokeWidth={2} />
                   </button>
@@ -993,7 +1168,7 @@ export function Shell({
                           icon: <Copy size={14} strokeWidth={1.8} />,
                           onSelect: () => { void navigator.clipboard?.writeText(`#${c.name}`); toast("Copied"); },
                         },
-                        ...(canManage
+                        ...(canManageChannels
                           ? [
                               "separator" as const,
                               {
@@ -1035,7 +1210,7 @@ export function Shell({
                       <span className="nav-label">{c.name}</span>
                       {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
                     </button>
-                    {canManage && (
+                    {canManageChannels && (
                       <div className="chan-acts">
                         <button
                           type="button"
@@ -1082,7 +1257,7 @@ export function Shell({
 
               <div className="sec-head">
                 <span>Voice Channels</span>
-                {canManage && (
+                {canManageChannels && (
                   <button type="button" className="sec-add" title="Create voice channel" aria-label="Create voice channel" onClick={() => openCreateChannel("voice")}>
                     <Plus size={14} strokeWidth={2} />
                   </button>
@@ -1104,7 +1279,7 @@ export function Shell({
                             icon: <Volume2 size={14} strokeWidth={1.8} />,
                             onSelect: () => (here ? setGuildView("voice") : openVoice(c)),
                           },
-                          ...(canManage
+                          ...(canManageChannels
                             ? [
                                 "separator" as const,
                                 {
@@ -1149,7 +1324,7 @@ export function Shell({
                         <Volume2 size={16} strokeWidth={1.8} />
                         <span className="nav-label">{c.name}</span>
                       </button>
-                      {canManage && (
+                      {canManageChannels && (
                         <div className="chan-acts">
                           <button
                             type="button"
@@ -1193,10 +1368,116 @@ export function Shell({
                     </div>
                     {inside.map((p) => {
                       const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
+                      const mem = members.find((x) => x.id === p.user_id);
+                      const isSelf = p.user_id === user.id;
+                      const localMuted = !isSelf && voice.isUserMuted(p.user_id);
+                      const vol = voice.getUserVolume(p.user_id);
+                      const srvMuted = Boolean(p.server_muted ?? mem?.server_muted);
+                      const srvDeaf = Boolean(p.server_deafened ?? mem?.server_deafened);
+                      const otherVoice = voiceChannels.filter((vc) => vc.id !== c.id);
+                      const canTarget = Boolean(mem && !isSelf && canActOn(mem));
                       return (
-                        <div className={"vmember" + (speaking ? " speaking" : "")} key={p.user_id}>
-                          <Avatar name={p.username} size={22} speaking={speaking} />
-                          <span>{p.username}</span>
+                        <div
+                          className={"vmember" + (speaking ? " speaking" : "")}
+                          key={p.user_id}
+                          onClick={(e) => {
+                            const r = e.currentTarget.getBoundingClientRect();
+                            openProfileFor(p.user_id, p.username, { x: r.right + 8, y: r.top });
+                          }}
+                          onContextMenu={(e) => {
+                            const ctx: CtxItem[] = [
+                              { kind: "header", label: p.username },
+                              {
+                                label: "View Profile",
+                                icon: <UserIcon size={14} strokeWidth={1.8} />,
+                                onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
+                              },
+                            ];
+                            if (!isSelf) {
+                              ctx.push(
+                                "separator",
+                                {
+                                  label: localMuted ? "Unmute for Me" : "Mute for Me (Local)",
+                                  icon: localMuted ? <Volume2 size={14} strokeWidth={1.8} /> : <VolumeX size={14} strokeWidth={1.8} />,
+                                  onSelect: () => voice.setUserMuted(p.user_id, !localMuted),
+                                },
+                                {
+                                  label: `Volume: 50%${!localMuted && vol === 50 ? " ✓" : ""}`,
+                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
+                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 50); },
+                                },
+                                {
+                                  label: `Volume: 100%${!localMuted && vol === 100 ? " ✓" : ""}`,
+                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
+                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 100); },
+                                },
+                                {
+                                  label: `Volume: 150% Boost${!localMuted && vol === 150 ? " ✓" : ""}`,
+                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
+                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 150); },
+                                },
+                                {
+                                  label: `Volume: 200% Max Boost${!localMuted && vol === 200 ? " ✓" : ""}`,
+                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
+                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 200); },
+                                },
+                              );
+                            }
+                            if (canTarget && (canVoiceMute || canVoiceDeafen || canVoiceMove)) {
+                              ctx.push("separator", { kind: "header", label: "Voice Moderation" });
+                              if (canVoiceMute) {
+                                ctx.push({
+                                  label: srvMuted ? "Remove Server Mute" : "Server Mute",
+                                  icon: <MicOff size={14} strokeWidth={1.8} />,
+                                  onSelect: () => moderateVoice(p.user_id, { server_muted: !srvMuted }),
+                                });
+                              }
+                              if (canVoiceDeafen) {
+                                ctx.push({
+                                  label: srvDeaf ? "Remove Server Deafen" : "Server Deafen",
+                                  icon: <HeadphoneOff size={14} strokeWidth={1.8} />,
+                                  onSelect: () => moderateVoice(p.user_id, { server_deafened: !srvDeaf }),
+                                });
+                              }
+                              if (canVoiceMove) {
+                                for (const dest of otherVoice) {
+                                  ctx.push({
+                                    label: `Move to ${dest.name}`,
+                                    icon: <ArrowRightLeft size={14} strokeWidth={1.8} />,
+                                    onSelect: () => moderateVoice(p.user_id, { move_channel_id: dest.id }),
+                                  });
+                                }
+                                ctx.push({
+                                  label: "Disconnect from Voice",
+                                  icon: <PhoneOff size={14} strokeWidth={1.8} />,
+                                  destructive: true,
+                                  onSelect: () => moderateVoice(p.user_id, { disconnect: true }),
+                                });
+                              }
+                            }
+                            openContextMenu(e, ctx);
+                          }}
+                        >
+                          <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} size={22} speaking={speaking} />
+                          <span className="nav-label" style={mem?.roles?.[0] ? { color: mem.roles[0].color } : undefined}>
+                            {p.username}
+                          </span>
+                          <span className="vmember-flags">
+                            {p.priority && <Star size={11} className="v-badge-prio" fill="currentColor" />}
+                            {srvMuted ? (
+                              <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>
+                            ) : p.self_muted ? (
+                              <span className="v-flag" title="Muted"><MicOff size={12} strokeWidth={2} /></span>
+                            ) : null}
+                            {srvDeaf ? (
+                              <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
+                            ) : p.self_deafened ? (
+                              <span className="v-flag" title="Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
+                            ) : null}
+                            {localMuted && (
+                              <span className="v-flag danger" title="Muted for you"><VolumeX size={12} strokeWidth={2} /></span>
+                            )}
+                          </span>
                         </div>
                       );
                     })}
@@ -1212,7 +1493,15 @@ export function Shell({
             <button type="button" className="dock-info" onClick={() => { setSection("guild"); setGuildView("voice"); }}>
               <span className={"status-dot" + (v.status === "connected" ? " ok" : "")} />
               <div className="dock-text">
-                <b>{v.status === "connected" ? "Voice Connected" : "Connecting…"}</b>
+                <b>
+                  {v.serverDeafened
+                    ? "Server Deafened"
+                    : v.serverMuted
+                      ? "Server Muted"
+                      : v.status === "connected"
+                        ? "Voice Connected"
+                        : "Connecting…"}
+                </b>
                 <small>{v.channel.name}</small>
               </div>
             </button>
@@ -1306,21 +1595,21 @@ export function Shell({
           <div className="user-btns">
             <button
               type="button"
-              className={"ico-btn" + (v.muted ? " danger" : "")}
-              title={v.muted ? "Unmute" : "Mute"}
-              aria-label={v.muted ? "Unmute" : "Mute"}
+              className={"ico-btn" + (v.muted || v.serverMuted || v.serverDeafened ? " danger" : "")}
+              title={v.serverMuted || v.serverDeafened ? "Server Muted (by moderator)" : v.muted ? "Unmute" : "Mute"}
+              aria-label={v.muted || v.serverMuted ? "Unmute" : "Mute"}
               onClick={() => void voice.toggleMute()}
             >
-              {v.muted ? <MicOff size={16} strokeWidth={1.8} /> : <Mic size={16} strokeWidth={1.8} />}
+              {v.muted || v.serverMuted || v.serverDeafened ? <MicOff size={16} strokeWidth={1.8} /> : <Mic size={16} strokeWidth={1.8} />}
             </button>
             <button
               type="button"
-              className={"ico-btn" + (v.deafened ? " danger" : "")}
-              title={v.deafened ? "Undeafen" : "Deafen"}
-              aria-label={v.deafened ? "Undeafen" : "Deafen"}
+              className={"ico-btn" + (v.deafened || v.serverDeafened ? " danger" : "")}
+              title={v.serverDeafened ? "Server Deafened (by moderator)" : v.deafened ? "Undeafen" : "Deafen"}
+              aria-label={v.deafened || v.serverDeafened ? "Undeafen" : "Deafen"}
               onClick={() => void voice.toggleDeafen()}
             >
-              {v.deafened ? <HeadphoneOff size={16} strokeWidth={1.8} /> : <Headphones size={16} strokeWidth={1.8} />}
+              {v.deafened || v.serverDeafened ? <HeadphoneOff size={16} strokeWidth={1.8} /> : <Headphones size={16} strokeWidth={1.8} />}
             </button>
             <button
               type="button"
@@ -1423,7 +1712,14 @@ export function Shell({
             />
           )
         ) : guildView === "voice" && v.channel ? (
-          <VoiceView />
+          <VoiceView
+            voiceChannels={voiceChannels}
+            presence={presence}
+            members={members}
+            myPerms={myPerms}
+            onModerate={moderateVoice}
+            onOpenProfile={openProfileFor}
+          />
         ) : textChannel ? (
           <>
             <header className="view-head">
@@ -1458,7 +1754,7 @@ export function Shell({
                 channel={textChannel}
                 selfId={user.id}
                 selfName={user.username}
-                canModerate={canManage}
+                canModerate={canManageMessages}
                 mentionUsers={members}
                 avatarVersions={avatarVersions}
                 searchOpen={searchOpen}
@@ -1507,6 +1803,24 @@ export function Shell({
         }}
       />
       <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
+      <RolesModal
+        open={dialog === "roles"}
+        guild={guild}
+        roles={roles}
+        onReload={() => {
+          if (guild) void loadChannels(guild.id);
+        }}
+        onClose={() => setDialog(null)}
+      />
+      <MemberRolesModal
+        member={assignRolesFor}
+        guild={guild}
+        roles={roles}
+        onDone={() => {
+          if (guild) void loadChannels(guild.id);
+        }}
+        onClose={() => setAssignRolesFor(null)}
+      />
       <RenameDialog state={rename} onClose={() => setRename(null)} />
       <ConfirmDialog
         open={!!confirm}
@@ -1532,34 +1846,42 @@ export function Shell({
         }
       />
       <MiniProfile
-        profile={miniProfile}
+        profile={resolvedMiniProfile}
         onClose={() => setMiniProfile(null)}
         onMessage={() => {
-          if (miniProfile) openDm({ id: miniProfile.id, username: miniProfile.username, avatar_updated_at: miniProfile.avatarUpdatedAt });
+          if (resolvedMiniProfile) openDm({ id: resolvedMiniProfile.id, username: resolvedMiniProfile.username, avatar_updated_at: resolvedMiniProfile.avatarUpdatedAt });
         }}
         onVoiceCall={() => {
-          if (miniProfile) void callEngine.start(miniProfile.id, miniProfile.username, miniProfile.avatarUpdatedAt, false);
+          if (resolvedMiniProfile) void callEngine.start(resolvedMiniProfile.id, resolvedMiniProfile.username, resolvedMiniProfile.avatarUpdatedAt, false);
         }}
         onVideoCall={() => {
-          if (miniProfile) void callEngine.start(miniProfile.id, miniProfile.username, miniProfile.avatarUpdatedAt, true);
+          if (resolvedMiniProfile) void callEngine.start(resolvedMiniProfile.id, resolvedMiniProfile.username, resolvedMiniProfile.avatarUpdatedAt, true);
         }}
         onRemote={() => {
-          if (miniProfile) void remote.request(miniProfile.id, miniProfile.username);
+          if (resolvedMiniProfile) void remote.request(resolvedMiniProfile.id, resolvedMiniProfile.username);
         }}
         onAddFriend={() => {
-          if (!miniProfile) return;
-          void api<{ status: string }>("/friends", "POST", { username: miniProfile.username })
+          if (!resolvedMiniProfile) return;
+          void api<{ status: string }>("/friends", "POST", { username: resolvedMiniProfile.username })
             .then((r) => {
-              toast(r.status === "accepted" ? `You and ${miniProfile.username} are now friends` : `Friend request sent to ${miniProfile.username}`);
+              toast(r.status === "accepted" ? `You and ${resolvedMiniProfile.username} are now friends` : `Friend request sent to ${resolvedMiniProfile.username}`);
               loadFriends();
             })
             .catch((e) => toast((e as Error).message, "error"));
         }}
         onToggleClose={() => {
-          if (!miniProfile) return;
-          void api(`/friends/${miniProfile.id}/close`, "PUT", { close: !miniProfile.isClose })
+          if (!resolvedMiniProfile) return;
+          void api(`/friends/${resolvedMiniProfile.id}/close`, "PUT", { close: !resolvedMiniProfile.isClose })
             .then(loadFriends)
             .catch((e) => toast((e as Error).message, "error"));
+        }}
+        onToggleServerMute={() => {
+          if (!resolvedMiniProfile) return;
+          moderateVoice(resolvedMiniProfile.id, { server_muted: !resolvedMiniProfile.serverMuted });
+        }}
+        onToggleServerDeafen={() => {
+          if (!resolvedMiniProfile) return;
+          moderateVoice(resolvedMiniProfile.id, { server_deafened: !resolvedMiniProfile.serverDeafened });
         }}
         onOpenSettings={() => setDialog("settings")}
       />

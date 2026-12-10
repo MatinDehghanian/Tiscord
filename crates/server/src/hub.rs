@@ -10,6 +10,11 @@ pub struct VoiceState {
     pub username: String,
     pub guild_id: String,
     pub channel_id: String,
+    pub self_muted: bool,
+    pub self_deafened: bool,
+    pub server_muted: bool,
+    pub server_deafened: bool,
+    pub priority: bool,
     #[serde(skip)]
     pub socket: u64,
 }
@@ -84,6 +89,17 @@ impl Hub {
 
     pub async fn voice_in_guild(&self, guild_id: &str) -> Vec<VoiceState> {
         self.voice.read().await.values().filter(|v| v.guild_id == guild_id).cloned().collect()
+    }
+
+    pub async fn voice_get(&self, user_id: &str) -> Option<VoiceState> {
+        self.voice.read().await.get(user_id).cloned()
+    }
+
+    pub async fn voice_update<F: FnOnce(&mut VoiceState)>(&self, user_id: &str, f: F) -> Option<VoiceState> {
+        let mut map = self.voice.write().await;
+        let st = map.get_mut(user_id)?;
+        f(st);
+        Some(st.clone())
     }
 
     pub async fn set_activity(&self, user_id: &str, act: GameActivity) -> GameActivity {

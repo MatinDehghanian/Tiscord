@@ -171,15 +171,54 @@ export interface Friend {
   activity?: GameActivity | null;
 }
 export interface FriendsResponse { friends: Friend[]; incoming: User[]; outgoing: User[]; blocked: User[] }
+export interface GuildRole {
+  id: string;
+  guild_id: string;
+  name: string;
+  color: string;
+  permissions: number;
+  position: number;
+  is_default: boolean;
+}
+
+export interface MemberRoleTag {
+  id: string;
+  name: string;
+  color: string;
+  position: number;
+}
+
 export interface Member {
   id: string;
   username: string;
   role: "owner" | "admin" | "member";
+  roles?: MemberRoleTag[];
+  permissions?: number;
+  server_muted?: boolean;
+  server_deafened?: boolean;
   online: boolean;
   status_text?: string | null;
   avatar_updated_at?: number | null;
   activity?: GameActivity | null;
 }
-export interface VoiceMember { user_id: string; username: string; guild_id: string; channel_id: string }
-export interface VoiceToken { url: string; token: string; room: string }
+export interface VoiceMember {
+  user_id: string;
+  username: string;
+  guild_id: string;
+  channel_id: string;
+  self_muted?: boolean;
+  self_deafened?: boolean;
+  server_muted?: boolean;
+  server_deafened?: boolean;
+  priority?: boolean;
+}
+export interface VoiceToken {
+  url: string;
+  token: string;
+  room: string;
+  can_speak?: boolean;
+  priority?: boolean;
+  server_muted?: boolean;
+  server_deafened?: boolean;
+}
 export interface RemoteToken { url: string; token: string; room: string; role: "host" | "controller"; mode: "view" | "control" }

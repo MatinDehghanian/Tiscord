@@ -138,15 +138,14 @@ pub async fn upload(
             if kind != "text" {
                 return Err(ApiError::BadRequest("not a text channel"));
             }
-            let member: Option<(i64,)> =
-                sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
-                    .bind(&guild_id)
-                    .bind(&me)
-                    .fetch_optional(&s.db)
-                    .await?;
-            if member.is_none() {
-                return Err(ApiError::Forbidden("not a member"));
-            }
+            crate::roles::require_perm(
+                &s,
+                &guild_id,
+                &me,
+                crate::roles::PERM_SEND_MESSAGES,
+                "missing Send Messages permission",
+            )
+            .await?;
         }
         "dm" => {
             if scope_id == me {

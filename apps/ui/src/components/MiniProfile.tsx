@@ -1,17 +1,36 @@
-import { Gamepad2, MessageSquare, MonitorUp, Phone, Settings, Star, UserPlus, Video } from "lucide-react";
+import {
+  Gamepad2,
+  HeadphoneOff,
+  MessageSquare,
+  MicOff,
+  MonitorUp,
+  Phone,
+  Settings,
+  Star,
+  UserPlus,
+  Video,
+  Volume2,
+  VolumeX,
+} from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
-import { type GameActivity, gameIconUrl } from "../lib/api";
+import { type GameActivity, gameIconUrl, type MemberRoleTag } from "../lib/api";
 import { hueFor } from "../lib/util";
+import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
-import { Button } from "./ui";
+import { Button, Slider } from "./ui";
 
 export interface MiniProfileData {
   id: string;
   username: string;
   online?: boolean;
   role?: "owner" | "admin" | "member";
+  roles?: MemberRoleTag[];
+  serverMuted?: boolean;
+  serverDeafened?: boolean;
+  canVoiceMute?: boolean;
+  canVoiceDeafen?: boolean;
   statusText?: string | null;
   avatarUpdatedAt?: number | null;
   activity?: GameActivity | null;
@@ -31,6 +50,8 @@ export function MiniProfile({
   onRemote,
   onAddFriend,
   onToggleClose,
+  onToggleServerMute,
+  onToggleServerDeafen,
   onOpenSettings,
 }: {
   profile: MiniProfileData | null;
@@ -41,8 +62,11 @@ export function MiniProfile({
   onRemote: () => void;
   onAddFriend: () => void;
   onToggleClose: () => void;
+  onToggleServerMute?: () => void;
+  onToggleServerDeafen?: () => void;
   onOpenSettings: () => void;
 }) {
+  useVoice();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const [tick, setTick] = useState(0);
@@ -88,6 +112,9 @@ export function MiniProfile({
 
   const hue = hueFor(profile.username);
   const elapsed = profile.activity ? formatElapsed(profile.activity.started_at, Date.now() + tick * 0) : "";
+  const localMuted = !profile.isSelf && voice.isUserMuted(profile.id);
+  const userVol = !profile.isSelf ? voice.getUserVolume(profile.id) : 100;
+  const topColor = profile.roles?.[0]?.color;
 
   return (
     <div
@@ -99,7 +126,11 @@ export function MiniProfile({
     >
       <div
         className="mp-banner"
-        style={{ background: `linear-gradient(135deg, oklch(0.58 0.16 ${hue}), oklch(0.36 0.14 ${hue + 38}))` }}
+        style={{
+          background: topColor
+            ? `linear-gradient(135deg, ${topColor}, #1b1d26)`
+            : `linear-gradient(135deg, oklch(0.58 0.16 ${hue}), oklch(0.36 0.14 ${hue + 38}))`,
+        }}
       />
       <div className="mp-head">
         <div className="mp-avatar-ring">
@@ -121,13 +152,24 @@ export function MiniProfile({
 
       <div className="mp-body">
         <div className="mp-identity">
-          <h3>{profile.username}</h3>
+          <h3 style={topColor ? { color: topColor } : undefined}>{profile.username}</h3>
           <small>{profile.online ? "Online" : "Offline"}</small>
         </div>
 
         {profile.statusText && (
           <div className="mp-status" dir="auto">
             {profile.statusText}
+          </div>
+        )}
+
+        {profile.roles && profile.roles.length > 0 && (
+          <div className="mp-roles">
+            {profile.roles.map((r) => (
+              <span key={r.id} className="mp-role-tag" style={{ borderColor: r.color, color: r.color }}>
+                <i className="role-dot" style={{ background: r.color }} />
+                {r.name}
+              </span>
+            ))}
           </div>
         )}
 
@@ -144,6 +186,60 @@ export function MiniProfile({
                 <small>{elapsed} elapsed</small>
               </div>
             </div>
+          </div>
+        )}
+
+        {!profile.isSelf && (
+          <div className="mp-audio">
+            <div className="mp-audio-head">
+              <span>User Volume</span>
+              <b>{localMuted ? "Muted for me" : `${userVol}%`}</b>
+            </div>
+            <div className="mp-audio-ctl">
+              <button
+                type="button"
+                className={"ico-btn" + (localMuted ? " danger" : "")}
+                title={localMuted ? "Unmute for me" : "Mute for me (local)"}
+                aria-label={localMuted ? `Unmute ${profile.username} for me` : `Mute ${profile.username} for me`}
+                onClick={() => voice.setUserMuted(profile.id, !localMuted)}
+              >
+                {localMuted ? <VolumeX size={15} strokeWidth={1.8} /> : <Volume2 size={15} strokeWidth={1.8} />}
+              </button>
+              <Slider
+                aria-label={`Volume for ${profile.username}`}
+                min={0}
+                max={200}
+                value={localMuted ? 0 : userVol}
+                onValueChange={(n) => {
+                  if (localMuted && n > 0) voice.setUserMuted(profile.id, false);
+                  voice.setUserVolume(profile.id, n);
+                }}
+              />
+            </div>
+            {(profile.canVoiceMute || profile.canVoiceDeafen) && (
+              <div className="mp-mod-row">
+                {profile.canVoiceMute && onToggleServerMute && (
+                  <Button
+                    size="sm"
+                    variant={profile.serverMuted ? "danger" : "secondary"}
+                    icon={<MicOff size={13} strokeWidth={1.8} />}
+                    onClick={onToggleServerMute}
+                  >
+                    {profile.serverMuted ? "Un-Server Mute" : "Server Mute"}
+                  </Button>
+                )}
+                {profile.canVoiceDeafen && onToggleServerDeafen && (
+                  <Button
+                    size="sm"
+                    variant={profile.serverDeafened ? "danger" : "secondary"}
+                    icon={<HeadphoneOff size={13} strokeWidth={1.8} />}
+                    onClick={onToggleServerDeafen}
+                  >
+                    {profile.serverDeafened ? "Un-Deafen" : "Server Deafen"}
+                  </Button>
+                )}
+              </div>
+            )}
           </div>
         )}
 

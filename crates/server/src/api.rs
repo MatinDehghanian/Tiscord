@@ -206,10 +206,6 @@ async fn is_member(s: &AppState, guild: &str, user: &str) -> ApiResult<bool> {
     Ok(member_role(s, guild, user).await?.is_some())
 }
 
-fn is_admin_role(role: Option<&str>) -> bool {
-    matches!(role, Some("owner" | "admin"))
-}
-
 async fn broadcast_guild<T: Serialize>(s: &AppState, guild_id: &str, kind: &str, data: &T) {
     let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
         .bind(guild_id)
@@ -257,6 +253,7 @@ pub async fn create_guild(
             .execute(&mut *tx)
             .await?;
     }
+    crate::roles::seed_guild_roles_conn(&mut *tx, &id).await?;
     tx.commit().await?;
     Ok(Json(Guild { id, name: name.to_string(), owner_id: me, invite_code: invite }))
 }
@@ -267,10 +264,7 @@ pub async fn update_guild(
     Path(guild): Path<String>,
     Json(b): Json<NameBody>,
 ) -> ApiResult<Json<Guild>> {
-    let role = member_role(&s, &guild, &me).await?;
-    if !is_admin_role(role.as_deref()) {
-        return Err(ApiError::Forbidden("only owners and admins can edit the server"));
-    }
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_SERVER, "only owners and managers can edit the server").await?;
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("name must be 1-64 characters"));
@@ -346,10 +340,7 @@ pub async fn regenerate_invite(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Guild>> {
-    let role = member_role(&s, &guild, &me).await?;
-    if !is_admin_role(role.as_deref()) {
-        return Err(ApiError::Forbidden("only owners and admins can regenerate invite codes"));
-    }
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
     let invite: String = new_id().chars().filter(|c| *c != '-').take(8).collect();
     sqlx::query("UPDATE guilds SET invite_code = ? WHERE id = ?")
         .bind(&invite)
@@ -455,10 +446,7 @@ pub async fn create_channel(
     if exists.is_none() {
         return Err(ApiError::NotFound);
     }
-    let role = member_role(&s, &guild, &me).await?;
-    if !is_admin_role(role.as_deref()) {
-        return Err(ApiError::Forbidden("only owners and admins can create channels"));
-    }
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
     if b.kind != "text" && b.kind != "voice" {
         return Err(ApiError::BadRequest("kind must be 'text' or 'voice'"));
     }
@@ -486,10 +474,7 @@ pub async fn update_channel(
     Path((guild, cid)): Path<(String, String)>,
     Json(b): Json<NameBody>,
 ) -> ApiResult<Json<Channel>> {
-    let role = member_role(&s, &guild, &me).await?;
-    if !is_admin_role(role.as_deref()) {
-        return Err(ApiError::Forbidden("only owners and admins can edit channels"));
-    }
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("name must be 1-64 characters"));
@@ -516,10 +501,7 @@ pub async fn delete_channel(
     AuthUser(me): AuthUser,
     Path((guild, cid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let role = member_role(&s, &guild, &me).await?;
-    if !is_admin_role(role.as_deref()) {
-        return Err(ApiError::Forbidden("only owners and admins can delete channels"));
-    }
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
     let r = sqlx::query("DELETE FROM channels WHERE id = ? AND guild_id = ?")
         .bind(&cid)
         .bind(&guild)
@@ -539,6 +521,8 @@ struct MemberRow {
     role: String,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
+    server_muted: i64,
+    server_deafened: i64,
 }
 
 pub async fn list_members(
@@ -550,7 +534,7 @@ pub async fn list_members(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at
+        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at, m.server_muted, m.server_deafened
          FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
@@ -558,13 +542,29 @@ pub async fn list_members(
     .bind(&guild)
     .fetch_all(&s.db)
     .await?;
+    let (default_perms, mut role_tags, extra_perms) = crate::roles::load_guild_member_roles(&s, &guild).await?;
     let mut out = Vec::with_capacity(rows.len());
     for m in rows {
         let activity = s.hub.get_activity(&m.id).await;
+        let roles = role_tags.remove(&m.id).unwrap_or_default();
+        let perms = if m.role == "owner" || m.role == "admin" {
+            crate::roles::PERM_ALL
+        } else {
+            let combined = default_perms | extra_perms.get(&m.id).copied().unwrap_or(0);
+            if (combined & crate::roles::PERM_ADMINISTRATOR) != 0 {
+                crate::roles::PERM_ALL
+            } else {
+                combined
+            }
+        };
         out.push(json!({
             "id": m.id,
             "username": m.username,
             "role": m.role,
+            "roles": roles,
+            "permissions": perms,
+            "server_muted": m.server_muted != 0,
+            "server_deafened": m.server_deafened != 0,
             "online": s.hub.is_online(&m.id).await,
             "status_text": m.status_text,
             "avatar_updated_at": m.avatar_updated_at,
@@ -629,13 +629,10 @@ pub async fn kick_member(
     if target == me {
         return Err(ApiError::BadRequest("cannot kick yourself; leave the server instead"));
     }
-    let my_role = member_role(&s, &guild, &me).await?;
-    let target_role = member_role(&s, &guild, &target).await?.ok_or(ApiError::NotFound)?;
-    let allowed = matches!(
-        (my_role.as_deref(), target_role.as_str()),
-        (Some("owner"), "admin" | "member") | (Some("admin"), "member")
-    );
-    if !allowed {
+    let req_perm = if q.ban { crate::roles::PERM_BAN_MEMBERS } else { crate::roles::PERM_KICK_MEMBERS };
+    crate::roles::require_perm(&s, &guild, &me, req_perm, "insufficient permissions to remove this member").await?;
+    member_role(&s, &guild, &target).await?.ok_or(ApiError::NotFound)?;
+    if !crate::roles::can_act_on(&s, &guild, &me, &target).await? {
         return Err(ApiError::Forbidden("insufficient permissions to remove this member"));
     }
     let mut tx = s.db.begin().await?;
@@ -857,6 +854,7 @@ pub async fn post_message(
     if c.kind != "text" {
         return Err(ApiError::BadRequest("not a text channel"));
     }
+    crate::roles::require_perm(&s, &c.guild_id, &me, crate::roles::PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
     let content = b.content.trim();
     if content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be at most 4000 characters"));
@@ -984,10 +982,7 @@ pub async fn delete_message(
             .await?;
     let (author_id, att_id) = row.ok_or(ApiError::NotFound)?;
     if author_id != me {
-        let role = member_role(&s, &c.guild_id, &me).await?;
-        if !is_admin_role(role.as_deref()) {
-            return Err(ApiError::Forbidden("you can only delete your own messages"));
-        }
+        crate::roles::require_perm(&s, &c.guild_id, &me, crate::roles::PERM_MANAGE_MESSAGES, "you can only delete your own messages").await?;
     }
     sqlx::query("DELETE FROM messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
     if let Some(aid) = att_id {
@@ -1008,6 +1003,23 @@ pub async fn voice_token(
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
     }
+    let perms = crate::roles::require_perm(
+        &s,
+        &c.guild_id,
+        &me,
+        crate::roles::PERM_VOICE_CONNECT,
+        "missing Connect to Voice permission",
+    )
+    .await?;
+    let can_speak = crate::roles::has_perm(perms, crate::roles::PERM_VOICE_SPEAK);
+    let priority = crate::roles::has_perm(perms, crate::roles::PERM_PRIORITY_SPEAKER);
+    let (server_muted, server_deafened): (i64, i64) = sqlx::query_as(
+        "SELECT server_muted, server_deafened FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(&c.guild_id)
+    .bind(&me)
+    .fetch_one(&s.db)
+    .await?;
     let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
         .bind(&me)
         .fetch_one(&s.db)
@@ -1018,7 +1030,7 @@ pub async fn voice_token(
         .with_grants(VideoGrants {
             room_join: true,
             room: format!("voice-{}", c.id),
-            can_publish: Some(true),
+            can_publish: Some(can_speak),
             can_subscribe: Some(true),
             can_publish_data: Some(true),
             ..Default::default()
@@ -1026,7 +1038,15 @@ pub async fn voice_token(
         .with_ttl(std::time::Duration::from_secs(60 * 60))
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
-    Ok(Json(json!({ "url": s.config.livekit_url, "token": token, "room": format!("voice-{}", c.id) })))
+    Ok(Json(json!({
+        "url": s.config.livekit_url,
+        "token": token,
+        "room": format!("voice-{}", c.id),
+        "can_speak": can_speak,
+        "priority": priority,
+        "server_muted": server_muted != 0,
+        "server_deafened": server_deafened != 0,
+    })))
 }
 
 // ---------- friends ----------
@@ -1273,19 +1293,31 @@ struct ClientMsg {
     d: Value,
 }
 
-async fn broadcast_voice(s: &AppState, guild_id: &str, v: &crate::hub::VoiceState, joined: bool) {
+pub(crate) async fn broadcast_voice_state(s: &AppState, guild_id: &str, v: &crate::hub::VoiceState, joined: bool) {
     let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
         .bind(guild_id)
         .fetch_all(&s.db)
         .await
         .unwrap_or_default();
     let payload = json!({
-        "user_id": v.user_id, "username": v.username,
-        "guild_id": v.guild_id, "channel_id": v.channel_id, "joined": joined
+        "user_id": v.user_id,
+        "username": v.username,
+        "guild_id": v.guild_id,
+        "channel_id": v.channel_id,
+        "self_muted": v.self_muted,
+        "self_deafened": v.self_deafened,
+        "server_muted": v.server_muted,
+        "server_deafened": v.server_deafened,
+        "priority": v.priority,
+        "joined": joined
     });
     for (uid,) in members {
         s.hub.send(&uid, "voice.state", &payload).await;
     }
+}
+
+async fn broadcast_voice(s: &AppState, guild_id: &str, v: &crate::hub::VoiceState, joined: bool) {
+    broadcast_voice_state(s, guild_id, v, joined).await;
 }
 
 async fn broadcast_presence(s: &AppState, user_id: &str, online: bool) {
@@ -1315,6 +1347,17 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
             if c.kind != "voice" {
                 return;
             }
+            let Ok(perms) = crate::roles::require_perm(
+                s,
+                &c.guild_id,
+                user,
+                crate::roles::PERM_VOICE_CONNECT,
+                "missing Connect permission",
+            )
+            .await
+            else {
+                return;
+            };
             let Ok((username,)) = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
                 .bind(user)
                 .fetch_one(&s.db)
@@ -1322,6 +1365,16 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
             else {
                 return;
             };
+            let (server_muted, server_deafened): (i64, i64) = sqlx::query_as(
+                "SELECT server_muted, server_deafened FROM guild_members WHERE guild_id = ? AND user_id = ?",
+            )
+            .bind(&c.guild_id)
+            .bind(user)
+            .fetch_one(&s.db)
+            .await
+            .unwrap_or((0, 0));
+            let self_muted = msg.d.get("self_muted").and_then(Value::as_bool).unwrap_or(false);
+            let self_deafened = msg.d.get("self_deafened").and_then(Value::as_bool).unwrap_or(false);
             if let Some(old) = s.hub.voice_leave(user, None).await {
                 broadcast_voice(s, &old.guild_id.clone(), &old, false).await;
             }
@@ -1330,10 +1383,33 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
                 username,
                 guild_id: c.guild_id.clone(),
                 channel_id: c.id,
+                self_muted,
+                self_deafened,
+                server_muted: server_muted != 0,
+                server_deafened: server_deafened != 0,
+                priority: crate::roles::has_perm(perms, crate::roles::PERM_PRIORITY_SPEAKER),
                 socket: socket_id,
             };
             s.hub.voice_join(v.clone()).await;
             broadcast_voice(s, &c.guild_id, &v, true).await;
+        }
+        "voice.self_state" => {
+            let self_muted = msg.d.get("self_muted").and_then(Value::as_bool);
+            let self_deafened = msg.d.get("self_deafened").and_then(Value::as_bool);
+            if let Some(updated) = s
+                .hub
+                .voice_update(user, |v| {
+                    if let Some(m) = self_muted {
+                        v.self_muted = m;
+                    }
+                    if let Some(d) = self_deafened {
+                        v.self_deafened = d;
+                    }
+                })
+                .await
+            {
+                broadcast_voice(s, &updated.guild_id.clone(), &updated, true).await;
+            }
         }
         "voice.leave" => {
             if let Some(old) = s.hub.voice_leave(user, Some(socket_id)).await {
