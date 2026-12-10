@@ -1,0 +1,11 @@
+# Production TLS reverse proxy for Tiscord + LiveKit (automatic HTTPS via Let's Encrypt).
+# Set TISCORD_DOMAIN and LIVEKIT_DOMAIN in deploy/.env, then run:
+#   docker compose --profile tls up -d --build
+
+{$TISCORD_DOMAIN} {
+    reverse_proxy 127.0.0.1:8080
+}
+
+{$LIVEKIT_DOMAIN} {
+    reverse_proxy 127.0.0.1:7880
+}

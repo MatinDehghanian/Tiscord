@@ -1,0 +1,249 @@
+//! Tiscord desktop shell (Tauri 2). Hosts the shared web UI and owns the only code path that
+//! can inject mouse/keyboard input on this machine, behind a native consent dialog.
+mod games;
+mod ptt;
+
+use std::sync::mpsc::{Sender, channel};
+
+use tauri::{
+    AppHandle, Emitter, Manager, State, WindowEvent,
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
+};
+use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
+use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut, ShortcutState};
+use tiscord_remote::{DisplayRect, EnigoBackend, Grant, InputEvent, Mode, RemoteGate};
+
+enum Cmd {
+    Grant(Grant, Sender<Result<(), String>>),
+    SetDisplay(Option<DisplayRect>),
+    Revoke,
+    Input(String, InputEvent),
+}
+
+/// Input injection runs on one dedicated thread: OS input handles are often not `Send`.
+struct Agent {
+    tx: Sender<Cmd>,
+}
+
+fn spawn_agent() -> Agent {
+    let (tx, rx) = channel::<Cmd>();
+    std::thread::spawn(move || {
+        let mut gate: Option<RemoteGate<EnigoBackend>> = None;
+        for cmd in rx {
+            match cmd {
+                Cmd::Grant(g, reply) => {
+                    if gate.is_none() {
+                        match EnigoBackend::new() {
+                            Ok(b) => gate = Some(RemoteGate::new(b)),
+                            Err(e) => {
+                                let _ = reply.send(Err(e.to_string()));
+                                continue;
+                            }
+                        }
+                    }
+                    gate.as_ref().unwrap().grant(g);
+                    let _ = reply.send(Ok(()));
+                }
+                Cmd::SetDisplay(rect) => {
+                    if let Some(g) = &gate {
+                        g.set_display(rect);
+                    }
+                }
+                Cmd::Revoke => {
+                    if let Some(g) = &gate {
+                        g.revoke();
+                    }
+                }
+                Cmd::Input(session_id, ev) => {
+                    if let Some(g) = &gate {
+                        let _ = g.apply_for(&session_id, ev);
+                    }
+                }
+            }
+        }
+    });
+    Agent { tx }
+}
+
+/// Ask the host (natively) whether to allow control, then arm the input gate.
+/// Returns false if the host declined or input injection is unavailable.
+#[tauri::command]
+async fn remote_grant(
+    app: AppHandle,
+    agent: State<'_, Agent>,
+    session_id: String,
+    controller: String,
+    mode: String,
+) -> Result<bool, String> {
+    if mode != "control" {
+        return Ok(true); // view-only needs no native capability
+    }
+    let dialog_app = app.clone();
+    let allowed = tauri::async_runtime::spawn_blocking(move || {
+        dialog_app
+            .dialog()
+            .message(format!(
+                "{controller} will be able to move your mouse and type on this computer until you stop the session.\n\nStop anytime with Ctrl/Cmd+Alt+Shift+Q."
+            ))
+            .title("Allow remote control?")
+            .buttons(MessageDialogButtons::OkCancelCustom("Allow control".into(), "Decline".into()))
+            .blocking_show()
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    if !allowed {
+        return Ok(false);
+    }
+    let (rtx, rrx) = channel();
+    agent.tx.send(Cmd::Grant(Grant { session_id, mode: Mode::Control }, rtx)).map_err(|e| e.to_string())?;
+    rrx.recv().map_err(|e| e.to_string())??;
+    Ok(true)
+}
+
+#[tauri::command]
+fn remote_revoke(agent: State<'_, Agent>) {
+    let _ = agent.tx.send(Cmd::Revoke);
+}
+
+#[tauri::command]
+fn remote_input(agent: State<'_, Agent>, session_id: String, event: InputEvent) {
+    let _ = agent.tx.send(Cmd::Input(session_id, event));
+}
+
+/// Match a shared screen's pixel dimensions against the host's monitors so secondary displays
+/// with a distinct resolution map remote mouse coordinates accurately.
+#[tauri::command]
+fn remote_set_display(app: AppHandle, agent: State<'_, Agent>, width: u32, height: u32) {
+    let matched = app.available_monitors().ok().and_then(|monitors| {
+        let primary = app.primary_monitor().ok().flatten();
+        if let Some(ref p) = primary {
+            let ps = p.size();
+            if ps.width == width && ps.height == height {
+                let pos = p.position();
+                return Some(DisplayRect { x: pos.x, y: pos.y, width: ps.width as i32, height: ps.height as i32 });
+            }
+        }
+        monitors.into_iter().find_map(|m| {
+            let s = m.size();
+            if s.width == width && s.height == height {
+                let pos = m.position();
+                Some(DisplayRect { x: pos.x, y: pos.y, width: s.width as i32, height: s.height as i32 })
+            } else {
+                None
+            }
+        })
+    });
+    let _ = agent.tx.send(Cmd::SetDisplay(matched));
+}
+
+/// Push-to-talk: monitor `code` (a DOM `KeyboardEvent.code`, e.g. "KeyV" or "ControlLeft") globally
+/// without swallowing keystrokes in other apps, emitting `ptt` (true on press, false on release).
+/// Pass null to stop monitoring.
+#[tauri::command]
+fn ptt_set(app: AppHandle, monitor: State<'_, ptt::PttMonitor>, code: Option<String>) -> Result<(), String> {
+    monitor.set(app, code)
+}
+
+#[tauri::command]
+fn list_running_processes() -> Vec<String> {
+    games::list_running_processes()
+}
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(w) = app.get_webview_window("main") {
+        let _ = w.unminimize();
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
+}
+
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .manage(spawn_agent())
+        .manage(ptt::PttMonitor::default())
+        .invoke_handler(tauri::generate_handler![
+            remote_grant,
+            remote_revoke,
+            remote_input,
+            remote_set_display,
+            ptt_set,
+            list_running_processes
+        ])
+        .on_window_event(|window, event| {
+            // Keep voice calls running in the background when the main window is closed.
+            if window.label() == "main"
+                && let WindowEvent::CloseRequested { api, .. } = event
+            {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        })
+        .setup(|app| {
+            // Panic button: works even if the window is hidden or unresponsive.
+            let kill = Shortcut::new(Some(Modifiers::CONTROL | Modifiers::ALT | Modifiers::SHIFT), Code::KeyQ);
+            let kill_mac = Shortcut::new(Some(Modifiers::META | Modifiers::ALT | Modifiers::SHIFT), Code::KeyQ);
+            let handle = app.handle().clone();
+            app.global_shortcut().on_shortcuts([kill, kill_mac], move |_app, _sc, ev| {
+                if ev.state == ShortcutState::Pressed {
+                    let _ = handle.state::<Agent>().tx.send(Cmd::Revoke);
+                    let _ = handle.emit("remote-revoked", ());
+                }
+            })?;
+
+            // System tray with quick voice controls and clean exit.
+            let show_i = MenuItem::with_id(app, "show", "Show / Hide Tiscord", true, None::<&str>)?;
+            let sep1 = PredefinedMenuItem::separator(app)?;
+            let mute_i = MenuItem::with_id(app, "mute", "Toggle Mute", true, None::<&str>)?;
+            let deafen_i = MenuItem::with_id(app, "deafen", "Toggle Deafen", true, None::<&str>)?;
+            let sep2 = PredefinedMenuItem::separator(app)?;
+            let quit_i = MenuItem::with_id(app, "quit", "Quit Tiscord", true, None::<&str>)?;
+            let tray_menu = Menu::with_items(app, &[&show_i, &sep1, &mute_i, &deafen_i, &sep2, &quit_i])?;
+
+            let mut tray = TrayIconBuilder::with_id("main-tray")
+                .menu(&tray_menu)
+                .tooltip("Tiscord")
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            if w.is_visible().unwrap_or(false) {
+                                let _ = w.hide();
+                            } else {
+                                show_main_window(app);
+                            }
+                        }
+                    }
+                    "mute" => {
+                        let _ = app.emit("tray-toggle-mute", ());
+                    }
+                    "deafen" => {
+                        let _ = app.emit("tray-toggle-deafen", ());
+                    }
+                    "quit" => {
+                        let _ = app.state::<Agent>().tx.send(Cmd::Revoke);
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        show_main_window(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray = tray.icon(icon);
+            }
+            let _ = tray.build(app)?;
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running Tiscord");
+}

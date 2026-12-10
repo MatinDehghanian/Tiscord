@@ -1,0 +1,227 @@
+import {
+  HeadphoneOff,
+  Headphones,
+  Maximize2,
+  Mic,
+  MicOff,
+  Minimize2,
+  Monitor,
+  MonitorOff,
+  Phone,
+  PhoneIncoming,
+  PhoneOff,
+  Video,
+  VideoOff,
+} from "lucide-react";
+import { useEffect, useState } from "react";
+
+import { formatElapsed } from "../lib/activity";
+import { callEngine, useCall } from "../lib/call";
+import { toast } from "../lib/toast";
+import { Avatar } from "./Avatar";
+import { TrackView } from "./VoiceView";
+import { Button } from "./ui";
+
+export function CallLayer() {
+  const c = useCall();
+  const [tick, setTick] = useState(0);
+
+  useEffect(() => {
+    if (c.notice) {
+      toast(c.notice);
+      callEngine.dismissNotice();
+    }
+  }, [c.notice]);
+
+  useEffect(() => {
+    if (!c.active) return;
+    const t = window.setInterval(() => setTick((n) => n + 1), 1000);
+    return () => window.clearInterval(t);
+  }, [c.active]);
+
+  const elapsed = c.active ? formatElapsed(c.active.startedAt, Date.now() + tick * 0) : "";
+
+  return (
+    <>
+      {/* Incoming Call Banner */}
+      {c.incoming && (
+        <div className="call-ring-card" role="alertdialog" aria-label={`Incoming call from ${c.incoming.from}`}>
+          <div className="call-ring-head">
+            <Avatar
+              name={c.incoming.from}
+              userId={c.incoming.from_id}
+              avatarUpdatedAt={c.incoming.from_avatar_updated_at}
+              size={48}
+              online
+            />
+            <div className="call-ring-meta">
+              <b>{c.incoming.from}</b>
+              <small>
+                <PhoneIncoming size={12} strokeWidth={2} />
+                <span>{c.incoming.video ? "Incoming video call…" : "Incoming voice call…"}</span>
+              </small>
+            </div>
+          </div>
+          <div className="call-ring-actions">
+            <Button size="sm" variant="danger" icon={<PhoneOff size={15} strokeWidth={2} />} onClick={() => void callEngine.respond(false)}>
+              Decline
+            </Button>
+            <Button size="sm" variant="primary" icon={<Phone size={15} strokeWidth={2} />} onClick={() => void callEngine.respond(true)}>
+              Accept
+            </Button>
+          </div>
+        </div>
+      )}
+
+      {/* Outgoing Ringing Pill */}
+      {c.outgoing && (
+        <div className="remote-pill" role="status">
+          <Avatar
+            name={c.outgoing.peerName}
+            userId={c.outgoing.peerId}
+            avatarUpdatedAt={c.outgoing.peerAvatarUpdatedAt}
+            size={24}
+          />
+          <span>
+            Calling <b>{c.outgoing.peerName}</b>…
+          </span>
+          <Button size="sm" variant="danger" icon={<PhoneOff size={14} strokeWidth={2} />} onClick={() => void callEngine.cancelOutgoing()}>
+            Cancel
+          </Button>
+        </div>
+      )}
+
+      {/* Active Call — Compact Floating Bar (Minimized) */}
+      {c.active && c.active.minimized && (
+        <div className="call-mini-bar" role="region" aria-label={`Active call with ${c.active.peerName}`}>
+          <Avatar
+            name={c.active.peerName}
+            userId={c.active.peerId}
+            avatarUpdatedAt={c.active.peerAvatarUpdatedAt}
+            size={28}
+            speaking={c.active.remoteSpeaking}
+          />
+          <div className="call-mini-meta">
+            <b>{c.active.peerName}</b>
+            <small>{elapsed}</small>
+          </div>
+          <button
+            type="button"
+            className={"ico-btn" + (c.active.muted ? " danger" : "")}
+            title={c.active.muted ? "Unmute" : "Mute"}
+            aria-label={c.active.muted ? "Unmute" : "Mute"}
+            onClick={() => void callEngine.toggleMute()}
+          >
+            {c.active.muted ? <MicOff size={15} strokeWidth={1.8} /> : <Mic size={15} strokeWidth={1.8} />}
+          </button>
+          <button
+            type="button"
+            className="ico-btn"
+            title="Expand call"
+            aria-label="Expand call"
+            onClick={() => callEngine.setMinimized(false)}
+          >
+            <Maximize2 size={15} strokeWidth={1.8} />
+          </button>
+          <Button
+            size="sm"
+            variant="danger"
+            icon={<PhoneOff size={14} strokeWidth={2} />}
+            aria-label="End call"
+            onClick={() => void callEngine.end()}
+          />
+        </div>
+      )}
+
+      {/* Active Call — Full Overlay */}
+      {c.active && !c.active.minimized && (
+        <div className="call-overlay" role="dialog" aria-label={`Call with ${c.active.peerName}`}>
+          <div className="call-card">
+            <div className="call-top">
+              <div className="call-top-title">
+                <span className="status-dot ok" />
+                <b>{c.active.peerName}</b>
+                <span className="head-meta">{elapsed}</span>
+              </div>
+              <button
+                type="button"
+                className="ui-close"
+                title="Minimize call"
+                aria-label="Minimize call"
+                onClick={() => callEngine.setMinimized(true)}
+              >
+                <Minimize2 size={16} strokeWidth={1.8} />
+              </button>
+            </div>
+
+            <div className="call-stage">
+              {c.active.remoteScreen ? (
+                <TrackView track={c.active.remoteScreen} className="call-video" />
+              ) : c.active.remoteVideo ? (
+                <TrackView track={c.active.remoteVideo} className="call-video" />
+              ) : (
+                <div className="call-avatar-center">
+                  <Avatar
+                    name={c.active.peerName}
+                    userId={c.active.peerId}
+                    avatarUpdatedAt={c.active.peerAvatarUpdatedAt}
+                    size={96}
+                    speaking={c.active.remoteSpeaking}
+                  />
+                  <h3>{c.active.peerName}</h3>
+                  <small>{c.active.remoteSpeaking ? "Speaking…" : "Connected"}</small>
+                </div>
+              )}
+
+              {c.active.localVideo && (
+                <div className="call-pip">
+                  <TrackView track={c.active.localVideo} className="call-video" />
+                </div>
+              )}
+            </div>
+
+            <div className="call-controls">
+              <Button
+                variant={c.active.muted ? "danger" : "secondary"}
+                icon={c.active.muted ? <MicOff size={17} strokeWidth={1.8} /> : <Mic size={17} strokeWidth={1.8} />}
+                aria-label={c.active.muted ? "Unmute" : "Mute"}
+                title={c.active.muted ? "Unmute" : "Mute"}
+                onClick={() => void callEngine.toggleMute()}
+              />
+              <Button
+                variant={c.active.deafened ? "danger" : "secondary"}
+                icon={c.active.deafened ? <HeadphoneOff size={17} strokeWidth={1.8} /> : <Headphones size={17} strokeWidth={1.8} />}
+                aria-label={c.active.deafened ? "Undeafen" : "Deafen"}
+                title={c.active.deafened ? "Undeafen" : "Deafen"}
+                onClick={() => void callEngine.toggleDeafen()}
+              />
+              <Button
+                variant={c.active.cameraOn ? "primary" : "secondary"}
+                icon={c.active.cameraOn ? <VideoOff size={17} strokeWidth={1.8} /> : <Video size={17} strokeWidth={1.8} />}
+                aria-label={c.active.cameraOn ? "Turn off camera" : "Turn on camera"}
+                title={c.active.cameraOn ? "Turn off camera" : "Turn on camera"}
+                onClick={() => void callEngine.toggleCamera()}
+              />
+              <Button
+                variant={c.active.sharing ? "primary" : "secondary"}
+                icon={c.active.sharing ? <MonitorOff size={17} strokeWidth={1.8} /> : <Monitor size={17} strokeWidth={1.8} />}
+                aria-label={c.active.sharing ? "Stop sharing screen" : "Share screen"}
+                title={c.active.sharing ? "Stop sharing screen" : "Share screen"}
+                onClick={() => void callEngine.toggleShare()}
+              />
+              <Button
+                variant="danger"
+                icon={<PhoneOff size={17} strokeWidth={2} />}
+                aria-label="Hang up"
+                title="Hang up"
+                onClick={() => void callEngine.end()}
+              >
+                End Call
+              </Button>
+            </div>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

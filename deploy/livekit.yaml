@@ -1,0 +1,10 @@
+# LiveKit SFU config (https://docs.livekit.io/home/self-hosting/deployment/).
+# Replace the key/secret and set the same values in deploy/.env for tiscord-server.
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+keys:
+  devkey: devsecretdevsecretdevsecretdevsecret
