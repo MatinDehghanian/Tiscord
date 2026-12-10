@@ -90,6 +90,7 @@ import { RemoteLayer } from "./RemoteLayer";
 import { MemberRolesModal } from "./RolesModal";
 import { ServerSettingsModal, type ServerSettingsTab } from "./ServerSettingsModal";
 import { SettingsModal } from "./SettingsModal";
+import { TiscordLogo } from "./TiscordLogo";
 import {
   ChannelPasswordModal,
   PokeLayer,
@@ -637,6 +638,18 @@ export function Shell({
         .then((res) => {
           onUserUpdate({ presence_status: res.presence_status });
           toast(`Status set to ${st === "dnd" ? "Do Not Disturb" : st}`);
+        })
+        .catch((e) => toast((e as Error).message, "error"));
+    },
+    [onUserUpdate],
+  );
+
+  const updateCustomStatus = useCallback(
+    (statusText: string) => {
+      api<User>("/me", "PATCH", { status_text: statusText })
+        .then((res) => {
+          onUserUpdate({ status_text: res.status_text ?? null });
+          toast(res.status_text ? "Status updated" : "Status cleared");
         })
         .catch((e) => toast((e as Error).message, "error"));
     },
@@ -1501,7 +1514,7 @@ export function Shell({
             aria-label="Home"
             onClick={() => { setSection("home"); setHomeTab("friends"); setMobileNav(false); }}
           >
-            <Headphones size={21} strokeWidth={2} />
+            <TiscordLogo size={24} />
             {homeBadge > 0 && <span className="rail-badge">{homeBadge > 99 ? "99+" : homeBadge}</span>}
           </button>
         </div>
@@ -2221,7 +2234,7 @@ export function Shell({
           </>
         ) : (
           <div className="empty-state">
-            <Headphones size={40} strokeWidth={1.5} />
+            <TiscordLogo size={54} badge />
             <h3>Welcome to Tiscord</h3>
             <p>Create your own server, join a friend's server with an invite code, or chat with friends.</p>
             <div className="empty-actions">
@@ -2421,6 +2434,7 @@ export function Shell({
           setPokeTarget({ id: resolvedMiniProfile.id, username: resolvedMiniProfile.username, guildId });
         }}
         onChangePresence={changePresence}
+        onUpdateStatus={updateCustomStatus}
         onOpenSettings={() => setDialog("settings")}
       />
       <CallLayer />

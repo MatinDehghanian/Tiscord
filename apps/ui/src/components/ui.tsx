@@ -1,12 +1,15 @@
-import { X } from "lucide-react";
+import { Check, ChevronDown, X } from "lucide-react";
 import {
   type ButtonHTMLAttributes,
   type InputHTMLAttributes,
   type ReactNode,
+  useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
 } from "react";
+import { createPortal } from "react-dom";
 
 export function Spinner({ size = 16 }: { size?: number }) {
   return <span className="ui-spin" style={{ width: size, height: size }} aria-hidden="true" />;
@@ -128,30 +131,205 @@ export function Slider({
   );
 }
 
+export interface SelectItem {
+  value: string;
+  label: string;
+  hint?: string;
+  icon?: ReactNode;
+}
+
 export function Select({
   value,
   items,
   onValueChange,
   "aria-label": ariaLabel,
+  placeholder = "Select…",
+  disabled,
 }: {
   value: string;
-  items: { value: string; label: string }[];
+  items: SelectItem[];
   onValueChange: (value: string) => void;
   "aria-label": string;
+  placeholder?: string;
+  disabled?: boolean;
 }) {
+  const [open, setOpen] = useState(false);
+  const [activeIdx, setActiveIdx] = useState(0);
+  const [coords, setCoords] = useState<{
+    left: number;
+    top?: number;
+    bottom?: number;
+    width: number;
+    maxHeight: number;
+    flipped: boolean;
+  } | null>(null);
+
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const popRef = useRef<HTMLDivElement>(null);
+
+  const selectedIdx = items.findIndex((it) => it.value === value);
+  const selected = selectedIdx >= 0 ? items[selectedIdx] : items[0];
+
+  const updatePos = useCallback(() => {
+    const el = triggerRef.current;
+    if (!el) return;
+    const rect = el.getBoundingClientRect();
+    const pad = 10;
+    const spaceBelow = window.innerHeight - rect.bottom - pad;
+    const spaceAbove = rect.top - pad;
+    const estHeight = Math.min(264, Math.max(48, items.length * 38 + 12));
+    const flipped = spaceBelow < Math.min(180, estHeight) && spaceAbove > spaceBelow;
+    const maxHeight = Math.max(100, Math.min(264, (flipped ? spaceAbove : spaceBelow) - 6));
+    const width = Math.max(rect.width, 160);
+    const left = Math.min(Math.max(pad, rect.left), Math.max(pad, window.innerWidth - width - pad));
+    setCoords(
+      flipped
+        ? { left, bottom: window.innerHeight - rect.top + 6, width, maxHeight, flipped: true }
+        : { left, top: rect.bottom + 6, width, maxHeight, flipped: false },
+    );
+  }, [items.length]);
+
+  useLayoutEffect(() => {
+    if (!open) return;
+    updatePos();
+    setActiveIdx(selectedIdx >= 0 ? selectedIdx : 0);
+  }, [open, selectedIdx, updatePos]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: MouseEvent) => {
+      const target = e.target as Node;
+      if (triggerRef.current?.contains(target) || popRef.current?.contains(target)) return;
+      setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        e.stopPropagation();
+        setOpen(false);
+        triggerRef.current?.focus();
+      } else if (e.key === "ArrowDown") {
+        e.preventDefault();
+        setActiveIdx((i) => (items.length ? (i + 1) % items.length : 0));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        setActiveIdx((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        setActiveIdx(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        setActiveIdx(Math.max(0, items.length - 1));
+      } else if (e.key === "Enter" || e.key === " ") {
+        e.preventDefault();
+        const pick = items[activeIdx];
+        if (pick) onValueChange(pick.value);
+        setOpen(false);
+        triggerRef.current?.focus();
+      }
+    };
+    const onViewport = () => updatePos();
+    document.addEventListener("mousedown", onDown, true);
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("resize", onViewport);
+    window.addEventListener("scroll", onViewport, true);
+    return () => {
+      document.removeEventListener("mousedown", onDown, true);
+      window.removeEventListener("keydown", onKey, true);
+      window.removeEventListener("resize", onViewport);
+      window.removeEventListener("scroll", onViewport, true);
+    };
+  }, [activeIdx, items, onValueChange, open, updatePos]);
+
+  // Keep keyboard-focused option scrolled into view.
+  useEffect(() => {
+    if (!open || !popRef.current) return;
+    const opt = popRef.current.querySelector<HTMLElement>(`[data-opt-idx="${activeIdx}"]`);
+    opt?.scrollIntoView({ block: "nearest" });
+  }, [activeIdx, open]);
+
   return (
-    <select
-      className="ui-select"
-      aria-label={ariaLabel}
-      value={value}
-      onChange={(e) => onValueChange(e.target.value)}
-    >
-      {items.map((it) => (
-        <option key={it.value} value={it.value}>
-          {it.label}
-        </option>
-      ))}
-    </select>
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        role="combobox"
+        aria-label={ariaLabel}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={disabled}
+        className={"ui-select-trigger" + (open ? " open" : "")}
+        onClick={() => setOpen((o) => !o)}
+        onKeyDown={(e) => {
+          if (!open && (e.key === "ArrowDown" || e.key === "ArrowUp")) {
+            e.preventDefault();
+            setOpen(true);
+          }
+        }}
+      >
+        <span className="ui-select-val">
+          {selected?.icon && <span className="ui-select-ico">{selected.icon}</span>}
+          <span className="ui-select-text">{selected ? selected.label : placeholder}</span>
+        </span>
+        <ChevronDown size={15} strokeWidth={2} className="ui-select-chev" aria-hidden="true" />
+      </button>
+
+      {open &&
+        coords &&
+        createPortal(
+          <div
+            ref={popRef}
+            className={"ui-select-pop" + (coords.flipped ? " flipped" : "")}
+            role="listbox"
+            aria-label={ariaLabel}
+            style={{
+              left: coords.left,
+              top: coords.top,
+              bottom: coords.bottom,
+              width: coords.width,
+              maxHeight: coords.maxHeight,
+            }}
+          >
+            {items.length === 0 ? (
+              <div className="ui-select-empty">No options</div>
+            ) : (
+              items.map((it, idx) => {
+                const isSelected = it.value === value;
+                const isActive = idx === activeIdx;
+                return (
+                  <button
+                    key={it.value}
+                    type="button"
+                    role="option"
+                    aria-selected={isSelected}
+                    data-opt-idx={idx}
+                    className={
+                      "ui-select-opt" +
+                      (isSelected ? " selected" : "") +
+                      (isActive ? " active" : "")
+                    }
+                    onMouseEnter={() => setActiveIdx(idx)}
+                    onMouseDown={(e) => e.preventDefault()}
+                    onClick={() => {
+                      onValueChange(it.value);
+                      setOpen(false);
+                      triggerRef.current?.focus();
+                    }}
+                  >
+                    {it.icon && <span className="ui-select-ico">{it.icon}</span>}
+                    <span className="ui-select-opt-body">
+                      <span className="ui-select-opt-label">{it.label}</span>
+                      {it.hint && <small className="ui-select-opt-hint">{it.hint}</small>}
+                    </span>
+                    {isSelected && <Check size={14} strokeWidth={2.4} className="ui-select-check" aria-hidden="true" />}
+                  </button>
+                );
+              })
+            )}
+          </div>,
+          document.body,
+        )}
+    </>
   );
 }
 
@@ -213,7 +391,7 @@ export function Modal({
   useEffect(() => {
     if (!open || !dismissible) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape" && !e.defaultPrevented) onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -292,7 +470,10 @@ export function DropdownMenu({
       if (root.current && !root.current.contains(e.target as Node)) setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        setOpen(false);
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);

@@ -1,11 +1,14 @@
 import {
   BellRing,
+  Check,
+  ChevronDown,
   Clock,
   Gamepad2,
   HeadphoneOff,
   MessageSquare,
   MicOff,
   MonitorUp,
+  Pencil,
   Phone,
   Settings,
   Star,
@@ -13,6 +16,7 @@ import {
   Video,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
@@ -48,12 +52,28 @@ export interface MiniProfileData {
   anchor: { x: number; y: number };
 }
 
-const PRESENCE_OPTS: { value: PresenceStatus; label: string; dot: string }[] = [
-  { value: "online", label: "Online", dot: "st-online" },
-  { value: "idle", label: "Idle", dot: "st-idle" },
-  { value: "dnd", label: "DND", dot: "st-dnd" },
-  { value: "invisible", label: "Invisible", dot: "st-invisible" },
+const PRESENCE_OPTS: { value: PresenceStatus; label: string; hint: string; dot: string }[] = [
+  { value: "online", label: "Online", hint: "Available for chat & voice", dot: "st-online" },
+  { value: "idle", label: "Idle", hint: "Stepping away", dot: "st-idle" },
+  { value: "dnd", label: "Do Not Disturb", hint: "Mutes notification sounds", dot: "st-dnd" },
+  { value: "invisible", label: "Invisible", hint: "Appear offline to others", dot: "st-invisible" },
 ];
+
+function presenceDotClass(st?: PresenceStatus, online?: boolean): string {
+  switch (st) {
+    case "online":
+      return "st-online";
+    case "idle":
+      return "st-idle";
+    case "dnd":
+      return "st-dnd";
+    case "invisible":
+    case "offline":
+      return "st-invisible";
+    default:
+      return online ? "st-online" : "st-invisible";
+  }
+}
 
 function presenceLabel(st?: PresenceStatus, online?: boolean): string {
   switch (st) {
@@ -85,6 +105,7 @@ export function MiniProfile({
   onToggleServerDeafen,
   onPoke,
   onChangePresence,
+  onUpdateStatus,
   onOpenSettings,
 }: {
   profile: MiniProfileData | null;
@@ -99,12 +120,22 @@ export function MiniProfile({
   onToggleServerDeafen?: () => void;
   onPoke?: () => void;
   onChangePresence?: (status: PresenceStatus) => void;
+  onUpdateStatus?: (statusText: string) => void;
   onOpenSettings: () => void;
 }) {
   useVoice();
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const [tick, setTick] = useState(0);
+  const [presMenuOpen, setPresMenuOpen] = useState(false);
+  const [editingStatus, setEditingStatus] = useState(false);
+  const [statusDraft, setStatusDraft] = useState("");
+
+  useEffect(() => {
+    setPresMenuOpen(false);
+    setEditingStatus(false);
+    setStatusDraft(profile?.statusText ?? "");
+  }, [profile?.id, profile?.statusText]);
 
   useEffect(() => {
     if (!profile) return;
@@ -112,7 +143,15 @@ export function MiniProfile({
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") {
+        if (editingStatus) {
+          setEditingStatus(false);
+        } else if (presMenuOpen) {
+          setPresMenuOpen(false);
+        } else {
+          onClose();
+        }
+      }
     };
     document.addEventListener("mousedown", onDown);
     document.addEventListener("keydown", onKey);
@@ -120,7 +159,7 @@ export function MiniProfile({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [onClose, profile]);
+  }, [editingStatus, onClose, presMenuOpen, profile]);
 
   useEffect(() => {
     if (!profile?.activity) return;
@@ -191,55 +230,138 @@ export function MiniProfile({
             presenceStatus={profile.presenceStatus}
           />
         </div>
-        <div className="mp-badges">
-          {profile.role && profile.role !== "member" && (
-            <span className={"role-pill " + profile.role}>
-              {profile.role === "owner" ? "Owner" : "Admin"}
-            </span>
-          )}
-          {profile.isMutualClose && (
-            <span className="pill pill-accent" title="Mutual Close Friend">
-              <Star size={11} fill="currentColor" />
-            </span>
-          )}
-        </div>
+
+        {(profile.statusText || (profile.isSelf && onUpdateStatus)) && (
+          <div className="mp-thought-anchor">
+            {editingStatus ? (
+              <form
+                className="mp-thought-bubble editing"
+                onSubmit={(e) => {
+                  e.preventDefault();
+                  onUpdateStatus?.(statusDraft.trim());
+                  setEditingStatus(false);
+                }}
+              >
+                <input
+                  type="text"
+                  maxLength={100}
+                  placeholder="Set a custom status…"
+                  value={statusDraft}
+                  onChange={(e) => setStatusDraft(e.target.value)}
+                  autoFocus
+                />
+                <button type="submit" className="mp-thought-act ok" title="Save status" aria-label="Save status">
+                  <Check size={12} strokeWidth={2.4} />
+                </button>
+                <button
+                  type="button"
+                  className="mp-thought-act"
+                  title="Clear status"
+                  aria-label="Clear status"
+                  onClick={() => {
+                    setStatusDraft("");
+                    onUpdateStatus?.("");
+                    setEditingStatus(false);
+                  }}
+                >
+                  <X size={12} strokeWidth={2.2} />
+                </button>
+              </form>
+            ) : profile.isSelf && onUpdateStatus ? (
+              <button
+                type="button"
+                className={"mp-thought-bubble clickable" + (!profile.statusText ? " empty" : "")}
+                title="Click to edit custom status"
+                onClick={() => {
+                  setStatusDraft(profile.statusText ?? "");
+                  setEditingStatus(true);
+                }}
+              >
+                <span dir="auto">{profile.statusText || "+ Add a status…"}</span>
+                {profile.statusText && <Pencil size={11} strokeWidth={2} className="mp-thought-edit-ico" />}
+              </button>
+            ) : (
+              <div className="mp-thought-bubble" dir="auto">
+                <span>{profile.statusText}</span>
+              </div>
+            )}
+          </div>
+        )}
       </div>
 
       <div className="mp-body">
-        <div className="mp-identity">
-          <h3 style={topColor ? { color: topColor } : undefined}>
-            {topIcon && <span className="role-ico-inline">{topIcon}</span>}
-            {profile.username}
-          </h3>
-          <small>{presenceLabel(profile.presenceStatus, profile.online)}</small>
+        <div className="mp-identity-row">
+          <div className="mp-identity">
+            <h3 style={topColor ? { color: topColor } : undefined}>
+              {topIcon && <span className="role-ico-inline">{topIcon}</span>}
+              {profile.username}
+            </h3>
+            {profile.isSelf && onChangePresence ? (
+              <div className="mp-pres-wrap">
+                <button
+                  type="button"
+                  className={"mp-pres-trigger" + (presMenuOpen ? " open" : "")}
+                  aria-haspopup="menu"
+                  aria-expanded={presMenuOpen}
+                  onClick={() => setPresMenuOpen((o) => !o)}
+                >
+                  <i className={`pres-mini-dot ${presenceDotClass(profile.presenceStatus, profile.online)}`} />
+                  <span>{presenceLabel(profile.presenceStatus, profile.online)}</span>
+                  <ChevronDown size={12} strokeWidth={2.2} className="mp-pres-chev" />
+                </button>
+                {presMenuOpen && (
+                  <div className="mp-pres-menu" role="menu" aria-label="Change online status">
+                    {PRESENCE_OPTS.map((opt) => {
+                      const active = (profile.presenceStatus ?? "online") === opt.value;
+                      return (
+                        <button
+                          key={opt.value}
+                          type="button"
+                          role="menuitemradio"
+                          aria-checked={active}
+                          className={"mp-pres-opt" + (active ? " active" : "")}
+                          onClick={() => {
+                            onChangePresence(opt.value);
+                            setPresMenuOpen(false);
+                          }}
+                        >
+                          <i className={`pres-mini-dot ${opt.dot}`} />
+                          <span className="mp-pres-opt-meta">
+                            <b>{opt.label}</b>
+                            <small>{opt.hint}</small>
+                          </span>
+                          {active && <Check size={13} strokeWidth={2.4} className="mp-pres-check" />}
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            ) : (
+              <div className="mp-pres-static">
+                <i className={`pres-mini-dot ${presenceDotClass(profile.presenceStatus, profile.online)}`} />
+                <small>{presenceLabel(profile.presenceStatus, profile.online)}</small>
+              </div>
+            )}
+          </div>
+          <div className="mp-badges">
+            {profile.role && profile.role !== "member" && (
+              <span className={"role-pill " + profile.role}>
+                {profile.role === "owner" ? "Owner" : "Admin"}
+              </span>
+            )}
+            {profile.isMutualClose && (
+              <span className="pill pill-accent" title="Mutual Close Friend">
+                <Star size={11} fill="currentColor" />
+              </span>
+            )}
+          </div>
         </div>
 
         {timedOutMins > 0 && (
           <div className="mp-timeout-badge">
             <Clock size={12} strokeWidth={2} />
             <span>Timed out ({timedOutMins}m left)</span>
-          </div>
-        )}
-
-        {profile.isSelf && onChangePresence && (
-          <div className="mp-presence-picker">
-            {PRESENCE_OPTS.map((opt) => (
-              <button
-                key={opt.value}
-                type="button"
-                className={"mp-pres-btn" + ((profile.presenceStatus ?? "online") === opt.value ? " active" : "")}
-                onClick={() => onChangePresence(opt.value)}
-              >
-                <i className={`pres-mini-dot ${opt.dot}`} />
-                <span>{opt.label}</span>
-              </button>
-            ))}
-          </div>
-        )}
-
-        {profile.statusText && (
-          <div className="mp-status" dir="auto">
-            {profile.statusText}
           </div>
         )}
 

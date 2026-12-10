@@ -1,15 +1,16 @@
-import { Globe, Headphones, Lock, User as UserIcon } from "lucide-react";
+import { Globe, Lock, User as UserIcon } from "lucide-react";
 import { useState } from "react";
 
 import { api, type AuthResult } from "../lib/api";
 import { getServer, normalizeServer, setServer } from "../lib/session";
+import { TiscordLogo } from "./TiscordLogo";
 import { Button, Input, Segmented, Spinner } from "./ui";
 
 function Brand() {
   return (
     <div className="brand">
       <div className="brand-mark" aria-hidden="true">
-        <Headphones size={26} strokeWidth={2} />
+        <TiscordLogo size={54} badge />
       </div>
       <h1>Tiscord</h1>
       <p>Fast, lightweight voice &amp; chat with Close Friend remote desktop.</p>
