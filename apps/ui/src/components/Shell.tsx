@@ -17,6 +17,7 @@ import {
   PhoneOff,
   Plus,
   RefreshCw,
+  Search,
   Settings,
   Shield,
   Star,
@@ -41,7 +42,9 @@ import {
   type VoiceMember,
 } from "../lib/api";
 import { connectionStatus, on, onStatus } from "../lib/events";
+import { mentionsUser } from "../lib/markdown";
 import { remote } from "../lib/remote";
+import { notifyDesktop, playMessageSound } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
@@ -68,7 +71,17 @@ type RenameState = {
   save: (name: string) => Promise<void>;
 } | null;
 
-export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout: () => void; onChangeServer: () => void }) {
+export function Shell({
+  user,
+  onUserUpdate,
+  onLogout,
+  onChangeServer,
+}: {
+  user: User;
+  onUserUpdate: (patch: Partial<User>) => void;
+  onLogout: () => void;
+  onChangeServer: () => void;
+}) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
   const [section, setSection] = useState<"home" | "guild">(localStorage.getItem("tiscord.guild") ? "guild" : "home");
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
@@ -79,6 +92,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   const [homeTab, setHomeTab] = useState<"friends" | "dm">("friends");
   const [guildView, setGuildView] = useState<"chat" | "voice">("chat");
   const [showMembers, setShowMembers] = useState(true);
+  const [searchOpen, setSearchOpen] = useState(false);
   const [mobileNav, setMobileNav] = useState(false);
 
   const [presence, setPresence] = useState<VoiceMember[]>([]);
@@ -155,9 +169,42 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     [guildId, loadFriends, loadGuilds, loadChannels],
   );
 
-  useEffect(() => on("friend.request", loadFriends), [loadFriends]);
+  useEffect(
+    () =>
+      on("friend.request", () => {
+        loadFriends();
+        if (!v.deafened) playMessageSound();
+        notifyDesktop("Tiscord — Friend Request", "You received a new friend request");
+      }),
+    [loadFriends, v.deafened],
+  );
   useEffect(() => on("friend.accepted", loadFriends), [loadFriends]);
   useEffect(() => on("friend.updated", loadFriends), [loadFriends]);
+
+  useEffect(
+    () =>
+      on("user.updated", (d: { id: string; status_text?: string | null; avatar_updated_at?: number | null }) => {
+        if (d.id === user.id) {
+          onUserUpdate({ status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null });
+        }
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === d.id
+              ? { ...m, status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null }
+              : m,
+          ),
+        );
+        setFriends((prev) => ({
+          ...prev,
+          friends: prev.friends.map((f) =>
+            f.id === d.id
+              ? { ...f, status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null }
+              : f,
+          ),
+        }));
+      }),
+    [onUserUpdate, user.id],
+  );
 
   useEffect(
     () =>
@@ -262,21 +309,37 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     () =>
       on("message", (m: Message) => {
         if (m.author_id === user.id) return;
-        if (section === "guild" && guildView === "chat" && textChannel?.id === m.channel_id) return;
-        setUnreadChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
+        const mentioned = mentionsUser(m.content, user.username);
+        const viewing = section === "guild" && guildView === "chat" && textChannel?.id === m.channel_id;
+        if (!viewing) {
+          setUnreadChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
+        }
+        if (mentioned) {
+          if (!v.deafened) playMessageSound();
+          notifyDesktop(`${m.author} mentioned you`, m.content || "Sent an attachment");
+        } else if (!viewing && (document.hidden || !document.hasFocus())) {
+          if (!v.deafened) playMessageSound();
+        }
       }),
-    [guildView, section, textChannel?.id, user.id],
+    [guildView, section, textChannel?.id, user.id, user.username, v.deafened],
   );
 
   useEffect(
     () =>
       on("dm.message", (m: DmMessage) => {
         if (m.sender_id === user.id) return;
-        if (section === "home" && homeTab === "dm" && dmPeer?.id === m.sender_id) return;
+        const viewing = section === "home" && homeTab === "dm" && dmPeer?.id === m.sender_id;
+        if (!v.deafened && (!viewing || document.hidden || !document.hasFocus())) {
+          playMessageSound();
+        }
+        notifyDesktop(`Message from ${m.sender}`, m.content || "Sent an attachment", () => {
+          openDm({ id: m.sender_id, username: m.sender });
+        });
+        if (viewing) return;
         setUnreadDms((prev) => ({ ...prev, [m.sender_id]: (prev[m.sender_id] ?? 0) + 1 }));
         toast(`New message from ${m.sender}`);
       }),
-    [dmPeer?.id, homeTab, section, user.id],
+    [dmPeer?.id, homeTab, section, user.id, v.deafened],
   );
 
   useEffect(() => {
@@ -300,6 +363,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     setGuildId(id);
     setSection("guild");
     setGuildView("chat");
+    setSearchOpen(false);
     setMobileNav(false);
   }
 
@@ -307,6 +371,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     setTextId(c.id);
     setSection("guild");
     setGuildView("chat");
+    setSearchOpen(false);
     setMobileNav(false);
     setUnreadChannels((prev) => {
       if (!prev[c.id]) return prev;
@@ -319,6 +384,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   function openVoice(c: Channel) {
     setSection("guild");
     setGuildView("voice");
+    setSearchOpen(false);
     setMobileNav(false);
     void voice.join(c);
   }
@@ -327,6 +393,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     setDmPeer(peer);
     setSection("home");
     setHomeTab("dm");
+    setSearchOpen(false);
     setMobileNav(false);
     setUnreadDms((prev) => {
       if (!prev[peer.id]) return prev;
@@ -439,6 +506,13 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
+  const avatarVersions = useMemo<Record<string, number | null>>(() => {
+    const map: Record<string, number | null> = { [user.id]: user.avatar_updated_at ?? null };
+    for (const m of members) map[m.id] = m.avatar_updated_at ?? null;
+    for (const f of friends.friends) map[f.id] = f.avatar_updated_at ?? null;
+    return map;
+  }, [friends.friends, members, user.avatar_updated_at, user.id]);
+
   const renderMember = (m: Member) => {
     const canKick =
       guild &&
@@ -498,12 +572,15 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
 
     return (
       <div className={"mem-row" + (m.online ? "" : " off")} key={m.id}>
-        <Avatar name={m.username} size={32} online={m.online} />
-        <div className="mem-info">
-          <b>{m.username}</b>
-          {m.role !== "member" && (
-            <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
-          )}
+        <Avatar name={m.username} userId={m.id} avatarUpdatedAt={m.avatar_updated_at} size={32} online={m.online} />
+        <div className="mem-stack">
+          <div className="mem-info">
+            <b>{m.username}</b>
+            {m.role !== "member" && (
+              <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
+            )}
+          </div>
+          {m.status_text && <small className="mem-status" dir="auto">{m.status_text}</small>}
         </div>
         {items.length > 0 && (
           <DropdownMenu
@@ -600,9 +677,9 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
                       type="button"
                       key={f.id}
                       className={"dm-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
-                      onClick={() => openDm({ id: f.id, username: f.username })}
+                      onClick={() => openDm({ id: f.id, username: f.username, avatar_updated_at: f.avatar_updated_at })}
                     >
-                      <Avatar name={f.username} size={28} online={f.online} />
+                      <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={28} online={f.online} />
                       <span className="nav-label">{f.username}</span>
                       {f.close && f.close_back && <Star size={12} className="star-mini" fill="currentColor" />}
                       {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
@@ -812,10 +889,10 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
         )}
 
         <div className="user-bar">
-          <Avatar name={user.username} size={32} online={conn === "open"} />
+          <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={32} online={conn === "open"} />
           <div className="user-meta">
             <b>{user.username}</b>
-            <small>{conn === "open" ? "Online" : "Reconnecting…"}</small>
+            <small dir="auto">{conn === "open" ? (user.status_text || "Online") : "Reconnecting…"}</small>
           </div>
           <div className="user-btns">
             <button
@@ -859,22 +936,39 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
                   <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
                     <MenuIcon size={18} strokeWidth={1.8} />
                   </button>
-                  <Avatar name={dmPeer.username} size={26} online={activeDmFriend?.online} />
+                  <Avatar name={dmPeer.username} userId={dmPeer.id} avatarUpdatedAt={activeDmFriend?.avatar_updated_at ?? dmPeer.avatar_updated_at} size={26} online={activeDmFriend?.online} />
                   <h2>{dmPeer.username}</h2>
-                  <span className="head-meta">{activeDmFriend?.online ? "Online" : "Offline"}</span>
+                  <span className="head-meta" dir="auto">{activeDmFriend?.status_text || (activeDmFriend?.online ? "Online" : "Offline")}</span>
                 </div>
-                {activeDmFriend && activeDmFriend.close && activeDmFriend.close_back && activeDmFriend.online && (
+                <div className="head-actions">
                   <Button
                     size="sm"
-                    variant="primary"
-                    icon={<MonitorUp size={15} strokeWidth={1.8} />}
-                    onClick={() => void remote.request(activeDmFriend.id, activeDmFriend.username)}
-                  >
-                    Ask to Remote Desktop
-                  </Button>
-                )}
+                    variant={searchOpen ? "secondary" : "ghost"}
+                    icon={<Search size={15} strokeWidth={1.8} />}
+                    title="Search messages (Ctrl+F)"
+                    aria-label="Search messages"
+                    onClick={() => setSearchOpen((o) => !o)}
+                  />
+                  {activeDmFriend && activeDmFriend.close && activeDmFriend.close_back && activeDmFriend.online && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<MonitorUp size={15} strokeWidth={1.8} />}
+                      onClick={() => void remote.request(activeDmFriend.id, activeDmFriend.username)}
+                    >
+                      Ask to Remote Desktop
+                    </Button>
+                  )}
+                </div>
               </header>
-              <DmView peer={dmPeer} selfId={user.id} selfName={user.username} />
+              <DmView
+                peer={dmPeer}
+                selfId={user.id}
+                selfName={user.username}
+                avatarVersions={avatarVersions}
+                searchOpen={searchOpen}
+                onSetSearchOpen={setSearchOpen}
+              />
             </>
           ) : (
             <FriendsPanel data={friends} reload={loadFriends} onOpenDm={openDm} unreadDms={unreadDms} />
@@ -891,17 +985,36 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
                 <Hash size={18} strokeWidth={1.8} />
                 <h2>{textChannel.name}</h2>
               </div>
-              <Button
-                size="sm"
-                variant={showMembers ? "secondary" : "ghost"}
-                icon={<Users size={15} strokeWidth={1.8} />}
-                onClick={() => setShowMembers((s) => !s)}
-              >
-                {members.length}
-              </Button>
+              <div className="head-actions">
+                <Button
+                  size="sm"
+                  variant={searchOpen ? "secondary" : "ghost"}
+                  icon={<Search size={15} strokeWidth={1.8} />}
+                  title="Search messages (Ctrl+F)"
+                  aria-label="Search messages"
+                  onClick={() => setSearchOpen((o) => !o)}
+                />
+                <Button
+                  size="sm"
+                  variant={showMembers ? "secondary" : "ghost"}
+                  icon={<Users size={15} strokeWidth={1.8} />}
+                  onClick={() => setShowMembers((s) => !s)}
+                >
+                  {members.length}
+                </Button>
+              </div>
             </header>
             <div className="guild-split">
-              <ChatView channel={textChannel} selfId={user.id} selfName={user.username} canModerate={canManage} />
+              <ChatView
+                channel={textChannel}
+                selfId={user.id}
+                selfName={user.username}
+                canModerate={canManage}
+                mentionUsers={members}
+                avatarVersions={avatarVersions}
+                searchOpen={searchOpen}
+                onSetSearchOpen={setSearchOpen}
+              />
               {showMembers && (
                 <aside className="members-pane" aria-label="Server members">
                   {onlineMembers.length > 0 && <div className="sec-head"><span>Online — {onlineMembers.length}</span></div>}
@@ -943,7 +1056,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
           if (guild) void loadChannels(guild.id);
         }}
       />
-      <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onLogout={onLogout} onChangeServer={onChangeServer} />
+      <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
       <RenameDialog state={rename} onClose={() => setRename(null)} />
       <ConfirmDialog
         open={!!confirm}

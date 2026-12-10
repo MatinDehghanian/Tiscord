@@ -82,16 +82,77 @@ export async function fetchLinkPreviewImage(url: string): Promise<Blob> {
   return res.blob();
 }
 
+export async function uploadAvatar(file: File): Promise<{ avatar_updated_at: number }> {
+  const form = new FormData();
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(getServer() + "/api/me/avatar", {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const text = await res.text();
+  const data = text ? JSON.parse(text) : null;
+  if (!res.ok) throw new ApiError(res.status, data?.error ?? res.statusText);
+  return data;
+}
+
+export function avatarUrl(userId?: string, updatedAt?: number | null): string | null {
+  if (!userId || !updatedAt) return null;
+  return `${getServer()}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
+}
+
 export interface Attachment { id: string; filename: string; mime: string; size: number }
-export interface User { id: string; username: string }
+export interface ReplyRef { id: string; author: string; content: string }
+export interface Reaction { emoji: string; count: number; me: boolean }
+export interface User { id: string; username: string; status_text?: string | null; avatar_updated_at?: number | null }
 export interface AuthResult { token: string; user: User }
 export interface Guild { id: string; name: string; owner_id: string; invite_code: string }
 export interface Channel { id: string; guild_id: string; name: string; kind: "text" | "voice" }
-export interface Message { id: string; channel_id: string; author_id: string; author: string; content: string; created_at: number; edited_at?: number | null; attachment?: Attachment | null }
-export interface DmMessage { id: string; sender_id: string; sender: string; recipient_id: string; content: string; created_at: number; edited_at?: number | null; attachment?: Attachment | null }
-export interface Friend { id: string; username: string; close: boolean; close_back: boolean; online: boolean }
+export interface Message {
+  id: string;
+  channel_id: string;
+  author_id: string;
+  author: string;
+  author_avatar_updated_at?: number | null;
+  content: string;
+  created_at: number;
+  edited_at?: number | null;
+  attachment?: Attachment | null;
+  reply_to?: ReplyRef | null;
+  reactions?: Reaction[];
+}
+export interface DmMessage {
+  id: string;
+  sender_id: string;
+  sender: string;
+  sender_avatar_updated_at?: number | null;
+  recipient_id: string;
+  content: string;
+  created_at: number;
+  edited_at?: number | null;
+  attachment?: Attachment | null;
+  reply_to?: ReplyRef | null;
+  reactions?: Reaction[];
+}
+export interface Friend {
+  id: string;
+  username: string;
+  close: boolean;
+  close_back: boolean;
+  online: boolean;
+  status_text?: string | null;
+  avatar_updated_at?: number | null;
+}
 export interface FriendsResponse { friends: Friend[]; incoming: User[]; outgoing: User[]; blocked: User[] }
-export interface Member { id: string; username: string; role: "owner" | "admin" | "member"; online: boolean }
+export interface Member {
+  id: string;
+  username: string;
+  role: "owner" | "admin" | "member";
+  online: boolean;
+  status_text?: string | null;
+  avatar_updated_at?: number | null;
+}
 export interface VoiceMember { user_id: string; username: string; guild_id: string; channel_id: string }
 export interface VoiceToken { url: string; token: string; room: string }
 export interface RemoteToken { url: string; token: string; room: string; role: "host" | "controller"; mode: "view" | "control" }

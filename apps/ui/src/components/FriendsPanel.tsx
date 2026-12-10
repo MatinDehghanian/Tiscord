@@ -57,7 +57,7 @@ export function FriendsPanel({
     const unread = unreadDms[f.id] ?? 0;
     return (
       <div className="f-row" key={f.id}>
-        <Avatar name={f.username} size={38} online={f.online} />
+        <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={38} online={f.online} />
         <div className="f-info">
           <div className="f-name">
             <b>{f.username}</b>
@@ -67,9 +67,11 @@ export function FriendsPanel({
           <small>
             {f.close && !f.close_back
               ? "Waiting for them to mark you as Close Friend"
-              : f.online
-                ? "Online"
-                : "Offline"}
+              : f.status_text
+                ? f.status_text
+                : f.online
+                  ? "Online"
+                  : "Offline"}
           </small>
         </div>
         <div className="f-actions">

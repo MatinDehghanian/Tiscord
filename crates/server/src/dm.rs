@@ -96,11 +96,14 @@ pub struct DmMessageOut {
     pub id: String,
     pub sender_id: String,
     pub sender: String,
+    pub sender_avatar_updated_at: Option<i64>,
     pub recipient_id: String,
     pub content: String,
     pub created_at: i64,
     pub edited_at: Option<i64>,
     pub attachment: Option<crate::uploads::AttachmentOut>,
+    pub reply_to: Option<crate::rich::ReplyRef>,
+    pub reactions: Vec<crate::rich::ReactionOut>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -108,6 +111,7 @@ struct DmMessageRow {
     id: String,
     sender_id: String,
     sender: String,
+    sender_avatar_updated_at: Option<i64>,
     recipient_id: String,
     content: String,
     created_at: i64,
@@ -116,25 +120,32 @@ struct DmMessageRow {
     att_filename: Option<String>,
     att_mime: Option<String>,
     att_size: Option<i64>,
+    rep_id: Option<String>,
+    rep_author: Option<String>,
+    rep_content: Option<String>,
 }
 
-impl From<DmMessageRow> for DmMessageOut {
-    fn from(r: DmMessageRow) -> Self {
-        let attachment = match (r.att_id, r.att_filename, r.att_mime, r.att_size) {
+impl DmMessageRow {
+    fn into_out(self, reactions: Vec<crate::rich::ReactionOut>) -> DmMessageOut {
+        let attachment = match (self.att_id, self.att_filename, self.att_mime, self.att_size) {
             (Some(id), Some(filename), Some(mime), Some(size)) => {
                 Some(crate::uploads::AttachmentOut { id, filename, mime, size })
             }
             _ => None,
         };
-        Self {
-            id: r.id,
-            sender_id: r.sender_id,
-            sender: r.sender,
-            recipient_id: r.recipient_id,
-            content: r.content,
-            created_at: r.created_at,
-            edited_at: r.edited_at,
+        let reply_to = crate::rich::make_reply_ref(self.rep_id, self.rep_author, self.rep_content);
+        DmMessageOut {
+            id: self.id,
+            sender_id: self.sender_id,
+            sender: self.sender,
+            sender_avatar_updated_at: self.sender_avatar_updated_at,
+            recipient_id: self.recipient_id,
+            content: self.content,
+            created_at: self.created_at,
+            edited_at: self.edited_at,
             attachment,
+            reply_to,
+            reactions,
         }
     }
 }
@@ -143,6 +154,7 @@ impl From<DmMessageRow> for DmMessageOut {
 pub struct DmHistoryQuery {
     before: Option<i64>,
     limit: Option<i64>,
+    q: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -151,27 +163,54 @@ pub struct DmBody {
     content: String,
     #[serde(default)]
     attachment_id: Option<String>,
+    #[serde(default)]
+    reply_to_id: Option<String>,
+}
+
+async fn load_dm_reply(s: &AppState, a: &str, b: &str, reply_id: &str) -> ApiResult<crate::rich::ReplyRef> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT m.id, u.username, m.content FROM dm_messages m JOIN users u ON u.id = m.sender_id
+         WHERE m.id = ?1 AND ((m.sender_id = ?2 AND m.recipient_id = ?3) OR (m.sender_id = ?3 AND m.recipient_id = ?2))",
+    )
+    .bind(reply_id)
+    .bind(a)
+    .bind(b)
+    .fetch_optional(&s.db)
+    .await?;
+    let (id, author, content) = row.ok_or(ApiError::BadRequest("referenced message not found in this conversation"))?;
+    Ok(crate::rich::make_reply_ref(Some(id), Some(author), Some(content)).expect("id and author present"))
+}
+
+#[derive(sqlx::FromRow)]
+struct ConversationRow {
+    id: String,
+    username: String,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
+    last_at: i64,
 }
 
 pub async fn list_conversations(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
-    let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "SELECT u.id, u.username, MAX(m.created_at) AS last_at
+    let rows: Vec<ConversationRow> = sqlx::query_as(
+        "SELECT u.id, u.username, u.status_text, u.avatar_updated_at, MAX(m.created_at) AS last_at
          FROM dm_messages m
          JOIN users u ON u.id = CASE WHEN m.sender_id = ?1 THEN m.recipient_id ELSE m.sender_id END
          WHERE m.sender_id = ?1 OR m.recipient_id = ?1
-         GROUP BY u.id, u.username
+         GROUP BY u.id, u.username, u.status_text, u.avatar_updated_at
          ORDER BY last_at DESC",
     )
     .bind(&me)
     .fetch_all(&s.db)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, username, last_message_at) in rows {
+    for r in rows {
         out.push(json!({
-            "id": id,
-            "username": username,
-            "last_message_at": last_message_at,
-            "online": s.hub.is_online(&id).await,
+            "id": r.id,
+            "username": r.username,
+            "status_text": r.status_text,
+            "avatar_updated_at": r.avatar_updated_at,
+            "last_message_at": r.last_at,
+            "online": s.hub.is_online(&r.id).await,
         }));
     }
     Ok(Json(Value::Array(out)))
@@ -193,25 +232,67 @@ pub async fn list_dm_messages(
     if exists.is_none() {
         return Err(ApiError::NotFound);
     }
-    let mut rows: Vec<DmMessageRow> = sqlx::query_as(
-        "SELECT m.id, m.sender_id, u.username AS sender, m.recipient_id, m.content, m.created_at, m.edited_at,
-                a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size
-         FROM dm_messages m
-         JOIN users u ON u.id = m.sender_id
-         LEFT JOIN attachments a ON a.id = m.attachment_id
-         WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
-           AND m.created_at < ?3
-         ORDER BY m.created_at DESC, m.rowid DESC
-         LIMIT ?4",
-    )
-    .bind(&me)
-    .bind(&peer)
-    .bind(q.before.unwrap_or(i64::MAX))
-    .bind(q.limit.unwrap_or(50).clamp(1, 100))
-    .fetch_all(&s.db)
-    .await?;
+    let search = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let mut rows: Vec<DmMessageRow> = if let Some(term) = search {
+        if term.chars().count() > 100 {
+            return Err(ApiError::BadRequest("search query too long"));
+        }
+        sqlx::query_as(
+            "SELECT m.id, m.sender_id, u.username AS sender, u.avatar_updated_at AS sender_avatar_updated_at,
+                    m.recipient_id, m.content, m.created_at, m.edited_at,
+                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
+                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
+             FROM dm_messages m
+             JOIN users u ON u.id = m.sender_id
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             LEFT JOIN dm_messages rm ON rm.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = rm.sender_id
+             WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
+               AND m.created_at < ?3 AND m.content LIKE ?4 ESCAPE '\\'
+             ORDER BY m.created_at DESC, m.rowid DESC
+             LIMIT ?5",
+        )
+        .bind(&me)
+        .bind(&peer)
+        .bind(q.before.unwrap_or(i64::MAX))
+        .bind(crate::rich::escape_like(term))
+        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .fetch_all(&s.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT m.id, m.sender_id, u.username AS sender, u.avatar_updated_at AS sender_avatar_updated_at,
+                    m.recipient_id, m.content, m.created_at, m.edited_at,
+                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
+                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
+             FROM dm_messages m
+             JOIN users u ON u.id = m.sender_id
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             LEFT JOIN dm_messages rm ON rm.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = rm.sender_id
+             WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
+               AND m.created_at < ?3
+             ORDER BY m.created_at DESC, m.rowid DESC
+             LIMIT ?4",
+        )
+        .bind(&me)
+        .bind(&peer)
+        .bind(q.before.unwrap_or(i64::MAX))
+        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .fetch_all(&s.db)
+        .await?
+    };
     rows.reverse();
-    Ok(Json(rows.into_iter().map(DmMessageOut::from).collect()))
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let mut rx_map = crate::rich::load_reactions(&s, true, &ids, &me).await?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let rx = rx_map.remove(&r.id).unwrap_or_default();
+            r.into_out(rx)
+        })
+        .collect();
+    Ok(Json(out))
 }
 
 pub async fn post_dm_message(
@@ -237,13 +318,18 @@ pub async fn post_dm_message(
         Some(aid) => Some(crate::uploads::verify_owned_attachment(&s, &me, "dm", &peer, aid).await?),
         None => None,
     };
+    let reply_to = match b.reply_to_id.as_deref() {
+        Some(rid) if !rid.is_empty() => Some(load_dm_reply(&s, &me, &peer, rid).await?),
+        _ => None,
+    };
     if content.is_empty() && attachment.is_none() {
         return Err(ApiError::BadRequest("message must not be empty"));
     }
     let id = new_id();
     let created_at = now();
     sqlx::query(
-        "INSERT INTO dm_messages (id, sender_id, recipient_id, content, created_at, attachment_id) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO dm_messages (id, sender_id, recipient_id, content, created_at, attachment_id, reply_to_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&me)
@@ -251,26 +337,40 @@ pub async fn post_dm_message(
     .bind(content)
     .bind(created_at)
     .bind(attachment.as_ref().map(|a| a.id.as_str()))
+    .bind(reply_to.as_ref().map(|r| r.id.as_str()))
     .execute(&s.db)
     .await?;
-    let (sender,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
+    let (sender, sender_avatar_updated_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_one(&s.db)
+            .await?;
     let msg = DmMessageOut {
         id,
         sender_id: me.clone(),
         sender,
+        sender_avatar_updated_at,
         recipient_id: peer.clone(),
         content: content.to_string(),
         created_at,
         edited_at: None,
         attachment,
+        reply_to,
+        reactions: Vec::new(),
     };
     for uid in [&me, &peer] {
         s.hub.send(uid, "dm.message", &msg).await;
     }
     Ok(Json(msg))
+}
+
+#[derive(sqlx::FromRow)]
+struct DmEditRow {
+    sender_id: String,
+    recipient_id: String,
+    created_at: i64,
+    attachment_id: Option<String>,
+    reply_to_id: Option<String>,
 }
 
 pub async fn edit_dm_message(
@@ -283,8 +383,8 @@ pub async fn edit_dm_message(
     if content.is_empty() || content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be 1-4000 characters"));
     }
-    let row: Option<(String, String, i64, Option<String>)> = sqlx::query_as(
-        "SELECT sender_id, recipient_id, created_at, attachment_id FROM dm_messages
+    let row: Option<DmEditRow> = sqlx::query_as(
+        "SELECT sender_id, recipient_id, created_at, attachment_id, reply_to_id FROM dm_messages
          WHERE id = ? AND ((sender_id = ?2 AND recipient_id = ?3) OR (sender_id = ?3 AND recipient_id = ?2))",
     )
     .bind(&msg_id)
@@ -292,8 +392,8 @@ pub async fn edit_dm_message(
     .bind(&peer)
     .fetch_optional(&s.db)
     .await?;
-    let (sender_id, recipient_id, created_at, att_id) = row.ok_or(ApiError::NotFound)?;
-    if sender_id != me {
+    let existing = row.ok_or(ApiError::NotFound)?;
+    if existing.sender_id != me {
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
     let edited_at = now();
@@ -303,25 +403,35 @@ pub async fn edit_dm_message(
         .bind(&msg_id)
         .execute(&s.db)
         .await?;
-    let (sender,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
-    let attachment = match att_id {
+    let (sender, sender_avatar_updated_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_one(&s.db)
+            .await?;
+    let attachment = match existing.attachment_id {
         Some(aid) => crate::uploads::load_attachment(&s, &aid).await?,
         None => None,
     };
+    let reply_to = match existing.reply_to_id {
+        Some(rid) => load_dm_reply(&s, &me, &peer, &rid).await.ok(),
+        None => None,
+    };
+    let mut rx_map = crate::rich::load_reactions(&s, true, std::slice::from_ref(&msg_id), &me).await?;
+    let reactions = rx_map.remove(&msg_id).unwrap_or_default();
     let msg = DmMessageOut {
         id: msg_id,
-        sender_id,
+        sender_id: existing.sender_id,
         sender,
-        recipient_id: recipient_id.clone(),
+        sender_avatar_updated_at,
+        recipient_id: existing.recipient_id.clone(),
         content: content.to_string(),
-        created_at,
+        created_at: existing.created_at,
         edited_at: Some(edited_at),
         attachment,
+        reply_to,
+        reactions,
     };
-    for uid in [&me, &recipient_id] {
+    for uid in [&me, &existing.recipient_id] {
         s.hub.send(uid, "dm.updated", &msg).await;
     }
     Ok(Json(msg))

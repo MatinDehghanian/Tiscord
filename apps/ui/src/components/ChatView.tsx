@@ -1,5 +1,25 @@
-import { Check, Download, ExternalLink, FileArchive, FileText, Film, Globe, Hash, MessageSquare, Music, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
+import {
+  Check,
+  CornerUpLeft,
+  Download,
+  ExternalLink,
+  FileArchive,
+  FileText,
+  Film,
+  Globe,
+  Hash,
+  MessageSquare,
+  Music,
+  Paperclip,
+  Pencil,
+  Reply,
+  Search,
+  SendHorizontal,
+  SmilePlus,
+  Trash2,
+  X,
+} from "lucide-react";
+import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import {
   api,
@@ -11,30 +31,52 @@ import {
   fetchLinkPreviewImage,
   type LinkPreview,
   type Message,
+  type Reaction,
+  type ReplyRef,
   uploadFile,
   type User,
 } from "../lib/api";
 import { on, send as sendWs } from "../lib/events";
-import { extractUrls, findLinks, hostnameOf, normalizeLinksInText } from "../lib/links";
+import { extractUrls, hostnameOf, normalizeLinksInText } from "../lib/links";
+import { mentionsUser, RichMessage } from "../lib/markdown";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
 import { Button, Spinner } from "./ui";
 
+const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "😮", "😢", "🙏", "💯"];
+
 interface TimelineMsg {
   id: string;
   authorId: string;
   author: string;
+  authorAvatarUpdatedAt?: number | null;
   content: string;
   createdAt: number;
   editedAt?: number | null;
   attachment?: Attachment | null;
+  replyTo?: ReplyRef | null;
+  reactions: Reaction[];
+}
+
+interface ReactionEvent {
+  messageId: string;
+  emoji: string;
+  userId: string;
+  added: boolean;
+  count: number;
 }
 
 interface PendingFile {
   file: File;
   previewUrl: string;
   kind: "image" | "video" | "audio" | "file";
+}
+
+export interface MentionCandidate {
+  id: string;
+  username: string;
+  avatar_updated_at?: number | null;
 }
 
 const blobCache = new Map<string, string>();
@@ -153,23 +195,18 @@ function fileIconFor(filename: string, mime: string) {
   return <FileText size={22} strokeWidth={1.7} />;
 }
 
-function renderRichText(text: string): ReactNode {
-  const links = findLinks(text);
-  if (links.length === 0) return text;
-  const nodes: ReactNode[] = [];
-  let cursor = 0;
-  for (let i = 0; i < links.length; i++) {
-    const link = links[i];
-    if (link.start > cursor) nodes.push(text.slice(cursor, link.start));
-    nodes.push(
-      <a key={i} className="msg-link" href={link.href} target="_blank" rel="noopener noreferrer">
-        {link.raw}
-      </a>,
-    );
-    cursor = link.end;
+function applyReactionEvent(list: Reaction[], ev: ReactionEvent, selfId: string): Reaction[] {
+  const idx = list.findIndex((r) => r.emoji === ev.emoji);
+  const isMe = ev.userId === selfId;
+  if (ev.count <= 0) {
+    return idx >= 0 ? list.filter((_, i) => i !== idx) : list;
   }
-  if (cursor < text.length) nodes.push(text.slice(cursor));
-  return nodes;
+  if (idx >= 0) {
+    const next = [...list];
+    next[idx] = { emoji: ev.emoji, count: ev.count, me: isMe ? ev.added : next[idx].me };
+    return next;
+  }
+  return [...list, { emoji: ev.emoji, count: ev.count, me: isMe && ev.added }];
 }
 
 function AttachmentView({
@@ -275,15 +312,22 @@ interface TimelineProps {
   selfId: string;
   selfName: string;
   canModerate: boolean;
+  mentionUsers: MentionCandidate[];
+  avatarVersions: Record<string, number | null>;
+  searchOpen: boolean;
+  onSetSearchOpen: (open: boolean) => void;
   loadPage: (before?: number) => Promise<TimelineMsg[]>;
-  onSend: (content: string, attachmentId?: string) => Promise<unknown>;
+  onSearch: (query: string) => Promise<TimelineMsg[]>;
+  onSend: (content: string, attachmentId?: string, replyToId?: string) => Promise<unknown>;
   onEdit: (id: string, content: string) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
+  onReact: (id: string, emoji: string) => Promise<unknown>;
   onTyping: () => void;
   subscribe: (handlers: {
     onAdd: (m: TimelineMsg) => void;
     onUpdate: (m: TimelineMsg) => void;
     onDelete: (id: string) => void;
+    onReaction: (ev: ReactionEvent) => void;
     onTyping: (username: string) => void;
   }) => () => void;
 }
@@ -299,16 +343,25 @@ function MessageTimeline({
   selfId,
   selfName,
   canModerate,
+  mentionUsers,
+  avatarVersions,
+  searchOpen,
+  onSetSearchOpen,
   loadPage,
+  onSearch,
   onSend,
   onEdit,
   onDelete,
+  onReact,
   onTyping,
   subscribe,
 }: TimelineProps) {
   const [messages, setMessages] = useState<TimelineMsg[]>([]);
   const [draft, setDraft] = useState("");
   const [pending, setPending] = useState<PendingFile | null>(null);
+  const [replyingTo, setReplyingTo] = useState<TimelineMsg | null>(null);
+  const [pickerMsgId, setPickerMsgId] = useState<string | null>(null);
+  const [flashId, setFlashId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(true);
@@ -318,6 +371,15 @@ function MessageTimeline({
   const [editDraft, setEditDraft] = useState("");
   const [typers, setTypers] = useState<Record<string, number>>({});
   const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(null);
+
+  // Search state
+  const [searchTerm, setSearchTerm] = useState("");
+  const [searchResults, setSearchResults] = useState<TimelineMsg[] | null>(null);
+  const [searching, setSearching] = useState(false);
+  const searchInputRef = useRef<HTMLInputElement>(null);
+
+  // @mention autocomplete state
+  const [mentionIdx, setMentionIdx] = useState(0);
 
   const bottom = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -339,9 +401,13 @@ function MessageTimeline({
     setLoading(true);
     setMessages([]);
     clearPending(true);
+    setReplyingTo(null);
+    setPickerMsgId(null);
     setHasMore(false);
     setEditingId(null);
     setTypers({});
+    setSearchTerm("");
+    setSearchResults(null);
     stick.current = true;
 
     loadPage()
@@ -373,6 +439,10 @@ function MessageTimeline({
       },
       onUpdate: (m) => setMessages((prev) => prev.map((x) => (x.id === m.id ? m : x))),
       onDelete: (id) => setMessages((prev) => prev.filter((x) => x.id !== id)),
+      onReaction: (ev) =>
+        setMessages((prev) =>
+          prev.map((m) => (m.id === ev.messageId ? { ...m, reactions: applyReactionEvent(m.reactions, ev, selfId) } : m)),
+        ),
       onTyping: (username) => setTypers((prev) => ({ ...prev, [username]: Date.now() + 4000 })),
     });
     return () => {
@@ -380,6 +450,57 @@ function MessageTimeline({
       off();
     };
   }, [threadKey]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  // Ctrl+F / Cmd+F opens in-thread search; Escape closes picker or search.
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        onSetSearchOpen(true);
+        window.setTimeout(() => searchInputRef.current?.focus(), 0);
+      } else if (e.key === "Escape") {
+        if (pickerMsgId) setPickerMsgId(null);
+        else if (searchOpen) onSetSearchOpen(false);
+        else if (replyingTo) setReplyingTo(null);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onSetSearchOpen, pickerMsgId, replyingTo, searchOpen]);
+
+  useEffect(() => {
+    if (searchOpen) window.setTimeout(() => searchInputRef.current?.focus(), 0);
+    else {
+      setSearchTerm("");
+      setSearchResults(null);
+    }
+  }, [searchOpen]);
+
+  useEffect(() => {
+    if (!pickerMsgId) return;
+    const onDown = (e: MouseEvent) => {
+      if (!(e.target as HTMLElement | null)?.closest(".emoji-pop, .msg-act")) setPickerMsgId(null);
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [pickerMsgId]);
+
+  useEffect(() => {
+    const q = searchTerm.trim();
+    if (!searchOpen || !q) {
+      setSearchResults(null);
+      setSearching(false);
+      return;
+    }
+    setSearching(true);
+    let live = true;
+    const t = window.setTimeout(() => {
+      onSearch(q)
+        .then((res) => { if (live) { setSearchResults(res); setSearching(false); } })
+        .catch(() => { if (live) setSearching(false); });
+    }, 220);
+    return () => { live = false; window.clearTimeout(t); };
+  }, [onSearch, searchOpen, searchTerm]);
 
   useEffect(() => {
     if (Object.keys(typers).length === 0) return;
@@ -435,6 +556,39 @@ function MessageTimeline({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
+  const jumpToMessage = useCallback((id: string) => {
+    const el = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
+    if (el) {
+      el.scrollIntoView({ behavior: "smooth", block: "center" });
+      setFlashId(id);
+      window.setTimeout(() => setFlashId((cur) => (cur === id ? null : cur)), 1600);
+    } else {
+      toast("Message is outside the currently loaded page — load older messages to view it");
+    }
+  }, []);
+
+  // Active @mention query at end of composer text.
+  const activeMention = useMemo(() => {
+    const m = draft.match(/(?:^|[\s(])@([a-zA-Z0-9_.-]{0,24})$/);
+    if (!m) return null;
+    const query = m[1].toLowerCase();
+    const list = mentionUsers
+      .filter((u) => u.username.toLowerCase().includes(query))
+      .slice(0, 6);
+    if (list.length === 0) return null;
+    if (list.length === 1 && list[0].username.toLowerCase() === query) return null;
+    return { tokenLen: m[1].length + 1, items: list };
+  }, [draft, mentionUsers]);
+
+  useEffect(() => { setMentionIdx(0); }, [activeMention?.items.length]);
+
+  function applyMention(username: string) {
+    if (!activeMention) return;
+    const next = draft.slice(0, draft.length - activeMention.tokenLen) + `@${username} `;
+    setDraft(next);
+    composerRef.current?.focus();
+  }
+
   function handleFile(file: File | undefined | null) {
     if (!file) return;
     if (file.size > 10 * 1024 * 1024) {
@@ -453,6 +607,7 @@ function MessageTimeline({
   async function submit() {
     const content = normalizeLinksInText(draft.trim());
     const staged = pending;
+    const replyId = replyingTo?.id;
     if ((!content && !staged) || sending) return;
     setSending(true);
     try {
@@ -460,13 +615,13 @@ function MessageTimeline({
       if (staged) {
         const uploaded = await uploadFile(uploadScope, uploadScopeId, staged.file);
         attachmentId = uploaded.id;
-        // Reuse local object URL so the sent message renders immediately with zero re-download.
         blobCache.set(uploaded.id, staged.previewUrl);
       }
       setDraft("");
       clearPending(false);
+      setReplyingTo(null);
       if (composerRef.current) composerRef.current.style.height = "";
-      await onSend(content, attachmentId);
+      await onSend(content, attachmentId, replyId);
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -500,6 +655,11 @@ function MessageTimeline({
     }
   }
 
+  function triggerReact(msgId: string, emoji: string) {
+    setPickerMsgId(null);
+    void onReact(msgId, emoji).catch((e) => toast((e as Error).message, "error"));
+  }
+
   const typingList = Object.keys(typers);
   let lastDay = "";
 
@@ -514,6 +674,51 @@ function MessageTimeline({
         void handleFile(e.dataTransfer.files?.[0]);
       }}
     >
+      {searchOpen && (
+        <div className="search-bar">
+          <div className="search-input-wrap">
+            <Search size={15} strokeWidth={1.8} />
+            <input
+              ref={searchInputRef}
+              className="search-input"
+              aria-label="Search messages"
+              placeholder="Search messages in this conversation…"
+              value={searchTerm}
+              onChange={(e) => setSearchTerm(e.target.value)}
+            />
+            {searching && <Spinner size={14} />}
+            <button type="button" className="ui-close" aria-label="Close search" onClick={() => onSetSearchOpen(false)}>
+              <X size={15} strokeWidth={2} />
+            </button>
+          </div>
+          {searchResults !== null && (
+            <div className="search-results">
+              {searchResults.length === 0 ? (
+                <div className="search-empty">No matching messages found.</div>
+              ) : (
+                searchResults.map((r) => (
+                  <button
+                    key={r.id}
+                    type="button"
+                    className="search-hit"
+                    onClick={() => {
+                      onSetSearchOpen(false);
+                      jumpToMessage(r.id);
+                    }}
+                  >
+                    <div className="search-hit-meta">
+                      <b>{r.author}</b>
+                      <time>{dayOf(r.createdAt)} · {timeOf(r.createdAt)}</time>
+                    </div>
+                    <span className="search-hit-text">{r.content}</span>
+                  </button>
+                ))
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
       <div
         ref={scrollRef}
         className="messages"
@@ -542,16 +747,42 @@ function MessageTimeline({
           const day = dayOf(m.createdAt);
           const newDay = day !== lastDay;
           lastDay = day;
-          const grouped = !newDay && prev && prev.authorId === m.authorId && m.createdAt - prev.createdAt < 300;
+          const grouped =
+            !newDay && !m.replyTo && prev && prev.authorId === m.authorId && m.createdAt - prev.createdAt < 300;
           const mine = m.authorId === selfId;
           const canDelete = mine || canModerate;
           const isEditing = editingId === m.id;
+          const isMentioned = !mine && mentionsUser(m.content, selfName);
+          const avVer = m.authorId in avatarVersions ? avatarVersions[m.authorId] : m.authorAvatarUpdatedAt;
           return (
             <div key={m.id}>
               {newDay && <div className="day"><span>{day}</span></div>}
-              <div className={"msg" + (grouped ? " grouped" : "")}>
-                {grouped ? <time className="gutter">{timeOf(m.createdAt)}</time> : <Avatar name={m.author} size={38} />}
+              <div
+                data-msg-id={m.id}
+                className={
+                  "msg" +
+                  (grouped ? " grouped" : "") +
+                  (isMentioned ? " mentioned" : "") +
+                  (flashId === m.id ? " flash" : "")
+                }
+              >
+                {grouped ? (
+                  <time className="gutter">{timeOf(m.createdAt)}</time>
+                ) : (
+                  <Avatar name={m.author} userId={m.authorId} avatarUpdatedAt={avVer} size={38} />
+                )}
                 <div className="body">
+                  {m.replyTo && (
+                    <button
+                      type="button"
+                      className="reply-ref"
+                      onClick={() => jumpToMessage(m.replyTo!.id)}
+                    >
+                      <CornerUpLeft size={12} strokeWidth={2} />
+                      <b>{m.replyTo.author}</b>
+                      <span dir="auto">{m.replyTo.content}</span>
+                    </button>
+                  )}
                   {!grouped && (
                     <div className="meta">
                       <b className={m.author === selfName ? "me" : ""}>{m.author}</b>
@@ -581,10 +812,7 @@ function MessageTimeline({
                   ) : (
                     <>
                       {m.content && (
-                        <p>
-                          {renderRichText(m.content)}
-                          {grouped && m.editedAt && <span className="edited"> (edited)</span>}
-                        </p>
+                        <RichMessage content={m.content} selfName={selfName} edited={grouped && !!m.editedAt} />
                       )}
                       {m.content && extractUrls(m.content).length > 0 && (
                         <div className="link-previews">
@@ -599,20 +827,87 @@ function MessageTimeline({
                           onZoomImage={(src, filename) => setLightbox({ src, filename })}
                         />
                       )}
+                      {m.reactions.length > 0 && (
+                        <div className="reactions-row">
+                          {m.reactions.map((r) => (
+                            <button
+                              key={r.emoji}
+                              type="button"
+                              className={"reaction-pill" + (r.me ? " me" : "")}
+                              onClick={() => triggerReact(m.id, r.emoji)}
+                            >
+                              <span className="rx-emoji">{r.emoji}</span>
+                              <span className="rx-count">{r.count}</span>
+                            </button>
+                          ))}
+                          <button
+                            type="button"
+                            className="reaction-pill add"
+                            aria-label="Add reaction"
+                            title="Add reaction"
+                            onClick={() => setPickerMsgId((cur) => (cur === m.id ? null : m.id))}
+                          >
+                            <SmilePlus size={13} strokeWidth={1.8} />
+                          </button>
+                        </div>
+                      )}
                     </>
                   )}
                 </div>
-                {!isEditing && (mine || canDelete) && (
-                  <div className="msg-actions">
+
+                {!isEditing && (
+                  <div className={"msg-actions" + (pickerMsgId === m.id ? " open" : "")}>
+                    <button
+                      type="button"
+                      className="msg-act"
+                      aria-label="Add reaction"
+                      title="React"
+                      onClick={() => setPickerMsgId((cur) => (cur === m.id ? null : m.id))}
+                    >
+                      <SmilePlus size={14} strokeWidth={1.8} />
+                    </button>
+                    <button
+                      type="button"
+                      className="msg-act"
+                      aria-label="Reply to message"
+                      title="Reply"
+                      onClick={() => {
+                        setReplyingTo(m);
+                        composerRef.current?.focus();
+                      }}
+                    >
+                      <Reply size={14} strokeWidth={1.8} />
+                    </button>
                     {mine && (
-                      <button type="button" className="msg-act" aria-label="Edit message" title="Edit" onClick={() => { setEditingId(m.id); setEditDraft(m.content); }}>
+                      <button
+                        type="button"
+                        className="msg-act"
+                        aria-label="Edit message"
+                        title="Edit"
+                        onClick={() => { setEditingId(m.id); setEditDraft(m.content); }}
+                      >
                         <Pencil size={14} strokeWidth={1.8} />
                       </button>
                     )}
                     {canDelete && (
-                      <button type="button" className="msg-act danger" aria-label="Delete message" title="Delete" onClick={() => void onDelete(m.id).catch((e) => toast((e as Error).message, "error"))}>
+                      <button
+                        type="button"
+                        className="msg-act danger"
+                        aria-label="Delete message"
+                        title="Delete"
+                        onClick={() => void onDelete(m.id).catch((e) => toast((e as Error).message, "error"))}
+                      >
                         <Trash2 size={14} strokeWidth={1.8} />
                       </button>
+                    )}
+                    {pickerMsgId === m.id && (
+                      <div className="emoji-pop" role="menu" aria-label="Quick reactions">
+                        {QUICK_EMOJIS.map((em) => (
+                          <button key={em} type="button" className="emoji-btn" onClick={() => triggerReact(m.id, em)}>
+                            {em}
+                          </button>
+                        ))}
+                      </div>
                     )}
                   </div>
                 )}
@@ -673,6 +968,40 @@ function MessageTimeline({
       )}
 
       <div className="composer-wrap">
+        {activeMention && (
+          <div className="mention-pop" role="listbox" aria-label="Mention user">
+            {activeMention.items.map((u, idx) => (
+              <button
+                key={u.id}
+                type="button"
+                role="option"
+                aria-selected={idx === mentionIdx}
+                className={"mention-opt" + (idx === mentionIdx ? " active" : "")}
+                onMouseDown={(e) => {
+                  e.preventDefault();
+                  applyMention(u.username);
+                }}
+              >
+                <Avatar name={u.username} userId={u.id} avatarUpdatedAt={u.avatar_updated_at} size={22} />
+                <span>@{u.username}</span>
+              </button>
+            ))}
+          </div>
+        )}
+
+        {replyingTo && (
+          <div className="reply-bar">
+            <Reply size={14} strokeWidth={2} />
+            <span>
+              Replying to <b>{replyingTo.author}</b>
+            </span>
+            <small dir="auto">{replyingTo.content || "[Attachment]"}</small>
+            <button type="button" className="ui-close" aria-label="Cancel reply" onClick={() => setReplyingTo(null)}>
+              <X size={14} strokeWidth={2} />
+            </button>
+          </div>
+        )}
+
         <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
           <input ref={fileRef} type="file" hidden onChange={(e) => handleFile(e.target.files?.[0])} />
           <Button
@@ -701,6 +1030,23 @@ function MessageTimeline({
               }
             }}
             onKeyDown={(e) => {
+              if (activeMention) {
+                if (e.key === "ArrowDown") {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i + 1) % activeMention.items.length);
+                  return;
+                }
+                if (e.key === "ArrowUp") {
+                  e.preventDefault();
+                  setMentionIdx((i) => (i - 1 + activeMention.items.length) % activeMention.items.length);
+                  return;
+                }
+                if (e.key === "Tab" || (e.key === "Enter" && !e.shiftKey)) {
+                  e.preventDefault();
+                  applyMention(activeMention.items[mentionIdx]?.username ?? activeMention.items[0].username);
+                  return;
+                }
+              }
               if (e.key === "Enter" && !e.shiftKey) {
                 e.preventDefault();
                 void submit();
@@ -746,20 +1092,26 @@ const fromChannelMsg = (m: Message): TimelineMsg => ({
   id: m.id,
   authorId: m.author_id,
   author: m.author,
+  authorAvatarUpdatedAt: m.author_avatar_updated_at,
   content: m.content,
   createdAt: m.created_at,
   editedAt: m.edited_at,
   attachment: m.attachment,
+  replyTo: m.reply_to,
+  reactions: m.reactions ?? [],
 });
 
 const fromDmMsg = (m: DmMessage): TimelineMsg => ({
   id: m.id,
   authorId: m.sender_id,
   author: m.sender,
+  authorAvatarUpdatedAt: m.sender_avatar_updated_at,
   content: m.content,
   createdAt: m.created_at,
   editedAt: m.edited_at,
   attachment: m.attachment,
+  replyTo: m.reply_to,
+  reactions: m.reactions ?? [],
 });
 
 export function ChatView({
@@ -767,11 +1119,19 @@ export function ChatView({
   selfId,
   selfName,
   canModerate,
+  mentionUsers,
+  avatarVersions,
+  searchOpen,
+  onSetSearchOpen,
 }: {
   channel: Channel;
   selfId: string;
   selfName: string;
   canModerate: boolean;
+  mentionUsers: MentionCandidate[];
+  avatarVersions: Record<string, number | null>;
+  searchOpen: boolean;
+  onSetSearchOpen: (open: boolean) => void;
 }) {
   return (
     <MessageTimeline
@@ -780,27 +1140,42 @@ export function ChatView({
       uploadScopeId={channel.id}
       placeholder={`Message #${channel.name}`}
       emptyTitle={`Welcome to #${channel.name}`}
-      emptySubtitle="This is the start of the channel. Say hi, drag a file, or paste a screenshot."
+      emptySubtitle="This is the start of the channel. Say hi, use **markdown**, drag a file, or paste a screenshot."
       emptyIcon={<Hash size={36} strokeWidth={1.5} />}
       selfId={selfId}
       selfName={selfName}
       canModerate={canModerate}
+      mentionUsers={mentionUsers}
+      avatarVersions={avatarVersions}
+      searchOpen={searchOpen}
+      onSetSearchOpen={onSetSearchOpen}
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
         return (await api<Message[]>(`/channels/${channel.id}/messages${q}`)).map(fromChannelMsg);
       }}
-      onSend={(content, attachment_id) => api(`/channels/${channel.id}/messages`, "POST", { content, attachment_id })}
+      onSearch={async (query) =>
+        (await api<Message[]>(`/channels/${channel.id}/messages?q=${encodeURIComponent(query)}&limit=25`)).map(fromChannelMsg)
+      }
+      onSend={(content, attachment_id, reply_to_id) =>
+        api(`/channels/${channel.id}/messages`, "POST", { content, attachment_id, reply_to_id })
+      }
       onEdit={(id, content) => api(`/channels/${channel.id}/messages/${id}`, "PATCH", { content })}
       onDelete={(id) => api(`/channels/${channel.id}/messages/${id}`, "DELETE")}
+      onReact={(id, emoji) => api(`/channels/${channel.id}/messages/${id}/reactions`, "PUT", { emoji })}
       onTyping={() => sendWs("typing.channel", { channel_id: channel.id })}
-      subscribe={({ onAdd, onUpdate, onDelete, onTyping }) => {
+      subscribe={({ onAdd, onUpdate, onDelete, onReaction, onTyping }) => {
         const u1 = on("message", (m: Message) => { if (m.channel_id === channel.id) onAdd(fromChannelMsg(m)); });
         const u2 = on("message.updated", (m: Message) => { if (m.channel_id === channel.id) onUpdate(fromChannelMsg(m)); });
         const u3 = on("message.deleted", (d: { id: string; channel_id: string }) => { if (d.channel_id === channel.id) onDelete(d.id); });
-        const u4 = on("typing", (d: { scope: string; channel_id?: string; username: string }) => {
+        const u4 = on("message.reaction", (d: { channel_id: string; message_id: string; emoji: string; user_id: string; added: boolean; count: number }) => {
+          if (d.channel_id === channel.id) {
+            onReaction({ messageId: d.message_id, emoji: d.emoji, userId: d.user_id, added: d.added, count: d.count });
+          }
+        });
+        const u5 = on("typing", (d: { scope: string; channel_id?: string; username: string }) => {
           if (d.scope === "channel" && d.channel_id === channel.id) onTyping(d.username);
         });
-        return () => { u1(); u2(); u3(); u4(); };
+        return () => { u1(); u2(); u3(); u4(); u5(); };
       }}
     />
   );
@@ -810,11 +1185,21 @@ export function DmView({
   peer,
   selfId,
   selfName,
+  avatarVersions,
+  searchOpen,
+  onSetSearchOpen,
 }: {
   peer: User;
   selfId: string;
   selfName: string;
+  avatarVersions: Record<string, number | null>;
+  searchOpen: boolean;
+  onSetSearchOpen: (open: boolean) => void;
 }) {
+  const mentionUsers = useMemo(
+    () => [{ id: peer.id, username: peer.username, avatar_updated_at: peer.avatar_updated_at }],
+    [peer.avatar_updated_at, peer.id, peer.username],
+  );
   return (
     <MessageTimeline
       threadKey={`dm:${peer.id}`}
@@ -827,25 +1212,40 @@ export function DmView({
       selfId={selfId}
       selfName={selfName}
       canModerate={false}
+      mentionUsers={mentionUsers}
+      avatarVersions={avatarVersions}
+      searchOpen={searchOpen}
+      onSetSearchOpen={onSetSearchOpen}
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
         return (await api<DmMessage[]>(`/dms/${peer.id}/messages${q}`)).map(fromDmMsg);
       }}
-      onSend={(content, attachment_id) => api(`/dms/${peer.id}/messages`, "POST", { content, attachment_id })}
+      onSearch={async (query) =>
+        (await api<DmMessage[]>(`/dms/${peer.id}/messages?q=${encodeURIComponent(query)}&limit=25`)).map(fromDmMsg)
+      }
+      onSend={(content, attachment_id, reply_to_id) =>
+        api(`/dms/${peer.id}/messages`, "POST", { content, attachment_id, reply_to_id })
+      }
       onEdit={(id, content) => api(`/dms/${peer.id}/messages/${id}`, "PATCH", { content })}
       onDelete={(id) => api(`/dms/${peer.id}/messages/${id}`, "DELETE")}
+      onReact={(id, emoji) => api(`/dms/${peer.id}/messages/${id}/reactions`, "PUT", { emoji })}
       onTyping={() => sendWs("typing.dm", { peer_id: peer.id })}
-      subscribe={({ onAdd, onUpdate, onDelete, onTyping }) => {
+      subscribe={({ onAdd, onUpdate, onDelete, onReaction, onTyping }) => {
         const belongs = (s: string, r: string) => (s === peer.id && r === selfId) || (s === selfId && r === peer.id);
         const u1 = on("dm.message", (m: DmMessage) => { if (belongs(m.sender_id, m.recipient_id)) onAdd(fromDmMsg(m)); });
         const u2 = on("dm.updated", (m: DmMessage) => { if (belongs(m.sender_id, m.recipient_id)) onUpdate(fromDmMsg(m)); });
         const u3 = on("dm.deleted", (d: { id: string; sender_id: string; recipient_id: string }) => {
           if (belongs(d.sender_id, d.recipient_id)) onDelete(d.id);
         });
-        const u4 = on("typing", (d: { scope: string; peer_id?: string; username: string }) => {
+        const u4 = on("dm.reaction", (d: { peer_a: string; peer_b: string; message_id: string; emoji: string; user_id: string; added: boolean; count: number }) => {
+          if (belongs(d.peer_a, d.peer_b)) {
+            onReaction({ messageId: d.message_id, emoji: d.emoji, userId: d.user_id, added: d.added, count: d.count });
+          }
+        });
+        const u5 = on("typing", (d: { scope: string; peer_id?: string; username: string }) => {
           if (d.scope === "dm" && d.peer_id === peer.id) onTyping(d.username);
         });
-        return () => { u1(); u2(); u3(); u4(); };
+        return () => { u1(); u2(); u3(); u4(); u5(); };
       }}
     />
   );

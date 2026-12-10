@@ -15,6 +15,7 @@ import { on, send } from "./events";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings, subscribeSettings } from "./settings";
 import { tauri } from "./session";
+import { playMuteSound, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 
 export interface Peer {
   identity: string;
@@ -98,6 +99,7 @@ class VoiceEngine {
       const pub = await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
       if (pub?.track) await (pub.track as LocalAudioTrack).setProcessor(processor);
       this.set({ status: "connected" });
+      playVoiceJoinSound();
       send("voice.join", { channel_id: channel.id });
       void this.syncGlobalPtt();
       this.refresh();
@@ -109,6 +111,7 @@ class VoiceEngine {
   }
 
   async leave() {
+    const wasConnected = this.snap.status === "connected";
     if (this.snap.channel) send("voice.leave");
     const room = this.room;
     this.room = null;
@@ -116,6 +119,7 @@ class VoiceEngine {
     this.audioHost.replaceChildren();
     if (room) await room.disconnect().catch(() => {});
     this.set({ ...IDLE, error: this.snap.error });
+    if (wasConnected) playVoiceLeaveSound();
     void this.syncGlobalPtt();
   }
 
@@ -184,12 +188,14 @@ class VoiceEngine {
     // un-deafening is implied when you unmute, like Discord
     const unmuting = this.snap.muted || this.snap.deafened;
     this.set({ muted: !unmuting, deafened: unmuting ? false : this.snap.deafened });
+    playMuteSound(!unmuting);
     this.applyAllOutputs();
     await this.syncMic();
   }
   async toggleDeafen() {
     const deafened = !this.snap.deafened;
     this.set({ deafened, muted: deafened });
+    playMuteSound(deafened);
     this.applyAllOutputs();
     await this.syncMic();
   }

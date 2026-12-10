@@ -1,9 +1,10 @@
-import { LogOut, Mic, Monitor, Palette, ShieldCheck, User as UserIcon } from "lucide-react";
+import { Bell, Camera, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, type User } from "../lib/api";
+import { api, uploadAvatar, type User } from "../lib/api";
 import { getServer, isDesktop } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { playMessageSound, requestNotificationPermission } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { keyLabel } from "../lib/util";
 import { Avatar } from "./Avatar";
@@ -115,22 +116,77 @@ export function SettingsModal({
   open,
   onClose,
   user,
+  onUserUpdate,
   onLogout,
   onChangeServer,
 }: {
   open: boolean;
   onClose: () => void;
   user: User;
+  onUserUpdate: (patch: Partial<User>) => void;
   onLogout: () => void;
   onChangeServer: () => void;
 }) {
   const s = useSettings();
-  const [tab, setTab] = useState<"account" | "appearance" | "voice" | "remote">("voice");
+  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "voice" | "remote">("account");
   const [binding, setBinding] = useState(false);
+  const [statusDraft, setStatusDraft] = useState(user.status_text ?? "");
+  const [savingStatus, setSavingStatus] = useState(false);
+  const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [savingPw, setSavingPw] = useState(false);
+  const avatarFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
+
+  useEffect(() => {
+    if (open) setStatusDraft(user.status_text ?? "");
+  }, [open, user.status_text]);
+
+  async function saveStatus(nextText: string) {
+    setSavingStatus(true);
+    try {
+      const res = await api<User>("/me", "PATCH", { status_text: nextText.trim() || null });
+      onUserUpdate({ status_text: res.status_text ?? null });
+      toast(res.status_text ? "Status updated" : "Status cleared");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setSavingStatus(false);
+    }
+  }
+
+  async function handleAvatarPick(file: File | undefined | null) {
+    if (!file) return;
+    if (file.size > 2 * 1024 * 1024) {
+      toast("Avatar exceeds the 2 MB limit", "error");
+      return;
+    }
+    setUploadingAvatar(true);
+    try {
+      const res = await uploadAvatar(file);
+      onUserUpdate({ avatar_updated_at: res.avatar_updated_at });
+      toast("Avatar updated");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setUploadingAvatar(false);
+      if (avatarFileRef.current) avatarFileRef.current.value = "";
+    }
+  }
+
+  async function removeAvatar() {
+    setUploadingAvatar(true);
+    try {
+      await api("/me/avatar", "DELETE");
+      onUserUpdate({ avatar_updated_at: null });
+      toast("Avatar removed");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setUploadingAvatar(false);
+    }
+  }
 
   async function changePassword() {
     setSavingPw(true);
@@ -168,6 +224,9 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "appearance" ? " active" : "")} onClick={() => setTab("appearance")}>
             <Palette size={16} strokeWidth={1.8} /> Appearance
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "notifications" ? " active" : "")} onClick={() => setTab("notifications")}>
+            <Bell size={16} strokeWidth={1.8} /> Notifications
+          </button>
           <button type="button" className={"set-nav-item" + (tab === "voice" ? " active" : "")} onClick={() => setTab("voice")}>
             <Mic size={16} strokeWidth={1.8} /> Voice &amp; Audio
           </button>
@@ -184,15 +243,64 @@ export function SettingsModal({
           {tab === "account" && (
             <div className="set-section">
               <div className="profile-card">
-                <Avatar name={user.username} size={56} />
+                <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={56} />
                 <div>
                   <h4>{user.username}</h4>
-                  <small>Connected to {getServer().replace(/^https?:\/\//, "")}</small>
+                  <small>{user.status_text || `Connected to ${getServer().replace(/^https?:\/\//, "")}`}</small>
                 </div>
-                {isDesktop && (
-                  <Button size="sm" onClick={onChangeServer}>Change server</Button>
-                )}
+                <div className="profile-avatar-actions">
+                  <input
+                    ref={avatarFileRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    hidden
+                    onChange={(e) => void handleAvatarPick(e.target.files?.[0])}
+                  />
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    loading={uploadingAvatar}
+                    icon={<Camera size={14} strokeWidth={1.8} />}
+                    onClick={() => avatarFileRef.current?.click()}
+                  >
+                    Avatar
+                  </Button>
+                  {user.avatar_updated_at && (
+                    <Button
+                      size="sm"
+                      variant="ghost"
+                      disabled={uploadingAvatar}
+                      icon={<Trash2 size={14} strokeWidth={1.8} />}
+                      aria-label="Remove avatar"
+                      title="Remove avatar"
+                      onClick={() => void removeAvatar()}
+                    />
+                  )}
+                  {isDesktop && (
+                    <Button size="sm" onClick={onChangeServer}>Change server</Button>
+                  )}
+                </div>
               </div>
+
+              <SettingRow title="Custom status" hint="Shown to your friends and server members (up to 100 characters).">
+                <form className="status-form" onSubmit={(e) => { e.preventDefault(); void saveStatus(statusDraft); }}>
+                  <Input
+                    aria-label="Custom status"
+                    placeholder="What are you up to?"
+                    maxLength={100}
+                    value={statusDraft}
+                    onValueChange={setStatusDraft}
+                  />
+                  <Button type="submit" size="md" variant="primary" loading={savingStatus}>
+                    Save
+                  </Button>
+                  {user.status_text && (
+                    <Button type="button" size="md" variant="ghost" disabled={savingStatus} onClick={() => { setStatusDraft(""); void saveStatus(""); }}>
+                      Clear
+                    </Button>
+                  )}
+                </form>
+              </SettingRow>
 
               <SettingRow title="Change password" hint="Passwords must be at least 8 characters.">
                 <form className="pw-form" onSubmit={(e) => { e.preventDefault(); void changePassword(); }}>
@@ -221,6 +329,40 @@ export function SettingsModal({
                   onValueChange={(v) => updateSettings({ theme: v as ThemeMode })}
                 />
               </SettingRow>
+            </div>
+          )}
+
+          {tab === "notifications" && (
+            <div className="set-section">
+              <ToggleRow
+                title="UI & message sounds"
+                hint="Play subtle chimes for direct messages, @mentions, and joining or leaving voice."
+                checked={s.soundsEnabled}
+                onChange={(v) => updateSettings({ soundsEnabled: v })}
+              />
+              <div>
+                <Button size="sm" variant="secondary" icon={<Volume2 size={14} strokeWidth={1.8} />} onClick={() => playMessageSound()}>
+                  Test notification sound
+                </Button>
+              </div>
+              <ToggleRow
+                title="Desktop notifications"
+                hint="Show OS notifications for DMs, @mentions, and friend requests when Tiscord is in the background."
+                checked={s.desktopNotifications}
+                onChange={async (v) => {
+                  if (!v) {
+                    updateSettings({ desktopNotifications: false });
+                    return;
+                  }
+                  const ok = await requestNotificationPermission();
+                  if (ok) {
+                    updateSettings({ desktopNotifications: true });
+                    toast("Desktop notifications enabled");
+                  } else {
+                    toast("Notification permission was blocked by the browser/OS", "error");
+                  }
+                }}
+              />
             </div>
           )}
 

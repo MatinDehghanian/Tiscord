@@ -59,7 +59,14 @@ export default function App() {
       {phase === "connect" && <ConnectScreen onDone={() => void boot()} />}
       {phase === "auth" && <AuthScreen onAuthed={enter} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
       {phase === "offline" && <Offline onRetry={() => void boot()} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
-      {phase === "app" && user && <Shell user={user} onLogout={logout} onChangeServer={() => { logout(); setPhase("connect"); }} />}
+      {phase === "app" && user && (
+        <Shell
+          user={user}
+          onUserUpdate={(patch) => setUser((u) => (u ? { ...u, ...patch } : u))}
+          onLogout={logout}
+          onChangeServer={() => { logout(); setPhase("connect"); }}
+        />
+      )}
       <Toasts />
     </div>
   );

@@ -60,7 +60,19 @@ pub async fn register(
         Err(e) => return Err(e.into()),
     }
     let token = issue_token(&s.config.jwt_secret, &id)?;
-    Ok(Json(json!({ "token": token, "user": { "id": id, "username": c.username } })))
+    Ok(Json(json!({
+        "token": token,
+        "user": { "id": id, "username": c.username, "status_text": null, "avatar_updated_at": null }
+    })))
+}
+
+#[derive(sqlx::FromRow)]
+struct LoginRow {
+    id: String,
+    username: String,
+    password_hash: String,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
 }
 
 pub async fn login(
@@ -69,37 +81,61 @@ pub async fn login(
     Json(c): Json<Credentials>,
 ) -> ApiResult<Json<Value>> {
     s.auth_limiter.check(&ip)?;
-    let row: Option<(String, String, String)> =
-        sqlx::query_as("SELECT id, username, password_hash FROM users WHERE username = ?")
-            .bind(&c.username)
-            .fetch_optional(&s.db)
-            .await?;
-    let (id, username, hash) = row.ok_or(ApiError::Unauthorized)?;
-    if !verify_password(c.password, hash).await {
+    let row: Option<LoginRow> = sqlx::query_as(
+        "SELECT id, username, password_hash, status_text, avatar_updated_at FROM users WHERE username = ?",
+    )
+    .bind(&c.username)
+    .fetch_optional(&s.db)
+    .await?;
+    let r = row.ok_or(ApiError::Unauthorized)?;
+    if !verify_password(c.password, r.password_hash).await {
         return Err(ApiError::Unauthorized);
     }
-    let token = issue_token(&s.config.jwt_secret, &id)?;
-    Ok(Json(json!({ "token": token, "user": { "id": id, "username": username } })))
+    let token = issue_token(&s.config.jwt_secret, &r.id)?;
+    Ok(Json(json!({
+        "token": token,
+        "user": {
+            "id": r.id,
+            "username": r.username,
+            "status_text": r.status_text,
+            "avatar_updated_at": r.avatar_updated_at,
+        }
+    })))
 }
 
 /// Roll the session forward so an active client never has to log in again.
 pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
-    let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
+    let (username, status_text, avatar_updated_at): (String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT username, status_text, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
     let token = issue_token(&s.config.jwt_secret, &me)?;
-    Ok(Json(json!({ "token": token, "user": { "id": me, "username": username } })))
+    Ok(Json(json!({
+        "token": token,
+        "user": {
+            "id": me,
+            "username": username,
+            "status_text": status_text,
+            "avatar_updated_at": avatar_updated_at,
+        }
+    })))
 }
 
 pub async fn me(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
-    let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
-    Ok(Json(json!({ "id": me, "username": username })))
+    let (username, status_text, avatar_updated_at): (String, Option<String>, Option<i64>) =
+        sqlx::query_as("SELECT username, status_text, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+    Ok(Json(json!({
+        "id": me,
+        "username": username,
+        "status_text": status_text,
+        "avatar_updated_at": avatar_updated_at,
+    })))
 }
 
 #[derive(Deserialize)]
@@ -496,6 +532,15 @@ pub async fn delete_channel(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(sqlx::FromRow)]
+struct MemberRow {
+    id: String,
+    username: String,
+    role: String,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
+}
+
 pub async fn list_members(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -504,8 +549,9 @@ pub async fn list_members(
     if !is_member(&s, &guild, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
-    let rows: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT u.id, u.username, m.role FROM guild_members m JOIN users u ON u.id = m.user_id
+    let rows: Vec<MemberRow> = sqlx::query_as(
+        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at
+         FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
     )
@@ -513,8 +559,15 @@ pub async fn list_members(
     .fetch_all(&s.db)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
-    for (id, username, role) in rows {
-        out.push(json!({ "id": id, "username": username, "role": role, "online": s.hub.is_online(&id).await }));
+    for m in rows {
+        out.push(json!({
+            "id": m.id,
+            "username": m.username,
+            "role": m.role,
+            "online": s.hub.is_online(&m.id).await,
+            "status_text": m.status_text,
+            "avatar_updated_at": m.avatar_updated_at,
+        }));
     }
     Ok(Json(Value::Array(out)))
 }
@@ -642,10 +695,13 @@ pub struct MessageOut {
     channel_id: String,
     author_id: String,
     author: String,
+    author_avatar_updated_at: Option<i64>,
     content: String,
     created_at: i64,
     edited_at: Option<i64>,
     attachment: Option<crate::uploads::AttachmentOut>,
+    reply_to: Option<crate::rich::ReplyRef>,
+    reactions: Vec<crate::rich::ReactionOut>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -654,6 +710,7 @@ struct MessageRow {
     channel_id: String,
     author_id: String,
     author: String,
+    author_avatar_updated_at: Option<i64>,
     content: String,
     created_at: i64,
     edited_at: Option<i64>,
@@ -661,25 +718,32 @@ struct MessageRow {
     att_filename: Option<String>,
     att_mime: Option<String>,
     att_size: Option<i64>,
+    rep_id: Option<String>,
+    rep_author: Option<String>,
+    rep_content: Option<String>,
 }
 
-impl From<MessageRow> for MessageOut {
-    fn from(r: MessageRow) -> Self {
-        let attachment = match (r.att_id, r.att_filename, r.att_mime, r.att_size) {
+impl MessageRow {
+    fn into_out(self, reactions: Vec<crate::rich::ReactionOut>) -> MessageOut {
+        let attachment = match (self.att_id, self.att_filename, self.att_mime, self.att_size) {
             (Some(id), Some(filename), Some(mime), Some(size)) => {
                 Some(crate::uploads::AttachmentOut { id, filename, mime, size })
             }
             _ => None,
         };
-        Self {
-            id: r.id,
-            channel_id: r.channel_id,
-            author_id: r.author_id,
-            author: r.author,
-            content: r.content,
-            created_at: r.created_at,
-            edited_at: r.edited_at,
+        let reply_to = crate::rich::make_reply_ref(self.rep_id, self.rep_author, self.rep_content);
+        MessageOut {
+            id: self.id,
+            channel_id: self.channel_id,
+            author_id: self.author_id,
+            author: self.author,
+            author_avatar_updated_at: self.author_avatar_updated_at,
+            content: self.content,
+            created_at: self.created_at,
+            edited_at: self.edited_at,
             attachment,
+            reply_to,
+            reactions,
         }
     }
 }
@@ -688,6 +752,7 @@ impl From<MessageRow> for MessageOut {
 pub struct HistoryQuery {
     before: Option<i64>,
     limit: Option<i64>,
+    q: Option<String>,
 }
 
 pub async fn list_messages(
@@ -700,22 +765,61 @@ pub async fn list_messages(
     if c.kind != "text" {
         return Err(ApiError::BadRequest("not a text channel"));
     }
-    let mut rows: Vec<MessageRow> = sqlx::query_as(
-        "SELECT m.id, m.channel_id, m.author_id, u.username AS author, m.content, m.created_at, m.edited_at,
-                a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size
-         FROM messages m
-         JOIN users u ON u.id = m.author_id
-         LEFT JOIN attachments a ON a.id = m.attachment_id
-         WHERE m.channel_id = ? AND m.created_at < ?
-         ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
-    )
-    .bind(&channel)
-    .bind(q.before.unwrap_or(i64::MAX))
-    .bind(q.limit.unwrap_or(50).clamp(1, 100))
-    .fetch_all(&s.db)
-    .await?;
+    let search = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
+    let mut rows: Vec<MessageRow> = if let Some(term) = search {
+        if term.chars().count() > 100 {
+            return Err(ApiError::BadRequest("search query too long"));
+        }
+        sqlx::query_as(
+            "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
+                    m.content, m.created_at, m.edited_at,
+                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
+                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
+             FROM messages m
+             JOIN users u ON u.id = m.author_id
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             LEFT JOIN messages rm ON rm.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = rm.author_id
+             WHERE m.channel_id = ? AND m.created_at < ? AND m.content LIKE ? ESCAPE '\\'
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
+        )
+        .bind(&channel)
+        .bind(q.before.unwrap_or(i64::MAX))
+        .bind(crate::rich::escape_like(term))
+        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .fetch_all(&s.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
+                    m.content, m.created_at, m.edited_at,
+                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
+                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
+             FROM messages m
+             JOIN users u ON u.id = m.author_id
+             LEFT JOIN attachments a ON a.id = m.attachment_id
+             LEFT JOIN messages rm ON rm.id = m.reply_to_id
+             LEFT JOIN users ru ON ru.id = rm.author_id
+             WHERE m.channel_id = ? AND m.created_at < ?
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
+        )
+        .bind(&channel)
+        .bind(q.before.unwrap_or(i64::MAX))
+        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .fetch_all(&s.db)
+        .await?
+    };
     rows.reverse();
-    Ok(Json(rows.into_iter().map(MessageOut::from).collect()))
+    let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
+    let mut rx_map = crate::rich::load_reactions(&s, false, &ids, &me).await?;
+    let out = rows
+        .into_iter()
+        .map(|r| {
+            let rx = rx_map.remove(&r.id).unwrap_or_default();
+            r.into_out(rx)
+        })
+        .collect();
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -724,6 +828,21 @@ pub struct NewMessage {
     content: String,
     #[serde(default)]
     attachment_id: Option<String>,
+    #[serde(default)]
+    reply_to_id: Option<String>,
+}
+
+async fn load_channel_reply(s: &AppState, channel: &str, reply_id: &str) -> ApiResult<crate::rich::ReplyRef> {
+    let row: Option<(String, String, String)> = sqlx::query_as(
+        "SELECT m.id, u.username, m.content FROM messages m JOIN users u ON u.id = m.author_id
+         WHERE m.id = ? AND m.channel_id = ?",
+    )
+    .bind(reply_id)
+    .bind(channel)
+    .fetch_optional(&s.db)
+    .await?;
+    let (id, author, content) = row.ok_or(ApiError::BadRequest("referenced message not found in this channel"))?;
+    Ok(crate::rich::make_reply_ref(Some(id), Some(author), Some(content)).expect("id and author present"))
 }
 
 pub async fn post_message(
@@ -744,13 +863,18 @@ pub async fn post_message(
         Some(aid) => Some(crate::uploads::verify_owned_attachment(&s, &me, "channel", &channel, aid).await?),
         None => None,
     };
+    let reply_to = match b.reply_to_id.as_deref() {
+        Some(rid) if !rid.is_empty() => Some(load_channel_reply(&s, &channel, rid).await?),
+        _ => None,
+    };
     if content.is_empty() && attachment.is_none() {
         return Err(ApiError::BadRequest("message must not be empty"));
     }
     let id = new_id();
     let created_at = now();
     sqlx::query(
-        "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id) VALUES (?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id, reply_to_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&channel)
@@ -758,21 +882,26 @@ pub async fn post_message(
     .bind(content)
     .bind(created_at)
     .bind(attachment.as_ref().map(|a| a.id.as_str()))
+    .bind(reply_to.as_ref().map(|r| r.id.as_str()))
     .execute(&s.db)
     .await?;
-    let (author,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
+    let (author, author_avatar_updated_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_one(&s.db)
+            .await?;
     let msg = MessageOut {
         id,
         channel_id: channel,
         author_id: me,
         author,
+        author_avatar_updated_at,
         content: content.to_string(),
         created_at,
         edited_at: None,
         attachment,
+        reply_to,
+        reactions: Vec::new(),
     };
     broadcast_guild(&s, &c.guild_id, "message", &msg).await;
     Ok(Json(msg))
@@ -789,13 +918,14 @@ pub async fn edit_message(
     if content.is_empty() || content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be 1-4000 characters"));
     }
-    let row: Option<(String, i64, Option<String>)> =
-        sqlx::query_as("SELECT author_id, created_at, attachment_id FROM messages WHERE id = ? AND channel_id = ?")
-            .bind(&msg_id)
-            .bind(&channel)
-            .fetch_optional(&s.db)
-            .await?;
-    let (author_id, created_at, att_id) = row.ok_or(ApiError::NotFound)?;
+    let row: Option<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
+        "SELECT author_id, created_at, attachment_id, reply_to_id FROM messages WHERE id = ? AND channel_id = ?",
+    )
+    .bind(&msg_id)
+    .bind(&channel)
+    .fetch_optional(&s.db)
+    .await?;
+    let (author_id, created_at, att_id, rep_id) = row.ok_or(ApiError::NotFound)?;
     if author_id != me {
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
@@ -806,23 +936,33 @@ pub async fn edit_message(
         .bind(&msg_id)
         .execute(&s.db)
         .await?;
-    let (author,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
+    let (author, author_avatar_updated_at): (String, Option<i64>) =
+        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&me)
+            .fetch_one(&s.db)
+            .await?;
     let attachment = match att_id {
         Some(aid) => crate::uploads::load_attachment(&s, &aid).await?,
         None => None,
     };
+    let reply_to = match rep_id {
+        Some(rid) => load_channel_reply(&s, &channel, &rid).await.ok(),
+        None => None,
+    };
+    let mut rx_map = crate::rich::load_reactions(&s, false, std::slice::from_ref(&msg_id), &me).await?;
+    let reactions = rx_map.remove(&msg_id).unwrap_or_default();
     let msg = MessageOut {
         id: msg_id,
         channel_id: channel,
         author_id,
         author,
+        author_avatar_updated_at,
         content: content.to_string(),
         created_at,
         edited_at: Some(edited_at),
         attachment,
+        reply_to,
+        reactions,
     };
     broadcast_guild(&s, &c.guild_id, "message.updated", &msg).await;
     Ok(Json(msg))
@@ -895,6 +1035,8 @@ struct FriendRow {
     username: String,
     close: i64,
     close_back: i64,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
 }
 
 #[derive(Serialize)]
@@ -906,11 +1048,13 @@ struct FriendOut {
     /// They marked me as Close Friend (remote desktop needs both)
     close_back: bool,
     online: bool,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
 }
 
 pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
     let mine: Vec<FriendRow> = sqlx::query_as(
-        "SELECT u.id, u.username, f.close, COALESCE(b.close, 0) AS close_back
+        "SELECT u.id, u.username, f.close, COALESCE(b.close, 0) AS close_back, u.status_text, u.avatar_updated_at
          FROM friendships f
          JOIN users u ON u.id = f.friend_id
          LEFT JOIN friendships b ON b.owner_id = f.friend_id AND b.friend_id = f.owner_id AND b.status = 'accepted'
@@ -928,6 +1072,8 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
             close_back: f.close_back != 0,
             id: f.id,
             username: f.username,
+            status_text: f.status_text,
+            avatar_updated_at: f.avatar_updated_at,
         });
     }
     let incoming: Vec<(String, String)> = sqlx::query_as(

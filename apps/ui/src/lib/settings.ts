@@ -16,6 +16,8 @@ export interface Settings {
   sensitivity: number; // 0..100
   pttEnabled: boolean;
   pttKey: string; // KeyboardEvent.code
+  soundsEnabled: boolean;
+  desktopNotifications: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -30,6 +32,8 @@ const DEFAULTS: Settings = {
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",
+  soundsEnabled: true,
+  desktopNotifications: false,
 };
 
 const KEY = "tiscord.settings";

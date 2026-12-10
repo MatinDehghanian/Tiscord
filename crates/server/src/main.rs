@@ -6,6 +6,7 @@ mod error;
 mod hub;
 mod livekit;
 mod remote;
+mod rich;
 mod unfurl;
 mod uploads;
 
@@ -51,8 +52,15 @@ pub fn router(state: AppState) -> Router {
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/refresh", post(api::refresh))
-        .route("/api/me", get(api::me))
+        .route("/api/me", get(api::me).patch(rich::update_profile))
+        .route(
+            "/api/me/avatar",
+            post(rich::upload_avatar)
+                .delete(rich::delete_avatar)
+                .layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)),
+        )
         .route("/api/me/password", post(api::change_password))
+        .route("/api/users/{id}/avatar", get(rich::get_avatar))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
@@ -66,6 +74,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
         .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
+        .route("/api/channels/{id}/messages/{mid}/reactions", put(rich::toggle_channel_reaction))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))
         .route("/api/friends/{id}", delete(api::friend_remove))
@@ -75,6 +84,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/dms", get(dm::list_conversations))
         .route("/api/dms/{id}/messages", get(dm::list_dm_messages).post(dm::post_dm_message))
         .route("/api/dms/{id}/messages/{mid}", patch(dm::edit_dm_message).delete(dm::delete_dm_message))
+        .route("/api/dms/{id}/messages/{mid}/reactions", put(rich::toggle_dm_reaction))
         .route(
             "/api/uploads",
             post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
@@ -586,5 +596,98 @@ mod tests {
             .unwrap();
         let res_deny = app.clone().oneshot(req_deny).await.unwrap();
         assert_eq!(res_deny.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn replies_reactions_search_and_user_profiles() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, ida) = register(&app, "prof_alice").await;
+        let (tb, _) = register(&app, "prof_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "Rich"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Post original message & reply to it
+        let (st, m1) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&ta), json!({"content": "100% Rust_test ready"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let m1_id = m1["id"].as_str().unwrap().to_string();
+        let (st, m2) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tb), json!({"content": "looks awesome", "reply_to_id": m1_id})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(m2["reply_to"]["id"], m1_id);
+        assert_eq!(m2["reply_to"]["author"], "prof_alice");
+
+        // Invalid reply_to_id is rejected
+        let (st, _) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&tb), json!({"content": "bad", "reply_to_id": "nonexistent"})).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Reactions: alice & bob react with 👍, then alice toggles off
+        let (st, r1) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&ta), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r1["added"], true);
+        assert_eq!(r1["count"], 1);
+        let (st, r2) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&tb), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r2["count"], 2);
+        let (st, r3) = call(&app, "PUT", &format!("/api/channels/{text}/messages/{m1_id}/reactions"), Some(&ta), json!({"emoji": "👍"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(r3["added"], false);
+        assert_eq!(r3["count"], 1);
+
+        // Search respects literal % and _ without wildcard blowup
+        let (st, found) = call(&app, "GET", &format!("/api/channels/{text}/messages?q=100%25%20Rust_test"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(found.as_array().unwrap().len(), 1);
+        assert_eq!(found[0]["id"], m1_id);
+        assert_eq!(found[0]["reactions"][0]["emoji"], "👍");
+        assert_eq!(found[0]["reactions"][0]["count"], 1);
+        assert_eq!(found[0]["reactions"][0]["me"], false);
+
+        // Profile custom status
+        let (st, prof) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": "Playing GTA Online"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(prof["status_text"], "Playing GTA Online");
+
+        // Avatar upload rejects fake SVG and accepts real PNG header
+        let boundary = "----avtest";
+        let bad_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.svg\"\r\nContent-Type: image/png\r\n\r\n<svg/>\r\n--{boundary}--\r\n"
+        );
+        let req_bad = Request::builder()
+            .method("POST")
+            .uri("/api/me/avatar")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(bad_body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req_bad).await.unwrap().status(), StatusCode::BAD_REQUEST);
+
+        let mut png_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\nContent-Type: image/png\r\n\r\n"
+        )
+        .into_bytes();
+        png_body.extend_from_slice(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0, 0, 0, 0]);
+        png_body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+        let req_ok = Request::builder()
+            .method("POST")
+            .uri("/api/me/avatar")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(png_body))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req_ok).await.unwrap().status(), StatusCode::OK);
+
+        let req_get = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
+        let res_get = app.clone().oneshot(req_get).await.unwrap();
+        assert_eq!(res_get.status(), StatusCode::OK);
+        assert_eq!(res_get.headers().get("content-type").unwrap(), "image/png");
+
+        let (st, _) = call(&app, "DELETE", "/api/me/avatar", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let req_gone = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
+        assert_eq!(app.clone().oneshot(req_gone).await.unwrap().status(), StatusCode::NOT_FOUND);
     }
 }
