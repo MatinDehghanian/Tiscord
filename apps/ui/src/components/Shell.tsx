@@ -44,7 +44,7 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import { useActivity } from "../lib/activity";
 import {
@@ -121,6 +121,18 @@ type RenameState = {
   save: (name: string) => Promise<void>;
 } | null;
 
+type DragPayload =
+  | { kind: "guild"; id: string }
+  | { kind: "category"; id: string }
+  | { kind: "channel"; id: string; chKind: "text" | "voice"; categoryId: string | null }
+  | { kind: "vmember"; userId: string; fromChannelId: string };
+
+type DropHint = {
+  targetType: "guild" | "category" | "channel" | "uncat";
+  targetId: string;
+  position: "before" | "after" | "inside";
+} | null;
+
 export function Shell({
   user,
   onUserUpdate,
@@ -133,6 +145,18 @@ export function Shell({
   onChangeServer: () => void;
 }) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
+  const [guildOrder, setGuildOrder] = useState<string[]>(() => {
+    try {
+      const raw = localStorage.getItem(`tiscord.guild_order.${user.id}`);
+      const parsed = raw ? JSON.parse(raw) : [];
+      return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === "string") : [];
+    } catch {
+      return [];
+    }
+  });
+  const dragRef = useRef<DragPayload | null>(null);
+  const [dragging, setDragging] = useState<DragPayload | null>(null);
+  const [dropHint, setDropHint] = useState<DropHint>(null);
   const [section, setSection] = useState<"home" | "guild">(localStorage.getItem("tiscord.guild") ? "guild" : "home");
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -481,6 +505,13 @@ export function Shell({
         }
       }),
     [guildId, v.channel?.id],
+  );
+  useEffect(
+    () =>
+      on("guild.channels_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
   );
   useEffect(
     () =>
@@ -1226,13 +1257,196 @@ export function Shell({
     );
   };
 
+  const validCatIds = useMemo(() => new Set(categories.map((cat) => cat.id)), [categories]);
+
+  const orderedGuilds = useMemo(() => {
+    if (guildOrder.length === 0) return guilds;
+    const rank = new Map(guildOrder.map((id, idx) => [id, idx]));
+    return [...guilds].sort((a, b) => {
+      const ra = rank.get(a.id) ?? Number.MAX_SAFE_INTEGER;
+      const rb = rank.get(b.id) ?? Number.MAX_SAFE_INTEGER;
+      return ra - rb;
+    });
+  }, [guildOrder, guilds]);
+
+  const clearDrag = useCallback(() => {
+    dragRef.current = null;
+    setDragging(null);
+    setDropHint(null);
+  }, []);
+
+  const startDrag = useCallback((e: React.DragEvent, payload: DragPayload) => {
+    dragRef.current = payload;
+    setDragging(payload);
+    setDropHint(null);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", `${payload.kind}:${"id" in payload ? payload.id : payload.userId}`);
+  }, []);
+
+  const dropGuildOn = useCallback(
+    (draggedId: string, targetId: string, pos: "before" | "after") => {
+      if (draggedId === targetId) return;
+      const ids = orderedGuilds.map((g) => g.id).filter((id) => id !== draggedId);
+      const targetIdx = ids.indexOf(targetId);
+      if (targetIdx < 0) return;
+      ids.splice(pos === "after" ? targetIdx + 1 : targetIdx, 0, draggedId);
+      setGuildOrder(ids);
+      try {
+        localStorage.setItem(`tiscord.guild_order.${user.id}`, JSON.stringify(ids));
+      } catch {
+        // ignore storage quota errors
+      }
+    },
+    [orderedGuilds, user.id],
+  );
+
+  const dropCategoryOn = useCallback(
+    (draggedId: string, targetId: string, pos: "before" | "after") => {
+      if (!guild || draggedId === targetId) return;
+      const list = categories.filter((c) => c.id !== draggedId);
+      const draggedCat = categories.find((c) => c.id === draggedId);
+      const targetIdx = list.findIndex((c) => c.id === targetId);
+      if (!draggedCat || targetIdx < 0) return;
+      list.splice(pos === "after" ? targetIdx + 1 : targetIdx, 0, draggedCat);
+      const reindexed = list.map((c, idx) => ({ ...c, position: idx }));
+      setCategories(reindexed);
+      api(`/guilds/${guild.id}/categories/reorder`, "PUT", { ids: reindexed.map((c) => c.id) }).catch((e) => {
+        toast((e as Error).message, "error");
+        void loadChannels(guild.id);
+      });
+    },
+    [categories, guild, loadChannels],
+  );
+
+  const moveChannelTo = useCallback(
+    (
+      draggedId: string,
+      targetCategoryId: string | null,
+      targetChannelId: string | null,
+      pos: "before" | "after" | "inside",
+    ) => {
+      if (!guild || draggedId === targetChannelId) return;
+      const dragged = channels.find((c) => c.id === draggedId);
+      if (!dragged) return;
+      const catIdsSet = new Set(categories.map((cat) => cat.id));
+      const normCat = (cid?: string | null) => (cid && catIdsSet.has(cid) ? cid : null);
+      const oldCat = normCat(dragged.category_id);
+      const newCat = normCat(targetCategoryId);
+
+      // Build ordered list for destination bucket
+      const bucketKey = (c: Channel) => {
+        const nc = normCat(c.category_id);
+        return nc ? `cat:${nc}` : `uncat:${c.kind}`;
+      };
+      const destKey = newCat ? `cat:${newCat}` : `uncat:${dragged.kind}`;
+      const srcKey = oldCat ? `cat:${oldCat}` : `uncat:${dragged.kind}`;
+
+      const destList = channels
+        .filter((c) => c.id !== draggedId && bucketKey(c) === destKey)
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+
+      const movedChan: Channel = { ...dragged, category_id: newCat };
+      if (targetChannelId && pos !== "inside") {
+        const idx = destList.findIndex((c) => c.id === targetChannelId);
+        if (idx >= 0) {
+          destList.splice(pos === "after" ? idx + 1 : idx, 0, movedChan);
+        } else {
+          destList.push(movedChan);
+        }
+      } else {
+        destList.push(movedChan);
+      }
+
+      const updates = new Map<string, { category_id: string | null; position: number }>();
+      destList.forEach((c, idx) => updates.set(c.id, { category_id: newCat, position: idx }));
+
+      if (srcKey !== destKey) {
+        const srcList = channels
+          .filter((c) => c.id !== draggedId && bucketKey(c) === srcKey)
+          .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+        srcList.forEach((c, idx) => updates.set(c.id, { category_id: oldCat, position: idx }));
+      }
+
+      // Optimistically update local channel state sorted by position
+      const nextChannels = channels
+        .map((c) => {
+          const u = updates.get(c.id);
+          return u ? { ...c, category_id: u.category_id, position: u.position } : c;
+        })
+        .sort((a, b) => (a.position ?? 0) - (b.position ?? 0));
+      setChannels(nextChannels);
+      if (newCat && collapsedCats[newCat]) {
+        setCollapsedCats((prev) => ({ ...prev, [newCat]: false }));
+      }
+
+      const items = [...updates.entries()].map(([id, u]) => ({
+        id,
+        category_id: u.category_id,
+        position: u.position,
+      }));
+      api(`/guilds/${guild.id}/channels/reorder`, "PUT", { items }).catch((e) => {
+        toast((e as Error).message, "error");
+        void loadChannels(guild.id);
+      });
+    },
+    [categories, channels, collapsedCats, guild, loadChannels],
+  );
+
   const renderTextChannel = (c: Channel) => {
     const unread = unreadChannels[c.id] ?? 0;
     const active = guildView === "chat" && textChannel?.id === c.id;
+    const isDraggingThis = dragging?.kind === "channel" && dragging.id === c.id;
+    const hint = dropHint?.targetType === "channel" && dropHint.targetId === c.id ? dropHint.position : null;
     return (
       <div
         key={c.id}
-        className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
+        draggable={canManageChannels}
+        onDragStart={
+          canManageChannels
+            ? (e) =>
+                startDrag(e, {
+                  kind: "channel",
+                  id: c.id,
+                  chKind: "text",
+                  categoryId: c.category_id ?? null,
+                })
+            : undefined
+        }
+        onDragOver={(e) => {
+          const d = dragRef.current;
+          if (!canManageChannels || !d || d.kind !== "channel" || d.id === c.id) return;
+          const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
+          if (!targetCat && d.chKind !== "text") return;
+          e.preventDefault();
+          e.dataTransfer.dropEffect = "move";
+          const rect = e.currentTarget.getBoundingClientRect();
+          const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+          setDropHint({ targetType: "channel", targetId: c.id, position: pos });
+        }}
+        onDragLeave={(e) => {
+          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+            setDropHint((cur) => (cur?.targetType === "channel" && cur.targetId === c.id ? null : cur));
+          }
+        }}
+        onDrop={(e) => {
+          const d = dragRef.current;
+          if (!canManageChannels || !d || d.kind !== "channel" || d.id === c.id) return;
+          e.preventDefault();
+          const rect = e.currentTarget.getBoundingClientRect();
+          const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+          const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
+          moveChannelTo(d.id, targetCat, c.id, pos);
+          clearDrag();
+        }}
+        onDragEnd={clearDrag}
+        className={
+          "chan-row" +
+          (active ? " sel" : "") +
+          (unread > 0 ? " unread" : "") +
+          (canManageChannels ? " draggable" : "") +
+          (isDraggingThis ? " dragging" : "") +
+          (hint ? ` drop-${hint}` : "")
+        }
         onContextMenu={(e) =>
           openContextMenu(e, [
             { kind: "header", label: `#${c.name}` },
@@ -1329,10 +1543,71 @@ export function Shell({
     const inside = byChannel.get(c.id) ?? [];
     const here = v.channel?.id === c.id && v.status !== "idle";
     const isAfk = guild?.afk_channel_id === c.id;
+    const isDraggingThis = dragging?.kind === "channel" && dragging.id === c.id;
+    const hint = dropHint?.targetType === "channel" && dropHint.targetId === c.id ? dropHint.position : null;
     return (
       <div key={c.id}>
         <div
-          className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}
+          draggable={canManageChannels}
+          onDragStart={
+            canManageChannels
+              ? (e) =>
+                  startDrag(e, {
+                    kind: "channel",
+                    id: c.id,
+                    chKind: "voice",
+                    categoryId: c.category_id ?? null,
+                  })
+              : undefined
+          }
+          onDragOver={(e) => {
+            const d = dragRef.current;
+            if (!d) return;
+            if (d.kind === "vmember" && canVoiceMove && d.fromChannelId !== c.id) {
+              e.preventDefault();
+              e.dataTransfer.dropEffect = "move";
+              setDropHint({ targetType: "channel", targetId: c.id, position: "inside" });
+              return;
+            }
+            if (!canManageChannels || d.kind !== "channel" || d.id === c.id) return;
+            const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
+            if (!targetCat && d.chKind !== "voice") return;
+            e.preventDefault();
+            e.dataTransfer.dropEffect = "move";
+            const rect = e.currentTarget.getBoundingClientRect();
+            const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+            setDropHint({ targetType: "channel", targetId: c.id, position: pos });
+          }}
+          onDragLeave={(e) => {
+            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+              setDropHint((cur) => (cur?.targetType === "channel" && cur.targetId === c.id ? null : cur));
+            }
+          }}
+          onDrop={(e) => {
+            const d = dragRef.current;
+            if (!d) return;
+            if (d.kind === "vmember" && canVoiceMove && d.fromChannelId !== c.id) {
+              e.preventDefault();
+              moderateVoice(d.userId, { move_channel_id: c.id });
+              clearDrag();
+              return;
+            }
+            if (!canManageChannels || d.kind !== "channel" || d.id === c.id) return;
+            e.preventDefault();
+            const rect = e.currentTarget.getBoundingClientRect();
+            const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+            const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
+            moveChannelTo(d.id, targetCat, c.id, pos);
+            clearDrag();
+          }}
+          onDragEnd={clearDrag}
+          className={
+            "chan-row" +
+            (here && guildView === "voice" ? " sel" : "") +
+            (canManageChannels ? " draggable" : "") +
+            (isDraggingThis ? " dragging" : "") +
+            (hint ? ` drop-${hint}` : "")
+          }
           onContextMenu={(e) =>
             openContextMenu(e, [
               { kind: "header", label: c.name },
@@ -1438,10 +1713,25 @@ export function Shell({
           const srvDeaf = Boolean(p.server_deafened ?? mem?.server_deafened);
           const otherVoice = voiceChannels.filter((vc) => vc.id !== c.id);
           const canTarget = Boolean(mem && !isSelf && canActOn(mem));
+          const canDragVoiceUser = canVoiceMove && canTarget;
+          const isDraggingUser = dragging?.kind === "vmember" && dragging.userId === p.user_id;
           return (
             <div
-              className={"vmember" + (speaking ? " speaking" : "")}
+              className={
+                "vmember" +
+                (speaking ? " speaking" : "") +
+                (canDragVoiceUser ? " draggable" : "") +
+                (isDraggingUser ? " dragging" : "")
+              }
               key={p.user_id}
+              draggable={canDragVoiceUser}
+              onDragStart={
+                canDragVoiceUser
+                  ? (e) => startDrag(e, { kind: "vmember", userId: p.user_id, fromChannelId: c.id })
+                  : undefined
+              }
+              onDragEnd={clearDrag}
+              title={canDragVoiceUser ? "Drag onto another voice channel to move" : undefined}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
                 openProfileFor(p.user_id, p.username, { x: r.right + 8, y: r.top });
@@ -1554,7 +1844,6 @@ export function Shell({
     );
   };
 
-  const validCatIds = new Set(categories.map((cat) => cat.id));
   const uncatText = textChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
   const uncatVoice = voiceChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
 
@@ -1578,10 +1867,46 @@ export function Shell({
         <div className="rail-sep" />
 
         <div className="rail-guilds">
-          {guilds.map((g) => {
+          {orderedGuilds.map((g) => {
             const gIcon = guildIconUrl(g.id, g.icon_updated_at);
+            const isDraggingGuild = dragging?.kind === "guild" && dragging.id === g.id;
+            const gHint = dropHint?.targetType === "guild" && dropHint.targetId === g.id ? dropHint.position : null;
             return (
-              <div key={g.id} className={"rail-item" + (section === "guild" && guildId === g.id ? " active" : "")}>
+              <div
+                key={g.id}
+                draggable
+                onDragStart={(e) => startDrag(e, { kind: "guild", id: g.id })}
+                onDragOver={(e) => {
+                  const d = dragRef.current;
+                  if (!d || d.kind !== "guild" || d.id === g.id) return;
+                  e.preventDefault();
+                  e.dataTransfer.dropEffect = "move";
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+                  setDropHint({ targetType: "guild", targetId: g.id, position: pos });
+                }}
+                onDragLeave={(e) => {
+                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                    setDropHint((cur) => (cur?.targetType === "guild" && cur.targetId === g.id ? null : cur));
+                  }
+                }}
+                onDrop={(e) => {
+                  const d = dragRef.current;
+                  if (!d || d.kind !== "guild" || d.id === g.id) return;
+                  e.preventDefault();
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+                  dropGuildOn(d.id, g.id, pos);
+                  clearDrag();
+                }}
+                onDragEnd={clearDrag}
+                className={
+                  "rail-item" +
+                  (section === "guild" && guildId === g.id ? " active" : "") +
+                  (isDraggingGuild ? " dragging" : "") +
+                  (gHint ? ` drop-${gHint}` : "")
+                }
+              >
                 <button
                   type="button"
                   className={"rail-btn" + (gIcon ? " has-icon" : "")}
@@ -1840,9 +2165,31 @@ export function Shell({
             })()}
 
             <div className="side-scroll">
-              {(uncatText.length > 0 || categories.length === 0) && (
+              {(uncatText.length > 0 || categories.length === 0 || (dragging?.kind === "channel" && dragging.chKind === "text" && dragging.categoryId)) && (
                 <>
-                  <div className="sec-head">
+                  <div
+                    className={
+                      "sec-head" +
+                      (dropHint?.targetType === "uncat" && dropHint.targetId === "text" ? " drop-inside" : "")
+                    }
+                    onDragOver={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "text") return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      setDropHint({ targetType: "uncat", targetId: "text", position: "inside" });
+                    }}
+                    onDragLeave={() =>
+                      setDropHint((cur) => (cur?.targetType === "uncat" && cur.targetId === "text" ? null : cur))
+                    }
+                    onDrop={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "text") return;
+                      e.preventDefault();
+                      moveChannelTo(d.id, null, null, "inside");
+                      clearDrag();
+                    }}
+                  >
                     <span>Text Channels</span>
                     {canManageChannels && (
                       <button type="button" className="sec-add" title="Create text channel" aria-label="Create text channel" onClick={() => openCreateChannel("text")}>
@@ -1854,9 +2201,31 @@ export function Shell({
                 </>
               )}
 
-              {(uncatVoice.length > 0 || categories.length === 0) && (
+              {(uncatVoice.length > 0 || categories.length === 0 || (dragging?.kind === "channel" && dragging.chKind === "voice" && dragging.categoryId)) && (
                 <>
-                  <div className="sec-head">
+                  <div
+                    className={
+                      "sec-head" +
+                      (dropHint?.targetType === "uncat" && dropHint.targetId === "voice" ? " drop-inside" : "")
+                    }
+                    onDragOver={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "voice") return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      setDropHint({ targetType: "uncat", targetId: "voice", position: "inside" });
+                    }}
+                    onDragLeave={() =>
+                      setDropHint((cur) => (cur?.targetType === "uncat" && cur.targetId === "voice" ? null : cur))
+                    }
+                    onDrop={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "voice") return;
+                      e.preventDefault();
+                      moveChannelTo(d.id, null, null, "inside");
+                      clearDrag();
+                    }}
+                  >
                     <span>Voice Channels</span>
                     {canManageChannels && (
                       <button type="button" className="sec-add" title="Create voice channel" aria-label="Create voice channel" onClick={() => openCreateChannel("voice")}>
@@ -1868,13 +2237,98 @@ export function Shell({
                 </>
               )}
 
-              {categories.map((cat) => {
+              {categories.map((cat, catIdx) => {
                 const collapsed = Boolean(collapsedCats[cat.id]);
                 const catChans = channels.filter((c) => c.category_id === cat.id);
+                const isDraggingCat = dragging?.kind === "category" && dragging.id === cat.id;
+                const catHint = dropHint?.targetType === "category" && dropHint.targetId === cat.id ? dropHint.position : null;
+                const resolveCatDropPos = (e: React.DragEvent, draggedId: string): "before" | "after" => {
+                  const draggedIdx = categories.findIndex((x) => x.id === draggedId);
+                  if (draggedIdx >= 0) {
+                    if (draggedIdx > catIdx) return "before";
+                    if (draggedIdx < catIdx) return "after";
+                  }
+                  const rect = e.currentTarget.getBoundingClientRect();
+                  return e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+                };
                 return (
-                  <div key={cat.id} className="cat-group">
+                  <div
+                    key={cat.id}
+                    onDragOver={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "category" || d.id === cat.id) return;
+                      e.preventDefault();
+                      e.dataTransfer.dropEffect = "move";
+                      setDropHint({ targetType: "category", targetId: cat.id, position: resolveCatDropPos(e, d.id) });
+                    }}
+                    onDragLeave={(e) => {
+                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                        setDropHint((cur) => (cur?.targetType === "category" && cur.targetId === cat.id ? null : cur));
+                      }
+                    }}
+                    onDrop={(e) => {
+                      const d = dragRef.current;
+                      if (!canManageChannels || !d || d.kind !== "category" || d.id === cat.id) return;
+                      e.preventDefault();
+                      dropCategoryOn(d.id, cat.id, resolveCatDropPos(e, d.id));
+                      clearDrag();
+                    }}
+                    className={
+                      "cat-group" +
+                      (isDraggingCat ? " dragging" : "") +
+                      (catHint === "before" || catHint === "after" ? ` drop-${catHint}` : "")
+                    }
+                  >
                     <div
-                      className="sec-head cat-head"
+                      draggable={canManageChannels}
+                      onDragStart={
+                        canManageChannels
+                          ? (e) => startDrag(e, { kind: "category", id: cat.id })
+                          : undefined
+                      }
+                      onDragOver={(e) => {
+                        const d = dragRef.current;
+                        if (!canManageChannels || !d) return;
+                        if (d.kind === "category" && d.id !== cat.id) {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "move";
+                          setDropHint({ targetType: "category", targetId: cat.id, position: resolveCatDropPos(e, d.id) });
+                        } else if (d.kind === "channel") {
+                          e.preventDefault();
+                          e.dataTransfer.dropEffect = "move";
+                          setDropHint({ targetType: "category", targetId: cat.id, position: "inside" });
+                        }
+                      }}
+                      onDragLeave={(e) => {
+                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
+                          setDropHint((cur) =>
+                            cur?.targetType === "category" && cur.targetId === cat.id && cur.position === "inside"
+                              ? null
+                              : cur,
+                          );
+                        }
+                      }}
+                      onDrop={(e) => {
+                        const d = dragRef.current;
+                        if (!canManageChannels || !d) return;
+                        if (d.kind === "category" && d.id !== cat.id) {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          dropCategoryOn(d.id, cat.id, resolveCatDropPos(e, d.id));
+                          clearDrag();
+                        } else if (d.kind === "channel") {
+                          e.preventDefault();
+                          e.stopPropagation();
+                          moveChannelTo(d.id, cat.id, null, "inside");
+                          clearDrag();
+                        }
+                      }}
+                      onDragEnd={clearDrag}
+                      className={
+                        "sec-head cat-head" +
+                        (canManageChannels ? " draggable" : "") +
+                        (catHint === "inside" ? " drop-inside" : "")
+                      }
                       onContextMenu={(e) => {
                         if (!canManageChannels) return;
                         openContextMenu(e, [

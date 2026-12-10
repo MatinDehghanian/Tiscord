@@ -694,6 +694,106 @@ pub async fn update_role(
     Ok(Json(out))
 }
 
+#[derive(Deserialize)]
+pub struct ReorderRolesBody {
+    /// Custom role IDs ordered from highest priority (top) to lowest (bottom).
+    pub ids: Vec<String>,
+}
+
+pub async fn reorder_roles(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+    Json(b): Json<ReorderRolesBody>,
+) -> ApiResult<Json<Vec<RoleOut>>> {
+    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
+    let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
+    if b.ids.is_empty() || b.ids.len() > 150 {
+        return Err(ApiError::BadRequest("invalid role reorder payload"));
+    }
+
+    let existing: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT id, position FROM guild_roles WHERE guild_id = ? AND is_default = 0
+         ORDER BY position DESC, created_at ASC",
+    )
+    .bind(&guild)
+    .fetch_all(&s.db)
+    .await?;
+
+    let pos_map: HashMap<&str, i64> = existing.iter().map(|(id, pos)| (id.as_str(), *pos)).collect();
+    let mut seen = std::collections::HashSet::new();
+    let mut ordered: Vec<String> = Vec::with_capacity(b.ids.len());
+    for id in &b.ids {
+        if !pos_map.contains_key(id.as_str()) {
+            return Err(ApiError::BadRequest("role not found or cannot reorder @everyone"));
+        }
+        if seen.insert(id.clone()) {
+            ordered.push(id.clone());
+        }
+    }
+    // Append any custom roles omitted by caller in their existing relative order.
+    for (id, _) in &existing {
+        if seen.insert(id.clone()) {
+            ordered.push(id.clone());
+        }
+    }
+
+    if !is_admin {
+        // Locked roles (position >= actor_rank) must remain untouched at the top in their original slots.
+        let locked_count = existing.iter().take_while(|(_, pos)| *pos >= actor_rank).count();
+        for i in 0..locked_count {
+            if ordered.get(i) != existing.get(i).map(|(id, _)| id) {
+                return Err(ApiError::Forbidden("cannot reorder roles at or above your highest role"));
+            }
+        }
+        // Also ensure no lower-ranked role was somehow listed as locked or any locked role moved below.
+        for id in &ordered[locked_count..] {
+            if pos_map.get(id.as_str()).copied().unwrap_or(0) >= actor_rank {
+                return Err(ApiError::Forbidden("cannot reorder roles at or above your highest role"));
+            }
+        }
+        let movable = &ordered[locked_count..];
+        let max_pos = actor_rank.saturating_sub(1);
+        let mut tx = s.db.begin().await?;
+        for (idx, rid) in movable.iter().enumerate() {
+            let new_pos = (max_pos - idx as i64).max(1);
+            sqlx::query("UPDATE guild_roles SET position = ? WHERE id = ? AND guild_id = ?")
+                .bind(new_pos)
+                .bind(rid)
+                .bind(&guild)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    } else {
+        let total = ordered.len() as i64;
+        let mut tx = s.db.begin().await?;
+        for (idx, rid) in ordered.iter().enumerate() {
+            let new_pos = ((total - idx as i64) * 10).max(1);
+            sqlx::query("UPDATE guild_roles SET position = ? WHERE id = ? AND guild_id = ?")
+                .bind(new_pos)
+                .bind(rid)
+                .bind(&guild)
+                .execute(&mut *tx)
+                .await?;
+        }
+        tx.commit().await?;
+    }
+
+    log_audit(&s, &guild, &me, "roles.reordered", None, &format!("{} roles", ordered.len())).await;
+    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    let rows: Vec<RoleRow> = sqlx::query_as(
+        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon, max_owned_servers
+         FROM guild_roles WHERE guild_id = ?
+         ORDER BY is_default ASC, position DESC, created_at ASC",
+    )
+    .bind(&guild)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(Json(rows.into_iter().map(RoleOut::from).collect()))
+}
+
 pub async fn delete_role(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,

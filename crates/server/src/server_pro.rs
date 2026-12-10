@@ -665,7 +665,7 @@ struct SnapRoleRow {
     icon: String,
 }
 
-async fn capture_guild_snapshot(s: &AppState, guild_id: &str) -> ApiResult<TemplateSnapshot> {
+pub(crate) async fn capture_guild_snapshot(s: &AppState, guild_id: &str) -> ApiResult<TemplateSnapshot> {
     let cats: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT id, name, position FROM channel_categories WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
     )

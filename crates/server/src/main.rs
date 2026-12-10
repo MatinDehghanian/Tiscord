@@ -13,6 +13,7 @@ mod livekit;
 mod remote;
 mod rich;
 mod roles;
+mod seed;
 mod server_pro;
 mod unfurl;
 mod uploads;
@@ -113,8 +114,10 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/invites", get(guild_extras::list_invites).post(guild_extras::create_invite))
         .route("/api/guilds/{id}/invites/{code}", delete(guild_extras::delete_invite))
         .route("/api/guilds/{id}/categories", get(guild_extras::list_categories).post(guild_extras::create_category))
+        .route("/api/guilds/{id}/categories/reorder", put(guild_extras::reorder_categories))
         .route("/api/guilds/{id}/categories/{cat}", patch(guild_extras::update_category).delete(guild_extras::delete_category))
         .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
+        .route("/api/guilds/{id}/channels/reorder", put(api::reorder_channels))
         .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
         .route("/api/guilds/{id}/channels/{cid}/overrides", get(guild_extras::list_overrides))
         .route(
@@ -130,6 +133,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/bans/{uid}", delete(guild_extras::unban_member))
         .route("/api/guilds/{id}/audit-logs", get(guild_extras::list_audit_logs))
         .route("/api/guilds/{id}/roles", get(roles::list_roles).post(roles::create_role))
+        .route("/api/guilds/{id}/roles/reorder", put(roles::reorder_roles))
         .route("/api/guilds/{id}/roles/{rid}", patch(roles::update_role).delete(roles::delete_role))
         .route(
             "/api/guilds/{id}/emojis",
@@ -232,6 +236,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         action_limiter: governance::ActionRateLimiter::default(),
         unfurl_cache: unfurl::UnfurlCache::default(),
     };
+    seed::bootstrap_default_instance(&state).await;
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
@@ -256,6 +261,7 @@ mod tests {
         config.web_dir = "does-not-exist".into();
         config.upload_dir = uploads.display().to_string();
         config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
+        config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
         AppState {
             db,
@@ -1429,5 +1435,128 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{tr}");
         assert_eq!(tr["owner_id"], id_mod);
+    }
+
+    #[tokio::test]
+    async fn default_squad_seed_and_drag_sort() {
+        let mut state = test_state().await;
+        state.config.seed_default_guild = true;
+        let app = router(state);
+
+        // 1. First user registers on fresh deploy -> automatically gets default Squad Hub Server!
+        let (t_owner, owner_id) = register(&app, "founder1").await;
+        let (st, gs) = call(&app, "GET", "/api/guilds", Some(&t_owner), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = gs.as_array().unwrap();
+        assert_eq!(arr.len(), 1);
+        assert_eq!(arr[0]["name"], "Squad");
+        assert_eq!(arr[0]["owner_id"], owner_id);
+        assert_eq!(arr[0]["is_primary"], true);
+        assert!(arr[0]["icon_updated_at"].is_i64());
+        assert!(arr[0]["banner_updated_at"].is_i64());
+        assert!(arr[0]["afk_channel_id"].is_string());
+        let gid = arr[0]["id"].as_str().unwrap().to_string();
+
+        // Bundled Squad icon & banner serve valid WebP images!
+        let icon_req = Request::builder().method("GET").uri(format!("/api/guilds/{gid}/icon")).body(Body::empty()).unwrap();
+        let icon_res = app.clone().oneshot(icon_req).await.unwrap();
+        assert_eq!(icon_res.status(), StatusCode::OK);
+        assert_eq!(icon_res.headers().get("content-type").unwrap(), "image/webp");
+        let banner_req = Request::builder().method("GET").uri(format!("/api/guilds/{gid}/banner")).body(Body::empty()).unwrap();
+        let banner_res = app.clone().oneshot(banner_req).await.unwrap();
+        assert_eq!(banner_res.status(), StatusCode::OK);
+        assert_eq!(banner_res.headers().get("content-type").unwrap(), "image/webp");
+
+        // Verify default categories, channels, roles, and guide messages exist
+        let (_, cats) = call(&app, "GET", &format!("/api/guilds/{gid}/categories"), Some(&t_owner), Value::Null).await;
+        let cat_arr = cats.as_array().unwrap();
+        assert_eq!(cat_arr.len(), 3);
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let chan_arr = chans.as_array().unwrap();
+        assert_eq!(chan_arr.len(), 10);
+        let guide_ch = chan_arr.iter().find(|c| c["name"] == "tiscord-guide").unwrap()["id"].as_str().unwrap().to_string();
+        let (_, guide_msgs) = call(&app, "GET", &format!("/api/channels/{guide_ch}/messages"), Some(&t_owner), Value::Null).await;
+        assert_eq!(guide_msgs.as_array().unwrap().len(), 1);
+        assert!(guide_msgs[0]["content"].as_str().unwrap().contains("Tiscord Feature Guide"));
+        assert!(guide_msgs[0]["pinned_at"].is_i64());
+
+        // 2. Second user registers -> automatically joined into Squad, read-only in #tiscord-guide, cannot create servers!
+        let (t_mem, _) = register(&app, "newcomer").await;
+        let (_, mem_gs) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
+        assert_eq!(mem_gs.as_array().unwrap().len(), 1);
+        assert_eq!(mem_gs[0]["id"], gid);
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{guide_ch}/messages"), Some(&t_mem), json!({"content": "spam"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "RogueServer"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Drag & Sort: reorder categories
+        let cat_ids: Vec<String> = cat_arr.iter().rev().map(|c| c["id"].as_str().unwrap().to_string()).collect();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_mem), json!({"ids": cat_ids})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_owner), json!({"ids": cat_ids})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, cats2) = call(&app, "GET", &format!("/api/guilds/{gid}/categories"), Some(&t_owner), Value::Null).await;
+        assert_eq!(cats2[0]["id"], cat_ids[0]);
+        assert_eq!(cats2[2]["id"], cat_ids[2]);
+
+        // 4. Drag & Sort: reorder channels and move a channel across categories
+        let c_general = chan_arr.iter().find(|c| c["name"] == "general").unwrap()["id"].as_str().unwrap().to_string();
+        let c_offtopic = chan_arr.iter().find(|c| c["name"] == "off-topic").unwrap()["id"].as_str().unwrap().to_string();
+        let target_cat = cat_ids[0].clone();
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/reorder"),
+            Some(&t_owner),
+            json!({
+                "items": [
+                    { "id": c_offtopic, "category_id": target_cat, "position": 0 },
+                    { "id": c_general, "category_id": target_cat, "position": 1 }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (_, chans2) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let off_after = chans2.as_array().unwrap().iter().find(|c| c["id"] == c_offtopic).unwrap();
+        assert_eq!(off_after["category_id"], target_cat);
+        assert_eq!(off_after["position"], 0);
+
+        // 5. Drag & Sort: reorder custom roles
+        let (_, roles_before) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&t_owner), Value::Null).await;
+        let custom_ids: Vec<String> = roles_before
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !r["is_default"].as_bool().unwrap())
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(custom_ids.len(), 5);
+        let mut flipped = custom_ids.clone();
+        flipped.swap(1, 2); // swap Moderator & VIP
+        let (st, roles_after) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/roles/reorder"),
+            Some(&t_owner),
+            json!({ "ids": flipped }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{roles_after}");
+        let custom_after: Vec<String> = roles_after
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|r| !r["is_default"].as_bool().unwrap())
+            .map(|r| r["id"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(custom_after, flipped);
     }
 }

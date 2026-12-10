@@ -172,6 +172,39 @@ pub async fn delete_category(
     Ok(Json(json!({ "deleted": true })))
 }
 
+#[derive(Deserialize)]
+pub struct ReorderIdsBody {
+    pub ids: Vec<String>,
+}
+
+pub async fn reorder_categories(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+    Json(b): Json<ReorderIdsBody>,
+) -> ApiResult<Json<Value>> {
+    require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    if b.ids.is_empty() || b.ids.len() > 100 {
+        return Err(ApiError::BadRequest("invalid category reorder payload"));
+    }
+    let mut tx = s.db.begin().await?;
+    for (idx, cat_id) in b.ids.iter().enumerate() {
+        let res = sqlx::query("UPDATE channel_categories SET position = ? WHERE id = ? AND guild_id = ?")
+            .bind(idx as i64)
+            .bind(cat_id)
+            .bind(&guild)
+            .execute(&mut *tx)
+            .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::BadRequest("category not found in this server"));
+        }
+    }
+    tx.commit().await?;
+    log_audit(&s, &guild, &me, "categories.reordered", None, &format!("{} categories", b.ids.len())).await;
+    broadcast_guild_event(&s, &guild, "guild.categories_updated", &json!({ "guild_id": guild })).await;
+    Ok(Json(json!({ "ok": true })))
+}
+
 // ---------- Per-Channel Permission Overrides ----------
 
 #[derive(Serialize, sqlx::FromRow)]

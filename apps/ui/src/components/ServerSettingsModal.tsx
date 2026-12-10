@@ -10,6 +10,7 @@ import {
   Clock,
   Copy,
   Crown,
+  GripVertical,
   Image as ImageIcon,
   Layers,
   Link2,
@@ -226,6 +227,8 @@ export function ServerSettingsModal({
   const [roleHoist, setRoleHoist] = useState(false);
   const [roleIcon, setRoleIcon] = useState("");
   const [roleMaxServers, setRoleMaxServers] = useState("0");
+  const [dragRoleId, setDragRoleId] = useState<string | null>(null);
+  const [roleDropHint, setRoleDropHint] = useState<{ id: string; pos: "before" | "after" } | null>(null);
 
   // Security & Instance Policy state
   const [verLevel, setVerLevel] = useState("0");
@@ -559,19 +562,11 @@ export function ServerSettingsModal({
     }
   }
 
-  async function reorderSelectedRole(dir: -1 | 1) {
-    if (!guild || !selectedRole || selectedCustomIdx < 0 || busy) return;
-    const swapIdx = selectedCustomIdx + dir;
-    if (swapIdx < 0 || swapIdx >= customRolesOrdered.length) return;
-    const other = customRolesOrdered[swapIdx];
-    const newMyPos = other.position === selectedRole.position ? selectedRole.position - dir : other.position;
-    const newOtherPos = selectedRole.position;
+  async function reorderRolesByIds(nextIds: string[]) {
+    if (!guild || busy || nextIds.length === 0) return;
     setBusy(true);
     try {
-      await Promise.all([
-        api(`/guilds/${guild.id}/roles/${selectedRole.id}`, "PATCH", { position: Math.max(1, newMyPos) }),
-        api(`/guilds/${guild.id}/roles/${other.id}`, "PATCH", { position: Math.max(1, newOtherPos) }),
-      ]);
+      await api(`/guilds/${guild.id}/roles/reorder`, "PUT", { ids: nextIds });
       onReloadAll();
       toast("Role order updated");
     } catch (e) {
@@ -579,6 +574,25 @@ export function ServerSettingsModal({
     } finally {
       setBusy(false);
     }
+  }
+
+  async function reorderSelectedRole(dir: -1 | 1) {
+    if (!guild || !selectedRole || selectedCustomIdx < 0 || busy) return;
+    const swapIdx = selectedCustomIdx + dir;
+    if (swapIdx < 0 || swapIdx >= customRolesOrdered.length) return;
+    const ids = customRolesOrdered.map((r) => r.id);
+    const [moved] = ids.splice(selectedCustomIdx, 1);
+    ids.splice(swapIdx, 0, moved);
+    await reorderRolesByIds(ids);
+  }
+
+  function handleRoleDrop(draggedId: string, targetId: string, pos: "before" | "after") {
+    if (draggedId === targetId) return;
+    const ids = customRolesOrdered.map((r) => r.id).filter((id) => id !== draggedId);
+    const idx = ids.indexOf(targetId);
+    if (idx < 0) return;
+    ids.splice(pos === "after" ? idx + 1 : idx, 0, draggedId);
+    void reorderRolesByIds(ids);
   }
 
   async function deleteRole() {
@@ -997,25 +1011,81 @@ export function ServerSettingsModal({
                   Create Role
                 </Button>
                 <div className="roles-list">
-                  {roles.map((r) => (
-                    <button
-                      key={r.id}
-                      type="button"
-                      className={"role-nav-item" + (selectedRole?.id === r.id ? " active" : "")}
-                      onClick={() => setSelectedRoleId(r.id)}
-                    >
-                      <span className="role-dot" style={{ background: r.color }} />
-                      {r.icon && <span className="role-ico-inline">{r.icon}</span>}
-                      <span className="nav-label">{r.name}</span>
-                      {guild.is_primary && r.max_owned_servers && r.max_owned_servers !== 0 ? (
-                        <span className="role-quota-tag" title="Server creation quota">
-                          {r.max_owned_servers < 0 ? "∞" : r.max_owned_servers}
-                        </span>
-                      ) : null}
-                      {r.hoist && <span className="role-hoist-tag" title="Displayed separately">↑</span>}
-                    </button>
-                  ))}
+                  {roles.map((r) => {
+                    const draggable = !r.is_default && !busy;
+                    const isDraggingThis = dragRoleId === r.id;
+                    const rHint = roleDropHint?.id === r.id ? roleDropHint.pos : null;
+                    return (
+                      <button
+                        key={r.id}
+                        type="button"
+                        draggable={draggable}
+                        onDragStart={
+                          draggable
+                            ? (e) => {
+                                setDragRoleId(r.id);
+                                setRoleDropHint(null);
+                                e.dataTransfer.effectAllowed = "move";
+                                e.dataTransfer.setData("text/plain", r.id);
+                              }
+                            : undefined
+                        }
+                        onDragOver={
+                          draggable
+                            ? (e) => {
+                                if (!dragRoleId || dragRoleId === r.id) return;
+                                e.preventDefault();
+                                e.dataTransfer.dropEffect = "move";
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+                                setRoleDropHint({ id: r.id, pos });
+                              }
+                            : undefined
+                        }
+                        onDragLeave={() =>
+                          setRoleDropHint((cur) => (cur?.id === r.id ? null : cur))
+                        }
+                        onDrop={
+                          draggable
+                            ? (e) => {
+                                e.preventDefault();
+                                const fromId = dragRoleId || e.dataTransfer.getData("text/plain");
+                                const rect = e.currentTarget.getBoundingClientRect();
+                                const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
+                                if (fromId && fromId !== r.id) handleRoleDrop(fromId, r.id, pos);
+                                setDragRoleId(null);
+                                setRoleDropHint(null);
+                              }
+                            : undefined
+                        }
+                        onDragEnd={() => {
+                          setDragRoleId(null);
+                          setRoleDropHint(null);
+                        }}
+                        className={
+                          "role-nav-item" +
+                          (selectedRole?.id === r.id ? " active" : "") +
+                          (draggable ? " draggable" : "") +
+                          (isDraggingThis ? " dragging" : "") +
+                          (rHint ? ` drop-${rHint}` : "")
+                        }
+                        onClick={() => setSelectedRoleId(r.id)}
+                      >
+                        {!r.is_default && <GripVertical size={12} className="drag-grip" aria-hidden="true" />}
+                        <span className="role-dot" style={{ background: r.color }} />
+                        {r.icon && <span className="role-ico-inline">{r.icon}</span>}
+                        <span className="nav-label">{r.name}</span>
+                        {guild.is_primary && r.max_owned_servers && r.max_owned_servers !== 0 ? (
+                          <span className="role-quota-tag" title="Server creation quota">
+                            {r.max_owned_servers < 0 ? "∞" : r.max_owned_servers}
+                          </span>
+                        ) : null}
+                        {r.hoist && <span className="role-hoist-tag" title="Displayed separately">↑</span>}
+                      </button>
+                    );
+                  })}
                 </div>
+                <div className="set-hint roles-drag-hint">Drag roles to reorder hierarchy</div>
               </div>
               <div className="roles-editor">
                 {selectedRole ? (

@@ -13,6 +13,9 @@ pub struct Config {
     pub livekit_api_secret: String,
     pub web_dir: String,
     pub upload_dir: String,
+    /// When true, a fresh deployment with zero guilds automatically seeds the default
+    /// `Squad` Primary Hub Server (with bundled icon/banner, roles, categories, channels & guides).
+    pub seed_default_guild: bool,
 }
 
 fn ws_to_http(url: &str) -> String {
@@ -46,6 +49,9 @@ impl Config {
             ),
             web_dir: get("TISCORD_WEB_DIR", "apps/ui/dist"),
             upload_dir: get("TISCORD_UPLOAD_DIR", "uploads"),
+            seed_default_guild: env::var("TISCORD_SEED_DEFAULT_GUILD")
+                .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
+                .unwrap_or(true),
         }
     }
 }

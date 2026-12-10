@@ -370,7 +370,8 @@ pub async fn maybe_claim_primary_guild(s: &AppState, guild_id: &str, owner_id: &
     .await;
 }
 
-/// Called on user registration: claim instance_owner if first user, and optionally auto-join Primary Server.
+/// Called on user registration: claim instance_owner if first user, seed the default
+/// `Squad` Primary Hub Server on fresh deployments, and auto-join subsequent users to it.
 pub async fn on_user_registered(s: &AppState, user_id: &str, username: &str) {
     let _ = sqlx::query(
         "UPDATE app_settings SET instance_owner_id = ?1 WHERE id = 1 AND instance_owner_id IS NULL",
@@ -378,6 +379,14 @@ pub async fn on_user_registered(s: &AppState, user_id: &str, username: &str) {
     .bind(user_id)
     .execute(&s.db)
     .await;
+
+    if s.config.seed_default_guild {
+        match crate::seed::seed_default_squad(s, user_id).await {
+            Ok(Some(_)) => return,
+            Ok(None) => {}
+            Err(e) => tracing::warn!("failed to seed default Squad server: {e:?}"),
+        }
+    }
 
     let Ok(cfg) = load_instance_settings(s).await else { return };
     if cfg.auto_join_primary

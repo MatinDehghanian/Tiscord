@@ -773,16 +773,27 @@ pub async fn create_channel(
         _ => None,
     };
 
+    let next_pos: i64 = sqlx::query_scalar::<_, Option<i64>>(
+        "SELECT MAX(position) FROM channels WHERE guild_id = ? AND COALESCE(category_id, '') = COALESCE(?, '')",
+    )
+    .bind(&guild)
+    .bind(&category_id)
+    .fetch_one(&s.db)
+    .await?
+    .map(|p| p + 1)
+    .unwrap_or(0);
+
     let id = new_id();
     sqlx::query(
         "INSERT INTO channels (id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash, created_at)
-         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)",
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&guild)
     .bind(name)
     .bind(&b.kind)
     .bind(&category_id)
+    .bind(next_pos)
     .bind(user_limit)
     .bind(bitrate)
     .bind(slowmode_secs)
@@ -796,7 +807,7 @@ pub async fn create_channel(
         name: name.to_string(),
         kind: b.kind,
         category_id,
-        position: 0,
+        position: next_pos,
         user_limit,
         bitrate,
         slowmode_secs,
@@ -936,6 +947,61 @@ pub async fn delete_channel(
     crate::roles::log_audit(&s, &guild, &me, "channel.deleted", Some(&cid), &cname).await;
     broadcast_guild(&s, &guild, "guild.channel_deleted", &json!({ "guild_id": guild, "id": cid })).await;
     Ok(Json(json!({ "deleted": true })))
+}
+
+#[derive(Deserialize)]
+pub struct ChannelOrderItem {
+    pub id: String,
+    pub category_id: Option<String>,
+    pub position: i64,
+}
+
+#[derive(Deserialize)]
+pub struct ReorderChannelsBody {
+    pub items: Vec<ChannelOrderItem>,
+}
+
+pub async fn reorder_channels(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+    Json(b): Json<ReorderChannelsBody>,
+) -> ApiResult<Json<Value>> {
+    crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    if b.items.is_empty() || b.items.len() > 250 {
+        return Err(ApiError::BadRequest("invalid channel reorder payload"));
+    }
+    let mut tx = s.db.begin().await?;
+    for item in &b.items {
+        let cat = item.category_id.as_deref().map(str::trim).filter(|c| !c.is_empty());
+        if let Some(cat_id) = cat {
+            let ok: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM channel_categories WHERE id = ? AND guild_id = ?")
+                    .bind(cat_id)
+                    .bind(&guild)
+                    .fetch_optional(&mut *tx)
+                    .await?;
+            if ok.is_none() {
+                return Err(ApiError::BadRequest("category not found in this server"));
+            }
+        }
+        let res = sqlx::query(
+            "UPDATE channels SET category_id = ?, position = ? WHERE id = ? AND guild_id = ?",
+        )
+        .bind(cat)
+        .bind(item.position.clamp(0, 10_000))
+        .bind(&item.id)
+        .bind(&guild)
+        .execute(&mut *tx)
+        .await?;
+        if res.rows_affected() == 0 {
+            return Err(ApiError::BadRequest("channel not found in this server"));
+        }
+    }
+    tx.commit().await?;
+    crate::roles::log_audit(&s, &guild, &me, "channels.reordered", None, &format!("{} channels", b.items.len())).await;
+    broadcast_guild(&s, &guild, "guild.channels_updated", &json!({ "guild_id": guild })).await;
+    Ok(Json(json!({ "ok": true })))
 }
 
 #[derive(sqlx::FromRow)]
