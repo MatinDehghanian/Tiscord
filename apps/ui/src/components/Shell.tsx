@@ -7,6 +7,7 @@ import {
   Headphones,
   LogOut,
   Menu as MenuIcon,
+  MessageSquare,
   Mic,
   MicOff,
   Monitor,
@@ -14,6 +15,7 @@ import {
   MonitorUp,
   MoreHorizontal,
   Pencil,
+  Phone,
   PhoneOff,
   Plus,
   RefreshCw,
@@ -21,7 +23,9 @@ import {
   Settings,
   Shield,
   Star,
+  SunMoon,
   Trash2,
+  User as UserIcon,
   UserMinus,
   Users,
   Video,
@@ -30,26 +34,34 @@ import {
 } from "lucide-react";
 import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 
+import { useActivity } from "../lib/activity";
 import {
   api,
   type Channel,
   type DmMessage,
   type FriendsResponse,
+  type GameActivity,
+  gameIconUrl,
   type Guild,
   type Member,
   type Message,
   type User,
   type VoiceMember,
 } from "../lib/api";
+import { callEngine } from "../lib/call";
 import { connectionStatus, on, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
 import { remote } from "../lib/remote";
+import { getSettings, updateSettings } from "../lib/settings";
 import { notifyDesktop, playMessageSound } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
+import { CallLayer } from "./CallLayer";
 import { ChatView, DmView } from "./ChatView";
+import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { FriendsPanel } from "./FriendsPanel";
+import { MiniProfile, type MiniProfileData } from "./MiniProfile";
 import { RemoteLayer } from "./RemoteLayer";
 import { SettingsModal } from "./SettingsModal";
 import { VoiceView } from "./VoiceView";
@@ -104,8 +116,10 @@ export function Shell({
   const [channelDefaultKind, setChannelDefaultKind] = useState<"text" | "voice">("text");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [rename, setRename] = useState<RenameState>(null);
+  const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
 
   const v = useVoice();
+  const act = useActivity();
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
   const guild = guilds.find((g) => g.id === guildId) ?? null;
@@ -205,6 +219,56 @@ export function Shell({
       }),
     [onUserUpdate, user.id],
   );
+
+  useEffect(
+    () =>
+      on("activity.update", (d: { user_id: string; activity: GameActivity | null }) => {
+        setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, activity: d.activity } : m)));
+        setFriends((prev) => ({
+          ...prev,
+          friends: prev.friends.map((f) => (f.id === d.user_id ? { ...f, activity: d.activity } : f)),
+        }));
+      }),
+    [],
+  );
+
+  // Register app-wide fallback custom context menu for background / general right-clicks.
+  useEffect(() => {
+    setContextMenuFallback(() => {
+      const theme = getSettings().theme;
+      const items: CtxItem[] = [
+        {
+          label: "Search Messages",
+          icon: <Search size={14} strokeWidth={1.8} />,
+          shortcut: "Ctrl+F",
+          onSelect: () => setSearchOpen(true),
+        },
+        {
+          label: showMembers ? "Hide Members List" : "Show Members List",
+          icon: <Users size={14} strokeWidth={1.8} />,
+          onSelect: () => setShowMembers((m) => !m),
+        },
+        "separator",
+        {
+          label: theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
+          icon: <SunMoon size={14} strokeWidth={1.8} />,
+          onSelect: () => updateSettings({ theme: theme === "dark" ? "light" : "dark" }),
+        },
+        {
+          label: "Settings",
+          icon: <Settings size={14} strokeWidth={1.8} />,
+          onSelect: () => setDialog("settings"),
+        },
+        {
+          label: "Reload",
+          icon: <RefreshCw size={14} strokeWidth={1.8} />,
+          onSelect: () => window.location.reload(),
+        },
+      ];
+      return items;
+    });
+    return () => setContextMenuFallback(null);
+  }, [showMembers]);
 
   useEffect(
     () =>
@@ -513,6 +577,29 @@ export function Shell({
     return map;
   }, [friends.friends, members, user.avatar_updated_at, user.id]);
 
+  const openProfileFor = useCallback(
+    (targetId: string, fallbackName: string, anchor: { x: number; y: number }) => {
+      const isSelf = targetId === user.id;
+      const mem = members.find((m) => m.id === targetId);
+      const fr = friends.friends.find((f) => f.id === targetId);
+      setMiniProfile({
+        id: targetId,
+        username: isSelf ? user.username : (mem?.username ?? fr?.username ?? fallbackName),
+        online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? false),
+        role: mem?.role,
+        statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
+        avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+        activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
+        isSelf,
+        isFriend: Boolean(fr),
+        isClose: Boolean(fr?.close),
+        isMutualClose: Boolean(fr && fr.close && fr.close_back),
+        anchor,
+      });
+    },
+    [act.current, conn, friends.friends, members, user.avatar_updated_at, user.id, user.status_text, user.username],
+  );
+
   const renderMember = (m: Member) => {
     const canKick =
       guild &&
@@ -570,8 +657,63 @@ export function Shell({
       );
     }
 
+    const fr = friends.friends.find((f) => f.id === m.id);
+    const mutualClose = Boolean(fr && fr.close && fr.close_back);
+
     return (
-      <div className={"mem-row" + (m.online ? "" : " off")} key={m.id}>
+      <div
+        className={"mem-row" + (m.online ? "" : " off")}
+        key={m.id}
+        onClick={(e) => {
+          if ((e.target as HTMLElement).closest(".ui-menu-root")) return;
+          const r = e.currentTarget.getBoundingClientRect();
+          openProfileFor(m.id, m.username, { x: r.left - 300, y: r.top });
+        }}
+        onContextMenu={(e) => {
+          const ctx: CtxItem[] = [
+            { kind: "header", label: m.username },
+            {
+              label: "View Profile",
+              icon: <UserIcon size={14} strokeWidth={1.8} />,
+              onSelect: () => openProfileFor(m.id, m.username, { x: e.clientX, y: e.clientY }),
+            },
+            ...(fr
+              ? [
+                  {
+                    label: "Send Message",
+                    icon: <MessageSquare size={14} strokeWidth={1.8} />,
+                    onSelect: () => openDm({ id: m.id, username: m.username, avatar_updated_at: m.avatar_updated_at }),
+                  },
+                  ...(m.online
+                    ? [
+                        {
+                          label: "Voice Call",
+                          icon: <Phone size={14} strokeWidth={1.8} />,
+                          onSelect: () => void callEngine.start(m.id, m.username, m.avatar_updated_at, false),
+                        },
+                      ]
+                    : []),
+                  ...(mutualClose && m.online
+                    ? [
+                        {
+                          label: "Ask to Remote Desktop",
+                          icon: <MonitorUp size={14} strokeWidth={1.8} />,
+                          onSelect: () => void remote.request(m.id, m.username),
+                        },
+                      ]
+                    : []),
+                ]
+              : []),
+            {
+              label: "Copy Username",
+              icon: <Copy size={14} strokeWidth={1.8} />,
+              onSelect: () => { void navigator.clipboard?.writeText(m.username); toast("Username copied"); },
+            },
+            ...(items.length > 0 ? (["separator", ...items] as CtxItem[]) : []),
+          ];
+          openContextMenu(e, ctx);
+        }}
+      >
         <Avatar name={m.username} userId={m.id} avatarUpdatedAt={m.avatar_updated_at} size={32} online={m.online} />
         <div className="mem-stack">
           <div className="mem-info">
@@ -580,7 +722,14 @@ export function Shell({
               <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
             )}
           </div>
-          {m.status_text && <small className="mem-status" dir="auto">{m.status_text}</small>}
+          {m.activity ? (
+            <small className="game-line">
+              <img className="game-mini-ico" src={gameIconUrl(m.activity.game_id)} alt="" />
+              <span>Playing <b>{m.activity.name}</b></span>
+            </small>
+          ) : m.status_text ? (
+            <small className="mem-status" dir="auto">{m.status_text}</small>
+          ) : null}
         </div>
         {items.length > 0 && (
           <DropdownMenu
@@ -624,6 +773,68 @@ export function Shell({
                 title={g.name}
                 aria-label={g.name}
                 onClick={() => selectGuild(g.id)}
+                onContextMenu={(e) => {
+                  const isOwner = g.owner_id === user.id;
+                  openContextMenu(e, [
+                    { kind: "header", label: g.name },
+                    {
+                      label: `Copy Invite (${g.invite_code})`,
+                      icon: <Copy size={14} strokeWidth={1.8} />,
+                      onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
+                    },
+                    ...(isOwner
+                      ? [
+                          {
+                            label: "Rename Server",
+                            icon: <Pencil size={14} strokeWidth={1.8} />,
+                            onSelect: () =>
+                              setRename({
+                                title: "Rename server",
+                                initial: g.name,
+                                save: async (name) => {
+                                  await api(`/guilds/${g.id}`, "PATCH", { name });
+                                  toast("Server renamed");
+                                },
+                              }),
+                          },
+                        ]
+                      : []),
+                    "separator",
+                    isOwner
+                      ? {
+                          label: "Delete Server",
+                          icon: <Trash2 size={14} strokeWidth={1.8} />,
+                          destructive: true,
+                          onSelect: () =>
+                            setConfirm({
+                              title: `Delete "${g.name}"?`,
+                              description: "All channels and messages in this server will be permanently deleted.",
+                              confirmLabel: "Delete server",
+                              destructive: true,
+                              run: async () => {
+                                await api(`/guilds/${g.id}`, "DELETE");
+                                toast("Server deleted");
+                              },
+                            }),
+                        }
+                      : {
+                          label: "Leave Server",
+                          icon: <LogOut size={14} strokeWidth={1.8} />,
+                          destructive: true,
+                          onSelect: () =>
+                            setConfirm({
+                              title: `Leave "${g.name}"?`,
+                              description: "You'll need an invite code to rejoin later.",
+                              confirmLabel: "Leave server",
+                              destructive: true,
+                              run: async () => {
+                                await api(`/guilds/${g.id}/leave`, "POST");
+                                toast(`Left ${g.name}`);
+                              },
+                            }),
+                        },
+                  ]);
+                }}
               >
                 {g.name.slice(0, 2).toUpperCase()}
               </button>
@@ -678,9 +889,61 @@ export function Shell({
                       key={f.id}
                       className={"dm-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
                       onClick={() => openDm({ id: f.id, username: f.username, avatar_updated_at: f.avatar_updated_at })}
+                      onContextMenu={(e) => {
+                        const mutual = f.close && f.close_back;
+                        openContextMenu(e, [
+                          { kind: "header", label: f.username },
+                          {
+                            label: "View Profile",
+                            icon: <UserIcon size={14} strokeWidth={1.8} />,
+                            onSelect: () => openProfileFor(f.id, f.username, { x: e.clientX, y: e.clientY }),
+                          },
+                          ...(f.online
+                            ? [
+                                {
+                                  label: "Voice Call",
+                                  icon: <Phone size={14} strokeWidth={1.8} />,
+                                  onSelect: () => void callEngine.start(f.id, f.username, f.avatar_updated_at, false),
+                                },
+                                {
+                                  label: "Video Call",
+                                  icon: <Video size={14} strokeWidth={1.8} />,
+                                  onSelect: () => void callEngine.start(f.id, f.username, f.avatar_updated_at, true),
+                                },
+                              ]
+                            : []),
+                          ...(mutual && f.online
+                            ? [
+                                {
+                                  label: "Ask to Remote Desktop",
+                                  icon: <MonitorUp size={14} strokeWidth={1.8} />,
+                                  onSelect: () => void remote.request(f.id, f.username),
+                                },
+                              ]
+                            : []),
+                          "separator",
+                          {
+                            label: f.close ? "Remove Close Friend" : "Mark as Close Friend",
+                            icon: <Star size={14} strokeWidth={1.8} />,
+                            onSelect: () => {
+                              void api(`/friends/${f.id}/close`, "PUT", { close: !f.close })
+                                .then(loadFriends)
+                                .catch((err) => toast((err as Error).message, "error"));
+                            },
+                          },
+                          {
+                            label: "Copy Username",
+                            icon: <Copy size={14} strokeWidth={1.8} />,
+                            onSelect: () => { void navigator.clipboard?.writeText(f.username); toast("Username copied"); },
+                          },
+                        ]);
+                      }}
                     >
                       <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={28} online={f.online} />
-                      <span className="nav-label">{f.username}</span>
+                      <div className="dm-meta">
+                        <span className="nav-label">{f.username}</span>
+                        {f.activity && <small className="dm-sub">Playing {f.activity.name}</small>}
+                      </div>
                       {f.close && f.close_back && <Star size={12} className="star-mini" fill="currentColor" />}
                       {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
                     </button>
@@ -718,7 +981,55 @@ export function Shell({
                 const unread = unreadChannels[c.id] ?? 0;
                 const active = guildView === "chat" && textChannel?.id === c.id;
                 return (
-                  <div key={c.id} className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}>
+                  <div
+                    key={c.id}
+                    className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
+                    onContextMenu={(e) =>
+                      openContextMenu(e, [
+                        { kind: "header", label: `#${c.name}` },
+                        { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
+                        {
+                          label: "Copy Channel Name",
+                          icon: <Copy size={14} strokeWidth={1.8} />,
+                          onSelect: () => { void navigator.clipboard?.writeText(`#${c.name}`); toast("Copied"); },
+                        },
+                        ...(canManage
+                          ? [
+                              "separator" as const,
+                              {
+                                label: "Rename Channel",
+                                icon: <Pencil size={14} strokeWidth={1.8} />,
+                                onSelect: () =>
+                                  setRename({
+                                    title: "Rename channel",
+                                    initial: c.name,
+                                    save: async (name) => {
+                                      await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                                      toast("Channel renamed");
+                                    },
+                                  }),
+                              },
+                              {
+                                label: "Delete Channel",
+                                icon: <Trash2 size={14} strokeWidth={1.8} />,
+                                destructive: true,
+                                onSelect: () =>
+                                  setConfirm({
+                                    title: `Delete #${c.name}?`,
+                                    description: "Messages in this channel will be permanently removed.",
+                                    confirmLabel: "Delete channel",
+                                    destructive: true,
+                                    run: async () => {
+                                      await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                                      toast("Channel deleted");
+                                    },
+                                  }),
+                              },
+                            ]
+                          : []),
+                      ])
+                    }
+                  >
                     <button type="button" className="chan-btn" onClick={() => openText(c)}>
                       <Hash size={16} strokeWidth={1.8} />
                       <span className="nav-label">{c.name}</span>
@@ -783,7 +1094,53 @@ export function Shell({
                 const here = v.channel?.id === c.id && v.status !== "idle";
                 return (
                   <div key={c.id}>
-                    <div className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}>
+                    <div
+                      className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}
+                      onContextMenu={(e) =>
+                        openContextMenu(e, [
+                          { kind: "header", label: c.name },
+                          {
+                            label: here ? "View Voice Room" : "Join Voice Channel",
+                            icon: <Volume2 size={14} strokeWidth={1.8} />,
+                            onSelect: () => (here ? setGuildView("voice") : openVoice(c)),
+                          },
+                          ...(canManage
+                            ? [
+                                "separator" as const,
+                                {
+                                  label: "Rename Voice Channel",
+                                  icon: <Pencil size={14} strokeWidth={1.8} />,
+                                  onSelect: () =>
+                                    setRename({
+                                      title: "Rename voice channel",
+                                      initial: c.name,
+                                      save: async (name) => {
+                                        await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                                        toast("Channel renamed");
+                                      },
+                                    }),
+                                },
+                                {
+                                  label: "Delete Voice Channel",
+                                  icon: <Trash2 size={14} strokeWidth={1.8} />,
+                                  destructive: true,
+                                  onSelect: () =>
+                                    setConfirm({
+                                      title: `Delete ${c.name}?`,
+                                      description: "This voice channel will be permanently removed.",
+                                      confirmLabel: "Delete channel",
+                                      destructive: true,
+                                      run: async () => {
+                                        await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                                        toast("Channel deleted");
+                                      },
+                                    }),
+                                },
+                              ]
+                            : []),
+                        ])
+                      }
+                    >
                       <button
                         type="button"
                         className="chan-btn"
@@ -888,12 +1245,64 @@ export function Shell({
           </div>
         )}
 
-        <div className="user-bar">
-          <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={32} online={conn === "open"} />
-          <div className="user-meta">
-            <b>{user.username}</b>
-            <small dir="auto">{conn === "open" ? (user.status_text || "Online") : "Reconnecting…"}</small>
-          </div>
+        <div
+          className="user-bar"
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", label: user.username },
+              {
+                label: "View Profile",
+                icon: <UserIcon size={14} strokeWidth={1.8} />,
+                onSelect: () => openProfileFor(user.id, user.username, { x: e.clientX, y: e.clientY - 220 }),
+              },
+              {
+                label: "Copy Username",
+                icon: <Copy size={14} strokeWidth={1.8} />,
+                onSelect: () => { void navigator.clipboard?.writeText(user.username); toast("Username copied"); },
+              },
+              "separator",
+              {
+                label: v.muted ? "Unmute Microphone" : "Mute Microphone",
+                icon: v.muted ? <Mic size={14} strokeWidth={1.8} /> : <MicOff size={14} strokeWidth={1.8} />,
+                onSelect: () => void voice.toggleMute(),
+              },
+              {
+                label: v.deafened ? "Undeafen" : "Deafen",
+                icon: v.deafened ? <Headphones size={14} strokeWidth={1.8} /> : <HeadphoneOff size={14} strokeWidth={1.8} />,
+                onSelect: () => void voice.toggleDeafen(),
+              },
+              {
+                label: "Settings",
+                icon: <Settings size={14} strokeWidth={1.8} />,
+                onSelect: () => setDialog("settings"),
+              },
+            ])
+          }
+        >
+          <button
+            type="button"
+            className="user-self-btn"
+            aria-label="Open your profile"
+            onClick={(e) => {
+              const r = e.currentTarget.getBoundingClientRect();
+              openProfileFor(user.id, user.username, { x: r.left, y: r.top - 260 });
+            }}
+          >
+            <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={32} online={conn === "open"} />
+            <div className="user-meta">
+              <b>{user.username}</b>
+              {conn !== "open" ? (
+                <small>Reconnecting…</small>
+              ) : act.current ? (
+                <small className="game-line">
+                  <img className="game-mini-ico" src={gameIconUrl(act.current.game_id)} alt="" />
+                  <span>Playing {act.current.name}</span>
+                </small>
+              ) : (
+                <small dir="auto">{user.status_text || "Online"}</small>
+              )}
+            </div>
+          </button>
           <div className="user-btns">
             <button
               type="button"
@@ -936,11 +1345,44 @@ export function Shell({
                   <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
                     <MenuIcon size={18} strokeWidth={1.8} />
                   </button>
-                  <Avatar name={dmPeer.username} userId={dmPeer.id} avatarUpdatedAt={activeDmFriend?.avatar_updated_at ?? dmPeer.avatar_updated_at} size={26} online={activeDmFriend?.online} />
-                  <h2>{dmPeer.username}</h2>
-                  <span className="head-meta" dir="auto">{activeDmFriend?.status_text || (activeDmFriend?.online ? "Online" : "Offline")}</span>
+                  <button
+                    type="button"
+                    className="head-profile-btn"
+                    onClick={(e) => {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      openProfileFor(dmPeer.id, dmPeer.username, { x: r.left, y: r.bottom + 8 });
+                    }}
+                  >
+                    <Avatar name={dmPeer.username} userId={dmPeer.id} avatarUpdatedAt={activeDmFriend?.avatar_updated_at ?? dmPeer.avatar_updated_at} size={26} online={activeDmFriend?.online} />
+                    <h2>{dmPeer.username}</h2>
+                  </button>
+                  <span className="head-meta" dir="auto">
+                    {activeDmFriend?.activity
+                      ? `Playing ${activeDmFriend.activity.name}`
+                      : activeDmFriend?.status_text || (activeDmFriend?.online ? "Online" : "Offline")}
+                  </span>
                 </div>
                 <div className="head-actions">
+                  {activeDmFriend?.online && (
+                    <>
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Phone size={15} strokeWidth={1.8} />}
+                        title={`Voice call ${dmPeer.username}`}
+                        aria-label={`Voice call ${dmPeer.username}`}
+                        onClick={() => void callEngine.start(dmPeer.id, dmPeer.username, activeDmFriend.avatar_updated_at, false)}
+                      />
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        icon={<Video size={15} strokeWidth={1.8} />}
+                        title={`Video call ${dmPeer.username}`}
+                        aria-label={`Video call ${dmPeer.username}`}
+                        onClick={() => void callEngine.start(dmPeer.id, dmPeer.username, activeDmFriend.avatar_updated_at, true)}
+                      />
+                    </>
+                  )}
                   <Button
                     size="sm"
                     variant={searchOpen ? "secondary" : "ghost"}
@@ -968,10 +1410,17 @@ export function Shell({
                 avatarVersions={avatarVersions}
                 searchOpen={searchOpen}
                 onSetSearchOpen={setSearchOpen}
+                onOpenProfile={openProfileFor}
               />
             </>
           ) : (
-            <FriendsPanel data={friends} reload={loadFriends} onOpenDm={openDm} unreadDms={unreadDms} />
+            <FriendsPanel
+              data={friends}
+              reload={loadFriends}
+              onOpenDm={openDm}
+              onOpenProfile={(f, anchor) => openProfileFor(f.id, f.username, anchor)}
+              unreadDms={unreadDms}
+            />
           )
         ) : guildView === "voice" && v.channel ? (
           <VoiceView />
@@ -1014,6 +1463,7 @@ export function Shell({
                 avatarVersions={avatarVersions}
                 searchOpen={searchOpen}
                 onSetSearchOpen={setSearchOpen}
+                onOpenProfile={openProfileFor}
               />
               {showMembers && (
                 <aside className="members-pane" aria-label="Server members">
@@ -1081,6 +1531,39 @@ export function Shell({
           )
         }
       />
+      <MiniProfile
+        profile={miniProfile}
+        onClose={() => setMiniProfile(null)}
+        onMessage={() => {
+          if (miniProfile) openDm({ id: miniProfile.id, username: miniProfile.username, avatar_updated_at: miniProfile.avatarUpdatedAt });
+        }}
+        onVoiceCall={() => {
+          if (miniProfile) void callEngine.start(miniProfile.id, miniProfile.username, miniProfile.avatarUpdatedAt, false);
+        }}
+        onVideoCall={() => {
+          if (miniProfile) void callEngine.start(miniProfile.id, miniProfile.username, miniProfile.avatarUpdatedAt, true);
+        }}
+        onRemote={() => {
+          if (miniProfile) void remote.request(miniProfile.id, miniProfile.username);
+        }}
+        onAddFriend={() => {
+          if (!miniProfile) return;
+          void api<{ status: string }>("/friends", "POST", { username: miniProfile.username })
+            .then((r) => {
+              toast(r.status === "accepted" ? `You and ${miniProfile.username} are now friends` : `Friend request sent to ${miniProfile.username}`);
+              loadFriends();
+            })
+            .catch((e) => toast((e as Error).message, "error"));
+        }}
+        onToggleClose={() => {
+          if (!miniProfile) return;
+          void api(`/friends/${miniProfile.id}/close`, "PUT", { close: !miniProfile.isClose })
+            .then(loadFriends)
+            .catch((e) => toast((e as Error).message, "error"));
+        }}
+        onOpenSettings={() => setDialog("settings")}
+      />
+      <CallLayer />
       <RemoteLayer />
     </div>
   );

@@ -560,6 +560,7 @@ pub async fn list_members(
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for m in rows {
+        let activity = s.hub.get_activity(&m.id).await;
         out.push(json!({
             "id": m.id,
             "username": m.username,
@@ -567,6 +568,7 @@ pub async fn list_members(
             "online": s.hub.is_online(&m.id).await,
             "status_text": m.status_text,
             "avatar_updated_at": m.avatar_updated_at,
+            "activity": activity,
         }));
     }
     Ok(Json(Value::Array(out)))
@@ -1050,6 +1052,7 @@ struct FriendOut {
     online: bool,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
+    activity: Option<crate::hub::GameActivity>,
 }
 
 pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
@@ -1066,6 +1069,7 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
     .await?;
     let mut friends = Vec::with_capacity(mine.len());
     for f in mine {
+        let activity = s.hub.get_activity(&f.id).await;
         friends.push(FriendOut {
             online: s.hub.is_online(&f.id).await,
             close: f.close != 0,
@@ -1074,6 +1078,7 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
             username: f.username,
             status_text: f.status_text,
             avatar_updated_at: f.avatar_updated_at,
+            activity,
         });
     }
     let incoming: Vec<(String, String)> = sqlx::query_as(
@@ -1237,6 +1242,7 @@ pub async fn friend_remove(
         return Err(ApiError::NotFound);
     }
     crate::remote::end_sessions_between(&s, &me, &other).await?;
+    crate::calls::end_calls_between(&s, &me, &other).await?;
     for uid in [&me, &other] {
         s.hub.send(uid, "friend.updated", json!({ "by": me })).await;
     }
@@ -1378,6 +1384,33 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
                 .send(peer, "typing", json!({ "scope": "dm", "peer_id": user, "user_id": user, "username": username }))
                 .await;
         }
+        "activity.update" => {
+            let game_id = msg.d.get("game_id").and_then(Value::as_str).map(str::trim).filter(|g| !g.is_empty());
+            match game_id {
+                Some(gid) => {
+                    if let Ok(Some(name)) = crate::games::lookup_game_name(s, gid).await {
+                        let act = s
+                            .hub
+                            .set_activity(
+                                user,
+                                crate::hub::GameActivity {
+                                    game_id: gid.to_string(),
+                                    name,
+                                    started_at: now(),
+                                    socket: socket_id,
+                                },
+                            )
+                            .await;
+                        crate::games::broadcast_activity(s, user, Some(&act)).await;
+                    }
+                }
+                None => {
+                    if s.hub.clear_activity(user, None).await {
+                        crate::games::broadcast_activity(s, user, None).await;
+                    }
+                }
+            }
+        }
         _ => {}
     }
 }
@@ -1459,9 +1492,13 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
     if let Some(old) = s.hub.voice_leave(&user, Some(socket_id)).await {
         broadcast_voice(&s, &old.guild_id.clone(), &old, false).await;
     }
-    // If the user now has no active connections, broadcast offline presence and end open remote sessions.
+    // If the user now has no active connections, broadcast offline presence, clear activity, and end open sessions/calls.
     if went_offline {
         broadcast_presence(&s, &user, false).await;
+        if s.hub.clear_activity(&user, None).await {
+            crate::games::broadcast_activity(&s, &user, None).await;
+        }
         let _ = crate::remote::end_sessions_for_user(&s, &user).await;
+        let _ = crate::calls::end_calls_for_user(&s, &user).await;
     }
 }

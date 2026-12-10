@@ -1,9 +1,12 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { AuthScreen, ConnectScreen, Offline, Splash } from "./components/AuthScreens";
+import { ContextMenuHost } from "./components/ContextMenu";
 import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
+import { activityTracker } from "./lib/activity";
 import { ApiError, api, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
+import { callEngine } from "./lib/call";
 import * as events from "./lib/events";
 import { remote } from "./lib/remote";
 import { useSettings } from "./lib/settings";
@@ -25,10 +28,13 @@ export default function App() {
     setToken(r.token);
     setUser(r.user);
     events.connect(r.token);
+    void activityTracker.start();
     setPhase("app");
   }, []);
 
   const logout = useCallback(() => {
+    activityTracker.stop();
+    void callEngine.end();
     void voice.leave();
     void remote.end();
     events.disconnect();
@@ -67,6 +73,7 @@ export default function App() {
           onChangeServer={() => { logout(); setPhase("connect"); }}
         />
       )}
+      <ContextMenuHost />
       <Toasts />
     </div>
   );

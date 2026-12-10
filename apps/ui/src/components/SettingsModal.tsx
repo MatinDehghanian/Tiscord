@@ -1,13 +1,15 @@
-import { Bell, Camera, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Camera, Gamepad2, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { api, uploadAvatar, type User } from "../lib/api";
+import { formatElapsed, useActivity } from "../lib/activity";
+import { api, gameIconUrl, uploadAvatar, type User } from "../lib/api";
 import { getServer, isDesktop } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { playMessageSound, requestNotificationPermission } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { keyLabel } from "../lib/util";
 import { Avatar } from "./Avatar";
+import { AvatarCropModal } from "./AvatarCropModal";
 import { Button, Input, Modal, Progress, Segmented, Select, Slider, Switch } from "./ui";
 
 function useDevices(open: boolean) {
@@ -128,10 +130,12 @@ export function SettingsModal({
   onChangeServer: () => void;
 }) {
   const s = useSettings();
-  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "voice" | "remote">("account");
+  const act = useActivity();
+  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote">("account");
   const [binding, setBinding] = useState(false);
   const [statusDraft, setStatusDraft] = useState(user.status_text ?? "");
   const [savingStatus, setSavingStatus] = useState(false);
+  const [cropFile, setCropFile] = useState<File | null>(null);
   const [uploadingAvatar, setUploadingAvatar] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
@@ -156,22 +160,31 @@ export function SettingsModal({
     }
   }
 
-  async function handleAvatarPick(file: File | undefined | null) {
+  function handleAvatarPick(file: File | undefined | null) {
     if (!file) return;
-    if (file.size > 2 * 1024 * 1024) {
-      toast("Avatar exceeds the 2 MB limit", "error");
+    if (avatarFileRef.current) avatarFileRef.current.value = "";
+    if (!file.type.startsWith("image/")) {
+      toast("Please select an image file", "error");
       return;
     }
+    if (file.size > 10 * 1024 * 1024) {
+      toast("Source image exceeds the 10 MB limit", "error");
+      return;
+    }
+    setCropFile(file);
+  }
+
+  async function uploadCroppedAvatar(cropped: File) {
     setUploadingAvatar(true);
     try {
-      const res = await uploadAvatar(file);
+      const res = await uploadAvatar(cropped);
       onUserUpdate({ avatar_updated_at: res.avatar_updated_at });
+      setCropFile(null);
       toast("Avatar updated");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
       setUploadingAvatar(false);
-      if (avatarFileRef.current) avatarFileRef.current.value = "";
     }
   }
 
@@ -226,6 +239,9 @@ export function SettingsModal({
           </button>
           <button type="button" className={"set-nav-item" + (tab === "notifications" ? " active" : "")} onClick={() => setTab("notifications")}>
             <Bell size={16} strokeWidth={1.8} /> Notifications
+          </button>
+          <button type="button" className={"set-nav-item" + (tab === "activity" ? " active" : "")} onClick={() => setTab("activity")}>
+            <Gamepad2 size={16} strokeWidth={1.8} /> Game Activity
           </button>
           <button type="button" className={"set-nav-item" + (tab === "voice" ? " active" : "")} onClick={() => setTab("voice")}>
             <Mic size={16} strokeWidth={1.8} /> Voice &amp; Audio
@@ -366,6 +382,53 @@ export function SettingsModal({
             </div>
           )}
 
+          {tab === "activity" && (
+            <div className="set-section">
+              <ToggleRow
+                title="Share running game activity"
+                hint={
+                  isDesktop
+                    ? "Automatically detects popular PC games using the server's game catalog and displays what you're playing."
+                    : "Automatic process detection runs in the Tiscord desktop app; on the web you can select a game manually below."
+                }
+                checked={s.gameDetectionEnabled}
+                onChange={(v) => updateSettings({ gameDetectionEnabled: v })}
+              />
+
+              <div className="act-preview-box">
+                {act.current ? (
+                  <div className="mp-act-row">
+                    <img className="mp-game-ico" src={gameIconUrl(act.current.game_id)} alt="" />
+                    <div className="mp-act-meta">
+                      <b>Playing {act.current.name}</b>
+                      <small>{act.detected ? "Detected automatically" : "Selected manually"} · {formatElapsed(act.current.started_at)} elapsed</small>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="act-none">
+                    <Gamepad2 size={18} strokeWidth={1.7} />
+                    <span>No game currently active</span>
+                  </div>
+                )}
+              </div>
+
+              <SettingRow
+                title="Manual game override"
+                hint={`Choose from ${act.catalog.length} games stored on this Tiscord server (used when no game is auto-detected).`}
+              >
+                <Select
+                  aria-label="Manual game activity"
+                  value={s.manualGameId ?? ""}
+                  items={[
+                    { value: "", label: "None (auto-detect only)" },
+                    ...act.catalog.map((g) => ({ value: g.id, label: `${g.name} (${g.category})` })),
+                  ]}
+                  onValueChange={(v) => updateSettings({ manualGameId: v || null })}
+                />
+              </SettingRow>
+            </div>
+          )}
+
           {tab === "voice" && (
             <div className="set-section">
               <div className="set-grid-2">
@@ -437,6 +500,12 @@ export function SettingsModal({
           )}
         </div>
       </div>
+      <AvatarCropModal
+        file={cropFile}
+        busy={uploadingAvatar}
+        onClose={() => setCropFile(null)}
+        onApply={uploadCroppedAvatar}
+      />
     </Modal>
   );
 }

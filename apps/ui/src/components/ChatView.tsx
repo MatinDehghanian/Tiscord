@@ -1,5 +1,6 @@
 import {
   Check,
+  Copy,
   CornerUpLeft,
   Download,
   ExternalLink,
@@ -17,6 +18,7 @@ import {
   SendHorizontal,
   SmilePlus,
   Trash2,
+  User as UserIcon,
   X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -42,6 +44,7 @@ import { mentionsUser, RichMessage } from "../lib/markdown";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
+import { type CtxItem, openContextMenu } from "./ContextMenu";
 import { Button, Spinner } from "./ui";
 
 const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "😮", "😢", "🙏", "💯"];
@@ -316,6 +319,7 @@ interface TimelineProps {
   avatarVersions: Record<string, number | null>;
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   loadPage: (before?: number) => Promise<TimelineMsg[]>;
   onSearch: (query: string) => Promise<TimelineMsg[]>;
   onSend: (content: string, attachmentId?: string, replyToId?: string) => Promise<unknown>;
@@ -347,6 +351,7 @@ function MessageTimeline({
   avatarVersions,
   searchOpen,
   onSetSearchOpen,
+  onOpenProfile,
   loadPage,
   onSearch,
   onSend,
@@ -765,11 +770,84 @@ function MessageTimeline({
                   (isMentioned ? " mentioned" : "") +
                   (flashId === m.id ? " flash" : "")
                 }
+                onContextMenu={(e) => {
+                  const anchorEl = (e.target instanceof HTMLElement ? e.target : null)?.closest("a[href]") as HTMLAnchorElement | null;
+                  const sel = window.getSelection()?.toString().trim();
+                  const items: CtxItem[] = [
+                    { kind: "emojis", emojis: QUICK_EMOJIS.slice(0, 6), onPick: (em) => triggerReact(m.id, em) },
+                    "separator",
+                    {
+                      label: "Reply",
+                      icon: <Reply size={14} strokeWidth={1.8} />,
+                      onSelect: () => { setReplyingTo(m); composerRef.current?.focus(); },
+                    },
+                    ...(sel
+                      ? [{
+                          label: "Copy Selection",
+                          icon: <Copy size={14} strokeWidth={1.8} />,
+                          onSelect: () => { void navigator.clipboard?.writeText(sel); toast("Copied selection"); },
+                        }]
+                      : []),
+                    ...(m.content
+                      ? [{
+                          label: "Copy Message Text",
+                          icon: <Copy size={14} strokeWidth={1.8} />,
+                          onSelect: () => { void navigator.clipboard?.writeText(m.content); toast("Message copied"); },
+                        }]
+                      : []),
+                    ...(anchorEl?.href
+                      ? [
+                          {
+                            label: "Open Link",
+                            icon: <ExternalLink size={14} strokeWidth={1.8} />,
+                            onSelect: () => window.open(anchorEl.href, "_blank", "noopener,noreferrer"),
+                          },
+                          {
+                            label: "Copy Link",
+                            icon: <Copy size={14} strokeWidth={1.8} />,
+                            onSelect: () => { void navigator.clipboard?.writeText(anchorEl.href); toast("Link copied"); },
+                          },
+                        ]
+                      : []),
+                    {
+                      label: `View ${m.author}'s Profile`,
+                      icon: <UserIcon size={14} strokeWidth={1.8} />,
+                      onSelect: () => onOpenProfile(m.authorId, m.author, { x: e.clientX, y: e.clientY }),
+                    },
+                    "separator",
+                    ...(mine
+                      ? [{
+                          label: "Edit Message",
+                          icon: <Pencil size={14} strokeWidth={1.8} />,
+                          onSelect: () => { setEditingId(m.id); setEditDraft(m.content); },
+                        }]
+                      : []),
+                    ...(canDelete
+                      ? [{
+                          label: "Delete Message",
+                          icon: <Trash2 size={14} strokeWidth={1.8} />,
+                          destructive: true,
+                          onSelect: () => void onDelete(m.id).catch((err) => toast((err as Error).message, "error")),
+                        }]
+                      : []),
+                  ];
+                  openContextMenu(e, items);
+                }}
               >
                 {grouped ? (
                   <time className="gutter">{timeOf(m.createdAt)}</time>
                 ) : (
-                  <Avatar name={m.author} userId={m.authorId} avatarUpdatedAt={avVer} size={38} />
+                  <button
+                    type="button"
+                    className="avatar-btn"
+                    aria-label={`View ${m.author}'s profile`}
+                    onClick={(e) => {
+                      const r = e.currentTarget.getBoundingClientRect();
+                      onOpenProfile(m.authorId, m.author, { x: r.right + 8, y: r.top });
+                    }}
+                  >
+                    <Avatar name={m.author} userId={m.authorId} avatarUpdatedAt={avVer} size={38} />
+                  </button>
                 )}
                 <div className="body">
                   {m.replyTo && (
@@ -785,7 +863,16 @@ function MessageTimeline({
                   )}
                   {!grouped && (
                     <div className="meta">
-                      <b className={m.author === selfName ? "me" : ""}>{m.author}</b>
+                      <button
+                        type="button"
+                        className={"author-btn" + (m.author === selfName ? " me" : "")}
+                        onClick={(e) => {
+                          const r = e.currentTarget.getBoundingClientRect();
+                          onOpenProfile(m.authorId, m.author, { x: r.left, y: r.bottom + 6 });
+                        }}
+                      >
+                        {m.author}
+                      </button>
                       <time>{timeOf(m.createdAt)}</time>
                       {m.editedAt && <span className="edited">(edited)</span>}
                     </div>
@@ -1123,6 +1210,7 @@ export function ChatView({
   avatarVersions,
   searchOpen,
   onSetSearchOpen,
+  onOpenProfile,
 }: {
   channel: Channel;
   selfId: string;
@@ -1132,6 +1220,7 @@ export function ChatView({
   avatarVersions: Record<string, number | null>;
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
 }) {
   return (
     <MessageTimeline
@@ -1149,6 +1238,7 @@ export function ChatView({
       avatarVersions={avatarVersions}
       searchOpen={searchOpen}
       onSetSearchOpen={onSetSearchOpen}
+      onOpenProfile={onOpenProfile}
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
         return (await api<Message[]>(`/channels/${channel.id}/messages${q}`)).map(fromChannelMsg);
@@ -1188,6 +1278,7 @@ export function DmView({
   avatarVersions,
   searchOpen,
   onSetSearchOpen,
+  onOpenProfile,
 }: {
   peer: User;
   selfId: string;
@@ -1195,6 +1286,7 @@ export function DmView({
   avatarVersions: Record<string, number | null>;
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
 }) {
   const mentionUsers = useMemo(
     () => [{ id: peer.id, username: peer.username, avatar_updated_at: peer.avatar_updated_at }],
@@ -1216,6 +1308,7 @@ export function DmView({
       avatarVersions={avatarVersions}
       searchOpen={searchOpen}
       onSetSearchOpen={onSetSearchOpen}
+      onOpenProfile={onOpenProfile}
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
         return (await api<DmMessage[]>(`/dms/${peer.id}/messages${q}`)).map(fromDmMsg);

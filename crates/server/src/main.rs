@@ -1,8 +1,10 @@
 mod api;
 mod auth;
+mod calls;
 mod config;
 mod dm;
 mod error;
+mod games;
 mod hub;
 mod livekit;
 mod remote;
@@ -92,6 +94,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/uploads/{id}", get(uploads::download))
         .route("/api/link-preview", get(unfurl::preview))
         .route("/api/link-preview/image", get(unfurl::preview_image))
+        .route("/api/games", get(games::list_games))
+        .route("/api/games/{id}/icon", get(games::game_icon))
+        .route("/api/calls", post(calls::start_call))
+        .route("/api/calls/{id}/respond", post(calls::respond_call))
+        .route("/api/calls/{id}/token", post(calls::call_token))
+        .route("/api/calls/{id}/end", post(calls::end_call))
         .route("/api/remote/request", post(remote::request))
         .route("/api/remote/{id}/respond", post(remote::respond))
         .route("/api/remote/{id}/token", post(remote::token))
@@ -110,6 +118,7 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
         .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
+    games::seed_games(&pool).await?;
     Ok(pool)
 }
 
@@ -689,5 +698,63 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let req_gone = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req_gone).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn games_catalog_activity_and_dm_calls() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "gamer_a").await;
+        let (tb, idb) = register(&app, "gamer_b").await;
+
+        // Server-stored games catalog & SVG logo
+        let (st, list) = call(&app, "GET", "/api/games", Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let arr = list.as_array().unwrap();
+        assert!(arr.len() >= 25);
+        assert!(arr.iter().any(|g| g["id"] == "cs2" && g["name"] == "Counter-Strike 2"));
+        let req_ico = Request::builder().method("GET").uri("/api/games/cs2/icon").body(Body::empty()).unwrap();
+        let res_ico = app.clone().oneshot(req_ico).await.unwrap();
+        assert_eq!(res_ico.status(), StatusCode::OK);
+        assert_eq!(res_ico.headers().get("content-type").unwrap(), "image/svg+xml; charset=utf-8");
+
+        // Become friends & come online
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "gamer_b"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        let _wsa = hub.register(&ida).await;
+        let mut wsb = hub.register(&idb).await;
+
+        // Game activity broadcast via WebSocket
+        api::handle_client_msg(&state, &ida, 1, &json!({"t": "activity.update", "d": {"game_id": "valorant"}}).to_string()).await;
+        let evt: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["t"], "activity.update");
+        assert_eq!(evt["d"]["activity"]["game_id"], "valorant");
+        assert_eq!(evt["d"]["activity"]["name"], "VALORANT");
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert_eq!(friends["friends"][0]["activity"]["game_id"], "valorant");
+
+        // 1-on-1 DM Call lifecycle: start -> token blocked while ringing -> accept -> token works -> end
+        let (st, c) = call(&app, "POST", "/api/calls", Some(&ta), json!({"peer_id": idb, "video": true})).await;
+        assert_eq!(st, StatusCode::OK, "{c}");
+        let cid = c["id"].as_str().unwrap().to_string();
+        let incoming: Value = serde_json::from_str(&wsb.recv().await.unwrap()).unwrap();
+        assert_eq!(incoming["t"], "call.incoming");
+        assert_eq!(incoming["d"]["id"], cid);
+        assert_eq!(incoming["d"]["video"], true);
+
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/respond"), Some(&ta), json!({"accept": true})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/respond"), Some(&tb), json!({"accept": true})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, tok) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(tok["token"].as_str().unwrap().split('.').count() == 3);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/end"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", &format!("/api/calls/{cid}/token"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
     }
 }

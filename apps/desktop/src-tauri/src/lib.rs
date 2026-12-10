@@ -1,5 +1,6 @@
 //! Tiscord desktop shell (Tauri 2). Hosts the shared web UI and owns the only code path that
 //! can inject mouse/keyboard input on this machine, behind a native consent dialog.
+mod games;
 mod ptt;
 
 use std::sync::mpsc::{Sender, channel};
@@ -144,6 +145,11 @@ fn ptt_set(app: AppHandle, monitor: State<'_, ptt::PttMonitor>, code: Option<Str
     monitor.set(app, code)
 }
 
+#[tauri::command]
+fn list_running_processes() -> Vec<String> {
+    games::list_running_processes()
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -163,7 +169,8 @@ pub fn run() {
             remote_revoke,
             remote_input,
             remote_set_display,
-            ptt_set
+            ptt_set,
+            list_running_processes
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.

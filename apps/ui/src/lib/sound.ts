@@ -65,6 +65,32 @@ export function playMuteSound(muted: boolean) {
   }
 }
 
+let ringTimer: number | null = null;
+
+export function startRingtone(kind: "incoming" | "outgoing") {
+  stopRingtone();
+  const pulse = () => {
+    if (!getSettings().soundsEnabled) return;
+    if (kind === "incoming") {
+      tone(659.25, 0, 0.14, 0.065);
+      tone(783.99, 0.16, 0.14, 0.065);
+      tone(987.77, 0.32, 0.22, 0.07);
+    } else {
+      tone(440, 0, 0.25, 0.045);
+      tone(480, 0, 0.25, 0.035);
+    }
+  };
+  pulse();
+  ringTimer = window.setInterval(pulse, kind === "incoming" ? 2100 : 2600);
+}
+
+export function stopRingtone() {
+  if (ringTimer !== null) {
+    window.clearInterval(ringTimer);
+    ringTimer = null;
+  }
+}
+
 export async function requestNotificationPermission(): Promise<boolean> {
   if (typeof Notification === "undefined") return false;
   if (Notification.permission === "granted") return true;

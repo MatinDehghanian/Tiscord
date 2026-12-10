@@ -102,6 +102,31 @@ export function avatarUrl(userId?: string, updatedAt?: number | null): string | 
   return `${getServer()}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
 }
 
+export function gameIconUrl(gameId: string): string {
+  return `${getServer()}/api/games/${encodeURIComponent(gameId)}/icon`;
+}
+
+export interface GameInfo {
+  id: string;
+  name: string;
+  exe_names: string[];
+  category: string;
+  color: string;
+}
+
+export interface GameActivity {
+  game_id: string;
+  name: string;
+  started_at: number;
+}
+
+export interface CallToken {
+  url: string;
+  token: string;
+  room: string;
+  video: boolean;
+}
+
 export interface Attachment { id: string; filename: string; mime: string; size: number }
 export interface ReplyRef { id: string; author: string; content: string }
 export interface Reaction { emoji: string; count: number; me: boolean }
@@ -143,6 +168,7 @@ export interface Friend {
   online: boolean;
   status_text?: string | null;
   avatar_updated_at?: number | null;
+  activity?: GameActivity | null;
 }
 export interface FriendsResponse { friends: Friend[]; incoming: User[]; outgoing: User[]; blocked: User[] }
 export interface Member {
@@ -152,6 +178,7 @@ export interface Member {
   online: boolean;
   status_text?: string | null;
   avatar_updated_at?: number | null;
+  activity?: GameActivity | null;
 }
 export interface VoiceMember { user_id: string; username: string; guild_id: string; channel_id: string }
 export interface VoiceToken { url: string; token: string; room: string }

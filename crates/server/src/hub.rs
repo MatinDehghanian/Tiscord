@@ -14,10 +14,20 @@ pub struct VoiceState {
     pub socket: u64,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct GameActivity {
+    pub game_id: String,
+    pub name: String,
+    pub started_at: i64,
+    #[serde(skip)]
+    pub socket: u64,
+}
+
 #[derive(Clone, Default)]
 pub struct Hub {
     inner: Arc<RwLock<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>>,
     voice: Arc<RwLock<HashMap<String, VoiceState>>>,
+    activity: Arc<RwLock<HashMap<String, GameActivity>>>,
 }
 
 #[derive(Serialize)]
@@ -74,6 +84,32 @@ impl Hub {
 
     pub async fn voice_in_guild(&self, guild_id: &str) -> Vec<VoiceState> {
         self.voice.read().await.values().filter(|v| v.guild_id == guild_id).cloned().collect()
+    }
+
+    pub async fn set_activity(&self, user_id: &str, act: GameActivity) -> GameActivity {
+        let mut map = self.activity.write().await;
+        // Preserve original started_at when the same game stays active across reconnects/updates.
+        let merged = match map.get(user_id) {
+            Some(existing) if existing.game_id == act.game_id => GameActivity {
+                started_at: existing.started_at,
+                ..act
+            },
+            _ => act,
+        };
+        map.insert(user_id.to_string(), merged.clone());
+        merged
+    }
+
+    pub async fn clear_activity(&self, user_id: &str, socket: Option<u64>) -> bool {
+        let mut map = self.activity.write().await;
+        match map.get(user_id) {
+            Some(a) if socket.is_none_or(|s| s == a.socket) => map.remove(user_id).is_some(),
+            _ => false,
+        }
+    }
+
+    pub async fn get_activity(&self, user_id: &str) -> Option<GameActivity> {
+        self.activity.read().await.get(user_id).cloned()
     }
 
     pub async fn is_online(&self, user_id: &str) -> bool {

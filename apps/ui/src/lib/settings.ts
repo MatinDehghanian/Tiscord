@@ -18,6 +18,8 @@ export interface Settings {
   pttKey: string; // KeyboardEvent.code
   soundsEnabled: boolean;
   desktopNotifications: boolean;
+  gameDetectionEnabled: boolean;
+  manualGameId: string | null;
 }
 
 const DEFAULTS: Settings = {
@@ -34,6 +36,8 @@ const DEFAULTS: Settings = {
   pttKey: "KeyV",
   soundsEnabled: true,
   desktopNotifications: false,
+  gameDetectionEnabled: true,
+  manualGameId: null,
 };
 
 const KEY = "tiscord.settings";

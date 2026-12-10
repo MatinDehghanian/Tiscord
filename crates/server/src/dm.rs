@@ -69,6 +69,7 @@ pub async fn block_user(
     tx.commit().await?;
 
     crate::remote::end_sessions_between(&s, &me, &target).await?;
+    crate::calls::end_calls_between(&s, &me, &target).await?;
     for uid in [&me, &target] {
         s.hub.send(uid, "friend.updated", json!({ "by": me })).await;
     }

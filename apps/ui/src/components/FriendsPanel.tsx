@@ -1,10 +1,12 @@
-import { Ban, Check, MessageSquare, MonitorUp, MoreHorizontal, Star, UserMinus, UserPlus, Users, X } from "lucide-react";
+import { Ban, Check, Copy, MessageSquare, MonitorUp, MoreHorizontal, Phone, Star, User as UserIcon, UserMinus, UserPlus, Users, Video, X } from "lucide-react";
 import { useState } from "react";
 
-import { api, type Friend, type FriendsResponse, type User } from "../lib/api";
+import { api, type Friend, type FriendsResponse, gameIconUrl, type User } from "../lib/api";
+import { callEngine } from "../lib/call";
 import { remote } from "../lib/remote";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
+import { openContextMenu } from "./ContextMenu";
 import { Button, DropdownMenu, Input } from "./ui";
 
 type Tab = "online" | "all" | "pending" | "blocked" | "add";
@@ -13,11 +15,13 @@ export function FriendsPanel({
   data,
   reload,
   onOpenDm,
+  onOpenProfile,
   unreadDms,
 }: {
   data: FriendsResponse;
   reload: () => void;
   onOpenDm: (u: User) => void;
+  onOpenProfile: (f: Friend, anchor: { x: number; y: number }) => void;
   unreadDms: Record<string, number>;
 }) {
   const [tab, setTab] = useState<Tab>("all");
@@ -56,33 +60,127 @@ export function FriendsPanel({
     const mutual = f.close && f.close_back;
     const unread = unreadDms[f.id] ?? 0;
     return (
-      <div className="f-row" key={f.id}>
-        <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={38} online={f.online} />
-        <div className="f-info">
-          <div className="f-name">
-            <b>{f.username}</b>
-            {mutual && <span className="pill pill-accent">Close Friend</span>}
-            {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+      <div
+        className="f-row"
+        key={f.id}
+        onContextMenu={(e) =>
+          openContextMenu(e, [
+            { kind: "header", label: f.username },
+            {
+              label: "View Profile",
+              icon: <UserIcon size={14} strokeWidth={1.8} />,
+              onSelect: () => onOpenProfile(f, { x: e.clientX, y: e.clientY }),
+            },
+            {
+              label: "Send Message",
+              icon: <MessageSquare size={14} strokeWidth={1.8} />,
+              onSelect: () => onOpenDm({ id: f.id, username: f.username, avatar_updated_at: f.avatar_updated_at }),
+            },
+            ...(f.online
+              ? [
+                  {
+                    label: "Voice Call",
+                    icon: <Phone size={14} strokeWidth={1.8} />,
+                    onSelect: () => void callEngine.start(f.id, f.username, f.avatar_updated_at, false),
+                  },
+                  {
+                    label: "Video Call",
+                    icon: <Video size={14} strokeWidth={1.8} />,
+                    onSelect: () => void callEngine.start(f.id, f.username, f.avatar_updated_at, true),
+                  },
+                ]
+              : []),
+            ...(mutual && f.online
+              ? [
+                  {
+                    label: "Ask to Remote Desktop",
+                    icon: <MonitorUp size={14} strokeWidth={1.8} />,
+                    onSelect: () => void remote.request(f.id, f.username),
+                  },
+                ]
+              : []),
+            "separator",
+            {
+              label: f.close ? "Remove Close Friend" : "Mark as Close Friend",
+              icon: <Star size={14} strokeWidth={1.8} />,
+              onSelect: () => act(api(`/friends/${f.id}/close`, "PUT", { close: !f.close })),
+            },
+            {
+              label: "Copy Username",
+              icon: <Copy size={14} strokeWidth={1.8} />,
+              onSelect: () => {
+                void navigator.clipboard?.writeText(f.username);
+                toast("Username copied");
+              },
+            },
+            "separator",
+            {
+              label: "Remove Friend",
+              icon: <UserMinus size={14} strokeWidth={1.8} />,
+              destructive: true,
+              onSelect: () => act(api(`/friends/${f.id}`, "DELETE"), `Removed ${f.username}`),
+            },
+            {
+              label: "Block User",
+              icon: <Ban size={14} strokeWidth={1.8} />,
+              destructive: true,
+              onSelect: () => act(api(`/blocks/${f.id}`, "POST"), `Blocked ${f.username}`),
+            },
+          ])
+        }
+      >
+        <button
+          type="button"
+          className="f-profile-btn"
+          onClick={(e) => {
+            const r = e.currentTarget.getBoundingClientRect();
+            onOpenProfile(f, { x: r.left, y: r.bottom + 6 });
+          }}
+        >
+          <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={38} online={f.online} />
+          <div className="f-info">
+            <div className="f-name">
+              <b>{f.username}</b>
+              {mutual && <span className="pill pill-accent">Close Friend</span>}
+              {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+            </div>
+            {f.activity ? (
+              <small className="game-line">
+                <img className="game-mini-ico" src={gameIconUrl(f.activity.game_id)} alt="" />
+                <span>Playing <b>{f.activity.name}</b></span>
+              </small>
+            ) : (
+              <small>
+                {f.close && !f.close_back
+                  ? "Waiting for them to mark you as Close Friend"
+                  : f.status_text
+                    ? f.status_text
+                    : f.online
+                      ? "Online"
+                      : "Offline"}
+              </small>
+            )}
           </div>
-          <small>
-            {f.close && !f.close_back
-              ? "Waiting for them to mark you as Close Friend"
-              : f.status_text
-                ? f.status_text
-                : f.online
-                  ? "Online"
-                  : "Offline"}
-          </small>
-        </div>
+        </button>
         <div className="f-actions">
           <Button
             size="sm"
             variant="secondary"
             icon={<MessageSquare size={15} strokeWidth={1.8} />}
-            onClick={() => onOpenDm({ id: f.id, username: f.username })}
+            onClick={() => onOpenDm({ id: f.id, username: f.username, avatar_updated_at: f.avatar_updated_at })}
           >
             Message
           </Button>
+          {f.online && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Phone size={15} strokeWidth={1.8} />}
+              title={`Call ${f.username}`}
+              aria-label={`Call ${f.username}`}
+              onClick={() => void callEngine.start(f.id, f.username, f.avatar_updated_at, false)}
+            />
+          )}
           {mutual && f.online && (
             <Button
               size="sm"
