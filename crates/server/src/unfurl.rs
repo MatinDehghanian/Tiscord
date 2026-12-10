@@ -135,7 +135,7 @@ fn validate_url(raw: &str) -> Result<Url, ApiError> {
         return Err(ApiError::BadRequest("invalid url"));
     }
     let normalized = if !trimmed.contains("://") && !trimmed.contains(' ') {
-        // Allow bare domain inputs like "pirategames.ir" or "www.pirategames.ir"
+        // Allow bare domain inputs like "example.ir" or "www.example.ir"
         // as long as they don't look like another scheme (e.g. "javascript:...").
         let first_seg = trimmed.split('/').next().unwrap_or("");
         let has_non_port_colon = first_seg.split_once(':').is_some_and(|(_, after)| {
@@ -578,10 +578,10 @@ mod tests {
 
     #[test]
     fn normalizes_bare_domains_and_blocks_bad_schemes() {
-        assert_eq!(validate_url("pirategames.ir").unwrap().as_str(), "https://pirategames.ir/");
+        assert_eq!(validate_url("example.ir").unwrap().as_str(), "https://example.ir/");
         assert_eq!(
-            validate_url("www.pirategames.ir/games").unwrap().as_str(),
-            "https://www.pirategames.ir/games"
+            validate_url("www.example.ir/games").unwrap().as_str(),
+            "https://www.example.ir/games"
         );
         assert_eq!(validate_url("http://example.com").unwrap().as_str(), "http://example.com/");
         assert!(validate_url("javascript:alert(1)").is_err());
@@ -589,10 +589,10 @@ mod tests {
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("user:pass@example.com").is_err());
         assert_eq!(
-            www_fallback_url(&Url::parse("https://pirategames.ir/games").unwrap()).unwrap().as_str(),
-            "https://www.pirategames.ir/games"
+            www_fallback_url(&Url::parse("https://example.ir/games").unwrap()).unwrap().as_str(),
+            "https://www.example.ir/games"
         );
-        assert!(www_fallback_url(&Url::parse("https://www.pirategames.ir/").unwrap()).is_none());
+        assert!(www_fallback_url(&Url::parse("https://www.example.ir/").unwrap()).is_none());
         assert!(www_fallback_url(&Url::parse("https://1.1.1.1/").unwrap()).is_none());
     }
 
@@ -600,14 +600,14 @@ mod tests {
     fn extracts_raster_favicon_and_skips_svg() {
         let html = r#"
             <html><head>
-              <title>Pirate Games</title>
+              <title>Example Portal</title>
               <link rel="icon" type="image/svg+xml" href="/favicon.svg">
               <link rel="icon" type="image/png" href="/favicon-96.png">
               <link rel="apple-touch-icon" href="/apple-touch-icon.png">
             </head></html>
         "#;
-        let base = Url::parse("https://www.pirategames.ir/").unwrap();
+        let base = Url::parse("https://www.example.ir/").unwrap();
         let p = extract_preview(&base, html).unwrap();
-        assert_eq!(p.icon.as_deref(), Some("https://www.pirategames.ir/apple-touch-icon.png"));
+        assert_eq!(p.icon.as_deref(), Some("https://www.example.ir/apple-touch-icon.png"));
     }
 }

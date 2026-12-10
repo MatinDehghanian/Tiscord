@@ -22,6 +22,11 @@ services:
       LIVEKIT_HTTP_URL: ${LIVEKIT_HTTP_URL:-http://127.0.0.1:7880}
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
       LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecretdevsecretdevsecretdevsecret}
+      TISCORD_SEED_DEFAULT_GUILD: ${TISCORD_SEED_DEFAULT_GUILD:-true}
+      TISCORD_ADMIN_USER: ${TISCORD_ADMIN_USER:-}
+      TISCORD_ADMIN_PASS: ${TISCORD_ADMIN_PASS:-}
+      TISCORD_INSTANCE_OWNER: ${TISCORD_INSTANCE_OWNER:-}
+      TISCORD_PRIMARY_GUILD: ${TISCORD_PRIMARY_GUILD:-}
     volumes:
       - tiscord-data:/data
     depends_on: [livekit]

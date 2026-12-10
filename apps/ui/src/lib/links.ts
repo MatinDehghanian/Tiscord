@@ -77,7 +77,7 @@ export function findLinks(text: string): LinkMatch[] {
       const prev = text[start - 1];
       if (PREV_BLOCK_RE.test(prev)) continue;
       // Reject ASCII pseudo-schemes like "mailto:foo.com" or "js:bar.com",
-      // while allowing non-ASCII prefixes like "لینک:pirategames.ir".
+      // while allowing non-ASCII prefixes like "لینک:example.ir".
       if (prev === ":" && start >= 2 && /[a-zA-Z]/.test(text[start - 2])) continue;
     }
 

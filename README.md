@@ -1,81 +1,156 @@
 # Tiscord
 
-Lightweight, self-hostable voice chat: TeamSpeak-style simplicity with Discord-style features
-(servers, text + voice channels, screen share, friends) and an **Ask to Remote Desktop** feature
-for Close Friends. Windows, macOS and web.
+**Lightweight, self-hosted private voice & community chat** — TeamSpeak-grade audio simplicity meets Discord-grade community features, plus mutually consented **Ask to Remote Desktop** for Close Friends. Runs on **Web**, **Windows**, **macOS**, and **Linux**.
 
-## How it is built (reuse first)
+Built for **private self-hosted communities**: every fresh deployment automatically boots with a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas so your private host never turns into an unmanaged public free-for-all.
+
+---
+
+## Key Features
+
+### Voice & TeamSpeak-Grade Audio
+- Ultra-low-latency voice, video, and screen sharing powered by **LiveKit SFU**
+- On-device **RNNoise** neural noise suppression, **Push-to-Talk**, and custom audio input/output selection
+- **Per-user volume (0–200% boost)** and **Local Mute** (mute someone just for yourself)
+- **Server Mute / Server Deafen**, **Disconnect**, **Priority Speaker**, **Whisper Lists**, **Poke**, **Soundboard**, **Password-Protected Voice Channels**, and automatic **AFK Channel** movement
+- **Drag & Drop Voice Moderation**: moderators with `Move Members` can drag any voice participant directly onto another voice channel
+
+### Private Self-Hosted Governance & 24-Bit RBAC
+- **Embedded Default Hub Server (`Squad`)**: first registered user (or optional `TISCORD_ADMIN_USER`/`TISCORD_ADMIN_PASS` on boot) becomes Instance Owner with a complete ready-to-use server (`Start Here`, `Community`, `Voice & Gaming`, pinned guides, default roles)
+- **Role-Based Server Creation Quotas**: configure `max_owned_servers` per role inside your Primary Hub Server (`0` = blocked, `1..10`, or `Unlimited`) so only trusted roles (e.g. `VIP`, `Moderator`, `Founder`) can create additional servers
+- **Platform Governance (`Security & Limits`)**: open/closed registrations, auto-join new users to the main server, emergency **Pause All Invites** lockdown, **Chat Verification Levels** (account age / membership duration), global anti-abuse limits (channels, categories, roles, members, max upload MB), and password-verified **Ownership Transfer**
+- **24-Bit Granular Permissions & Per-Channel Overrides** with strict anti-privilege-escalation and role hierarchy enforcement
+
+### Discord-Grade Community & UX
+- **Zero-Lag React 19 UI** with Dark/Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** (full English + Persian/RTL support)
+- **Drag & Drop Sorting** for servers in the rail, categories, channels (within & across categories), voice participants, and role hierarchy
+- **Rich Chat**: Markdown, replies, emoji reactions, pins, threads, full-text search (`Ctrl+F`), slowmode, AutoMod (word filter, link blocking, mention cap, auto-timeout), instant attachment preview & image lightbox, and **SSRF-safe Website Link Previews** (with automatic `https://` normalization for bare domains)
+- **Server Pro Tools**: Custom Server Icon & Banner with cropper, User Profile Banner/Bio/Status bubble, Custom Emojis & Stickers, Managed Invites (expiry & max uses), Bans with reasons + message purge, Audit Log, and Server Templates
+- **Friends, Calls & Game Activity**: 1-on-1 DMs, Voice/Video calls, server-backed **Game Activity Detection**, and **Ask to Remote Desktop** for mutual Close Friends
+
+---
+
+## Architecture (Reuse First)
 
 | Concern | Component | License |
 |---|---|---|
-| Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + livekit-client / Rust SDK | Apache-2.0 |
-| API + realtime | axum, tokio, sqlx (SQLite) | MIT / Apache-2.0 |
-| Auth | argon2 password hashes, JWT | MIT / Apache-2.0 |
-| UI | React 19 + Vite (lightweight zero-lag Dark/Light UI, bundled Inter + Vazirmatn) | MIT |
-| Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (runs on-device) | MIT / BSD-3 |
-| Desktop app | Tauri 2 wrapping `apps/ui` | MIT / Apache-2.0 |
-| Remote input injection | enigo | MIT |
+| Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + `livekit-client` / Rust SDK | Apache-2.0 |
+| API + realtime WebSockets | `axum`, `tokio`, `sqlx` (SQLite WAL) | MIT / Apache-2.0 |
+| Authentication & security | `argon2` (Argon2id), JWT, per-IP & per-user rate limiters | MIT / Apache-2.0 |
+| Frontend UI | React 19 + Vite + Lucide icons + bundled Inter & Vazirmatn | MIT |
+| Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (on-device WASM) | MIT / BSD-3 |
+| Desktop app | Tauri 2 (`apps/desktop`) wrapping `apps/ui` | MIT / Apache-2.0 |
+| Remote input injection | `enigo` | MIT |
 
-RustDesk was evaluated and not embedded: it is AGPL-3.0.
+*(RustDesk was evaluated and intentionally not embedded due to AGPL-3.0.)*
 
-## Run it
+---
+
+## Quick Start (Docker Compose)
 
 ```sh
 cd deploy
-export TISCORD_JWT_SECRET=$(openssl rand -hex 32)
-docker compose up --build
-# open http://localhost:8080
+cp .env.example .env
+# Edit deploy/.env and set TISCORD_JWT_SECRET and LIVEKIT_API_SECRET
+# (Update matching key/secret in deploy/livekit.yaml)
+docker compose up -d --build
+# Open http://localhost:8080
 ```
 
-The web UI is built with `cd apps/ui && npm ci && npm run build` (Docker does this for you).
-For development: run a LiveKit server (`livekit-server --dev`, key `devkey`, secret `secret`; then set
-`LIVEKIT_API_SECRET=secret`) and `cargo run -p tiscord-server`.
-Browsers only expose the microphone and screen capture on `https://` or `localhost`, so put a TLS
-reverse proxy (and `wss://` LiveKit URL) in front for real deployments.
-
-Config (env): `TISCORD_BIND`, `DATABASE_URL`, `TISCORD_JWT_SECRET`, `LIVEKIT_URL`,
-`LIVEKIT_HTTP_URL` (optional; defaults to `LIVEKIT_URL` with `ws`→`http`), `LIVEKIT_API_KEY`,
-`LIVEKIT_API_SECRET`, `TISCORD_WEB_DIR` (default `apps/ui/dist`), `TISCORD_UPLOAD_DIR` (default `uploads`).
-For HTTPS/WSS in production, see `deploy/.env.example` and run `docker compose --profile tls up -d --build`.
-
-## Ask to Remote Desktop: rules enforced by the server
-
-1. Both users must have marked each other as **Close Friend** (mutual; one-sided is not enough).
-2. The host must be online and must **accept every session** and choose `view` or `control`.
-3. Session tokens are 5 minutes long. The controller can never publish media, and can send input
-   events (data channel) only in `control` mode.
-4. Either side can end the session; removing the Close Friend flag or disconnecting ends open
-   sessions and evicts the LiveKit room server-side via LiveKit `RoomService`.
-
-Host side (desktop app only): control mode needs a **second, native confirmation dialog** that web
-content cannot click, input is injected only while that grant is active (bound to the session ID),
-only from the session's authenticated peer, and `Ctrl/Cmd+Alt+Shift+Q` revokes it instantly (also
-releases held keys/buttons). The browser can host view-only sessions and can act as controller.
-
-Known gaps: screen capture uses the webview's `getDisplayMedia`, which may not work in macOS's
-WKWebView, so a native capture path (xcap) may be needed there; multi-monitor or single-window
-shares map pointer coordinates to the primary display; Windows elevated/UAC windows and the macOS
-login screen cannot be controlled.
-
-## Desktop app
+### Production HTTPS / WSS (Automatic Let's Encrypt via Caddy)
+Browsers only expose microphone and screen capture over `https://` or `localhost`. For real servers:
+1. Set `TISCORD_DOMAIN`, `LIVEKIT_DOMAIN`, `LIVEKIT_URL=wss://<LIVEKIT_DOMAIN>`, and strong secrets in `deploy/.env`.
+2. Start with the TLS profile:
 
 ```sh
-sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev   # Linux only
-cd apps/desktop && npm i && npx tauri dev   # builds apps/ui automatically
+cd deploy
+docker compose --profile tls up -d --build
 ```
-Enter your server URL on the login screen. On macOS grant Screen Recording and Accessibility when asked.
-The UI is bundled by Vite (`apps/ui`), including `livekit-client`, so the app never loads code from a CDN.
-For UI development: run the server on :8080, then `cd apps/ui && npm i && npm run dev` (proxies /api and /ws).
 
-## Roadmap
+---
 
-1. Native screen capture fallback (`xcap` / ScreenCaptureKit) for macOS WKWebView.
-2. Message search, reactions/replies, voice DMs.
-3. Signed installers & Tauri auto-updater releases.
+## Environment Variables
 
-## Tests
+| Variable | Default | Description |
+|---|---|---|
+| `TISCORD_BIND` | `0.0.0.0:8080` | HTTP/WS bind address |
+| `DATABASE_URL` | `sqlite://tiscord.db?mode=rwc` | SQLite database connection URL |
+| `TISCORD_JWT_SECRET` | *(required in prod)* | Long random secret (`openssl rand -hex 32`) |
+| `LIVEKIT_URL` | `ws://localhost:7880` | Public LiveKit URL for clients (`wss://` in prod) |
+| `LIVEKIT_HTTP_URL` | derived from `LIVEKIT_URL` | Internal HTTP URL for LiveKit RoomService calls |
+| `LIVEKIT_API_KEY` | `devkey` | LiveKit API key (must match `livekit.yaml`) |
+| `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
+| `TISCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
+| `TISCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
+| `TISCORD_SEED_DEFAULT_GUILD` | `true` | Auto-seed the default **Squad** Main Hub Server on fresh installs |
+| `TISCORD_ADMIN_USER` | *(optional)* | Unattended first-boot owner username (requires `TISCORD_ADMIN_PASS`) |
+| `TISCORD_ADMIN_PASS` | *(optional)* | Unattended first-boot owner password (8–128 chars) |
+| `TISCORD_INSTANCE_OWNER` | *(optional)* | Override/bootstrap instance owner by username or user ID |
+| `TISCORD_PRIMARY_GUILD` | *(optional)* | Override/bootstrap Primary Hub Server by name or guild ID |
 
-`cargo test -p tiscord-server -p tiscord-remote` covers the policy: mutual Close Friend requirement, host consent, view/control token
-scoping, revocation, the guild/text/voice-token flow, and the host-side input gate (no injection without a control grant).
+---
 
-License: MIT.
+## Local Development
+
+```sh
+# 1. Start a local LiveKit dev server (key: devkey, secret: secret)
+livekit-server --dev
+
+# 2. Build UI once (or run Vite dev server in another terminal)
+cd apps/ui && npm ci && npm run build
+
+# 3. Run the Rust server
+LIVEKIT_API_SECRET=secret cargo run -p tiscord-server
+# Open http://localhost:8080
+
+# Optional: hot-reload UI dev server (proxies /api and /ws to :8080)
+cd apps/ui && npm run dev
+```
+
+### Desktop App (Tauri 2)
+
+```sh
+# Linux system dependencies only:
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+
+cd apps/desktop && npm i && npx tauri dev
+```
+
+Enter your server URL on the login screen. On macOS, grant Screen Recording and Accessibility permissions when prompted.
+
+---
+
+## Ask to Remote Desktop (Security Rules)
+
+1. Both users must have mutually marked each other as **Close Friend** (one-sided is rejected).
+2. The host must be online and explicitly **accept every session**, choosing `view` or `control`.
+3. Session tokens expire in 5 minutes; the controller can never publish media and can only send input events in `control` mode.
+4. Either side can end the session at any time; removing Close Friend or disconnecting evicts the LiveKit room server-side via `RoomService`.
+5. On the desktop host, `control` mode requires a **second native OS confirmation dialog** that web content cannot click, input injection is bound to the active session ID and authenticated peer, and **`Ctrl/Cmd+Alt+Shift+Q`** immediately revokes control and releases all held keys/buttons.
+
+---
+
+## Testing & Verification
+
+```sh
+# Backend & remote policy tests + strict Clippy
+cargo test -p tiscord-server -p tiscord-remote
+cargo clippy -p tiscord-server -p tiscord-remote --all-targets -- -D warnings
+
+# Frontend typecheck & production build
+cd apps/ui && npm run build
+
+# Desktop crate tests
+cargo test -p tiscord-desktop
+```
+
+---
+
+## Security & Contributing
+
+- Security model and responsible disclosure: see [SECURITY.md](SECURITY.md)
+- Development guidelines and pull requests: see [CONTRIBUTING.md](CONTRIBUTING.md)
+
+## License
+
+Licensed under the [MIT License](LICENSE).

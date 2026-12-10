@@ -2,9 +2,16 @@
 *.db
 *.db-*
 .env
+.env.*
+!.env.example
+*.log
 node_modules
 apps/desktop/src-tauri/gen
 apps/desktop/src-tauri/target
 apps/ui/dist
 uploads/
 .playwright-mcp/
+.agents/
+skills-lock.json
+.DS_Store
+Thumbs.db
