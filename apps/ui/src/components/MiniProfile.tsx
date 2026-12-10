@@ -17,7 +17,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
-import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus } from "../lib/api";
+import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus, userBannerUrl } from "../lib/api";
 import { hueFor } from "../lib/util";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
@@ -38,6 +38,8 @@ export interface MiniProfileData {
   canPoke?: boolean;
   statusText?: string | null;
   avatarUpdatedAt?: number | null;
+  bio?: string | null;
+  bannerUpdatedAt?: number | null;
   activity?: GameActivity | null;
   isSelf?: boolean;
   isFriend?: boolean;
@@ -147,6 +149,8 @@ export function MiniProfile({
 
   const hue = hueFor(profile.username);
   const topColor = profile.roles?.[0]?.color;
+  const topIcon = profile.roles?.find((r) => r.icon)?.icon;
+  const bannerSrc = userBannerUrl(profile.id, profile.bannerUpdatedAt);
   const elapsed = profile.activity ? formatElapsed(profile.activity.started_at) : "";
   void tick;
   const localMuted = !profile.isSelf && voice.isUserMuted(profile.id);
@@ -165,12 +169,16 @@ export function MiniProfile({
       aria-label={`${profile.username} profile`}
     >
       <div
-        className="mp-banner"
-        style={{
-          background: topColor
-            ? `linear-gradient(135deg, ${topColor}, oklch(0.32 0.08 ${hue}))`
-            : `linear-gradient(135deg, oklch(0.55 0.16 ${hue}), oklch(0.38 0.18 ${hue + 45}))`,
-        }}
+        className={"mp-banner" + (bannerSrc ? " has-img" : "")}
+        style={
+          bannerSrc
+            ? { backgroundImage: `url(${bannerSrc})` }
+            : {
+                background: topColor
+                  ? `linear-gradient(135deg, ${topColor}, oklch(0.32 0.08 ${hue}))`
+                  : `linear-gradient(135deg, oklch(0.55 0.16 ${hue}), oklch(0.38 0.18 ${hue + 45}))`,
+              }
+        }
       />
       <div className="mp-head">
         <div className="mp-avatar-ring">
@@ -199,7 +207,10 @@ export function MiniProfile({
 
       <div className="mp-body">
         <div className="mp-identity">
-          <h3 style={topColor ? { color: topColor } : undefined}>{profile.username}</h3>
+          <h3 style={topColor ? { color: topColor } : undefined}>
+            {topIcon && <span className="role-ico-inline">{topIcon}</span>}
+            {profile.username}
+          </h3>
           <small>{presenceLabel(profile.presenceStatus, profile.online)}</small>
         </div>
 
@@ -232,11 +243,18 @@ export function MiniProfile({
           </div>
         )}
 
+        {profile.bio && (
+          <div className="mp-bio">
+            <div className="mp-bio-head">About Me</div>
+            <p dir="auto">{profile.bio}</p>
+          </div>
+        )}
+
         {profile.roles && profile.roles.length > 0 && (
           <div className="mp-roles">
             {profile.roles.map((r) => (
               <span key={r.id} className="mp-role-tag" style={{ borderColor: r.color, color: r.color }}>
-                <i className="role-dot" style={{ background: r.color }} />
+                {r.icon ? <span className="role-ico-tag">{r.icon}</span> : <i className="role-dot" style={{ background: r.color }} />}
                 {r.name}
               </span>
             ))}

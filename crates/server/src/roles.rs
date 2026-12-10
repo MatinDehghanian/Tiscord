@@ -62,6 +62,8 @@ pub struct RoleOut {
     pub permissions: i64,
     pub position: i64,
     pub is_default: bool,
+    pub hoist: bool,
+    pub icon: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -73,6 +75,8 @@ struct RoleRow {
     permissions: i64,
     position: i64,
     is_default: i64,
+    hoist: i64,
+    icon: String,
 }
 
 impl From<RoleRow> for RoleOut {
@@ -85,6 +89,8 @@ impl From<RoleRow> for RoleOut {
             permissions: r.permissions,
             position: r.position,
             is_default: r.is_default != 0,
+            hoist: r.hoist != 0,
+            icon: r.icon,
         }
     }
 }
@@ -95,6 +101,24 @@ pub struct MemberRoleTag {
     pub name: String,
     pub color: String,
     pub position: i64,
+    pub hoist: bool,
+    pub icon: String,
+}
+
+#[derive(sqlx::FromRow)]
+struct MemberRoleJoinRow {
+    user_id: String,
+    id: String,
+    name: String,
+    color: String,
+    position: i64,
+    permissions: i64,
+    hoist: i64,
+    icon: String,
+}
+
+fn clean_role_icon(raw: &str) -> String {
+    raw.trim().chars().take(8).collect()
 }
 
 fn valid_color(raw: &str) -> bool {
@@ -350,8 +374,8 @@ pub async fn load_guild_member_roles(
     .await?
     .unwrap_or(DEFAULT_EVERYONE_PERMS);
 
-    let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT mr.user_id, r.id, r.name, r.color, r.position, r.permissions
+    let rows: Vec<MemberRoleJoinRow> = sqlx::query_as(
+        "SELECT mr.user_id, r.id, r.name, r.color, r.position, r.permissions, r.hoist, r.icon
          FROM member_roles mr
          JOIN guild_roles r ON r.id = mr.role_id
          WHERE mr.guild_id = ?
@@ -363,11 +387,18 @@ pub async fn load_guild_member_roles(
 
     let mut tags: HashMap<String, Vec<MemberRoleTag>> = HashMap::new();
     let mut extra_perms: HashMap<String, i64> = HashMap::new();
-    for (uid, id, name, color, position, perms) in rows {
-        tags.entry(uid.clone())
+    for r in rows {
+        tags.entry(r.user_id.clone())
             .or_default()
-            .push(MemberRoleTag { id, name, color, position });
-        *extra_perms.entry(uid).or_insert(0) |= perms;
+            .push(MemberRoleTag {
+                id: r.id,
+                name: r.name,
+                color: r.color,
+                position: r.position,
+                hoist: r.hoist != 0,
+                icon: r.icon,
+            });
+        *extra_perms.entry(r.user_id).or_insert(0) |= r.permissions;
     }
     Ok((default_perms, tags, extra_perms))
 }
@@ -394,7 +425,7 @@ pub async fn list_roles(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<RoleRow> = sqlx::query_as(
-        "SELECT id, guild_id, name, color, permissions, position, is_default
+        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon
          FROM guild_roles WHERE guild_id = ?
          ORDER BY is_default ASC, position DESC, created_at ASC",
     )
@@ -413,6 +444,10 @@ pub struct RoleCreateBody {
     permissions: i64,
     #[serde(default)]
     position: Option<i64>,
+    #[serde(default)]
+    hoist: bool,
+    #[serde(default)]
+    icon: String,
 }
 
 fn default_role_color() -> String {
@@ -442,10 +477,11 @@ pub async fn create_role(
     .unwrap_or(0);
     let position = b.position.unwrap_or(max_pos + 1).clamp(1, 10_000);
     let permissions = b.permissions & PERM_ALL;
+    let icon = clean_role_icon(&b.icon);
     let id = new_id();
     sqlx::query(
-        "INSERT INTO guild_roles (id, guild_id, name, color, permissions, position, is_default, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?)",
+        "INSERT INTO guild_roles (id, guild_id, name, color, permissions, position, is_default, hoist, icon, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&guild)
@@ -453,6 +489,8 @@ pub async fn create_role(
     .bind(&b.color)
     .bind(permissions)
     .bind(position)
+    .bind(b.hoist as i64)
+    .bind(&icon)
     .bind(now())
     .execute(&s.db)
     .await?;
@@ -465,6 +503,8 @@ pub async fn create_role(
         permissions,
         position,
         is_default: false,
+        hoist: b.hoist,
+        icon,
     };
     log_audit(&s, &guild, &me, "role.created", Some(&role.id), &role.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
@@ -477,6 +517,8 @@ pub struct RoleUpdateBody {
     color: Option<String>,
     permissions: Option<i64>,
     position: Option<i64>,
+    hoist: Option<bool>,
+    icon: Option<String>,
 }
 
 pub async fn update_role(
@@ -487,7 +529,7 @@ pub async fn update_role(
 ) -> ApiResult<Json<RoleOut>> {
     require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
     let existing: RoleRow = sqlx::query_as(
-        "SELECT id, guild_id, name, color, permissions, position, is_default
+        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon
          FROM guild_roles WHERE id = ? AND guild_id = ?",
     )
     .bind(&role_id)
@@ -521,15 +563,29 @@ pub async fn update_role(
     } else {
         b.position.unwrap_or(existing.position).clamp(1, 10_000)
     };
+    let hoist = if existing.is_default != 0 {
+        false
+    } else {
+        b.hoist.unwrap_or(existing.hoist != 0)
+    };
+    let icon = if existing.is_default != 0 {
+        String::new()
+    } else {
+        b.icon.as_deref().map(clean_role_icon).unwrap_or(existing.icon)
+    };
 
-    sqlx::query("UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ? WHERE id = ?")
-        .bind(&name)
-        .bind(&color)
-        .bind(permissions)
-        .bind(position)
-        .bind(&role_id)
-        .execute(&s.db)
-        .await?;
+    sqlx::query(
+        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&color)
+    .bind(permissions)
+    .bind(position)
+    .bind(hoist as i64)
+    .bind(&icon)
+    .bind(&role_id)
+    .execute(&s.db)
+    .await?;
 
     let out = RoleOut {
         id: role_id,
@@ -539,6 +595,8 @@ pub async fn update_role(
         permissions,
         position,
         is_default: existing.is_default != 0,
+        hoist,
+        icon,
     };
     log_audit(&s, &guild, &me, "role.updated", Some(&out.id), &out.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;

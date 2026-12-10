@@ -361,6 +361,7 @@ pub async fn post_thread_message(
     if content.is_empty() || content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be 1-4000 characters"));
     }
+    crate::server_pro::check_automod(&s, &guild_id, &me, content).await?;
     let id = new_id();
     let ts = now();
     sqlx::query("INSERT INTO thread_messages (id, thread_id, author_id, content, created_at) VALUES (?, ?, ?, ?, ?)")

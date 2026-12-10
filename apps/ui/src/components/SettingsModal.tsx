@@ -1,8 +1,8 @@
-import { Bell, Camera, Gamepad2, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Camera, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, gameIconUrl, uploadAvatar, type User } from "../lib/api";
+import { api, gameIconUrl, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { getServer, isDesktop } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { playMessageSound, requestNotificationPermission } from "../lib/sound";
@@ -135,22 +135,29 @@ export function SettingsModal({
   const [binding, setBinding] = useState(false);
   const [statusDraft, setStatusDraft] = useState(user.status_text ?? "");
   const [savingStatus, setSavingStatus] = useState(false);
+  const [bioDraft, setBioDraft] = useState(user.bio ?? "");
+  const [savingBio, setSavingBio] = useState(false);
   const [cropFile, setCropFile] = useState<File | null>(null);
-  const [uploadingAvatar, setUploadingAvatar] = useState(false);
+  const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
+  const [uploadingMedia, setUploadingMedia] = useState(false);
   const [curPw, setCurPw] = useState("");
   const [newPw, setNewPw] = useState("");
   const [savingPw, setSavingPw] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
+  const bannerFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
 
   useEffect(() => {
-    if (open) setStatusDraft(user.status_text ?? "");
-  }, [open, user.status_text]);
+    if (open) {
+      setStatusDraft(user.status_text ?? "");
+      setBioDraft(user.bio ?? "");
+    }
+  }, [open, user.bio, user.status_text]);
 
   async function saveStatus(nextText: string) {
     setSavingStatus(true);
     try {
-      const res = await api<User>("/me", "PATCH", { status_text: nextText.trim() || null });
+      const res = await api<User>("/me", "PATCH", { status_text: nextText.trim() });
       onUserUpdate({ status_text: res.status_text ?? null });
       toast(res.status_text ? "Status updated" : "Status cleared");
     } catch (e) {
@@ -160,9 +167,23 @@ export function SettingsModal({
     }
   }
 
-  function handleAvatarPick(file: File | undefined | null) {
+  async function saveBio(nextBio: string) {
+    setSavingBio(true);
+    try {
+      const res = await api<User>("/me", "PATCH", { bio: nextBio.trim() });
+      onUserUpdate({ bio: res.bio ?? null });
+      toast(res.bio ? "About Me updated" : "About Me cleared");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setSavingBio(false);
+    }
+  }
+
+  function handleMediaPick(target: "avatar" | "banner", file: File | undefined | null) {
     if (!file) return;
     if (avatarFileRef.current) avatarFileRef.current.value = "";
+    if (bannerFileRef.current) bannerFileRef.current.value = "";
     if (!file.type.startsWith("image/")) {
       toast("Please select an image file", "error");
       return;
@@ -171,25 +192,33 @@ export function SettingsModal({
       toast("Source image exceeds the 10 MB limit", "error");
       return;
     }
+    setCropTarget(target);
     setCropFile(file);
   }
 
-  async function uploadCroppedAvatar(cropped: File) {
-    setUploadingAvatar(true);
+  async function uploadCroppedMedia(cropped: File) {
+    setUploadingMedia(true);
     try {
-      const res = await uploadAvatar(cropped);
-      onUserUpdate({ avatar_updated_at: res.avatar_updated_at });
-      setCropFile(null);
-      toast("Avatar updated");
+      if (cropTarget === "banner") {
+        const res = await uploadUserBanner(cropped);
+        onUserUpdate({ banner_updated_at: res.banner_updated_at });
+        setCropFile(null);
+        toast("Profile banner updated");
+      } else {
+        const res = await uploadAvatar(cropped);
+        onUserUpdate({ avatar_updated_at: res.avatar_updated_at });
+        setCropFile(null);
+        toast("Avatar updated");
+      }
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
-      setUploadingAvatar(false);
+      setUploadingMedia(false);
     }
   }
 
   async function removeAvatar() {
-    setUploadingAvatar(true);
+    setUploadingMedia(true);
     try {
       await api("/me/avatar", "DELETE");
       onUserUpdate({ avatar_updated_at: null });
@@ -197,7 +226,20 @@ export function SettingsModal({
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
-      setUploadingAvatar(false);
+      setUploadingMedia(false);
+    }
+  }
+
+  async function removeBanner() {
+    setUploadingMedia(true);
+    try {
+      await api("/me/banner", "DELETE");
+      onUserUpdate({ banner_updated_at: null });
+      toast("Profile banner removed");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setUploadingMedia(false);
     }
   }
 
@@ -258,43 +300,83 @@ export function SettingsModal({
         <div className="set-pane">
           {tab === "account" && (
             <div className="set-section">
-              <div className="profile-card">
-                <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={56} />
-                <div>
-                  <h4>{user.username}</h4>
-                  <small>{user.status_text || `Connected to ${getServer().replace(/^https?:\/\//, "")}`}</small>
-                </div>
-                <div className="profile-avatar-actions">
+              <div className="profile-banner-card">
+                <div
+                  className={"profile-banner-preview" + (user.banner_updated_at ? " has-img" : "")}
+                  style={
+                    user.banner_updated_at
+                      ? { backgroundImage: `url(${userBannerUrl(user.id, user.banner_updated_at)})` }
+                      : undefined
+                  }
+                >
                   <input
-                    ref={avatarFileRef}
+                    ref={bannerFileRef}
                     type="file"
                     accept="image/png,image/jpeg,image/gif,image/webp"
                     hidden
-                    onChange={(e) => void handleAvatarPick(e.target.files?.[0])}
+                    onChange={(e) => handleMediaPick("banner", e.target.files?.[0])}
                   />
-                  <Button
-                    size="sm"
-                    variant="secondary"
-                    loading={uploadingAvatar}
-                    icon={<Camera size={14} strokeWidth={1.8} />}
-                    onClick={() => avatarFileRef.current?.click()}
-                  >
-                    Avatar
-                  </Button>
-                  {user.avatar_updated_at && (
+                  <div className="profile-banner-btns">
                     <Button
                       size="sm"
-                      variant="ghost"
-                      disabled={uploadingAvatar}
-                      icon={<Trash2 size={14} strokeWidth={1.8} />}
-                      aria-label="Remove avatar"
-                      title="Remove avatar"
-                      onClick={() => void removeAvatar()}
+                      variant="secondary"
+                      loading={uploadingMedia}
+                      icon={<ImageIcon size={13} strokeWidth={1.8} />}
+                      onClick={() => bannerFileRef.current?.click()}
+                    >
+                      {user.banner_updated_at ? "Change Banner" : "Upload Banner"}
+                    </Button>
+                    {user.banner_updated_at && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={uploadingMedia}
+                        icon={<Trash2 size={13} strokeWidth={1.8} />}
+                        aria-label="Remove profile banner"
+                        title="Remove profile banner"
+                        onClick={() => void removeBanner()}
+                      />
+                    )}
+                  </div>
+                </div>
+                <div className="profile-card">
+                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={56} />
+                  <div>
+                    <h4>{user.username}</h4>
+                    <small>{user.status_text || `Connected to ${getServer().replace(/^https?:\/\//, "")}`}</small>
+                  </div>
+                  <div className="profile-avatar-actions">
+                    <input
+                      ref={avatarFileRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/gif,image/webp"
+                      hidden
+                      onChange={(e) => handleMediaPick("avatar", e.target.files?.[0])}
                     />
-                  )}
-                  {isDesktop && (
-                    <Button size="sm" onClick={onChangeServer}>Change server</Button>
-                  )}
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      loading={uploadingMedia}
+                      icon={<Camera size={14} strokeWidth={1.8} />}
+                      onClick={() => avatarFileRef.current?.click()}
+                    >
+                      Avatar
+                    </Button>
+                    {user.avatar_updated_at && (
+                      <Button
+                        size="sm"
+                        variant="ghost"
+                        disabled={uploadingMedia}
+                        icon={<Trash2 size={14} strokeWidth={1.8} />}
+                        aria-label="Remove avatar"
+                        title="Remove avatar"
+                        onClick={() => void removeAvatar()}
+                      />
+                    )}
+                    {isDesktop && (
+                      <Button size="sm" onClick={onChangeServer}>Change server</Button>
+                    )}
+                  </div>
                 </div>
               </div>
 
@@ -315,6 +397,33 @@ export function SettingsModal({
                       Clear
                     </Button>
                   )}
+                </form>
+              </SettingRow>
+
+              <SettingRow title="About Me (Bio)" hint="Displayed on your Mini Profile card (up to 300 characters).">
+                <form className="bio-form" onSubmit={(e) => { e.preventDefault(); void saveBio(bioDraft); }}>
+                  <textarea
+                    className="ui-textarea"
+                    aria-label="About Me"
+                    placeholder="Tell people about yourself, favorite games, links…"
+                    maxLength={300}
+                    rows={3}
+                    value={bioDraft}
+                    onChange={(e) => setBioDraft(e.target.value)}
+                  />
+                  <div className="bio-form-actions">
+                    <small className="set-hint">{bioDraft.length}/300</small>
+                    <div>
+                      {user.bio && (
+                        <Button type="button" size="sm" variant="ghost" disabled={savingBio} onClick={() => { setBioDraft(""); void saveBio(""); }}>
+                          Clear
+                        </Button>
+                      )}
+                      <Button type="submit" size="sm" variant="primary" loading={savingBio}>
+                        Save Bio
+                      </Button>
+                    </div>
+                  </div>
                 </form>
               </SettingRow>
 
@@ -502,9 +611,13 @@ export function SettingsModal({
       </div>
       <AvatarCropModal
         file={cropFile}
-        busy={uploadingAvatar}
+        busy={uploadingMedia}
+        aspect={cropTarget === "banner" ? 16 / 9 : 1}
+        shape={cropTarget === "banner" ? "rect" : "circle"}
+        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : "Adjust & Crop Avatar"}
+        saveLabel={cropTarget === "banner" ? "Save Banner" : "Save Avatar"}
         onClose={() => setCropFile(null)}
-        onApply={uploadCroppedAvatar}
+        onApply={uploadCroppedMedia}
       />
     </Modal>
   );

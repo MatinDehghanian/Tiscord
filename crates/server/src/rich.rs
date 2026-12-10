@@ -308,7 +308,24 @@ fn avatar_path(s: &AppState, user_id: &str) -> PathBuf {
     PathBuf::from(&s.config.upload_dir).join("avatars").join(user_id)
 }
 
-async fn notify_user_updated(s: &AppState, user_id: &str, status_text: Option<&str>, avatar_updated_at: Option<i64>) {
+#[derive(sqlx::FromRow)]
+struct UserProfileRow {
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
+    bio: Option<String>,
+    banner_updated_at: Option<i64>,
+}
+
+pub(crate) async fn broadcast_user_profile(s: &AppState, user_id: &str) {
+    let Ok(Some(row)) = sqlx::query_as::<_, UserProfileRow>(
+        "SELECT status_text, avatar_updated_at, bio, banner_updated_at FROM users WHERE id = ?",
+    )
+    .bind(user_id)
+    .fetch_optional(&s.db)
+    .await
+    else {
+        return;
+    };
     let mut targets: HashSet<String> = HashSet::new();
     targets.insert(user_id.to_string());
     let friends: Vec<(String,)> =
@@ -331,8 +348,10 @@ async fn notify_user_updated(s: &AppState, user_id: &str, status_text: Option<&s
 
     let payload = json!({
         "id": user_id,
-        "status_text": status_text,
-        "avatar_updated_at": avatar_updated_at,
+        "status_text": row.status_text,
+        "avatar_updated_at": row.avatar_updated_at,
+        "bio": row.bio,
+        "banner_updated_at": row.banner_updated_at,
     });
     for uid in targets {
         s.hub.send(&uid, "user.updated", &payload).await;
@@ -345,6 +364,18 @@ pub struct UpdateProfileBody {
     status_text: Option<String>,
     /// Optional presence mode: 'online' | 'idle' | 'dnd' | 'invisible'.
     presence_status: Option<String>,
+    /// Optional bio ("About Me", max 300 chars; empty string clears).
+    bio: Option<String>,
+}
+
+#[derive(sqlx::FromRow)]
+struct ProfileEditRow {
+    username: String,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
+    presence_status: String,
+    bio: Option<String>,
+    banner_updated_at: Option<i64>,
 }
 
 pub async fn update_profile(
@@ -352,11 +383,12 @@ pub async fn update_profile(
     AuthUser(me): AuthUser,
     Json(b): Json<UpdateProfileBody>,
 ) -> ApiResult<Json<Value>> {
-    let (username, existing_status, avatar_updated_at, existing_presence): (String, Option<String>, Option<i64>, String) =
-        sqlx::query_as("SELECT username, status_text, avatar_updated_at, presence_status FROM users WHERE id = ?")
-            .bind(&me)
-            .fetch_one(&s.db)
-            .await?;
+    let existing: ProfileEditRow = sqlx::query_as(
+        "SELECT username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at FROM users WHERE id = ?",
+    )
+    .bind(&me)
+    .fetch_one(&s.db)
+    .await?;
 
     let final_status = match b.status_text {
         Some(raw) => {
@@ -366,7 +398,18 @@ pub async fn update_profile(
             }
             if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
         }
-        None => existing_status,
+        None => existing.status_text,
+    };
+
+    let final_bio = match b.bio {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 300 {
+                return Err(ApiError::BadRequest("bio must be at most 300 characters"));
+            }
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        }
+        None => existing.bio,
     };
 
     let mut presence_changed = false;
@@ -376,15 +419,16 @@ pub async fn update_profile(
             if !matches!(st.as_str(), "online" | "idle" | "dnd" | "invisible") {
                 return Err(ApiError::BadRequest("presence_status must be online, idle, dnd, or invisible"));
             }
-            presence_changed = st != existing_presence;
+            presence_changed = st != existing.presence_status;
             st
         }
-        None => existing_presence,
+        None => existing.presence_status,
     };
 
-    sqlx::query("UPDATE users SET status_text = ?, presence_status = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET status_text = ?, presence_status = ?, bio = ? WHERE id = ?")
         .bind(&final_status)
         .bind(&final_presence)
+        .bind(&final_bio)
         .bind(&me)
         .execute(&s.db)
         .await?;
@@ -394,13 +438,15 @@ pub async fn update_profile(
         crate::api::broadcast_presence_status(&s, &me).await;
     }
 
-    notify_user_updated(&s, &me, final_status.as_deref(), avatar_updated_at).await;
+    broadcast_user_profile(&s, &me).await;
     Ok(Json(json!({
         "id": me,
-        "username": username,
+        "username": existing.username,
         "status_text": final_status,
-        "avatar_updated_at": avatar_updated_at,
+        "avatar_updated_at": existing.avatar_updated_at,
         "presence_status": final_presence,
+        "bio": final_bio,
+        "banner_updated_at": existing.banner_updated_at,
     })))
 }
 
@@ -443,11 +489,7 @@ pub async fn upload_avatar(
         .bind(&me)
         .execute(&s.db)
         .await?;
-    let (status_text,): (Option<String>,) = sqlx::query_as("SELECT status_text FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
-    notify_user_updated(&s, &me, status_text.as_deref(), Some(ts)).await;
+    broadcast_user_profile(&s, &me).await;
     Ok(Json(json!({ "avatar_updated_at": ts })))
 }
 
@@ -457,11 +499,7 @@ pub async fn delete_avatar(State(s): State<AppState>, AuthUser(me): AuthUser) ->
         .bind(&me)
         .execute(&s.db)
         .await?;
-    let (status_text,): (Option<String>,) = sqlx::query_as("SELECT status_text FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
-    notify_user_updated(&s, &me, status_text.as_deref(), None).await;
+    broadcast_user_profile(&s, &me).await;
     Ok(Json(json!({ "avatar_updated_at": null })))
 }
 

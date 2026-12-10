@@ -1,7 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { Fragment, type ReactNode, useState } from "react";
 
-import { emojiUrl, type GuildEmoji } from "./api";
+import { emojiUrl, type GuildEmoji, stickerUrl } from "./api";
 import { findLinks } from "./links";
 
 function Spoiler({ children }: { children: ReactNode }) {
@@ -295,6 +295,7 @@ function renderTextBlocks(
 }
 
 const FENCE_RE = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
+const STICKER_ONLY_RE = /^\[sticker:([a-zA-Z0-9-]{8,40}):([^\]]{1,40})\]$/;
 
 export function RichMessage({
   content,
@@ -307,11 +308,21 @@ export function RichMessage({
   edited?: boolean;
   guildEmojis?: GuildEmoji[];
 }) {
+  const editedEl = edited ? <span className="edited"> (edited)</span> : null;
+  const stickerMatch = content.trim().match(STICKER_ONLY_RE);
+  if (stickerMatch) {
+    const [, sid, sname] = stickerMatch;
+    return (
+      <div className="msg-sticker-wrap">
+        <img className="msg-sticker" src={stickerUrl(sid)} alt={sname} title={sname} loading="lazy" />
+        {editedEl}
+      </div>
+    );
+  }
   const emojiMap =
     guildEmojis && guildEmojis.length > 0
       ? new Map(guildEmojis.map((e) => [e.name.toLowerCase(), e]))
       : null;
-  const editedEl = edited ? <span className="edited"> (edited)</span> : null;
   const parts: ReactNode[] = [];
   let cursor = 0;
   let idx = 0;

@@ -55,11 +55,15 @@ import {
   type GameActivity,
   gameIconUrl,
   type Guild,
+  guildBannerUrl,
   type GuildEmoji,
+  guildIconUrl,
   type GuildRole,
+  type GuildSticker,
   type Member,
   type Message,
   type PresenceStatus,
+  type ServerTemplate,
   type SoundboardClip,
   type ThreadInfo,
   type User,
@@ -133,6 +137,7 @@ export function Shell({
   const [members, setMembers] = useState<Member[]>([]);
   const [roles, setRoles] = useState<GuildRole[]>([]);
   const [emojis, setEmojis] = useState<GuildEmoji[]>([]);
+  const [stickers, setStickers] = useState<GuildSticker[]>([]);
   const [sounds, setSounds] = useState<SoundboardClip[]>([]);
   const [textId, setTextId] = useState<string | null>(null);
   const [dmPeer, setDmPeer] = useState<User | null>(null);
@@ -153,6 +158,7 @@ export function Shell({
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
+  const [banTarget, setBanTarget] = useState<Member | null>(null);
   const [channelDefaultKind, setChannelDefaultKind] = useState<"text" | "voice">("text");
   const [channelDefaultCat, setChannelDefaultCat] = useState<string>("");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
@@ -209,13 +215,14 @@ export function Shell({
   }, []);
 
   const loadChannels = useCallback(async (id: string) => {
-    const [ch, mem, vs, rl, cats, ems, snds] = await Promise.all([
+    const [ch, mem, vs, rl, cats, ems, stks, snds] = await Promise.all([
       api<Channel[]>(`/guilds/${id}/channels`),
       api<Member[]>(`/guilds/${id}/members`),
       api<VoiceMember[]>(`/guilds/${id}/voice`),
       api<GuildRole[]>(`/guilds/${id}/roles`).catch(() => [] as GuildRole[]),
       api<ChannelCategory[]>(`/guilds/${id}/categories`).catch(() => [] as ChannelCategory[]),
       api<GuildEmoji[]>(`/guilds/${id}/emojis`).catch(() => [] as GuildEmoji[]),
+      api<GuildSticker[]>(`/guilds/${id}/stickers`).catch(() => [] as GuildSticker[]),
       api<SoundboardClip[]>(`/guilds/${id}/soundboard`).catch(() => [] as SoundboardClip[]),
     ]);
     setChannels(ch);
@@ -224,6 +231,7 @@ export function Shell({
     setRoles(rl);
     setCategories(cats);
     setEmojis(ems);
+    setStickers(stks);
     setSounds(snds);
   }, []);
 
@@ -257,6 +265,7 @@ export function Shell({
       setPresence([]);
       setRoles([]);
       setEmojis([]);
+      setStickers([]);
       setSounds([]);
       setPinsOpen(false);
       setActiveThread(null);
@@ -287,14 +296,25 @@ export function Shell({
 
   useEffect(
     () =>
-      on("user.updated", (d: { id: string; status_text?: string | null; avatar_updated_at?: number | null }) => {
+      on("user.updated", (d: { id: string; status_text?: string | null; avatar_updated_at?: number | null; bio?: string | null; banner_updated_at?: number | null }) => {
         if (d.id === user.id) {
-          onUserUpdate({ status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null });
+          onUserUpdate({
+            status_text: d.status_text ?? null,
+            avatar_updated_at: d.avatar_updated_at ?? null,
+            bio: d.bio ?? null,
+            banner_updated_at: d.banner_updated_at ?? null,
+          });
         }
         setMembers((prev) =>
           prev.map((m) =>
             m.id === d.id
-              ? { ...m, status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null }
+              ? {
+                  ...m,
+                  status_text: d.status_text ?? null,
+                  avatar_updated_at: d.avatar_updated_at ?? null,
+                  bio: d.bio ?? null,
+                  banner_updated_at: d.banner_updated_at ?? null,
+                }
               : m,
           ),
         );
@@ -302,7 +322,13 @@ export function Shell({
           ...prev,
           friends: prev.friends.map((f) =>
             f.id === d.id
-              ? { ...f, status_text: d.status_text ?? null, avatar_updated_at: d.avatar_updated_at ?? null }
+              ? {
+                  ...f,
+                  status_text: d.status_text ?? null,
+                  avatar_updated_at: d.avatar_updated_at ?? null,
+                  bio: d.bio ?? null,
+                  banner_updated_at: d.banner_updated_at ?? null,
+                }
               : f,
           ),
         }));
@@ -455,6 +481,13 @@ export function Shell({
   useEffect(
     () =>
       on("guild.emojis_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.stickers_updated", (d: { guild_id: string }) => {
         if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
       }),
     [guildId, loadChannels],
@@ -697,6 +730,33 @@ export function Shell({
   const onlineMembers = members.filter((m) => m.online);
   const offlineMembers = members.filter((m) => !m.online);
 
+  const { hoistedGroups, plainOnlineMembers } = useMemo(() => {
+    const groups = new Map<string, { id: string; name: string; color: string; icon: string; position: number; members: Member[] }>();
+    const plain: Member[] = [];
+    for (const m of onlineMembers) {
+      const hoistRole = (m.roles ?? []).find((r) => r.hoist);
+      if (hoistRole) {
+        let g = groups.get(hoistRole.id);
+        if (!g) {
+          g = {
+            id: hoistRole.id,
+            name: hoistRole.name,
+            color: hoistRole.color,
+            icon: hoistRole.icon ?? "",
+            position: hoistRole.position,
+            members: [],
+          };
+          groups.set(hoistRole.id, g);
+        }
+        g.members.push(m);
+      } else {
+        plain.push(m);
+      }
+    }
+    const sortedGroups = [...groups.values()].sort((a, b) => b.position - a.position || a.name.localeCompare(b.name));
+    return { hoistedGroups: sortedGroups, plainOnlineMembers: plain };
+  }, [onlineMembers]);
+
   const serverMenuItems = useMemo<MenuItem[]>(() => {
     if (!guild) return [];
     const items: MenuItem[] = [
@@ -825,6 +885,8 @@ export function Shell({
         canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
         statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
         avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+        bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
+        bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
         activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
         isSelf,
         isFriend: Boolean(fr),
@@ -834,7 +896,7 @@ export function Shell({
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, myRank, user.avatar_updated_at, user.id, user.presence_status, user.status_text, user.username],
+    [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, myRank, user.avatar_updated_at, user.banner_updated_at, user.bio, user.id, user.presence_status, user.status_text, user.username],
   );
 
   const resolvedMiniProfile = useMemo<MiniProfileData | null>(() => {
@@ -859,13 +921,15 @@ export function Shell({
       canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
       statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
       avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+      bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
+      bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
       activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
       isFriend: Boolean(fr),
       isClose: Boolean(fr?.close),
       isMutualClose: Boolean(fr && fr.close && fr.close_back),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.id, user.presence_status, user.status_text]);
+  }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.banner_updated_at, user.bio, user.id, user.presence_status, user.status_text]);
 
   const renderMember = (m: Member) => {
     const canTarget = canActOn(m);
@@ -959,20 +1023,10 @@ export function Shell({
       }
       if (canBanPerm) {
         items.push({
-          label: "Ban member",
+          label: "Ban member…",
           icon: <Ban size={14} strokeWidth={1.8} />,
           destructive: true,
-          onSelect: () =>
-            setConfirm({
-              title: `Ban ${m.username}?`,
-              description: "They will be removed and blocked from rejoining this server.",
-              confirmLabel: "Ban",
-              destructive: true,
-              run: async () => {
-                await api(`/guilds/${guild.id}/members/${m.id}?ban=true`, "DELETE");
-                toast(`Banned ${m.username}`);
-              },
-            }),
+          onSelect: () => setBanTarget(m),
         });
       }
     }
@@ -1064,13 +1118,16 @@ export function Shell({
         />
         <div className="mem-stack">
           <div className="mem-info">
-            <b style={topRole ? { color: topRole.color } : undefined}>{m.username}</b>
+            <b style={topRole ? { color: topRole.color } : undefined}>
+              {topRole?.icon && <span className="role-ico-inline">{topRole.icon}</span>}
+              {m.username}
+            </b>
             {m.role !== "member" && (
               <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
             )}
             {topRole && (
               <span className="role-pill custom" style={{ borderColor: topRole.color, color: topRole.color }}>
-                {topRole.name}
+                {topRole.icon ? `${topRole.icon} ` : ""}{topRole.name}
               </span>
             )}
             {isTimedOut && <span className="v-flag danger" title="Timed out"><Clock size={12} strokeWidth={2} /></span>}
@@ -1452,84 +1509,91 @@ export function Shell({
         <div className="rail-sep" />
 
         <div className="rail-guilds">
-          {guilds.map((g) => (
-            <div key={g.id} className={"rail-item" + (section === "guild" && guildId === g.id ? " active" : "")}>
-              <button
-                type="button"
-                className="rail-btn"
-                title={g.name}
-                aria-label={g.name}
-                onClick={() => selectGuild(g.id)}
-                onContextMenu={(e) => {
-                  const isOwner = g.owner_id === user.id;
-                  openContextMenu(e, [
-                    { kind: "header", label: g.name },
-                    {
-                      label: `Copy Invite (${g.invite_code})`,
-                      icon: <Copy size={14} strokeWidth={1.8} />,
-                      onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
-                    },
-                    ...(isOwner
-                      ? [
-                          {
-                            label: "Server Settings",
-                            icon: <Settings size={14} strokeWidth={1.8} />,
-                            onSelect: () => {
-                              selectGuild(g.id);
-                              setServerSettingsTab("overview");
-                            },
-                          },
-                          {
-                            label: "Roles & Permissions",
-                            icon: <Shield size={14} strokeWidth={1.8} />,
-                            onSelect: () => {
-                              selectGuild(g.id);
-                              setServerSettingsTab("roles");
-                            },
-                          },
-                        ]
-                      : []),
-                    "separator",
-                    isOwner
-                      ? {
-                          label: "Delete Server",
-                          icon: <Trash2 size={14} strokeWidth={1.8} />,
-                          destructive: true,
-                          onSelect: () =>
-                            setConfirm({
-                              title: `Delete "${g.name}"?`,
-                              description: "All channels and messages in this server will be permanently deleted.",
-                              confirmLabel: "Delete server",
-                              destructive: true,
-                              run: async () => {
-                                await api(`/guilds/${g.id}`, "DELETE");
-                                toast("Server deleted");
+          {guilds.map((g) => {
+            const gIcon = guildIconUrl(g.id, g.icon_updated_at);
+            return (
+              <div key={g.id} className={"rail-item" + (section === "guild" && guildId === g.id ? " active" : "")}>
+                <button
+                  type="button"
+                  className={"rail-btn" + (gIcon ? " has-icon" : "")}
+                  title={g.name}
+                  aria-label={g.name}
+                  onClick={() => selectGuild(g.id)}
+                  onContextMenu={(e) => {
+                    const isOwner = g.owner_id === user.id;
+                    openContextMenu(e, [
+                      { kind: "header", label: g.name },
+                      {
+                        label: `Copy Invite (${g.invite_code})`,
+                        icon: <Copy size={14} strokeWidth={1.8} />,
+                        onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
+                      },
+                      ...(isOwner
+                        ? [
+                            {
+                              label: "Server Settings",
+                              icon: <Settings size={14} strokeWidth={1.8} />,
+                              onSelect: () => {
+                                selectGuild(g.id);
+                                setServerSettingsTab("overview");
                               },
-                            }),
-                        }
-                      : {
-                          label: "Leave Server",
-                          icon: <LogOut size={14} strokeWidth={1.8} />,
-                          destructive: true,
-                          onSelect: () =>
-                            setConfirm({
-                              title: `Leave "${g.name}"?`,
-                              description: "You'll need an invite code to rejoin later.",
-                              confirmLabel: "Leave server",
-                              destructive: true,
-                              run: async () => {
-                                await api(`/guilds/${g.id}/leave`, "POST");
-                                toast(`Left ${g.name}`);
+                            },
+                            {
+                              label: "Roles & Permissions",
+                              icon: <Shield size={14} strokeWidth={1.8} />,
+                              onSelect: () => {
+                                selectGuild(g.id);
+                                setServerSettingsTab("roles");
                               },
-                            }),
-                        },
-                  ]);
-                }}
-              >
-                {g.name.slice(0, 2).toUpperCase()}
-              </button>
-            </div>
-          ))}
+                            },
+                          ]
+                        : []),
+                      "separator",
+                      isOwner
+                        ? {
+                            label: "Delete Server",
+                            icon: <Trash2 size={14} strokeWidth={1.8} />,
+                            destructive: true,
+                            onSelect: () =>
+                              setConfirm({
+                                title: `Delete "${g.name}"?`,
+                                description: "All channels and messages in this server will be permanently deleted.",
+                                confirmLabel: "Delete server",
+                                destructive: true,
+                                run: async () => {
+                                  await api(`/guilds/${g.id}`, "DELETE");
+                                  toast("Server deleted");
+                                },
+                              }),
+                          }
+                        : {
+                            label: "Leave Server",
+                            icon: <LogOut size={14} strokeWidth={1.8} />,
+                            destructive: true,
+                            onSelect: () =>
+                              setConfirm({
+                                title: `Leave "${g.name}"?`,
+                                description: "You'll need an invite code to rejoin later.",
+                                confirmLabel: "Leave server",
+                                destructive: true,
+                                run: async () => {
+                                  await api(`/guilds/${g.id}/leave`, "POST");
+                                  toast(`Left ${g.name}`);
+                                },
+                              }),
+                          },
+                    ]);
+                  }}
+                >
+                  {gIcon ? (
+                    <img className="rail-icon" src={gIcon} alt={g.name} />
+                  ) : (
+                    g.name.slice(0, 2).toUpperCase()
+                  )}
+                </button>
+              </div>
+            );
+          })}
           <div className="rail-item">
             <button
               type="button"
@@ -1651,18 +1715,33 @@ export function Shell({
           </>
         ) : (
           <>
-            <div className="side-head">
-              <DropdownMenu
-                align="start"
-                trigger={
-                  <button type="button" className="guild-trigger">
-                    <span className="side-title">{guild.name}</span>
-                    <ChevronDown size={16} strokeWidth={2} />
-                  </button>
-                }
-                items={serverMenuItems}
-              />
-            </div>
+            {(() => {
+              const gBanner = guildBannerUrl(guild.id, guild.banner_updated_at);
+              return (
+                <>
+                  <div
+                    className={"side-head" + (gBanner ? " has-banner" : "")}
+                    style={gBanner ? { backgroundImage: `url(${gBanner})` } : undefined}
+                  >
+                    <DropdownMenu
+                      align="start"
+                      trigger={
+                        <button type="button" className="guild-trigger">
+                          <span className="side-title">{guild.name}</span>
+                          <ChevronDown size={16} strokeWidth={2} />
+                        </button>
+                      }
+                      items={serverMenuItems}
+                    />
+                  </div>
+                  {guild.description && (
+                    <div className="side-desc" title={guild.description} dir="auto">
+                      {guild.description}
+                    </div>
+                  )}
+                </>
+              );
+            })()}
 
             <div className="side-scroll">
               {(uncatText.length > 0 || categories.length === 0) && (
@@ -2052,6 +2131,19 @@ export function Shell({
                 </button>
                 <Hash size={18} strokeWidth={1.8} />
                 <h2>{textChannel.name}</h2>
+                {textChannel.slowmode_secs && textChannel.slowmode_secs > 0 ? (
+                  <span className="slowmode-pill" title="Channel slowmode is active">
+                    <Clock size={12} strokeWidth={2} />
+                    <span>
+                      Slowmode{" "}
+                      {textChannel.slowmode_secs >= 3600
+                        ? `${Math.round(textChannel.slowmode_secs / 3600)}h`
+                        : textChannel.slowmode_secs >= 60
+                          ? `${Math.round(textChannel.slowmode_secs / 60)}m`
+                          : `${textChannel.slowmode_secs}s`}
+                    </span>
+                  </span>
+                ) : null}
               </div>
               <div className="head-actions">
                 <Button
@@ -2089,6 +2181,7 @@ export function Shell({
                 mentionUsers={members}
                 avatarVersions={avatarVersions}
                 guildEmojis={emojis}
+                guildStickers={stickers}
                 pinsOpen={pinsOpen}
                 onClosePins={() => setPinsOpen(false)}
                 onOpenThread={setActiveThread}
@@ -2107,8 +2200,18 @@ export function Shell({
               ) : (
                 showMembers && (
                   <aside className="members-pane" aria-label="Server members">
-                    {onlineMembers.length > 0 && <div className="sec-head"><span>Online — {onlineMembers.length}</span></div>}
-                    {onlineMembers.map(renderMember)}
+                    {hoistedGroups.map((grp) => (
+                      <div key={grp.id}>
+                        <div className="sec-head">
+                          <span style={{ color: grp.color }}>
+                            {grp.icon ? `${grp.icon} ` : ""}{grp.name} — {grp.members.length}
+                          </span>
+                        </div>
+                        {grp.members.map(renderMember)}
+                      </div>
+                    ))}
+                    {plainOnlineMembers.length > 0 && <div className="sec-head"><span>Online — {plainOnlineMembers.length}</span></div>}
+                    {plainOnlineMembers.map(renderMember)}
                     {offlineMembers.length > 0 && <div className="sec-head"><span>Offline — {offlineMembers.length}</span></div>}
                     {offlineMembers.map(renderMember)}
                   </aside>
@@ -2162,16 +2265,45 @@ export function Shell({
         open={!!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}
         guild={guild}
+        selfId={user.id}
         voiceChannels={voiceChannels}
+        members={members}
         roles={roles}
         emojis={emojis}
+        stickers={stickers}
         sounds={sounds}
         myPerms={myPerms}
+        canActOnMember={canActOn}
+        onAssignRoles={(m) => setAssignRolesFor(m)}
+        onTimeoutMember={(m, secs) => timeoutMember(m.id, m.username, secs)}
+        onKickMember={(m) => {
+          if (!guild) return;
+          setConfirm({
+            title: `Kick ${m.username}?`,
+            description: "They can rejoin later with an invite code.",
+            confirmLabel: "Kick",
+            destructive: true,
+            run: async () => {
+              await api(`/guilds/${guild.id}/members/${m.id}`, "DELETE");
+              toast(`Kicked ${m.username}`);
+            },
+          });
+        }}
+        onBanMember={(m) => setBanTarget(m)}
         onReloadAll={() => {
           void loadGuilds();
           if (guild) void loadChannels(guild.id);
         }}
         onClose={() => setServerSettingsTab(null)}
+      />
+      <BanMemberModal
+        target={banTarget}
+        guild={guild}
+        onDone={() => {
+          setBanTarget(null);
+          if (guild) void loadChannels(guild.id);
+        }}
+        onClose={() => setBanTarget(null)}
       />
       <ChannelSettingsModal
         channel={editingChannel}
@@ -2324,18 +2456,46 @@ function RenameDialog({ state, onClose }: { state: RenameState; onClose: () => v
   );
 }
 
-function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: (g: Guild) => void }) {
-  const [tab, setTab] = useState("create");
-  const [name, setName] = useState("");
-  const [code, setCode] = useState("");
+const BAN_DELETE_RANGES = [
+  { value: "0", label: "Don't delete any messages" },
+  { value: "3600", label: "Previous 1 hour" },
+  { value: "86400", label: "Previous 24 hours" },
+  { value: "604800", label: "Previous 7 days" },
+];
+
+function BanMemberModal({
+  target,
+  guild,
+  onDone,
+  onClose,
+}: {
+  target: Member | null;
+  guild: Guild | null;
+  onDone: () => void;
+  onClose: () => void;
+}) {
+  const [reason, setReason] = useState("");
+  const [delSecs, setDelSecs] = useState("0");
   const [busy, setBusy] = useState(false);
 
-  async function run(p: Promise<Guild>) {
+  useEffect(() => {
+    if (target) {
+      setReason("");
+      setDelSecs("0");
+    }
+  }, [target]);
+
+  async function submit() {
+    if (!target || !guild || busy) return;
     setBusy(true);
     try {
-      onDone(await p);
-      setName("");
-      setCode("");
+      const qs = new URLSearchParams({ ban: "true" });
+      if (reason.trim()) qs.set("reason", reason.trim());
+      if (delSecs !== "0") qs.set("delete_message_secs", delSecs);
+      const res = await api<{ deleted_messages?: number }>(`/guilds/${guild.id}/members/${target.id}?${qs.toString()}`, "DELETE");
+      const n = res.deleted_messages ?? 0;
+      toast(n > 0 ? `Banned ${target.username} and removed ${n} message(s)` : `Banned ${target.username}`);
+      onDone();
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -2344,12 +2504,87 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
   }
 
   return (
+    <Modal open={!!target && !!guild} onClose={onClose} title={target ? `Ban ${target.username}` : "Ban Member"} size="sm">
+      <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+        <p className="set-hint">They will be removed and prevented from rejoining this server until unbanned.</p>
+        <div className="field">
+          <label htmlFor="ban-reason-in">Reason (optional)</label>
+          <Input
+            id="ban-reason-in"
+            placeholder="e.g. Repeated spam or rule violation"
+            maxLength={200}
+            value={reason}
+            onValueChange={setReason}
+            autoFocus
+          />
+        </div>
+        <div className="field">
+          <label>Delete Message History</label>
+          <Select aria-label="Delete message history" value={delSecs} onValueChange={setDelSecs} items={BAN_DELETE_RANGES} />
+        </div>
+        <div className="ui-dialog-actions">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="danger" loading={busy} icon={<Ban size={14} />}>
+            Ban Member
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: (g: Guild) => void }) {
+  const [tab, setTab] = useState("create");
+  const [name, setName] = useState("");
+  const [code, setCode] = useState("");
+  const [tplCode, setTplCode] = useState("");
+  const [tplPreview, setTplPreview] = useState<ServerTemplate | null>(null);
+  const [tplServerName, setTplServerName] = useState("");
+  const [loadingTpl, setLoadingTpl] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  async function run(p: Promise<Guild>) {
+    setBusy(true);
+    try {
+      onDone(await p);
+      setName("");
+      setCode("");
+      setTplCode("");
+      setTplPreview(null);
+      setTplServerName("");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function previewTemplate() {
+    if (!tplCode.trim() || loadingTpl) return;
+    setLoadingTpl(true);
+    setTplPreview(null);
+    try {
+      const t = await api<ServerTemplate>(`/templates/${encodeURIComponent(tplCode.trim())}`);
+      setTplPreview(t);
+      if (!tplServerName.trim()) setTplServerName(t.name);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setLoadingTpl(false);
+    }
+  }
+
+  return (
     <Modal open={open} onClose={onClose} title="Add a Server" size="sm">
       <div className="modal-stack">
         <Segmented
           block
-          aria-label="Create or join server"
-          items={[{ value: "create", label: "Create Server" }, { value: "join", label: "Join with Code" }]}
+          aria-label="Create, join, or use template"
+          items={[
+            { value: "create", label: "Create" },
+            { value: "join", label: "Join Code" },
+            { value: "template", label: "Use Template" },
+          ]}
           value={tab}
           onValueChange={setTab}
         />
@@ -2361,13 +2596,60 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
             </div>
             <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Server</Button>
           </form>
-        ) : (
+        ) : tab === "join" ? (
           <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void run(api<Guild>("/guilds/join", "POST", { code: code.trim() })); }}>
             <div className="field">
               <label htmlFor="gcode">Invite code</label>
               <Input id="gcode" placeholder="e.g. a1b2c3d4" value={code} onValueChange={setCode} autoFocus />
             </div>
             <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()} block>Join Server</Button>
+          </form>
+        ) : (
+          <form
+            className="modal-stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (tplPreview && tplServerName.trim()) {
+                void run(api<Guild>(`/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", { name: tplServerName.trim() }));
+              } else {
+                void previewTemplate();
+              }
+            }}
+          >
+            <div className="field">
+              <label htmlFor="tpl-code-in">Template code</label>
+              <div className="srv-upload-row">
+                <Input id="tpl-code-in" placeholder="e.g. tpl_ab12cd34ef" value={tplCode} onValueChange={setTplCode} autoFocus />
+                <Button type="button" size="md" variant="secondary" loading={loadingTpl} disabled={!tplCode.trim()} onClick={() => void previewTemplate()}>
+                  Load
+                </Button>
+              </div>
+            </div>
+            {tplPreview && (
+              <>
+                <div className="tpl-preview-box">
+                  <b>{tplPreview.name}</b>
+                  {tplPreview.description && <small>{tplPreview.description}</small>}
+                  <small>
+                    {tplPreview.summary.categories} categories · {tplPreview.summary.channels} channels · {tplPreview.summary.roles} roles
+                  </small>
+                  {tplPreview.summary.channel_names.length > 0 && (
+                    <div className="tpl-chips">
+                      {tplPreview.summary.channel_names.map((cn, idx) => (
+                        <span key={idx} className="tpl-chip">{cn}</span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+                <div className="field">
+                  <label htmlFor="tpl-srv-name">New Server Name</label>
+                  <Input id="tpl-srv-name" placeholder="Name for your new server" maxLength={64} value={tplServerName} onValueChange={setTplServerName} />
+                </div>
+                <Button type="submit" variant="primary" loading={busy} disabled={!tplServerName.trim()} block>
+                  Create Server from Template
+                </Button>
+              </>
+            )}
           </form>
         )}
       </div>

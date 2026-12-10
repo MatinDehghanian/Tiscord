@@ -1,45 +1,80 @@
-// Unified 7-tab Server Settings Hub:
-// Overview & AFK, Roles & Permissions, Managed Invites, Custom Emojis, Soundboard, Bans/Unban, Audit Log.
+// Unified 11-tab Discord-grade Server Settings Hub:
+// Overview (Icon/Banner/Description/AFK), Roles (Hoist/Icon/Reorder), Members Management,
+// AutoMod, Managed Invites, Custom Emojis, Custom Stickers, Soundboard, Server Templates, Bans, Audit Log.
 import {
+  ArrowDown,
+  ArrowUp,
   Ban,
+  Camera,
   Check,
+  Clock,
   Copy,
+  Image as ImageIcon,
+  Layers,
   Link2,
   Music,
   Play,
   Plus,
   ScrollText,
+  Search,
   Settings,
   Shield,
+  ShieldAlert,
   Smile,
+  Sticker,
   Trash2,
   Upload,
+  UserMinus,
+  Users,
 } from "lucide-react";
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
 import {
   api,
   type AuditLogEntry,
+  type AutoModConfig,
   type BanEntry,
   type Channel,
   emojiUrl,
   type Guild,
+  guildBannerUrl,
   type GuildEmoji,
+  guildIconUrl,
   type GuildInvite,
   type GuildRole,
+  type GuildSticker,
+  type Member,
+  type ServerTemplate,
   type SoundboardClip,
+  stickerUrl,
+  uploadGuildBanner,
   uploadGuildEmoji,
+  uploadGuildIcon,
   uploadGuildSound,
+  uploadGuildSticker,
 } from "../lib/api";
 import { hasPerm, PERM, PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
 import { playSoundboardClip } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
-import { Button, Input, Modal, Select, Spinner, Switch } from "./ui";
+import { AvatarCropModal } from "./AvatarCropModal";
+import { Button, Input, Modal, Segmented, Select, Spinner, Switch } from "./ui";
 
-export type ServerSettingsTab = "overview" | "roles" | "invites" | "emojis" | "soundboard" | "bans" | "audit";
+export type ServerSettingsTab =
+  | "overview"
+  | "roles"
+  | "members"
+  | "automod"
+  | "invites"
+  | "emojis"
+  | "stickers"
+  | "soundboard"
+  | "templates"
+  | "bans"
+  | "audit";
 
 const PERM_GROUPS = ["General", "Text", "Voice & Moderation"] as const;
+const ROLE_ICON_PRESETS = ["👑", "🛡️", "⚔️", "⭐", "🎮", "🔥", "💎", "🎵", "🚀", "⚡"];
 
 const AFK_TIMEOUTS = [
   { value: "0", label: "Disabled (No auto-move)" },
@@ -65,6 +100,14 @@ const INVITE_USES = [
   { value: "25", label: "25 uses" },
 ];
 
+const AUTOMOD_TIMEOUTS = [
+  { value: "60", label: "1 minute" },
+  { value: "300", label: "5 minutes" },
+  { value: "900", label: "15 minutes" },
+  { value: "3600", label: "1 hour" },
+  { value: "86400", label: "24 hours" },
+];
+
 function fmtDate(ts: number): string {
   return new Date(ts * 1000).toLocaleString(undefined, {
     month: "short",
@@ -74,47 +117,98 @@ function fmtDate(ts: number): string {
   });
 }
 
+function fmtShortDate(ts?: number): string {
+  if (!ts) return "—";
+  return new Date(ts * 1000).toLocaleDateString(undefined, {
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+  });
+}
+
 export function ServerSettingsModal({
   open,
   initialTab = "overview",
   guild,
+  selfId,
   voiceChannels,
+  members,
   roles,
   emojis,
+  stickers,
   sounds,
   myPerms,
+  canActOnMember,
+  onAssignRoles,
+  onTimeoutMember,
+  onKickMember,
+  onBanMember,
   onReloadAll,
   onClose,
 }: {
   open: boolean;
   initialTab?: ServerSettingsTab;
   guild: Guild | null;
+  selfId: string;
   voiceChannels: Channel[];
+  members: Member[];
   roles: GuildRole[];
   emojis: GuildEmoji[];
+  stickers: GuildSticker[];
   sounds: SoundboardClip[];
   myPerms: number;
+  canActOnMember: (m: Member) => boolean;
+  onAssignRoles: (m: Member) => void;
+  onTimeoutMember: (m: Member, secs: number) => void;
+  onKickMember: (m: Member) => void;
+  onBanMember: (m: Member) => void;
   onReloadAll: () => void;
   onClose: () => void;
 }) {
   const canServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
+  const canKick = hasPerm(myPerms, PERM.KICK_MEMBERS);
   const canBans = hasPerm(myPerms, PERM.BAN_MEMBERS);
-  const canAudit = canServer || canBans || hasPerm(myPerms, PERM.KICK_MEMBERS);
+  const canMembers = canServer || canRoles || canKick || canBans;
+  const canAudit = canServer || canBans || canKick;
 
   const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
 
   // Overview state
   const [serverName, setServerName] = useState("");
+  const [serverDesc, setServerDesc] = useState("");
   const [afkChanId, setAfkChanId] = useState("__none__");
   const [afkSecs, setAfkSecs] = useState("300");
   const [busy, setBusy] = useState(false);
+
+  // Guild Icon & Banner cropper state
+  const [cropFile, setCropFile] = useState<File | null>(null);
+  const [cropTarget, setCropTarget] = useState<"icon" | "banner">("icon");
+  const iconFileRef = useRef<HTMLInputElement>(null);
+  const bannerFileRef = useRef<HTMLInputElement>(null);
 
   // Roles editor state
   const [selectedRoleId, setSelectedRoleId] = useState<string | null>(null);
   const [roleName, setRoleName] = useState("");
   const [roleColor, setRoleColor] = useState("#5865f2");
   const [rolePerms, setRolePerms] = useState(0);
+  const [roleHoist, setRoleHoist] = useState(false);
+  const [roleIcon, setRoleIcon] = useState("");
+
+  // Members tab state
+  const [memberSearch, setMemberSearch] = useState("");
+  const [memberRoleFilter, setMemberRoleFilter] = useState("__all__");
+
+  // AutoMod state
+  const [automod, setAutomod] = useState<AutoModConfig>({
+    enabled: false,
+    blocked_words: [],
+    block_links: false,
+    max_mentions: 0,
+    action: "block",
+    timeout_secs: 300,
+  });
+  const [automodWordsText, setAutomodWordsText] = useState("");
 
   // Invites state
   const [invites, setInvites] = useState<GuildInvite[]>([]);
@@ -125,10 +219,20 @@ export function ServerSettingsModal({
   const [emojiName, setEmojiName] = useState("");
   const emojiFileRef = useRef<HTMLInputElement>(null);
 
+  // Stickers upload state
+  const [stickerName, setStickerName] = useState("");
+  const [stickerDesc, setStickerDesc] = useState("");
+  const stickerFileRef = useRef<HTMLInputElement>(null);
+
   // Soundboard upload state
   const [soundName, setSoundName] = useState("");
   const [soundEmoji, setSoundEmoji] = useState("🔊");
   const soundFileRef = useRef<HTMLInputElement>(null);
+
+  // Templates state
+  const [templates, setTemplates] = useState<ServerTemplate[]>([]);
+  const [tplName, setTplName] = useState("");
+  const [tplDesc, setTplDesc] = useState("");
 
   // Bans & Audit Log state
   const [bans, setBans] = useState<BanEntry[]>([]);
@@ -139,9 +243,20 @@ export function ServerSettingsModal({
     if (!open || !guild) return;
     setTab(initialTab);
     setServerName(guild.name);
+    setServerDesc(guild.description ?? "");
     setAfkChanId(guild.afk_channel_id || "__none__");
     setAfkSecs(String(guild.afk_timeout_secs ?? 300));
-  }, [open, guild, initialTab]);
+    setMemberSearch("");
+    setMemberRoleFilter("__all__");
+  }, [open, guild?.id, initialTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!open || !guild) return;
+    setServerName(guild.name);
+    setServerDesc(guild.description ?? "");
+    setAfkChanId(guild.afk_channel_id || "__none__");
+    setAfkSecs(String(guild.afk_timeout_secs ?? 300));
+  }, [guild?.name, guild?.description, guild?.afk_channel_id, guild?.afk_timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
@@ -151,13 +266,27 @@ export function ServerSettingsModal({
     setRoleName(selectedRole.name);
     setRoleColor(selectedRole.color);
     setRolePerms(selectedRole.permissions);
-  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.permissions]); // eslint-disable-line react-hooks/exhaustive-deps
+    setRoleHoist(Boolean(selectedRole.hoist));
+    setRoleIcon(selectedRole.icon ?? "");
+  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.permissions, selectedRole?.hoist, selectedRole?.icon]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadTabData = useCallback(async () => {
     if (!open || !guild) return;
     if (tab === "invites" && canServer) {
       setLoadingSub(true);
       api<GuildInvite[]>(`/guilds/${guild.id}/invites`).then(setInvites).catch(() => {}).finally(() => setLoadingSub(false));
+    } else if (tab === "automod" && canServer) {
+      setLoadingSub(true);
+      api<AutoModConfig>(`/guilds/${guild.id}/automod`)
+        .then((cfg) => {
+          setAutomod(cfg);
+          setAutomodWordsText(cfg.blocked_words.join(", "));
+        })
+        .catch(() => {})
+        .finally(() => setLoadingSub(false));
+    } else if (tab === "templates" && canServer) {
+      setLoadingSub(true);
+      api<ServerTemplate[]>(`/guilds/${guild.id}/templates`).then(setTemplates).catch(() => {}).finally(() => setLoadingSub(false));
     } else if (tab === "bans" && canBans) {
       setLoadingSub(true);
       api<BanEntry[]>(`/guilds/${guild.id}/bans`).then(setBans).catch(() => {}).finally(() => setLoadingSub(false));
@@ -171,7 +300,22 @@ export function ServerSettingsModal({
     void loadTabData();
   }, [loadTabData]);
 
+  const filteredMembers = useMemo(() => {
+    const q = memberSearch.trim().toLowerCase();
+    return members.filter((m) => {
+      if (q && !m.username.toLowerCase().includes(q)) return false;
+      if (memberRoleFilter === "__staff__") return m.role === "owner" || m.role === "admin";
+      if (memberRoleFilter !== "__all__") return Boolean(m.roles?.some((r) => r.id === memberRoleFilter));
+      return true;
+    });
+  }, [memberRoleFilter, memberSearch, members]);
+
   if (!guild) return null;
+
+  const customRolesOrdered = roles.filter((r) => !r.is_default);
+  const selectedCustomIdx = selectedRole && !selectedRole.is_default
+    ? customRolesOrdered.findIndex((r) => r.id === selectedRole.id)
+    : -1;
 
   // ---- Handlers ----
   async function saveOverview() {
@@ -180,10 +324,61 @@ export function ServerSettingsModal({
     try {
       await api(`/guilds/${guild.id}`, "PATCH", {
         name: serverName.trim(),
+        description: serverDesc.trim(),
         afk_channel_id: afkChanId === "__none__" ? "" : afkChanId,
         afk_timeout_secs: Number.parseInt(afkSecs, 10) || 0,
       });
       toast("Server settings saved");
+      onReloadAll();
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleBrandPick(target: "icon" | "banner", file: File | undefined | null) {
+    if (!file) return;
+    if (iconFileRef.current) iconFileRef.current.value = "";
+    if (bannerFileRef.current) bannerFileRef.current.value = "";
+    if (!file.type.startsWith("image/")) {
+      toast("Please choose an image file", "error");
+      return;
+    }
+    if (file.size > 10 * 1024 * 1024) {
+      toast("Source image exceeds the 10 MB limit", "error");
+      return;
+    }
+    setCropTarget(target);
+    setCropFile(file);
+  }
+
+  async function uploadCroppedBrand(cropped: File) {
+    if (!guild) return;
+    setBusy(true);
+    try {
+      if (cropTarget === "icon") {
+        await uploadGuildIcon(guild.id, cropped);
+        toast("Server icon updated");
+      } else {
+        await uploadGuildBanner(guild.id, cropped);
+        toast("Server banner updated");
+      }
+      setCropFile(null);
+      onReloadAll();
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function removeBrand(target: "icon" | "banner") {
+    if (!guild || busy) return;
+    setBusy(true);
+    try {
+      await api(`/guilds/${guild.id}/${target}`, "DELETE");
+      toast(target === "icon" ? "Server icon removed" : "Server banner removed");
       onReloadAll();
     } catch (e) {
       toast((e as Error).message, "error");
@@ -200,6 +395,8 @@ export function ServerSettingsModal({
         name: "New Role",
         color: ROLE_COLORS[roles.length % ROLE_COLORS.length],
         permissions: 0,
+        hoist: false,
+        icon: "",
       });
       setSelectedRoleId(created.id);
       onReloadAll();
@@ -219,9 +416,33 @@ export function ServerSettingsModal({
         name: selectedRole.is_default ? undefined : roleName.trim(),
         color: roleColor,
         permissions: rolePerms,
+        hoist: selectedRole.is_default ? false : roleHoist,
+        icon: selectedRole.is_default ? "" : roleIcon.trim(),
       });
       onReloadAll();
       toast("Role saved");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function reorderSelectedRole(dir: -1 | 1) {
+    if (!guild || !selectedRole || selectedCustomIdx < 0 || busy) return;
+    const swapIdx = selectedCustomIdx + dir;
+    if (swapIdx < 0 || swapIdx >= customRolesOrdered.length) return;
+    const other = customRolesOrdered[swapIdx];
+    const newMyPos = other.position === selectedRole.position ? selectedRole.position - dir : other.position;
+    const newOtherPos = selectedRole.position;
+    setBusy(true);
+    try {
+      await Promise.all([
+        api(`/guilds/${guild.id}/roles/${selectedRole.id}`, "PATCH", { position: Math.max(1, newMyPos) }),
+        api(`/guilds/${guild.id}/roles/${other.id}`, "PATCH", { position: Math.max(1, newOtherPos) }),
+      ]);
+      onReloadAll();
+      toast("Role order updated");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -237,6 +458,28 @@ export function ServerSettingsModal({
       setSelectedRoleId(null);
       onReloadAll();
       toast("Role deleted");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveAutoMod() {
+    if (!guild || busy) return;
+    setBusy(true);
+    try {
+      const words = automodWordsText
+        .split(/[,\n]/)
+        .map((w) => w.trim())
+        .filter(Boolean);
+      const updated = await api<AutoModConfig>(`/guilds/${guild.id}/automod`, "PUT", {
+        ...automod,
+        blocked_words: words,
+      });
+      setAutomod(updated);
+      setAutomodWordsText(updated.blocked_words.join(", "));
+      toast("AutoMod settings saved");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -305,6 +548,39 @@ export function ServerSettingsModal({
     }
   }
 
+  async function handleStickerFile(file: File | undefined) {
+    if (!guild || !file) return;
+    const cleanName = (stickerName.trim() || file.name.replace(/\.[^.]+$/, "")).slice(0, 32);
+    if (!cleanName) {
+      toast("Enter a sticker name", "error");
+      return;
+    }
+    setBusy(true);
+    try {
+      await uploadGuildSticker(guild.id, cleanName, stickerDesc.trim(), file);
+      setStickerName("");
+      setStickerDesc("");
+      onReloadAll();
+      toast(`Uploaded sticker "${cleanName}"`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+      if (stickerFileRef.current) stickerFileRef.current.value = "";
+    }
+  }
+
+  async function removeSticker(id: string) {
+    if (!guild) return;
+    try {
+      await api(`/guilds/${guild.id}/stickers/${id}`, "DELETE");
+      onReloadAll();
+      toast("Sticker removed");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
   async function handleSoundFile(file: File | undefined) {
     if (!guild || !file) return;
     const cleanName = (soundName.trim() || file.name.replace(/\.[^.]+$/, "")).slice(0, 32);
@@ -337,6 +613,37 @@ export function ServerSettingsModal({
     }
   }
 
+  async function createTemplate() {
+    if (!guild || !tplName.trim() || busy) return;
+    setBusy(true);
+    try {
+      const created = await api<ServerTemplate>(`/guilds/${guild.id}/templates`, "POST", {
+        name: tplName.trim(),
+        description: tplDesc.trim(),
+      });
+      setTemplates((prev) => [created, ...prev]);
+      setTplName("");
+      setTplDesc("");
+      void navigator.clipboard?.writeText(created.code);
+      toast(`Template ${created.code} created & copied`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function deleteTemplate(code: string) {
+    if (!guild) return;
+    try {
+      await api(`/guilds/${guild.id}/templates/${encodeURIComponent(code)}`, "DELETE");
+      setTemplates((prev) => prev.filter((t) => t.code !== code));
+      toast("Template deleted");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    }
+  }
+
   async function unban(uid: string, username: string) {
     if (!guild) return;
     try {
@@ -350,8 +657,14 @@ export function ServerSettingsModal({
 
   const roleDirty =
     !!selectedRole &&
-    (roleName.trim() !== selectedRole.name || roleColor !== selectedRole.color || rolePerms !== selectedRole.permissions);
+    (roleName.trim() !== selectedRole.name ||
+      roleColor !== selectedRole.color ||
+      rolePerms !== selectedRole.permissions ||
+      roleHoist !== Boolean(selectedRole.hoist) ||
+      roleIcon.trim() !== (selectedRole.icon ?? ""));
   const customSounds = sounds.filter((s) => !s.builtin);
+  const iconSrc = guildIconUrl(guild.id, guild.icon_updated_at);
+  const bannerSrc = guildBannerUrl(guild.id, guild.banner_updated_at);
 
   return (
     <Modal open={open} onClose={onClose} title={`${guild.name} — Server Settings`} size="lg">
@@ -360,7 +673,7 @@ export function ServerSettingsModal({
           {canServer && (
             <button type="button" className={"set-nav-item" + (tab === "overview" ? " active" : "")} onClick={() => setTab("overview")}>
               <Settings size={15} strokeWidth={1.8} />
-              <span>Overview &amp; AFK</span>
+              <span>Overview</span>
             </button>
           )}
           {canRoles && (
@@ -369,19 +682,38 @@ export function ServerSettingsModal({
               <span>Roles</span>
             </button>
           )}
+          {canMembers && (
+            <button type="button" className={"set-nav-item" + (tab === "members" ? " active" : "")} onClick={() => setTab("members")}>
+              <Users size={15} strokeWidth={1.8} />
+              <span>Members ({members.length})</span>
+            </button>
+          )}
           {canServer && (
             <>
+              <div className="set-nav-sep" />
+              <button type="button" className={"set-nav-item" + (tab === "automod" ? " active" : "")} onClick={() => setTab("automod")}>
+                <ShieldAlert size={15} strokeWidth={1.8} />
+                <span>AutoMod</span>
+              </button>
               <button type="button" className={"set-nav-item" + (tab === "invites" ? " active" : "")} onClick={() => setTab("invites")}>
                 <Link2 size={15} strokeWidth={1.8} />
                 <span>Invites</span>
               </button>
               <button type="button" className={"set-nav-item" + (tab === "emojis" ? " active" : "")} onClick={() => setTab("emojis")}>
                 <Smile size={15} strokeWidth={1.8} />
-                <span>Custom Emojis</span>
+                <span>Emojis</span>
+              </button>
+              <button type="button" className={"set-nav-item" + (tab === "stickers" ? " active" : "")} onClick={() => setTab("stickers")}>
+                <Sticker size={15} strokeWidth={1.8} />
+                <span>Stickers</span>
               </button>
               <button type="button" className={"set-nav-item" + (tab === "soundboard" ? " active" : "")} onClick={() => setTab("soundboard")}>
                 <Music size={15} strokeWidth={1.8} />
                 <span>Soundboard</span>
+              </button>
+              <button type="button" className={"set-nav-item" + (tab === "templates" ? " active" : "")} onClick={() => setTab("templates")}>
+                <Layers size={15} strokeWidth={1.8} />
+                <span>Templates</span>
               </button>
             </>
           )}
@@ -403,9 +735,78 @@ export function ServerSettingsModal({
         <div className="set-pane srv-set-pane">
           {tab === "overview" && canServer && (
             <div className="set-section">
+              <div className="srv-brand-grid">
+                <div className="srv-icon-box">
+                  <div className="srv-icon-preview">
+                    {iconSrc ? (
+                      <img src={iconSrc} alt={guild.name} />
+                    ) : (
+                      <span>{guild.name.slice(0, 2).toUpperCase()}</span>
+                    )}
+                  </div>
+                  <div className="srv-brand-acts">
+                    <div className="set-title">Server Icon</div>
+                    <div className="set-hint">Shown in the Server Rail (1:1 square).</div>
+                    <input
+                      ref={iconFileRef}
+                      type="file"
+                      accept="image/png,image/jpeg,image/gif,image/webp"
+                      hidden
+                      onChange={(e) => handleBrandPick("icon", e.target.files?.[0])}
+                    />
+                    <div className="srv-brand-btns">
+                      <Button size="sm" variant="secondary" loading={busy} icon={<Camera size={13} />} onClick={() => iconFileRef.current?.click()}>
+                        {iconSrc ? "Change Icon" : "Upload Icon"}
+                      </Button>
+                      {iconSrc && (
+                        <Button size="sm" variant="ghost" disabled={busy} icon={<Trash2 size={13} />} aria-label="Remove server icon" onClick={() => void removeBrand("icon")} />
+                      )}
+                    </div>
+                  </div>
+                </div>
+
+                <div className="srv-banner-box">
+                  <div
+                    className={"srv-banner-preview" + (bannerSrc ? " has-img" : "")}
+                    style={bannerSrc ? { backgroundImage: `url(${bannerSrc})` } : undefined}
+                  >
+                    {!bannerSrc && <span>16:9 Server Banner</span>}
+                  </div>
+                  <input
+                    ref={bannerFileRef}
+                    type="file"
+                    accept="image/png,image/jpeg,image/gif,image/webp"
+                    hidden
+                    onChange={(e) => handleBrandPick("banner", e.target.files?.[0])}
+                  />
+                  <div className="srv-brand-btns">
+                    <Button size="sm" variant="secondary" loading={busy} icon={<ImageIcon size={13} />} onClick={() => bannerFileRef.current?.click()}>
+                      {bannerSrc ? "Change Banner" : "Upload Banner"}
+                    </Button>
+                    {bannerSrc && (
+                      <Button size="sm" variant="ghost" disabled={busy} icon={<Trash2 size={13} />} aria-label="Remove server banner" onClick={() => void removeBrand("banner")} />
+                    )}
+                  </div>
+                </div>
+              </div>
+
               <div className="field">
                 <label htmlFor="srv-name-in">Server Name</label>
                 <Input id="srv-name-in" maxLength={64} value={serverName} onValueChange={setServerName} />
+              </div>
+
+              <div className="field">
+                <label htmlFor="srv-desc-in">Server Description</label>
+                <textarea
+                  id="srv-desc-in"
+                  className="ui-textarea"
+                  placeholder="Describe your community, rules, or games you play…"
+                  maxLength={300}
+                  rows={2}
+                  value={serverDesc}
+                  onChange={(e) => setServerDesc(e.target.value)}
+                />
+                <div className="set-hint">{serverDesc.length}/300 characters</div>
               </div>
 
               <div className="perm-group">
@@ -454,7 +855,9 @@ export function ServerSettingsModal({
                       onClick={() => setSelectedRoleId(r.id)}
                     >
                       <span className="role-dot" style={{ background: r.color }} />
+                      {r.icon && <span className="role-ico-inline">{r.icon}</span>}
                       <span className="nav-label">{r.name}</span>
+                      {r.hoist && <span className="role-hoist-tag" title="Displayed separately">↑</span>}
                     </button>
                   ))}
                 </div>
@@ -464,14 +867,34 @@ export function ServerSettingsModal({
                   <>
                     <div className="role-head-bar">
                       <div className="role-preview-chip" style={{ borderColor: roleColor, color: roleColor }}>
-                        <Shield size={13} strokeWidth={2} />
+                        {roleIcon.trim() ? <span>{roleIcon.trim()}</span> : <Shield size={13} strokeWidth={2} />}
                         <span>{roleName.trim() || selectedRole.name}</span>
                       </div>
                       <div className="role-head-acts">
                         {!selectedRole.is_default && (
-                          <Button size="sm" variant="ghost" disabled={busy} icon={<Trash2 size={14} />} onClick={() => void deleteRole()}>
-                            Delete
-                          </Button>
+                          <>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy || selectedCustomIdx <= 0}
+                              icon={<ArrowUp size={13} />}
+                              title="Move role higher"
+                              aria-label="Move role higher"
+                              onClick={() => void reorderSelectedRole(-1)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy || selectedCustomIdx < 0 || selectedCustomIdx >= customRolesOrdered.length - 1}
+                              icon={<ArrowDown size={13} />}
+                              title="Move role lower"
+                              aria-label="Move role lower"
+                              onClick={() => void reorderSelectedRole(1)}
+                            />
+                            <Button size="sm" variant="ghost" disabled={busy} icon={<Trash2 size={14} />} onClick={() => void deleteRole()}>
+                              Delete
+                            </Button>
+                          </>
                         )}
                         <Button
                           size="sm"
@@ -485,10 +908,44 @@ export function ServerSettingsModal({
                       </div>
                     </div>
                     {!selectedRole.is_default && (
-                      <div className="field">
-                        <label htmlFor="srv-role-name">Role Name</label>
-                        <Input id="srv-role-name" maxLength={32} value={roleName} onValueChange={setRoleName} />
-                      </div>
+                      <>
+                        <div className="set-grid-2">
+                          <div className="field">
+                            <label htmlFor="srv-role-name">Role Name</label>
+                            <Input id="srv-role-name" maxLength={32} value={roleName} onValueChange={setRoleName} />
+                          </div>
+                          <div className="field">
+                            <label htmlFor="srv-role-icon">Role Icon (Emoji / Badge)</label>
+                            <Input id="srv-role-icon" placeholder="e.g. 👑 or 🛡️" maxLength={8} value={roleIcon} onValueChange={setRoleIcon} />
+                          </div>
+                        </div>
+
+                        <div className="role-icon-presets">
+                          {ROLE_ICON_PRESETS.map((ic) => (
+                            <button
+                              key={ic}
+                              type="button"
+                              className={"role-icon-btn" + (roleIcon === ic ? " active" : "")}
+                              onClick={() => setRoleIcon(ic)}
+                            >
+                              {ic}
+                            </button>
+                          ))}
+                          {roleIcon && (
+                            <button type="button" className="role-icon-btn clear" onClick={() => setRoleIcon("")}>
+                              Clear
+                            </button>
+                          )}
+                        </div>
+
+                        <div className="set-toggle">
+                          <div>
+                            <div className="set-title">Display role members separately (Hoist)</div>
+                            <div className="set-hint">Groups online members with this role under their own section in the Members list.</div>
+                          </div>
+                          <Switch aria-label="Display role members separately" checked={roleHoist} onCheckedChange={setRoleHoist} />
+                        </div>
+                      </>
                     )}
                     <div className="field">
                       <label>Role Color</label>
@@ -532,6 +989,200 @@ export function ServerSettingsModal({
                   <p className="side-empty">No roles yet.</p>
                 )}
               </div>
+            </div>
+          )}
+
+          {tab === "members" && canMembers && (
+            <div className="set-section">
+              <div className="members-toolbar">
+                <div className="ep-search members-search-box">
+                  <Search size={14} strokeWidth={2} />
+                  <input
+                    type="text"
+                    aria-label="Search members"
+                    placeholder="Search members by username…"
+                    value={memberSearch}
+                    onChange={(e) => setMemberSearch(e.target.value)}
+                  />
+                </div>
+                <Select
+                  aria-label="Filter members by role"
+                  value={memberRoleFilter}
+                  onValueChange={setMemberRoleFilter}
+                  items={[
+                    { value: "__all__", label: `All Members (${members.length})` },
+                    { value: "__staff__", label: "Owner & Admins" },
+                    ...customRolesOrdered.map((r) => ({ value: r.id, label: `${r.icon ? `${r.icon} ` : ""}${r.name}` })),
+                  ]}
+                />
+              </div>
+
+              <div className="set-hint">Showing {filteredMembers.length} of {members.length} members</div>
+
+              <div className="srv-table">
+                {filteredMembers.map((m) => {
+                  const canAct = canActOnMember(m) && m.id !== selfId;
+                  const topRole = m.roles?.[0];
+                  const isTimedOut = Boolean(m.timed_out_until && m.timed_out_until > Date.now() / 1000);
+                  return (
+                    <div className="srv-list-row members-admin-row" key={m.id}>
+                      <Avatar
+                        name={m.username}
+                        userId={m.id}
+                        avatarUpdatedAt={m.avatar_updated_at}
+                        size={32}
+                        online={m.online}
+                        presenceStatus={m.presence_status}
+                      />
+                      <div className="srv-list-meta">
+                        <div className="audit-line">
+                          <b style={topRole ? { color: topRole.color } : undefined}>
+                            {topRole?.icon && <span className="role-ico-inline">{topRole.icon}</span>}
+                            {m.username}
+                          </b>
+                          {m.role !== "member" && (
+                            <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
+                          )}
+                          {(m.roles ?? []).map((r) => (
+                            <span key={r.id} className="role-pill custom" style={{ borderColor: r.color, color: r.color }}>
+                              {r.icon ? `${r.icon} ` : ""}{r.name}
+                            </span>
+                          ))}
+                          {isTimedOut && <span className="audit-pill">Timed out</span>}
+                        </div>
+                        <small>Joined {fmtShortDate(m.joined_at)} · {m.online ? "Online" : "Offline"}</small>
+                      </div>
+                      <div className="members-admin-acts">
+                        {canRoles && canActOnMember(m) && (
+                          <Button size="sm" variant="secondary" icon={<Shield size={13} />} onClick={() => onAssignRoles(m)}>
+                            Roles
+                          </Button>
+                        )}
+                        {canKick && canAct && (
+                          <>
+                            <Button
+                              size="sm"
+                              variant={isTimedOut ? "primary" : "ghost"}
+                              icon={<Clock size={13} />}
+                              title={isTimedOut ? "Remove timeout" : "Timeout for 5 minutes"}
+                              onClick={() => onTimeoutMember(m, isTimedOut ? 0 : 300)}
+                            />
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              icon={<UserMinus size={13} />}
+                              title={`Kick ${m.username}`}
+                              onClick={() => onKickMember(m)}
+                            />
+                          </>
+                        )}
+                        {canBans && canAct && (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            icon={<Ban size={13} />}
+                            title={`Ban ${m.username}`}
+                            onClick={() => onBanMember(m)}
+                          />
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+                {filteredMembers.length === 0 && <p className="side-empty">No members match your filter.</p>}
+              </div>
+            </div>
+          )}
+
+          {tab === "automod" && canServer && (
+            <div className="set-section">
+              {loadingSub ? (
+                <div className="search-empty"><Spinner size={18} /></div>
+              ) : (
+                <>
+                  <div className="set-toggle">
+                    <div>
+                      <div className="set-title">Enable AutoMod</div>
+                      <div className="set-hint">Automatically screens channel &amp; thread messages before posting. Moderators bypass AutoMod.</div>
+                    </div>
+                    <Switch
+                      aria-label="Enable AutoMod"
+                      checked={automod.enabled}
+                      onCheckedChange={(enabled) => setAutomod((a) => ({ ...a, enabled }))}
+                    />
+                  </div>
+
+                  <div className="field">
+                    <label htmlFor="am-words">Blocked Words / Phrases</label>
+                    <textarea
+                      id="am-words"
+                      className="ui-textarea"
+                      placeholder="Separate words with commas or new lines (e.g. scam, spamlink, badword)"
+                      rows={3}
+                      value={automodWordsText}
+                      onChange={(e) => setAutomodWordsText(e.target.value)}
+                    />
+                    <div className="set-hint">Case-insensitive substring matching (up to 200 entries).</div>
+                  </div>
+
+                  <div className="set-toggle">
+                    <div>
+                      <div className="set-title">Block External Links</div>
+                      <div className="set-hint">Prevents regular members from posting URLs or bare domains (e.g. site.com).</div>
+                    </div>
+                    <Switch
+                      aria-label="Block external links"
+                      checked={automod.block_links}
+                      onCheckedChange={(block_links) => setAutomod((a) => ({ ...a, block_links }))}
+                    />
+                  </div>
+
+                  <div className="set-grid-2">
+                    <div className="field">
+                      <label htmlFor="am-mentions">Max @Mentions per Message (0 = off)</label>
+                      <Input
+                        id="am-mentions"
+                        type="number"
+                        min={0}
+                        max={50}
+                        value={String(automod.max_mentions)}
+                        onValueChange={(v) => setAutomod((a) => ({ ...a, max_mentions: Math.max(0, Math.min(50, Number.parseInt(v, 10) || 0)) }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label>Action on Violation</label>
+                      <Segmented
+                        block
+                        aria-label="AutoMod action"
+                        value={automod.action}
+                        onValueChange={(v) => setAutomod((a) => ({ ...a, action: v === "timeout" ? "timeout" : "block" }))}
+                        items={[
+                          { value: "block", label: "Block Only" },
+                          { value: "timeout", label: "Block & Timeout" },
+                        ]}
+                      />
+                    </div>
+                  </div>
+
+                  {automod.action === "timeout" && (
+                    <div className="field">
+                      <label>Auto-Timeout Duration</label>
+                      <Select
+                        aria-label="AutoMod timeout duration"
+                        value={String(automod.timeout_secs)}
+                        onValueChange={(v) => setAutomod((a) => ({ ...a, timeout_secs: Number.parseInt(v, 10) || 300 }))}
+                        items={AUTOMOD_TIMEOUTS}
+                      />
+                    </div>
+                  )}
+
+                  <div className="ui-dialog-actions">
+                    <Button variant="primary" loading={busy} onClick={() => void saveAutoMod()}>
+                      Save AutoMod Policy
+                    </Button>
+                  </div>
+                </>
+              )}
             </div>
           )}
 
@@ -626,6 +1277,40 @@ export function ServerSettingsModal({
             </div>
           )}
 
+          {tab === "stickers" && canServer && (
+            <div className="set-section">
+              <div className="perm-group">
+                <div className="perm-group-title">Upload Custom Sticker (PNG, JPEG, GIF, WebP — max 1 MB)</div>
+                <div className="srv-upload-row">
+                  <Input placeholder="Sticker name (e.g. GG Wave)" maxLength={32} value={stickerName} onValueChange={setStickerName} />
+                  <Input placeholder="Optional tag / description" maxLength={120} value={stickerDesc} onValueChange={setStickerDesc} />
+                  <input ref={stickerFileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden onChange={(e) => void handleStickerFile(e.target.files?.[0])} />
+                  <Button variant="primary" loading={busy} icon={<Upload size={14} />} onClick={() => stickerFileRef.current?.click()}>
+                    Upload Sticker
+                  </Button>
+                </div>
+                <div className="set-hint">Members can send server stickers directly from the Stickers tab in the chat emoji picker.</div>
+              </div>
+
+              {stickers.length === 0 ? (
+                <p className="side-empty">No server stickers uploaded yet.</p>
+              ) : (
+                <div className="sticker-admin-grid">
+                  {stickers.map((st) => (
+                    <div className="sticker-admin-card" key={st.id}>
+                      <button type="button" className="sticker-del-btn" title="Delete sticker" onClick={() => void removeSticker(st.id)}>
+                        <Trash2 size={13} />
+                      </button>
+                      <img src={stickerUrl(st.id)} alt={st.name} />
+                      <b>{st.name}</b>
+                      {st.description && <small>{st.description}</small>}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "soundboard" && canServer && (
             <div className="set-section">
               <div className="perm-group">
@@ -659,6 +1344,71 @@ export function ServerSettingsModal({
             </div>
           )}
 
+          {tab === "templates" && canServer && (
+            <div className="set-section">
+              <div className="perm-group">
+                <div className="perm-group-title">Create Reusable Server Template</div>
+                <div className="set-grid-2">
+                  <div className="field">
+                    <label htmlFor="tpl-name">Template Name</label>
+                    <Input id="tpl-name" placeholder="e.g. Gaming Clan Layout" maxLength={64} value={tplName} onValueChange={setTplName} />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="tpl-desc">Short Description</label>
+                    <Input id="tpl-desc" placeholder="Categories, channels, slowmode & roles" maxLength={200} value={tplDesc} onValueChange={setTplDesc} />
+                  </div>
+                </div>
+                <div>
+                  <Button size="sm" variant="primary" loading={busy} disabled={!tplName.trim()} icon={<Layers size={14} />} onClick={() => void createTemplate()}>
+                    Snapshot &amp; Generate Template Code
+                  </Button>
+                </div>
+                <div className="set-hint">Anyone with a template code can clone this server's categories, channels, and roles from "+ Add a Server → Use Template".</div>
+              </div>
+
+              {loadingSub ? (
+                <div className="search-empty"><Spinner size={18} /></div>
+              ) : templates.length === 0 ? (
+                <p className="side-empty">No server templates created yet.</p>
+              ) : (
+                <div className="srv-table">
+                  {templates.map((t) => (
+                    <div className="tpl-card" key={t.code}>
+                      <div className="tpl-card-head">
+                        <div className="srv-list-meta">
+                          <div className="audit-line">
+                            <b>{t.name}</b>
+                            <code>{t.code}</code>
+                          </div>
+                          <small>
+                            {t.description ? `${t.description} · ` : ""}
+                            {t.summary.categories} categories · {t.summary.channels} channels · {t.summary.roles} roles · Used {t.uses}×
+                          </small>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          icon={<Copy size={13} />}
+                          onClick={() => { void navigator.clipboard?.writeText(t.code); toast("Template code copied"); }}
+                        >
+                          Copy Code
+                        </Button>
+                        <Button size="sm" variant="ghost" icon={<Trash2 size={13} />} aria-label={`Delete template ${t.name}`} onClick={() => void deleteTemplate(t.code)} />
+                      </div>
+                      {t.summary.channel_names.length > 0 && (
+                        <div className="tpl-chips">
+                          {t.summary.channel_names.map((cn, idx) => (
+                            <span key={`${t.code}-${idx}`} className="tpl-chip">{cn}</span>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "bans" && canBans && (
             <div className="set-section">
               {loadingSub ? (
@@ -672,7 +1422,11 @@ export function ServerSettingsModal({
                       <Avatar name={b.username} userId={b.user_id} avatarUpdatedAt={b.avatar_updated_at} size={30} />
                       <div className="srv-list-meta">
                         <b>{b.username}</b>
-                        <small>Banned {fmtDate(b.created_at)}</small>
+                        <small>
+                          {b.reason ? `Reason: ${b.reason} · ` : "No reason provided · "}
+                          {b.banned_by_name ? `By ${b.banned_by_name} · ` : ""}
+                          {fmtDate(b.created_at)}
+                        </small>
                       </div>
                       <Button size="sm" variant="secondary" onClick={() => void unban(b.user_id, b.username)}>
                         Unban
@@ -713,6 +1467,17 @@ export function ServerSettingsModal({
           )}
         </div>
       </div>
+
+      <AvatarCropModal
+        file={cropFile}
+        busy={busy}
+        aspect={cropTarget === "banner" ? 16 / 9 : 1}
+        shape={cropTarget === "banner" ? "rect" : "rounded"}
+        title={cropTarget === "banner" ? "Adjust & Crop Server Banner" : "Adjust & Crop Server Icon"}
+        saveLabel={cropTarget === "banner" ? "Save Banner" : "Save Icon"}
+        onClose={() => setCropFile(null)}
+        onApply={uploadCroppedBrand}
+      />
     </Modal>
   );
 }

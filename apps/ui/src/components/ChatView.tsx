@@ -1,5 +1,6 @@
 import {
   Check,
+  Clock,
   Copy,
   CornerUpLeft,
   Download,
@@ -35,6 +36,7 @@ import {
   fetchLinkPreview,
   fetchLinkPreviewImage,
   type GuildEmoji,
+  type GuildSticker,
   type LinkPreview,
   type Message,
   type Reaction,
@@ -328,6 +330,8 @@ interface TimelineProps {
   mentionUsers: MentionCandidate[];
   avatarVersions: Record<string, number | null>;
   guildEmojis?: GuildEmoji[];
+  guildStickers?: GuildSticker[];
+  slowmodeSecs?: number;
   pinsChannelId?: string;
   pinsOpen?: boolean;
   onClosePins?: () => void;
@@ -368,6 +372,8 @@ function MessageTimeline({
   mentionUsers,
   avatarVersions,
   guildEmojis,
+  guildStickers,
+  slowmodeSecs,
   pinsChannelId,
   pinsOpen,
   onClosePins,
@@ -1194,11 +1200,20 @@ function MessageTimeline({
           <div className="composer-emoji-pop">
             <EmojiPicker
               guildEmojis={guildEmojis}
+              guildStickers={guildStickers}
               mode="text"
               onPick={(txt) => {
                 setDraft((d) => d + txt);
                 setComposerEmojiOpen(false);
                 composerRef.current?.focus();
+              }}
+              onPickSticker={(st) => {
+                setComposerEmojiOpen(false);
+                const replyId = replyingTo?.id;
+                setReplyingTo(null);
+                void onSend(`[sticker:${st.id}:${st.name}]`, undefined, replyId).catch((err) =>
+                  toast((err as Error).message, "error"),
+                );
               }}
             />
           </div>
@@ -1273,6 +1288,20 @@ function MessageTimeline({
             disabled={!draft.trim() && !pending}
           />
         </form>
+        {slowmodeSecs && slowmodeSecs > 0 ? (
+          <div className="slowmode-hint">
+            <Clock size={12} strokeWidth={2} />
+            <span>
+              Slowmode enabled — 1 message every{" "}
+              {slowmodeSecs >= 3600
+                ? `${Math.round(slowmodeSecs / 3600)}h`
+                : slowmodeSecs >= 60
+                  ? `${Math.round(slowmodeSecs / 60)}m`
+                  : `${slowmodeSecs}s`}
+              {canModerate ? " (Moderators bypass)" : ""}
+            </span>
+          </div>
+        ) : null}
       </div>
 
       {lightbox && (
@@ -1335,6 +1364,7 @@ export function ChatView({
   mentionUsers,
   avatarVersions,
   guildEmojis,
+  guildStickers,
   pinsOpen,
   onClosePins,
   onOpenThread,
@@ -1349,6 +1379,7 @@ export function ChatView({
   mentionUsers: MentionCandidate[];
   avatarVersions: Record<string, number | null>;
   guildEmojis?: GuildEmoji[];
+  guildStickers?: GuildSticker[];
   pinsOpen?: boolean;
   onClosePins?: () => void;
   onOpenThread?: (thread: ThreadInfo) => void;
@@ -1371,6 +1402,8 @@ export function ChatView({
       mentionUsers={mentionUsers}
       avatarVersions={avatarVersions}
       guildEmojis={guildEmojis}
+      guildStickers={guildStickers}
+      slowmodeSecs={channel.slowmode_secs}
       pinsChannelId={channel.id}
       pinsOpen={pinsOpen}
       onClosePins={onClosePins}

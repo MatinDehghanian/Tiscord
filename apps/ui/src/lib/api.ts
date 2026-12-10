@@ -102,6 +102,83 @@ export function avatarUrl(userId?: string, updatedAt?: number | null): string | 
   return `${getServer()}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
 }
 
+export function userBannerUrl(userId?: string, updatedAt?: number | null): string | null {
+  if (!userId || !updatedAt) return null;
+  return `${getServer()}/api/users/${encodeURIComponent(userId)}/banner?v=${updatedAt}`;
+}
+
+export function guildIconUrl(guildId?: string, updatedAt?: number | null): string | null {
+  if (!guildId || !updatedAt) return null;
+  return `${getServer()}/api/guilds/${encodeURIComponent(guildId)}/icon?v=${updatedAt}`;
+}
+
+export function guildBannerUrl(guildId?: string, updatedAt?: number | null): string | null {
+  if (!guildId || !updatedAt) return null;
+  return `${getServer()}/api/guilds/${encodeURIComponent(guildId)}/banner?v=${updatedAt}`;
+}
+
+export function stickerUrl(stickerId: string): string {
+  return `${getServer()}/api/stickers/${encodeURIComponent(stickerId)}`;
+}
+
+export async function uploadUserBanner(file: File): Promise<{ banner_updated_at: number }> {
+  const form = new FormData();
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/me/banner`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as { banner_updated_at: number };
+}
+
+export async function uploadGuildIcon(guildId: string, file: File): Promise<Guild> {
+  const form = new FormData();
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/guilds/${encodeURIComponent(guildId)}/icon`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as Guild;
+}
+
+export async function uploadGuildBanner(guildId: string, file: File): Promise<Guild> {
+  const form = new FormData();
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/guilds/${encodeURIComponent(guildId)}/banner`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as Guild;
+}
+
+export async function uploadGuildSticker(guildId: string, name: string, description: string, file: File): Promise<GuildSticker> {
+  const form = new FormData();
+  form.append("name", name);
+  form.append("description", description);
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/guilds/${encodeURIComponent(guildId)}/stickers`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as GuildSticker;
+}
+
 export function gameIconUrl(gameId: string): string {
   return `${getServer()}/api/games/${encodeURIComponent(gameId)}/icon`;
 }
@@ -176,6 +253,8 @@ export interface User {
   username: string;
   status_text?: string | null;
   avatar_updated_at?: number | null;
+  bio?: string | null;
+  banner_updated_at?: number | null;
   presence_status?: PresenceStatus;
 }
 export interface AuthResult { token: string; user: User }
@@ -184,6 +263,9 @@ export interface Guild {
   name: string;
   owner_id: string;
   invite_code: string;
+  description?: string;
+  icon_updated_at?: number | null;
+  banner_updated_at?: number | null;
   afk_channel_id?: string | null;
   afk_timeout_secs?: number;
 }
@@ -202,6 +284,7 @@ export interface Channel {
   position?: number;
   user_limit?: number;
   bitrate?: number;
+  slowmode_secs?: number;
   has_password?: boolean;
 }
 export interface ChannelOverride {
@@ -279,6 +362,8 @@ export interface Friend {
   presence_status?: PresenceStatus;
   status_text?: string | null;
   avatar_updated_at?: number | null;
+  bio?: string | null;
+  banner_updated_at?: number | null;
   activity?: GameActivity | null;
 }
 export interface FriendsResponse { friends: Friend[]; incoming: User[]; outgoing: User[]; blocked: User[] }
@@ -290,6 +375,8 @@ export interface GuildRole {
   permissions: number;
   position: number;
   is_default: boolean;
+  hoist?: boolean;
+  icon?: string;
 }
 
 export interface MemberRoleTag {
@@ -297,6 +384,8 @@ export interface MemberRoleTag {
   name: string;
   color: string;
   position: number;
+  hoist?: boolean;
+  icon?: string;
 }
 
 export interface Member {
@@ -305,6 +394,7 @@ export interface Member {
   role: "owner" | "admin" | "member";
   roles?: MemberRoleTag[];
   permissions?: number;
+  joined_at?: number;
   server_muted?: boolean;
   server_deafened?: boolean;
   timed_out_until?: number | null;
@@ -312,13 +402,47 @@ export interface Member {
   presence_status?: PresenceStatus;
   status_text?: string | null;
   avatar_updated_at?: number | null;
+  bio?: string | null;
+  banner_updated_at?: number | null;
   activity?: GameActivity | null;
 }
 export interface BanEntry {
   user_id: string;
   username: string;
   avatar_updated_at?: number | null;
+  reason?: string;
+  banned_by_name?: string | null;
   created_at: number;
+}
+export interface AutoModConfig {
+  enabled: boolean;
+  blocked_words: string[];
+  block_links: boolean;
+  max_mentions: number;
+  action: "block" | "timeout";
+  timeout_secs: number;
+}
+export interface GuildSticker {
+  id: string;
+  guild_id: string;
+  name: string;
+  description: string;
+  mime: string;
+  created_at: number;
+}
+export interface ServerTemplate {
+  code: string;
+  source_guild_id: string;
+  name: string;
+  description: string;
+  uses: number;
+  created_at: number;
+  summary: {
+    categories: number;
+    channels: number;
+    roles: number;
+    channel_names: string[];
+  };
 }
 export interface AuditLogEntry {
   id: string;

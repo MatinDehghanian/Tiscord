@@ -365,6 +365,8 @@ pub struct BanOut {
     pub user_id: String,
     pub username: String,
     pub avatar_updated_at: Option<i64>,
+    pub reason: String,
+    pub banned_by_name: Option<String>,
     pub created_at: i64,
 }
 
@@ -375,8 +377,10 @@ pub async fn list_bans(
 ) -> ApiResult<Json<Vec<BanOut>>> {
     require_perm(&s, &guild, &me, PERM_BAN_MEMBERS, "missing Ban Members permission").await?;
     let rows: Vec<BanOut> = sqlx::query_as(
-        "SELECT b.user_id, u.username, u.avatar_updated_at, b.created_at
-         FROM guild_bans b JOIN users u ON u.id = b.user_id
+        "SELECT b.user_id, u.username, u.avatar_updated_at, b.reason, ub.username AS banned_by_name, b.created_at
+         FROM guild_bans b
+         JOIN users u ON u.id = b.user_id
+         LEFT JOIN users ub ON ub.id = b.banned_by
          WHERE b.guild_id = ? ORDER BY b.created_at DESC",
     )
     .bind(&guild)

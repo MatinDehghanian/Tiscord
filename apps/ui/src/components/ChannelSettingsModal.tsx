@@ -24,6 +24,18 @@ const BITRATE_OPTIONS = [
   { value: "384000", label: "384 kbps (Maximum / Music)" },
 ];
 
+const SLOWMODE_OPTIONS = [
+  { value: "0", label: "Off" },
+  { value: "5", label: "5 seconds" },
+  { value: "10", label: "10 seconds" },
+  { value: "30", label: "30 seconds" },
+  { value: "60", label: "1 minute" },
+  { value: "300", label: "5 minutes" },
+  { value: "900", label: "15 minutes" },
+  { value: "3600", label: "1 hour" },
+  { value: "21600", label: "6 hours" },
+];
+
 export function ChannelSettingsModal({
   channel,
   guild,
@@ -44,6 +56,7 @@ export function ChannelSettingsModal({
   const [categoryId, setCategoryId] = useState("");
   const [userLimit, setUserLimit] = useState("0");
   const [bitrate, setBitrate] = useState("64000");
+  const [slowmodeSecs, setSlowmodeSecs] = useState("0");
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -61,6 +74,7 @@ export function ChannelSettingsModal({
     setCategoryId(channel.category_id ?? "");
     setUserLimit(String(channel.user_limit ?? 0));
     setBitrate(String(channel.bitrate ?? 64000));
+    setSlowmodeSecs(String(channel.slowmode_secs ?? 0));
     setPassword("");
     setClearPassword(false);
     setSelectedRoleId(roles[0]?.id ?? "");
@@ -83,6 +97,9 @@ export function ChannelSettingsModal({
         name: name.trim(),
         category_id: categoryId,
       };
+      if (channel.kind === "text") {
+        body.slowmode_secs = Number.parseInt(slowmodeSecs, 10) || 0;
+      }
       if (channel.kind === "voice") {
         body.user_limit = Math.max(0, Math.min(99, Number.parseInt(userLimit, 10) || 0));
         body.bitrate = Number.parseInt(bitrate, 10) || 64000;
@@ -169,6 +186,14 @@ export function ChannelSettingsModal({
                     ]}
                   />
                 </div>
+
+                {channel.kind === "text" && (
+                  <div className="field">
+                    <label>Slowmode</label>
+                    <Select aria-label="Slowmode interval" value={slowmodeSecs} onValueChange={setSlowmodeSecs} items={SLOWMODE_OPTIONS} />
+                    <div className="set-hint">Limits how often regular members can send messages in this channel. Moderators bypass slowmode.</div>
+                  </div>
+                )}
 
                 {channel.kind === "voice" && (
                   <>

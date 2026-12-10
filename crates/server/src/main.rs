@@ -12,6 +12,7 @@ mod livekit;
 mod remote;
 mod rich;
 mod roles;
+mod server_pro;
 mod unfurl;
 mod uploads;
 
@@ -64,11 +65,45 @@ pub fn router(state: AppState) -> Router {
                 .delete(rich::delete_avatar)
                 .layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)),
         )
+        .route(
+            "/api/me/banner",
+            post(server_pro::upload_user_banner)
+                .delete(server_pro::delete_user_banner)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
+        )
         .route("/api/me/password", post(api::change_password))
         .route("/api/users/{id}/avatar", get(rich::get_avatar))
+        .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
+        .route(
+            "/api/guilds/{id}/icon",
+            get(server_pro::get_guild_icon)
+                .post(server_pro::upload_guild_icon)
+                .delete(server_pro::delete_guild_icon)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_ICON_BYTES + 512 * 1024)),
+        )
+        .route(
+            "/api/guilds/{id}/banner",
+            get(server_pro::get_guild_banner)
+                .post(server_pro::upload_guild_banner)
+                .delete(server_pro::delete_guild_banner)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/automod", get(server_pro::get_automod).put(server_pro::update_automod))
+        .route(
+            "/api/guilds/{id}/stickers",
+            get(server_pro::list_stickers)
+                .post(server_pro::upload_sticker)
+                .layer(DefaultBodyLimit::max(server_pro::MAX_STICKER_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/stickers/{sid}", delete(server_pro::delete_sticker))
+        .route("/api/stickers/{sid}", get(server_pro::get_sticker))
+        .route("/api/guilds/{id}/templates", get(server_pro::list_templates).post(server_pro::create_template))
+        .route("/api/guilds/{id}/templates/{code}", delete(server_pro::delete_template))
+        .route("/api/templates/{code}", get(server_pro::get_template))
+        .route("/api/templates/{code}/apply", post(server_pro::apply_template))
         .route("/api/guilds/{id}/leave", post(api::leave_guild))
         .route("/api/guilds/{id}/invite", post(api::regenerate_invite))
         .route("/api/guilds/{id}/invites", get(guild_extras::list_invites).post(guild_extras::create_invite))
@@ -1072,5 +1107,166 @@ mod tests {
         let (st, logs) = call(&app, "GET", &format!("/api/guilds/{gid}/audit-logs"), Some(&to), Value::Null).await;
         assert_eq!(st, StatusCode::OK);
         assert!(logs.as_array().unwrap().len() >= 5);
+    }
+
+    #[tokio::test]
+    async fn server_pro_suite_end_to_end() {
+        let state = test_state().await;
+        let app = router(state);
+        let (to, _ido) = register(&app, "pro_owner").await;
+        let (tu, idu) = register(&app, "pro_member").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "AlphaHQ"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let invite = g["invite_code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": invite})).await.0, StatusCode::OK);
+
+        // 1. Server description + User bio
+        let (st, gupd) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&to), json!({"description": "Competitive gaming hub"})).await;
+        assert_eq!(st, StatusCode::OK, "{gupd}");
+        assert_eq!(gupd["description"], "Competitive gaming hub");
+
+        let (st, me_upd) = call(&app, "PATCH", "/api/me", Some(&tu), json!({"bio": "FPS player & Rust fan"})).await;
+        assert_eq!(st, StatusCode::OK, "{me_upd}");
+        assert_eq!(me_upd["bio"], "FPS player & Rust fan");
+
+        // 2. Role Hoist & Role Icon
+        let (st, role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&to),
+            json!({"name": "VIP", "color": "#f1c40f", "permissions": 0, "hoist": true, "icon": "👑"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{role}");
+        assert_eq!(role["hoist"], true);
+        assert_eq!(role["icon"], "👑");
+        let rid = role["id"].as_str().unwrap().to_string();
+
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/roles"), Some(&to), json!({"role_ids": [rid]})).await.0,
+            StatusCode::OK
+        );
+        let (_, mems) = call(&app, "GET", &format!("/api/guilds/{gid}/members"), Some(&to), Value::Null).await;
+        let mem_u = mems.as_array().unwrap().iter().find(|x| x["id"] == idu).unwrap();
+        assert_eq!(mem_u["bio"], "FPS player & Rust fan");
+        assert!(mem_u["joined_at"].as_i64().unwrap() > 0);
+        assert_eq!(mem_u["roles"][0]["hoist"], true);
+        assert_eq!(mem_u["roles"][0]["icon"], "👑");
+
+        // 3. Channel Slowmode (enforcement for normal member, bypass for owner)
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&to), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let (st, ch_upd) = call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{general}"), Some(&to), json!({"slowmode_secs": 30})).await;
+        assert_eq!(st, StatusCode::OK, "{ch_upd}");
+        assert_eq!(ch_upd["slowmode_secs"], 30);
+
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "first"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "too fast"})).await.0, StatusCode::BAD_REQUEST);
+        // Owner bypasses slowmode
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "mod 1"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "mod 2"})).await.0, StatusCode::OK);
+        // Disable slowmode before AutoMod test
+        assert_eq!(call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{general}"), Some(&to), json!({"slowmode_secs": 0})).await.0, StatusCode::OK);
+
+        // 4. AutoMod (word filter, link blocker, max mentions, and timeout action)
+        let (st, am) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/automod"),
+            Some(&to),
+            json!({
+                "enabled": true,
+                "blocked_words": ["scamcoin"],
+                "block_links": true,
+                "max_mentions": 2,
+                "action": "block",
+                "timeout_secs": 120
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{am}");
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "buy ScamCoin now"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "visit evil.com now"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "@aaa @bbb @ccc hi"})).await.0, StatusCode::FORBIDDEN);
+        // Clean message allowed; owner bypasses word filter
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "hello friends"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&to), json!({"content": "owner scamcoin ok"})).await.0, StatusCode::OK);
+
+        // Switch AutoMod action to timeout -> triggers automatic timeout
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &format!("/api/guilds/{gid}/automod"),
+                Some(&to),
+                json!({"enabled": true, "blocked_words": ["spam"], "block_links": false, "max_mentions": 0, "action": "timeout", "timeout_secs": 120}),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "spam alert"})).await.0, StatusCode::FORBIDDEN);
+        // Now even clean message is blocked due to active timeout
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "clean msg"})).await.0, StatusCode::FORBIDDEN);
+
+        // 5. Ban with reason & delete_message_secs cleanup
+        let (st, ban_res) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid}/members/{idu}?ban=true&reason=Spamming+chat&delete_message_secs=3600"),
+            Some(&to),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ban_res}");
+        assert_eq!(ban_res["deleted_messages"], 2); // "first" and "hello friends"
+        let (st, bans) = call(&app, "GET", &format!("/api/guilds/{gid}/bans"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bans[0]["reason"], "Spamming chat");
+        assert_eq!(bans[0]["banned_by_name"], "pro_owner");
+
+        // 6. Server Templates (create, preview, apply -> clones category, channel with slowmode, and hoisted role)
+        let (_, cat) = call(&app, "POST", &format!("/api/guilds/{gid}/categories"), Some(&to), json!({"name": "Esports"})).await;
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+        let _ = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "scrims", "kind": "text", "category_id": cat_id, "slowmode_secs": 15}),
+        )
+        .await;
+
+        let (st, tpl) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/templates"),
+            Some(&to),
+            json!({"name": "Gaming Squad", "description": "Ready-to-play layout"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{tpl}");
+        let code = tpl["code"].as_str().unwrap().to_string();
+        assert_eq!(tpl["summary"]["categories"], 1);
+        assert!(tpl["summary"]["channels"].as_i64().unwrap() >= 3);
+
+        let (st, prev) = call(&app, "GET", &format!("/api/templates/{code}"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{prev}");
+        assert_eq!(prev["name"], "Gaming Squad");
+
+        let (st, cloned) = call(&app, "POST", &format!("/api/templates/{code}/apply"), Some(&tu), json!({"name": "ClonedHQ"})).await;
+        assert_eq!(st, StatusCode::OK, "{cloned}");
+        let cid = cloned["id"].as_str().unwrap().to_string();
+        let (_, cloned_cats) = call(&app, "GET", &format!("/api/guilds/{cid}/categories"), Some(&tu), Value::Null).await;
+        assert_eq!(cloned_cats[0]["name"], "Esports");
+        let (_, cloned_chans) = call(&app, "GET", &format!("/api/guilds/{cid}/channels"), Some(&tu), Value::Null).await;
+        let scrim = cloned_chans.as_array().unwrap().iter().find(|c| c["name"] == "scrims").unwrap();
+        assert_eq!(scrim["slowmode_secs"], 15);
+        let (_, cloned_roles) = call(&app, "GET", &format!("/api/guilds/{cid}/roles"), Some(&tu), Value::Null).await;
+        let vip = cloned_roles.as_array().unwrap().iter().find(|r| r["name"] == "VIP").unwrap();
+        assert_eq!(vip["hoist"], true);
+        assert_eq!(vip["icon"], "👑");
     }
 }

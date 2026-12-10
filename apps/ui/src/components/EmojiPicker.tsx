@@ -1,8 +1,8 @@
-// Categorized, searchable Emoji Picker supporting Unicode categories + Custom Server Emojis.
-import { Search } from "lucide-react";
+// Categorized, searchable Emoji & Sticker Picker supporting Unicode categories, Custom Server Emojis, and Server Stickers.
+import { Search, Sticker } from "lucide-react";
 import { useMemo, useState } from "react";
 
-import { emojiUrl, type GuildEmoji } from "../lib/api";
+import { emojiUrl, type GuildEmoji, type GuildSticker, stickerUrl } from "../lib/api";
 
 interface EmojiEntry {
   char: string;
@@ -150,14 +150,19 @@ export function ReactionIcon({ emoji }: { emoji: string }) {
 
 export function EmojiPicker({
   guildEmojis = [],
+  guildStickers = [],
   mode,
   onPick,
+  onPickSticker,
 }: {
   guildEmojis?: GuildEmoji[];
+  guildStickers?: GuildSticker[];
   /** "text" inserts `:name:` for custom emojis; "reaction" returns `custom:<id>:<name>`. */
   mode: "text" | "reaction";
   onPick: (value: string) => void;
+  onPickSticker?: (sticker: GuildSticker) => void;
 }) {
+  const showStickers = mode === "text" && guildStickers.length > 0 && !!onPickSticker;
   const [query, setQuery] = useState("");
   const [cat, setCat] = useState<string>(guildEmojis.length > 0 ? "server" : "smileys");
 
@@ -167,6 +172,14 @@ export function EmojiPicker({
     if (!q) return guildEmojis;
     return guildEmojis.filter((e) => e.name.toLowerCase().includes(q));
   }, [guildEmojis, q]);
+
+  const filteredStickers = useMemo(() => {
+    if (!showStickers) return [];
+    if (!q) return guildStickers;
+    return guildStickers.filter(
+      (s) => s.name.toLowerCase().includes(q) || s.description.toLowerCase().includes(q),
+    );
+  }, [guildStickers, q, showStickers]);
 
   const filteredUnicode = useMemo(() => {
     if (q) {
@@ -181,7 +194,7 @@ export function EmojiPicker({
         <Search size={13} strokeWidth={2} />
         <input
           type="text"
-          placeholder="Search emojis…"
+          placeholder={showStickers ? "Search emojis & stickers…" : "Search emojis…"}
           value={query}
           onChange={(e) => setQuery(e.target.value)}
           autoFocus
@@ -200,6 +213,16 @@ export function EmojiPicker({
               <img className="ep-tab-img" src={emojiUrl(guildEmojis[0].id)} alt="" />
             </button>
           )}
+          {showStickers && (
+            <button
+              type="button"
+              className={"ep-tab" + (cat === "stickers" ? " active" : "")}
+              title="Server Stickers"
+              onClick={() => setCat("stickers")}
+            >
+              <Sticker size={15} strokeWidth={1.9} />
+            </button>
+          )}
           {CATEGORIES.map((c) => (
             <button
               key={c.id}
@@ -215,6 +238,26 @@ export function EmojiPicker({
       )}
 
       <div className="ep-grid-wrap">
+        {(q || cat === "stickers") && filteredStickers.length > 0 && onPickSticker && (
+          <div className="ep-sec">
+            <div className="ep-sec-title">Server Stickers</div>
+            <div className="ep-sticker-grid">
+              {filteredStickers.map((st) => (
+                <button
+                  key={st.id}
+                  type="button"
+                  className="ep-sticker-cell"
+                  title={st.description ? `${st.name} — ${st.description}` : st.name}
+                  onClick={() => onPickSticker(st)}
+                >
+                  <img src={stickerUrl(st.id)} alt={st.name} />
+                  <span>{st.name}</span>
+                </button>
+              ))}
+            </div>
+          </div>
+        )}
+
         {(q || cat === "server") && filteredCustom.length > 0 && (
           <div className="ep-sec">
             <div className="ep-sec-title">Server Emojis</div>
@@ -234,7 +277,7 @@ export function EmojiPicker({
           </div>
         )}
 
-        {(q || cat !== "server") && (
+        {(q || (cat !== "server" && cat !== "stickers")) && (
           <div className="ep-sec">
             {!q && <div className="ep-sec-title">{(CATEGORIES.find((c) => c.id === cat) ?? CATEGORIES[0]).label}</div>}
             <div className="ep-grid">
@@ -250,8 +293,8 @@ export function EmojiPicker({
                 </button>
               ))}
             </div>
-            {q && filteredUnicode.length === 0 && filteredCustom.length === 0 && (
-              <p className="ep-empty">No emojis match "{query}".</p>
+            {q && filteredUnicode.length === 0 && filteredCustom.length === 0 && filteredStickers.length === 0 && (
+              <p className="ep-empty">No results match "{query}".</p>
             )}
           </div>
         )}
