@@ -886,7 +886,7 @@ a { color: var(--acc); }
 .msg .meta b.me { color: var(--acc); }
 .msg time { font-size: 11.5px; color: var(--mut); }
 .edited { font-size: 11px; color: var(--mut); }
-.msg p { color: var(--txt); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; }
+.msg p { color: var(--txt); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; unicode-bidi: plaintext; }
 .msg-link { color: var(--acc); text-decoration: underline; word-break: break-all; }
 
 /* Website OpenGraph link preview cards */
@@ -909,6 +909,7 @@ a { color: var(--acc); }
 .link-card-body { display: flex; flex-direction: column; gap: 4px; min-width: 0; }
 .link-site { display: flex; align-items: center; gap: 6px; font-size: 11.5px; color: var(--mut); }
 .link-site span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.link-favicon { width: 15px; height: 15px; border-radius: 3px; object-fit: contain; flex: none; display: block; }
 .link-title { font-size: 14px; font-weight: 600; color: var(--acc); line-height: 1.35; }
 .link-card:hover .link-title { text-decoration: underline; }
 .link-desc {

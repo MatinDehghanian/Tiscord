@@ -15,6 +15,7 @@ import {
   type User,
 } from "../lib/api";
 import { on, send as sendWs } from "../lib/events";
+import { extractUrls, findLinks, hostnameOf, normalizeLinksInText } from "../lib/links";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
@@ -36,32 +37,12 @@ interface PendingFile {
   kind: "image" | "video" | "audio" | "file";
 }
 
-const URL_RE = /(https?:\/\/[^\s<>"]+)/g;
 const blobCache = new Map<string, string>();
 const previewCache = new Map<string, LinkPreview | null>();
 const previewInflight = new Map<string, Promise<LinkPreview | null>>();
 const previewImgCache = new Map<string, string>();
 const formatBytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
-
-function stripTrailingPunct(raw: string): [string, string] {
-  const m = raw.match(/^(.*?)([.,!?;:)\]]+)$/);
-  return m && m[1].length > 8 ? [m[1], m[2]] : [raw, ""];
-}
-
-function extractUrls(text: string): string[] {
-  const found: string[] = [];
-  const seen = new Set<string>();
-  for (const match of text.matchAll(URL_RE)) {
-    const [clean] = stripTrailingPunct(match[1]);
-    if (!seen.has(clean)) {
-      seen.add(clean);
-      found.push(clean);
-      if (found.length >= 2) break;
-    }
-  }
-  return found;
-}
 
 function getLinkPreview(url: string): Promise<LinkPreview | null> {
   if (previewCache.has(url)) return Promise.resolve(previewCache.get(url) ?? null);
@@ -88,6 +69,10 @@ function LinkPreviewCard({ url }: { url: string }) {
   const [imgSrc, setImgSrc] = useState<string | null>(() => {
     const img = previewCache.get(url)?.image;
     return img ? previewImgCache.get(img) ?? null : null;
+  });
+  const [iconSrc, setIconSrc] = useState<string | null>(() => {
+    const ico = previewCache.get(url)?.icon;
+    return ico ? previewImgCache.get(ico) ?? null : null;
   });
 
   useEffect(() => {
@@ -118,18 +103,36 @@ function LinkPreviewCard({ url }: { url: string }) {
     return () => { live = false; };
   }, [data?.image]);
 
+  useEffect(() => {
+    const iconUrl = data?.icon;
+    if (!iconUrl) return;
+    if (previewImgCache.has(iconUrl)) {
+      setIconSrc(previewImgCache.get(iconUrl) ?? null);
+      return;
+    }
+    let live = true;
+    fetchLinkPreviewImage(iconUrl)
+      .then((blob) => {
+        const obj = URL.createObjectURL(blob);
+        previewImgCache.set(iconUrl, obj);
+        if (live) setIconSrc(obj);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [data?.icon]);
+
   if (!data || (!data.title && !data.description && !imgSrc)) return null;
 
   return (
     <a className="link-card" href={data.url || url} target="_blank" rel="noopener noreferrer">
       <div className="link-card-body">
         <div className="link-site">
-          <Globe size={12} strokeWidth={1.8} />
-          <span>{data.site_name || new URL(url).hostname}</span>
+          {iconSrc ? <img className="link-favicon" src={iconSrc} alt="" /> : <Globe size={12} strokeWidth={1.8} />}
+          <span dir="auto">{data.site_name || hostnameOf(url)}</span>
           <ExternalLink size={11} strokeWidth={1.8} />
         </div>
-        {data.title && <div className="link-title">{data.title}</div>}
-        {data.description && <p className="link-desc">{data.description}</p>}
+        {data.title && <div className="link-title" dir="auto">{data.title}</div>}
+        {data.description && <p className="link-desc" dir="auto">{data.description}</p>}
       </div>
       {imgSrc && <img className="link-img" src={imgSrc} alt="" loading="lazy" />}
     </a>
@@ -151,22 +154,22 @@ function fileIconFor(filename: string, mime: string) {
 }
 
 function renderRichText(text: string): ReactNode {
-  const parts = text.split(URL_RE);
-  if (parts.length === 1) return text;
-  return parts.map((part, idx) => {
-    if (idx % 2 === 1) {
-      const [href, punct] = stripTrailingPunct(part);
-      return (
-        <span key={idx}>
-          <a className="msg-link" href={href} target="_blank" rel="noopener noreferrer">
-            {href}
-          </a>
-          {punct}
-        </span>
-      );
-    }
-    return part;
-  });
+  const links = findLinks(text);
+  if (links.length === 0) return text;
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  for (let i = 0; i < links.length; i++) {
+    const link = links[i];
+    if (link.start > cursor) nodes.push(text.slice(cursor, link.start));
+    nodes.push(
+      <a key={i} className="msg-link" href={link.href} target="_blank" rel="noopener noreferrer">
+        {link.raw}
+      </a>,
+    );
+    cursor = link.end;
+  }
+  if (cursor < text.length) nodes.push(text.slice(cursor));
+  return nodes;
 }
 
 function AttachmentView({
@@ -448,7 +451,7 @@ function MessageTimeline({
   }
 
   async function submit() {
-    const content = draft.trim();
+    const content = normalizeLinksInText(draft.trim());
     const staged = pending;
     if ((!content && !staged) || sending) return;
     setSending(true);
@@ -473,7 +476,7 @@ function MessageTimeline({
 
   async function saveEdit() {
     if (!editingId) return;
-    const content = editDraft.trim();
+    const content = normalizeLinksInText(editDraft.trim());
     if (!content) return;
     const id = editingId;
     setEditingId(null);

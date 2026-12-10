@@ -23,10 +23,11 @@ use crate::{
     error::{ApiError, ApiResult},
 };
 
-const MAX_HTML_BYTES: usize = 256 * 1024; // 256 KiB (meta tags live in <head>)
+const MAX_HTML_BYTES: usize = 512 * 1024; // 512 KiB (covers large <head> blocks)
 const MAX_IMAGE_BYTES: usize = 5 * 1024 * 1024; // 5 MiB
-const MAX_REDIRECTS: usize = 3;
+const MAX_REDIRECTS: usize = 5;
 const CACHE_TTL: Duration = Duration::from_secs(30 * 60);
+const NEGATIVE_CACHE_TTL: Duration = Duration::from_secs(60);
 const MAX_CACHE_ENTRIES: usize = 512;
 
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub struct LinkPreview {
     pub description: Option<String>,
     pub site_name: Option<String>,
     pub image: Option<String>,
+    pub icon: Option<String>,
 }
 
 type CacheMap = HashMap<String, (Instant, Option<LinkPreview>)>;
@@ -46,10 +48,14 @@ pub struct UnfurlCache {
 }
 
 impl UnfurlCache {
+    fn ttl_for(val: &Option<LinkPreview>) -> Duration {
+        if val.is_some() { CACHE_TTL } else { NEGATIVE_CACHE_TTL }
+    }
+
     fn get(&self, url: &str) -> Option<Option<LinkPreview>> {
         let map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let (ts, val) = map.get(url)?;
-        if ts.elapsed() < CACHE_TTL {
+        if ts.elapsed() < Self::ttl_for(val) {
             Some(val.clone())
         } else {
             None
@@ -60,7 +66,7 @@ impl UnfurlCache {
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if map.len() >= MAX_CACHE_ENTRIES {
             let now = Instant::now();
-            map.retain(|_, (ts, _)| now.duration_since(*ts) < CACHE_TTL);
+            map.retain(|_, (ts, v)| now.duration_since(*ts) < Self::ttl_for(v));
             if map.len() >= MAX_CACHE_ENTRIES {
                 map.clear();
             }
@@ -124,10 +130,25 @@ fn rustls_config() -> rustls::ClientConfig {
 }
 
 fn validate_url(raw: &str) -> Result<Url, ApiError> {
-    if raw.len() > 2048 {
-        return Err(ApiError::BadRequest("url too long"));
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 2048 {
+        return Err(ApiError::BadRequest("invalid url"));
     }
-    let url = Url::parse(raw).map_err(|_| ApiError::BadRequest("invalid url"))?;
+    let normalized = if !trimmed.contains("://") && !trimmed.contains(' ') {
+        // Allow bare domain inputs like "pirategames.ir" or "www.pirategames.ir"
+        // as long as they don't look like another scheme (e.g. "javascript:...").
+        let first_seg = trimmed.split('/').next().unwrap_or("");
+        let has_non_port_colon = first_seg.split_once(':').is_some_and(|(_, after)| {
+            after.is_empty() || !after.chars().all(|c| c.is_ascii_digit())
+        });
+        if has_non_port_colon || !first_seg.contains('.') {
+            return Err(ApiError::BadRequest("only http and https urls are supported"));
+        }
+        format!("https://{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let url = Url::parse(&normalized).map_err(|_| ApiError::BadRequest("invalid url"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ApiError::BadRequest("only http and https urls are supported"));
     }
@@ -140,10 +161,10 @@ fn validate_url(raw: &str) -> Result<Url, ApiError> {
     Ok(url)
 }
 
-async fn resolve_public(url: &Url) -> Result<(String, SocketAddr), ApiError> {
+async fn resolve_public(url: &Url) -> Result<(String, Vec<SocketAddr>), ApiError> {
     let host = url.host_str().ok_or(ApiError::BadRequest("missing host"))?.to_string();
     let port = url.port_or_known_default().ok_or(ApiError::BadRequest("invalid port"))?;
-    let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
+    let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| ApiError::BadRequest("could not resolve host"))?
         .collect();
@@ -153,7 +174,9 @@ async fn resolve_public(url: &Url) -> Result<(String, SocketAddr), ApiError> {
     if !addrs.iter().all(|a| is_public_ip(a.ip())) {
         return Err(ApiError::Forbidden("private or internal addresses are blocked"));
     }
-    Ok((host, addrs[0]))
+    // Prefer IPv4 first so networks without IPv6 routing don't stall on AAAA records.
+    addrs.sort_by_key(|a| a.is_ipv6());
+    Ok((host, addrs))
 }
 
 async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, String, Vec<u8>), ApiError> {
@@ -161,19 +184,20 @@ async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, S
     let tls = rustls_config();
 
     for _ in 0..=MAX_REDIRECTS {
-        let (host, addr) = resolve_public(&current).await?;
+        let (host, addrs) = resolve_public(&current).await?;
         let client = reqwest::Client::builder()
             .tls_backend_preconfigured(tls.clone())
             .redirect(Policy::none())
-            .timeout(Duration::from_secs(5))
-            .resolve(&host, addr)
-            .user_agent("TiscordBot/1.0 (+https://github.com/MatinDehghanian/Tiscord)")
+            .timeout(Duration::from_secs(8))
+            .resolve_to_addrs(&host, &addrs)
+            .user_agent("Mozilla/5.0 (compatible; TiscordPreview/1.0)")
             .build()
             .map_err(|e| ApiError::Internal(e.to_string()))?;
 
         let mut res = client
             .get(current.as_str())
             .header(header::ACCEPT, accept)
+            .header(header::ACCEPT_LANGUAGE, "fa,en-US;q=0.9,en;q=0.8")
             .send()
             .await
             .map_err(|_| ApiError::BadRequest("could not reach url"))?;
@@ -371,17 +395,83 @@ pub fn extract_preview(base: &Url, html: &str) -> Option<LinkPreview> {
         .get("og:image:secure_url")
         .or_else(|| metas.get("og:image"))
         .or_else(|| metas.get("twitter:image"))
+        .or_else(|| metas.get("twitter:image:src"))
         .and_then(|raw| {
             let decoded = decode_entities(raw.trim());
             let joined = base.join(&decoded).ok()?;
             matches!(joined.scheme(), "http" | "https").then(|| joined.to_string())
         });
 
+    // Scan <link ...> tags for a raster site favicon / apple-touch-icon (skip SVG).
+    let mut best_icon: Option<(u8, String)> = None;
+    let mut lpos = 0;
+    while let Some(idx) = lower[lpos..].find("<link") {
+        let start = lpos + idx + 5;
+        if !lower.as_bytes().get(start).is_some_and(|b| b.is_ascii_whitespace()) {
+            lpos = start;
+            continue;
+        }
+        let Some(end_rel) = lower[start..].find('>') else { break };
+        let attrs = parse_attrs(&html[start..start + end_rel]);
+        if let (Some(rel), Some(href)) = (attrs.get("rel"), attrs.get("href")) {
+            let rel_low = rel.to_ascii_lowercase();
+            let typ_low = attrs.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let href_low = href.trim().to_ascii_lowercase();
+            let is_svg = typ_low.contains("svg") || href_low.ends_with(".svg");
+            let score = if is_svg {
+                0
+            } else if rel_low.contains("apple-touch-icon") {
+                3
+            } else if rel_low.split_whitespace().any(|t| t == "icon") && (typ_low.contains("png") || href_low.contains(".png")) {
+                2
+            } else if rel_low.split_whitespace().any(|t| t == "icon") {
+                1
+            } else {
+                0
+            };
+            if score > best_icon.as_ref().map_or(0, |(s, _)| *s) {
+                let decoded = decode_entities(href.trim());
+                if let Ok(joined) = base.join(&decoded)
+                    && matches!(joined.scheme(), "http" | "https")
+                {
+                    best_icon = Some((score, joined.to_string()));
+                }
+            }
+        }
+        lpos = start + end_rel + 1;
+    }
+    let icon = best_icon.map(|(_, u)| u);
+
     if title.is_none() && description.is_none() && image.is_none() {
         return None;
     }
 
-    Some(LinkPreview { url: base.to_string(), title, description, site_name, image })
+    Some(LinkPreview { url: base.to_string(), title, description, site_name, image, icon })
+}
+
+fn www_fallback_url(url: &Url) -> Option<Url> {
+    let host = url.host_str()?;
+    if host.eq_ignore_ascii_case("localhost") || host.parse::<IpAddr>().is_ok() {
+        return None;
+    }
+    if host.to_ascii_lowercase().starts_with("www.") {
+        return None;
+    }
+    let mut alt = url.clone();
+    alt.set_host(Some(&format!("www.{host}"))).ok()?;
+    Some(alt)
+}
+
+async fn fetch_html_preview(url: &str) -> Option<LinkPreview> {
+    let (final_url, ct, bytes) =
+        safe_fetch(url, MAX_HTML_BYTES, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1").await.ok()?;
+    let ct_low = ct.to_ascii_lowercase();
+    if ct_low.contains("text/html") || ct_low.contains("application/xhtml+xml") || ct_low.is_empty() {
+        let html = String::from_utf8_lossy(&bytes);
+        extract_preview(&final_url, &html)
+    } else {
+        None
+    }
 }
 
 // ---------- HTTP handlers ----------
@@ -402,19 +492,12 @@ pub async fn preview(
         return Ok(Json(json!({ "preview": cached })));
     }
 
-    let fetched = safe_fetch(&key, MAX_HTML_BYTES, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1").await;
-    let preview = match fetched {
-        Ok((final_url, ct, bytes)) => {
-            let ct_low = ct.to_ascii_lowercase();
-            if ct_low.contains("text/html") || ct_low.contains("application/xhtml+xml") || ct_low.is_empty() {
-                let html = String::from_utf8_lossy(&bytes);
-                extract_preview(&final_url, &html)
-            } else {
-                None
-            }
-        }
-        Err(_) => None,
-    };
+    let mut preview = fetch_html_preview(&key).await;
+    if preview.is_none()
+        && let Some(www_url) = www_fallback_url(&url)
+    {
+        preview = fetch_html_preview(www_url.as_str()).await;
+    }
 
     s.unfurl_cache.set(key, preview.clone());
     Ok(Json(json!({ "preview": preview })))
@@ -425,11 +508,11 @@ pub async fn preview_image(
     Query(q): Query<PreviewQuery>,
 ) -> ApiResult<impl IntoResponse> {
     let (_final_url, ct, bytes) =
-        safe_fetch(q.url.trim(), MAX_IMAGE_BYTES, "image/png,image/jpeg,image/gif,image/webp,*/*;q=0.1").await?;
+        safe_fetch(q.url.trim(), MAX_IMAGE_BYTES, "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.1").await?;
     let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
     if !matches!(
         mime.as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/x-icon" | "image/vnd.microsoft.icon"
+        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/avif" | "image/x-icon" | "image/vnd.microsoft.icon"
     ) {
         return Err(ApiError::BadRequest("unsupported preview image type"));
     }
@@ -491,5 +574,40 @@ mod tests {
         assert_eq!(p.title.as_deref(), Some("Plain Page"));
         assert_eq!(p.site_name.as_deref(), Some("rust-lang.org"));
         assert!(p.image.is_none());
+    }
+
+    #[test]
+    fn normalizes_bare_domains_and_blocks_bad_schemes() {
+        assert_eq!(validate_url("pirategames.ir").unwrap().as_str(), "https://pirategames.ir/");
+        assert_eq!(
+            validate_url("www.pirategames.ir/games").unwrap().as_str(),
+            "https://www.pirategames.ir/games"
+        );
+        assert_eq!(validate_url("http://example.com").unwrap().as_str(), "http://example.com/");
+        assert!(validate_url("javascript:alert(1)").is_err());
+        assert!(validate_url("ftp://example.com").is_err());
+        assert!(validate_url("file:///etc/passwd").is_err());
+        assert!(validate_url("user:pass@example.com").is_err());
+        assert_eq!(
+            www_fallback_url(&Url::parse("https://pirategames.ir/games").unwrap()).unwrap().as_str(),
+            "https://www.pirategames.ir/games"
+        );
+        assert!(www_fallback_url(&Url::parse("https://www.pirategames.ir/").unwrap()).is_none());
+        assert!(www_fallback_url(&Url::parse("https://1.1.1.1/").unwrap()).is_none());
+    }
+
+    #[test]
+    fn extracts_raster_favicon_and_skips_svg() {
+        let html = r#"
+            <html><head>
+              <title>Pirate Games</title>
+              <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+              <link rel="icon" type="image/png" href="/favicon-96.png">
+              <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+            </head></html>
+        "#;
+        let base = Url::parse("https://www.pirategames.ir/").unwrap();
+        let p = extract_preview(&base, html).unwrap();
+        assert_eq!(p.icon.as_deref(), Some("https://www.pirategames.ir/apple-touch-icon.png"));
     }
 }

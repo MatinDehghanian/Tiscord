@@ -65,6 +65,7 @@ export interface LinkPreview {
   description?: string | null;
   site_name?: string | null;
   image?: string | null;
+  icon?: string | null;
 }
 
 export async function fetchLinkPreview(url: string): Promise<LinkPreview | null> {
