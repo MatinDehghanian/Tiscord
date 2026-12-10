@@ -12,6 +12,7 @@ pub enum ApiError {
     Forbidden(&'static str),
     NotFound,
     Conflict(&'static str),
+    TooManyRequests(&'static str),
     Internal(String),
 }
 
@@ -25,6 +26,7 @@ impl IntoResponse for ApiError {
             ApiError::Forbidden(m) => (StatusCode::FORBIDDEN, m.to_string()),
             ApiError::NotFound => (StatusCode::NOT_FOUND, "not found".into()),
             ApiError::Conflict(m) => (StatusCode::CONFLICT, m.to_string()),
+            ApiError::TooManyRequests(m) => (StatusCode::TOO_MANY_REQUESTS, m.to_string()),
             ApiError::Internal(e) => {
                 tracing::error!("internal error: {e}");
                 (StatusCode::INTERNAL_SERVER_ERROR, "internal error".into())

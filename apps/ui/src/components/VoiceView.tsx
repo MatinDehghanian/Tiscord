@@ -22,8 +22,12 @@ function PeerTile({ peer }: { peer: Peer }) {
   useVoice(); // re-render on local-mute changes
   const muted = voice.isUserMuted(peer.identity);
   const tile = (
-    <Glass className={"tile" + (peer.speaking ? " speaking" : "")} variant="regular" tabIndex={0}>
-      <Avatar name={peer.name} size={84} speaking={peer.speaking} />
+    <Glass className={"tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")} variant="regular" tabIndex={0}>
+      {peer.camera ? (
+        <TrackView track={peer.camera} className="tile-video" />
+      ) : (
+        <Avatar name={peer.name} size={84} speaking={peer.speaking} />
+      )}
       <div className="tile-name">
         {(peer.micMuted || muted) && <MicOff size={14} aria-label="Muted" />}
         {peer.name}{peer.isLocal && " (you)"}
@@ -44,7 +48,6 @@ function PeerTile({ peer }: { peer: Peer }) {
 export function VoiceView() {
   const v = useVoice();
   const [focus, setFocus] = useState<string | null>(null);
-  const [vol, setVol] = useState<Record<string, number>>({});
   const screens = v.peers.filter((p) => p.screen);
   const focused = screens.find((p) => p.identity === focus) ?? screens[0];
 
@@ -71,7 +74,7 @@ export function VoiceView() {
           <b>Volumes</b>
           {v.peers.filter((p) => !p.isLocal).map((p) => (
             <label key={p.identity}><span>{p.name}</span>
-              <Slider aria-label={`${p.name} volume`} min={0} max={100} value={vol[p.identity] ?? voice.getUserVolume(p.identity)} onValueChange={(n) => { setVol((s) => ({ ...s, [p.identity]: n })); voice.setUserVolume(p.identity, n); }} />
+              <Slider aria-label={`${p.name} volume`} min={0} max={100} value={voice.getUserVolume(p.identity)} onValueChange={(n) => voice.setUserVolume(p.identity, n)} />
             </label>
           ))}
         </Glass>

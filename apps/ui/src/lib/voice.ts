@@ -11,7 +11,7 @@ import {
 import { useSyncExternalStore } from "react";
 
 import { api, type Channel, type VoiceToken } from "./api";
-import { send } from "./events";
+import { on, send } from "./events";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings, subscribeSettings } from "./settings";
 import { tauri } from "./session";
@@ -33,11 +33,12 @@ export interface VoiceSnapshot {
   muted: boolean;
   deafened: boolean;
   sharing: boolean;
+  cameraOn: boolean;
   pttDown: boolean;
   error: string | null;
 }
 
-const IDLE: VoiceSnapshot = { status: "idle", channel: null, peers: [], muted: false, deafened: false, sharing: false, pttDown: false, error: null };
+const IDLE: VoiceSnapshot = { status: "idle", channel: null, peers: [], muted: false, deafened: false, sharing: false, cameraOn: false, pttDown: false, error: null };
 
 class VoiceEngine {
   private snap: VoiceSnapshot = IDLE;
@@ -58,7 +59,14 @@ class VoiceEngine {
     window.addEventListener("keyup", (e) => this.key(e, false));
     window.addEventListener("blur", () => this.setPtt(false));
     void tauri()?.event.listen("ptt", (e) => this.setPtt(Boolean(e.payload)));
-    void this.syncGlobalPtt();
+    void tauri()?.event.listen("tray-toggle-mute", () => void this.toggleMute());
+    void tauri()?.event.listen("tray-toggle-deafen", () => void this.toggleDeafen());
+    // Re-announce voice presence after any WebSocket reconnect so sidebar stays accurate.
+    on("open", () => {
+      if (this.snap.status === "connected" && this.snap.channel) {
+        send("voice.join", { channel_id: this.snap.channel.id });
+      }
+    });
   }
 
   subscribe = (l: () => void) => (this.listeners.add(l), () => this.listeners.delete(l));
@@ -91,6 +99,7 @@ class VoiceEngine {
       if (pub?.track) await (pub.track as LocalAudioTrack).setProcessor(processor);
       this.set({ status: "connected" });
       send("voice.join", { channel_id: channel.id });
+      void this.syncGlobalPtt();
       this.refresh();
       await this.syncMic();
     } catch (e) {
@@ -107,6 +116,7 @@ class VoiceEngine {
     this.audioHost.replaceChildren();
     if (room) await room.disconnect().catch(() => {});
     this.set({ ...IDLE, error: this.snap.error });
+    void this.syncGlobalPtt();
   }
 
   private wire(room: Room) {
@@ -150,7 +160,11 @@ class VoiceEngine {
       screen: p.getTrackPublication(Track.Source.ScreenShare)?.track,
       camera: p.getTrackPublication(Track.Source.Camera)?.track,
     }));
-    this.set({ peers, sharing: room.localParticipant.isScreenShareEnabled });
+    this.set({
+      peers,
+      sharing: room.localParticipant.isScreenShareEnabled,
+      cameraOn: room.localParticipant.isCameraEnabled,
+    });
   }
 
   // ---- mic state ----
@@ -191,12 +205,17 @@ class VoiceEngine {
     if (down && t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
     this.setPtt(down);
   }
-  /** Desktop: register/unregister the push-to-talk key as a system-wide hotkey. */
+  /** Desktop: monitor the push-to-talk key only while PTT is enabled and connected to voice. */
   async syncGlobalPtt() {
     const t = tauri();
     if (!t) return;
     const s = getSettings();
-    await t.core.invoke("ptt_set", { code: s.pttEnabled ? s.pttKey : null }).catch(() => {});
+    const active = s.pttEnabled && this.snap.status !== "idle";
+    try {
+      await t.core.invoke("ptt_set", { code: active ? s.pttKey : null });
+    } catch (e) {
+      this.set({ error: typeof e === "string" ? e : e instanceof Error ? e.message : "Could not bind push-to-talk key" });
+    }
   }
 
   // ---- devices / processing ----
@@ -241,6 +260,7 @@ class VoiceEngine {
   setUserVolume(identity: string, pct: number) {
     this.userVolume.set(identity, pct);
     this.applyAllOutputs();
+    this.listeners.forEach((l) => l());
   }
   getUserVolume = (identity: string) => this.userVolume.get(identity) ?? 100;
   private applyOutput(el: HTMLMediaElement) {
@@ -252,7 +272,7 @@ class VoiceEngine {
     this.audioHost.querySelectorAll("audio").forEach((el) => this.applyOutput(el));
   }
 
-  // ---- sharing ----
+  // ---- sharing & camera ----
   async toggleShare() {
     const lp = this.room?.localParticipant;
     if (!lp) return;
@@ -260,6 +280,16 @@ class VoiceEngine {
       await lp.setScreenShareEnabled(!lp.isScreenShareEnabled, { audio: true, resolution: { width: 1920, height: 1080, frameRate: 30 } });
     } catch (e) {
       this.set({ error: e instanceof Error ? e.message : "Screen share failed" });
+    }
+    this.refresh();
+  }
+  async toggleCamera() {
+    const lp = this.room?.localParticipant;
+    if (!lp) return;
+    try {
+      await lp.setCameraEnabled(!lp.isCameraEnabled);
+    } catch (e) {
+      this.set({ error: e instanceof Error ? e.message : "Camera failed" });
     }
     this.refresh();
   }

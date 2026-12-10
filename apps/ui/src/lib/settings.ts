@@ -1,8 +1,10 @@
 import { useSyncExternalStore } from "react";
 
 export type NoiseMode = "off" | "standard" | "strong";
+export type ThemeMode = "dark" | "light";
 
 export interface Settings {
+  theme: ThemeMode;
   inputDeviceId: string;
   outputDeviceId: string;
   inputVolume: number; // 0..200 (%)
@@ -17,6 +19,7 @@ export interface Settings {
 }
 
 const DEFAULTS: Settings = {
+  theme: "dark",
   inputDeviceId: "default",
   outputDeviceId: "default",
   inputVolume: 100,

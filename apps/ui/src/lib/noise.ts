@@ -41,6 +41,8 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private input?: MediaStreamTrack;
   private chain: MicChain;
   private building: Promise<void> = Promise.resolve();
+  private loadedWorklets = new Set<string>();
+  private rebuildTimer?: number;
 
   constructor(chain: MicChain) {
     this.chain = chain;
@@ -64,22 +66,40 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   }
 
   async destroy() {
+    window.clearTimeout(this.rebuildTimer);
     this.teardown();
+    this.loadedWorklets.clear();
     await this.ctx?.close().catch(() => {});
     this.ctx = undefined;
     this.dest = undefined;
     this.processedTrack = undefined;
   }
 
-  /** Apply new settings. Volume changes are instant; the rest rebuilds the graph. */
+  /** Apply new settings. Volume is instant; sensitivity debounces rebuilds so slider drags don't thrash. */
   async configure(next: MicChain) {
-    const rebuild = next.denoise !== this.chain.denoise || next.gateDb !== this.chain.gateDb;
+    const denoiseChanged = next.denoise !== this.chain.denoise;
+    const gateChanged = next.gateDb !== this.chain.gateDb;
     this.chain = next;
-    if (this.gainNode && !rebuild) {
+    if (this.gainNode && !denoiseChanged && !gateChanged) {
       this.gainNode.gain.value = next.gain;
       return;
     }
-    if (this.input) await this.build();
+    if (!this.input) return;
+    if (denoiseChanged) {
+      window.clearTimeout(this.rebuildTimer);
+      await this.build();
+      return;
+    }
+    if (gateChanged) {
+      window.clearTimeout(this.rebuildTimer);
+      this.rebuildTimer = window.setTimeout(() => void this.build(), 120);
+    }
+  }
+
+  private async ensureWorklet(ctx: AudioContext, url: string) {
+    if (this.loadedWorklets.has(url)) return;
+    await ctx.audioWorklet.addModule(url);
+    this.loadedWorklets.add(url);
   }
 
   private teardown() {
@@ -107,14 +127,14 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     let tail: AudioNode = this.source;
 
     if (this.chain.denoise) {
-      await ctx.audioWorklet.addModule(rnnoiseWorklet);
+      await this.ensureWorklet(ctx, rnnoiseWorklet);
       const node = new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary: await loadWasm() });
       tail.connect(node);
       tail = node;
       this.nodes.push(node);
     }
     if (this.chain.gateDb !== null) {
-      await ctx.audioWorklet.addModule(noiseGateWorklet);
+      await this.ensureWorklet(ctx, noiseGateWorklet);
       const gate = new NoiseGateWorkletNode(ctx, {
         openThreshold: this.chain.gateDb,
         closeThreshold: this.chain.gateDb - 4,

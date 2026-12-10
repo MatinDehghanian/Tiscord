@@ -24,9 +24,9 @@ export function normalizeServer(raw: string): string {
 export const getToken = () => localStorage.getItem(TOKEN_KEY);
 export const setToken = (t: string | null) => (t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY));
 
-export function wsUrl(token: string): string {
+export function wsUrl(): string {
   const u = new URL(getServer() || location.origin);
-  return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}/ws?token=${encodeURIComponent(token)}`;
+  return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}/ws`;
 }
 
 // Tauri bridge (withGlobalTauri). Absent in the browser.

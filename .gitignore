@@ -6,3 +6,5 @@ node_modules
 apps/desktop/src-tauri/gen
 apps/desktop/src-tauri/target
 apps/ui/dist
+uploads/
+.playwright-mcp/

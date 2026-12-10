@@ -1,9 +1,10 @@
-import { Button, Modal, Progress, SegmentedControl, Select, Slider, Switch } from "glisse";
+import { Button, Input, Modal, Progress, SegmentedControl, Select, Slider, Switch } from "glisse";
 import { useEffect, useRef, useState } from "react";
 
-import type { User } from "../lib/api";
+import { api, type User } from "../lib/api";
 import { getServer, isDesktop } from "../lib/session";
-import { type NoiseMode, updateSettings, useSettings } from "../lib/settings";
+import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { toast } from "../lib/toast";
 import { keyLabel } from "../lib/util";
 import { Avatar } from "./Avatar";
 
@@ -23,11 +24,14 @@ function useDevices(open: boolean) {
   return { inputs: items("audioinput", "Microphone"), outputs: items("audiooutput", "Speakers") };
 }
 
-/** Live input level, like Discord's "Let's check" mic test. Runs only while the tab is visible. */
+/** Live input level, like Discord's "Let's check" mic test. Runs only when explicitly toggled on. */
 function MicMeter({ deviceId }: { deviceId: string }) {
+  const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
+  const [err, setErr] = useState("");
   const raf = useRef(0);
   useEffect(() => {
+    if (!testing) { setLevel(0); setErr(""); return; }
     let stream: MediaStream | undefined; let ctx: AudioContext | undefined; let dead = false;
     navigator.mediaDevices?.getUserMedia({ audio: { deviceId: deviceId === "default" ? undefined : { exact: deviceId } } }).then((s) => {
       if (dead) return s.getTracks().forEach((t) => t.stop());
@@ -42,10 +46,16 @@ function MicMeter({ deviceId }: { deviceId: string }) {
         raf.current = requestAnimationFrame(tick);
       };
       tick();
-    }).catch(() => {});
+    }).catch(() => { if (!dead) { setErr("Microphone unavailable"); setTesting(false); } });
     return () => { dead = true; cancelAnimationFrame(raf.current); stream?.getTracks().forEach((t) => t.stop()); void ctx?.close(); };
-  }, [deviceId]);
-  return <Progress aria-label="Microphone level" value={Math.min(100, Math.round(level * 140))} max={100} />;
+  }, [deviceId, testing]);
+  return (
+    <div className="mic-test">
+      <Button size="sm" variant={testing ? "filled" : "glass"} onClick={() => setTesting((t) => !t)}>{testing ? "Stop test" : "Test mic"}</Button>
+      <Progress aria-label="Microphone level" value={Math.min(100, Math.round(level * 140))} max={100} />
+      {err && <small className="error">{err}</small>}
+    </div>
+  );
 }
 
 function Row({ title, hint, children }: { title: string; hint?: string; children: React.ReactNode }) {
@@ -61,11 +71,33 @@ export function SettingsModal({ open, onClose, user, onLogout, onChangeServer }:
   const s = useSettings();
   const [tab, setTab] = useState("voice");
   const [binding, setBinding] = useState(false);
+  const [curPw, setCurPw] = useState("");
+  const [newPw, setNewPw] = useState("");
+  const [savingPw, setSavingPw] = useState(false);
   const { inputs, outputs } = useDevices(open && tab === "voice");
+
+  async function changePassword() {
+    setSavingPw(true);
+    try {
+      await api("/me/password", "POST", { current_password: curPw, new_password: newPw });
+      setCurPw("");
+      setNewPw("");
+      toast("Password updated");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setSavingPw(false);
+    }
+  }
 
   useEffect(() => {
     if (!binding) return;
-    const h = (e: KeyboardEvent) => { e.preventDefault(); if (e.code !== "Escape") updateSettings({ pttKey: e.code }); setBinding(false); };
+    const h = (e: KeyboardEvent) => {
+      e.preventDefault();
+      e.stopPropagation();
+      if (e.code !== "Escape") updateSettings({ pttKey: e.code });
+      setBinding(false);
+    };
     window.addEventListener("keydown", h, true);
     return () => window.removeEventListener("keydown", h, true);
   }, [binding]);
@@ -78,7 +110,21 @@ export function SettingsModal({ open, onClose, user, onLogout, onChangeServer }:
         {tab === "account" && (
           <div className="set-body">
             <div className="profile"><Avatar name={user.username} size={72} /><div><h3>{user.username}</h3><small>Your account is stored on {getServer().replace(/^https?:\/\//, "")}</small></div></div>
-            <Row title="Stay signed in" hint="Tiscord keeps you logged in on this device until you log out."><span /></Row>
+            <Row title="Appearance" hint="Switch between dark and light Liquid Glass themes.">
+              <SegmentedControl
+                aria-label="Theme"
+                items={[{ value: "dark", label: "Dark" }, { value: "light", label: "Light" }]}
+                value={s.theme}
+                onValueChange={(v) => updateSettings({ theme: v as ThemeMode })}
+              />
+            </Row>
+            <Row title="Change password" hint="Passwords must be at least 8 characters.">
+              <form className="pw-form" onSubmit={(e) => { e.preventDefault(); void changePassword(); }}>
+                <Input type="password" aria-label="Current password" placeholder="Current password" value={curPw} onValueChange={setCurPw} autoComplete="current-password" />
+                <Input type="password" aria-label="New password" placeholder="New password (8+ chars)" value={newPw} onValueChange={setNewPw} autoComplete="new-password" />
+                <Button type="submit" variant="filled" loading={savingPw} disabled={!curPw || newPw.length < 8}>Update password</Button>
+              </form>
+            </Row>
             {isDesktop && <Row title="Server" hint={getServer()}><Button onClick={onChangeServer}>Change server</Button></Row>}
             <Button destructive variant="filled" onClick={onLogout}>Log out</Button>
           </div>

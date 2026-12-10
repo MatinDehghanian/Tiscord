@@ -25,18 +25,28 @@ export interface RemoteSnapshot {
 
 class RemoteEngine {
   private snap: RemoteSnapshot = { incoming: null, outgoing: null, active: null, notice: null };
+  private incomingQueue: Incoming[] = [];
   private listeners = new Set<() => void>();
   private room: Room | null = null;
 
   constructor() {
-    on("remote.request", (d: Incoming) => this.set({ incoming: d }));
+    on("remote.request", (d: Incoming) => {
+      if (!this.snap.incoming) {
+        this.set({ incoming: d });
+      } else if (this.snap.incoming.id !== d.id && !this.incomingQueue.some((q) => q.id === d.id)) {
+        this.incomingQueue.push(d);
+      }
+    });
     on("remote.accepted", (d: { id: string; mode: "view" | "control" }) => {
       const out = this.snap.outgoing;
       if (out?.id === d.id) void this.start(d.id, "controller", out.name, "");
     });
     on("remote.denied", () => this.set({ outgoing: null, notice: "Your remote request was declined" }));
     on("remote.ended", (d: { id: string }) => {
-      if (this.snap.incoming?.id === d.id) this.set({ incoming: null });
+      this.incomingQueue = this.incomingQueue.filter((q) => q.id !== d.id);
+      if (this.snap.incoming?.id === d.id) {
+        this.set({ incoming: this.incomingQueue.shift() ?? null });
+      }
       if (this.snap.active?.id === d.id || this.snap.outgoing?.id === d.id) void this.teardown("The remote session ended");
     });
     // Panic hotkey from the desktop shell
@@ -72,15 +82,19 @@ class RemoteEngine {
   async respond(accept: boolean, mode: "view" | "control" = "view") {
     const inc = this.snap.incoming;
     if (!inc) return;
-    this.set({ incoming: null });
+    this.set({ incoming: this.incomingQueue.shift() ?? null });
+    let granted = false;
     try {
       if (accept && mode === "control") {
         const ok = await tauri()?.core.invoke<boolean>("remote_grant", { sessionId: inc.id, controller: inc.from, mode });
         if (!ok) accept = false;
+        else granted = true;
       }
       await api(`/remote/${inc.id}/respond`, "POST", accept ? { accept: true, mode } : { accept: false });
       if (accept) await this.start(inc.id, "host", inc.from, inc.from_id);
     } catch (e) {
+      // Never leave the native input gate armed if the server call failed.
+      if (granted) void tauri()?.core.invoke("remote_revoke");
       this.set({ notice: e instanceof Error ? e.message : "Could not answer the request" });
     }
   }
@@ -94,25 +108,57 @@ class RemoteEngine {
       this.set({ outgoing: null, active });
       if (role === "host" && t.mode === "control") {
         room.on(RoomEvent.DataReceived, (payload, participant, _k, topic) => {
-          // Only the session peer's input on the input topic ever reaches the OS.
+          // Only the session peer's input on the input topic ever reaches the OS, bound to sessionId.
           if (topic !== "input" || (this.snap.active?.peerId && participant?.identity !== this.snap.active.peerId)) return;
-          try { void tauri()?.core.invoke("remote_input", { event: JSON.parse(new TextDecoder().decode(payload)) }); } catch { /* ignore */ }
+          try {
+            void tauri()?.core.invoke("remote_input", {
+              sessionId: id,
+              event: JSON.parse(new TextDecoder().decode(payload)),
+            });
+          } catch { /* ignore */ }
         });
       }
       room.on(RoomEvent.ParticipantConnected, (p) => {
-        if (role === "host" && !this.snap.active?.peerId) this.set({ active: { ...this.snap.active!, peerId: p.identity } });
+        if (role === "host" && this.snap.active && !this.snap.active.peerId) {
+          this.set({ active: { ...this.snap.active, peerId: p.identity } });
+        }
       });
       room.on(RoomEvent.TrackSubscribed, (track) => {
         if (track.kind === Track.Kind.Video && this.snap.active) this.set({ active: { ...this.snap.active, video: track } });
       });
-      room.on(RoomEvent.Disconnected, () => void this.teardown());
+      if (role === "host") {
+        // If the host stops screen sharing via the OS/browser native banner, end the session & disarm control.
+        room.on(RoomEvent.LocalTrackUnpublished, (pub) => {
+          if (pub.source === Track.Source.ScreenShare && this.snap.active?.id === id) {
+            void this.end();
+          }
+        });
+      }
+      room.on(RoomEvent.Disconnected, () => {
+        if (this.room === room) void this.teardown();
+      });
       await room.connect(t.url, t.token);
       if (role === "host") {
-        const peer = [...room.remoteParticipants.values()][0];
-        if (peer) this.set({ active: { ...this.snap.active!, peerId: peer.identity } });
-        await room.localParticipant.setScreenShareEnabled(true);
+        if (this.snap.active && !this.snap.active.peerId) {
+          const peer = [...room.remoteParticipants.values()][0];
+          if (peer) this.set({ active: { ...this.snap.active, peerId: peer.identity } });
+        }
+        const pub = await room.localParticipant.setScreenShareEnabled(true);
+        const settings = pub?.track?.mediaStreamTrack.getSettings() as
+          | { displaySurface?: string; width?: number; height?: number }
+          | undefined;
+        if (t.mode === "control") {
+          if (settings?.width && settings?.height) {
+            void tauri()?.core.invoke("remote_set_display", { width: settings.width, height: settings.height });
+          }
+          if (settings?.displaySurface && settings.displaySurface !== "monitor") {
+            this.set({ notice: "Tip: share an entire monitor for accurate remote mouse clicks." });
+          }
+        }
       }
     } catch (e) {
+      // Notify server/peer if startup failed (e.g. host cancelled screen picker) so peer doesn't hang.
+      await api(`/remote/${id}/end`, "POST").catch(() => {});
       await this.teardown(e instanceof Error ? e.message : "Could not start the remote session");
     }
   }
@@ -162,8 +208,15 @@ export function captureInput(video: HTMLVideoElement): () => void {
     mouseup: (e: MouseEvent) => { send({ type: "mouse_button", button: btn(e.button), down: false }); e.preventDefault(); },
     contextmenu: (e: Event) => e.preventDefault(),
     wheel: (e: WheelEvent) => { send({ type: "scroll", dx: Math.sign(e.deltaX), dy: -Math.sign(e.deltaY) }); e.preventDefault(); },
-    keydown: (e: KeyboardEvent) => { send({ type: "key", key: e.key, down: true }); e.preventDefault(); },
-    keyup: (e: KeyboardEvent) => { send({ type: "key", key: e.key, down: false }); e.preventDefault(); },
+    keydown: (e: KeyboardEvent) => {
+      if (e.repeat && (e.key === "Control" || e.key === "Shift" || e.key === "Alt" || e.key === "Meta")) {
+        e.preventDefault();
+        return;
+      }
+      send({ type: "key", key: e.key, code: e.code, down: true });
+      e.preventDefault();
+    },
+    keyup: (e: KeyboardEvent) => { send({ type: "key", key: e.key, code: e.code, down: false }); e.preventDefault(); },
   };
   const opts = { passive: false } as const;
   for (const [k, f] of Object.entries(h)) video.addEventListener(k, f as EventListener, opts);

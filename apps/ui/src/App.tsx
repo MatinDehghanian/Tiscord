@@ -5,6 +5,8 @@ import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
 import { ApiError, api, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
 import * as events from "./lib/events";
+import { remote } from "./lib/remote";
+import { useSettings } from "./lib/settings";
 import { voice } from "./lib/voice";
 import { getToken, isDesktop, needsServer, setToken } from "./lib/session";
 
@@ -13,6 +15,11 @@ type Phase = "boot" | "connect" | "auth" | "offline" | "app";
 export default function App() {
   const [phase, setPhase] = useState<Phase>(needsServer() ? "connect" : "boot");
   const [user, setUser] = useState<User | null>(null);
+  const { theme } = useSettings();
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
 
   const enter = useCallback((r: AuthResult) => {
     setToken(r.token);
@@ -23,6 +30,7 @@ export default function App() {
 
   const logout = useCallback(() => {
     void voice.leave();
+    void remote.end();
     events.disconnect();
     setToken(null);
     setUser(null);

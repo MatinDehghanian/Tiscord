@@ -34,7 +34,9 @@ Browsers only expose the microphone and screen capture on `https://` or `localho
 reverse proxy (and `wss://` LiveKit URL) in front for real deployments.
 
 Config (env): `TISCORD_BIND`, `DATABASE_URL`, `TISCORD_JWT_SECRET`, `LIVEKIT_URL`,
-`LIVEKIT_API_KEY`, `LIVEKIT_API_SECRET`, `TISCORD_WEB_DIR` (default `apps/ui/dist`).
+`LIVEKIT_HTTP_URL` (optional; defaults to `LIVEKIT_URL` with `ws`→`http`), `LIVEKIT_API_KEY`,
+`LIVEKIT_API_SECRET`, `TISCORD_WEB_DIR` (default `apps/ui/dist`), `TISCORD_UPLOAD_DIR` (default `uploads`).
+For HTTPS/WSS in production, see `deploy/.env.example` and run `docker compose --profile tls up -d --build`.
 
 ## Ask to Remote Desktop: rules enforced by the server
 
@@ -42,17 +44,18 @@ Config (env): `TISCORD_BIND`, `DATABASE_URL`, `TISCORD_JWT_SECRET`, `LIVEKIT_URL
 2. The host must be online and must **accept every session** and choose `view` or `control`.
 3. Session tokens are 5 minutes long. The controller can never publish media, and can send input
    events (data channel) only in `control` mode.
-4. Either side can end the session; removing the Close Friend flag ends open sessions instantly.
+4. Either side can end the session; removing the Close Friend flag or disconnecting ends open
+   sessions and evicts the LiveKit room server-side via LiveKit `RoomService`.
 
 Host side (desktop app only): control mode needs a **second, native confirmation dialog** that web
-content cannot click, input is injected only while that grant is active, only from the session's
-authenticated peer, and `Ctrl/Cmd+Alt+Shift+Q` revokes it instantly (also releases held keys/buttons).
-The browser can host view-only sessions and can act as controller.
+content cannot click, input is injected only while that grant is active (bound to the session ID),
+only from the session's authenticated peer, and `Ctrl/Cmd+Alt+Shift+Q` revokes it instantly (also
+releases held keys/buttons). The browser can host view-only sessions and can act as controller.
 
-Known gaps: server-side eviction via LiveKit RoomService when a session ends (today the tokens are
-5 minutes and the clients disconnect); screen capture uses the webview's `getDisplayMedia`, which
-may not work in macOS's WKWebView, so a native capture path (xcap) may be needed there; Windows
-elevated/UAC windows and the macOS login screen cannot be controlled.
+Known gaps: screen capture uses the webview's `getDisplayMedia`, which may not work in macOS's
+WKWebView, so a native capture path (xcap) may be needed there; multi-monitor or single-window
+shares map pointer coordinates to the primary display; Windows elevated/UAC windows and the macOS
+login screen cannot be controlled.
 
 ## Desktop app
 
@@ -66,10 +69,9 @@ For UI development: run the server on :8080, then `cd apps/ui && npm i && npm ru
 
 ## Roadmap
 
-1. Push-to-talk global hotkey, tray, native screen capture fallback for macOS.
-2. Server-side session eviction through LiveKit RoomService.
-3. DMs, roles/permissions, file upload, presence, reconnection polish.
-4. Installers, code signing, auto-update.
+1. Native screen capture fallback (`xcap` / ScreenCaptureKit) for macOS WKWebView.
+2. Message search, reactions/replies, voice DMs.
+3. Signed installers & Tauri auto-updater releases.
 
 ## Tests
 

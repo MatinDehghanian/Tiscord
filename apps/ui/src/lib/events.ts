@@ -36,20 +36,31 @@ export function send(type: string, data?: unknown) {
 function open() {
   if (!wantToken) return;
   setStatus("connecting");
-  const sock = new WebSocket(wsUrl(wantToken));
+  const sock = new WebSocket(wsUrl());
   ws = sock;
   sock.onopen = () => {
-    setStatus("open");
-    handlers.get("open")?.forEach((h) => h(null));
+    if (ws !== sock || !wantToken) return;
+    // Authenticate via the first WebSocket message so the JWT never appears in URLs or access logs.
+    sock.send(JSON.stringify({ t: "auth", d: { token: wantToken } }));
   };
   sock.onmessage = (e) => {
     try {
       const { t, d } = JSON.parse(e.data);
+      if (t === "ready") {
+        setStatus("open");
+        handlers.get("open")?.forEach((h) => h(d));
+        return;
+      }
       handlers.get(t)?.forEach((h) => h(d));
     } catch {}
   };
-  sock.onclose = () => {
+  sock.onclose = (ev) => {
     if (ws !== sock) return;
+    if (ev.code === 4001) {
+      wantToken = null;
+      setStatus("idle");
+      return;
+    }
     setStatus(wantToken ? "connecting" : "idle");
     window.clearTimeout(timer);
     if (wantToken) timer = window.setTimeout(open, 2000);

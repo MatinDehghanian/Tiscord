@@ -73,6 +73,46 @@ async fn username(state: &AppState, id: &str) -> ApiResult<String> {
     Ok(n)
 }
 
+async fn close_sessions(state: &AppState, rows: Vec<(String, String, String, String)>) -> ApiResult<()> {
+    for (id, controller_id, host_id, room) in rows {
+        sqlx::query("UPDATE remote_sessions SET status = 'ended', ended_at = ? WHERE id = ?")
+            .bind(now())
+            .bind(&id)
+            .execute(&state.db)
+            .await?;
+        for who in [&controller_id, &host_id] {
+            state.hub.send(who, "remote.ended", json!({ "id": id })).await;
+        }
+        crate::livekit::delete_room(&state.config, &room).await;
+    }
+    Ok(())
+}
+
+/// End all open (pending or active) remote sessions between two users and evict their LiveKit rooms.
+pub async fn end_sessions_between(state: &AppState, a: &str, b: &str) -> ApiResult<()> {
+    let open: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT id, controller_id, host_id, room FROM remote_sessions WHERE status IN ('pending','active')
+         AND ((controller_id = ?1 AND host_id = ?2) OR (controller_id = ?2 AND host_id = ?1))",
+    )
+    .bind(a)
+    .bind(b)
+    .fetch_all(&state.db)
+    .await?;
+    close_sessions(state, open).await
+}
+
+/// End all open remote sessions involving `user_id` (e.g. when their last WebSocket disconnects).
+pub async fn end_sessions_for_user(state: &AppState, user_id: &str) -> ApiResult<()> {
+    let open: Vec<(String, String, String, String)> = sqlx::query_as(
+        "SELECT id, controller_id, host_id, room FROM remote_sessions WHERE status IN ('pending','active')
+         AND (controller_id = ?1 OR host_id = ?1)",
+    )
+    .bind(user_id)
+    .fetch_all(&state.db)
+    .await?;
+    close_sessions(state, open).await
+}
+
 pub async fn request(
     State(state): State<AppState>,
     AuthUser(me): AuthUser,
@@ -91,24 +131,7 @@ pub async fn request(
     // left open by a crash, a page reload or an unanswered prompt blocked the pair forever:
     // neither client remembers its id after a restart, so nobody could end it.
     // Either party may end a session at any time, so ending it here grants nothing new.
-    let open: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM remote_sessions WHERE status IN ('pending','active')
-         AND ((controller_id = ?1 AND host_id = ?2) OR (controller_id = ?2 AND host_id = ?1))",
-    )
-    .bind(&me)
-    .bind(&body.host_id)
-    .fetch_all(&state.db)
-    .await?;
-    for (old,) in open {
-        sqlx::query("UPDATE remote_sessions SET status = 'ended', ended_at = ? WHERE id = ?")
-            .bind(now())
-            .bind(&old)
-            .execute(&state.db)
-            .await?;
-        for who in [&me, &body.host_id] {
-            state.hub.send(who, "remote.ended", json!({ "id": old })).await;
-        }
-    }
+    end_sessions_between(&state, &me, &body.host_id).await?;
     let id = new_id();
     let room = format!("remote-{id}");
     sqlx::query(
@@ -194,8 +217,10 @@ pub async fn end(
     .bind(&id)
     .execute(&state.db)
     .await?;
-    let other = if s.host_id == me { &s.controller_id } else { &s.host_id };
-    state.hub.send(other, "remote.ended", json!({ "id": id })).await;
+    for who in [&s.controller_id, &s.host_id] {
+        state.hub.send(who, "remote.ended", json!({ "id": id })).await;
+    }
+    crate::livekit::delete_room(&state.config, &s.room).await;
     Ok(Json(json!({ "id": id, "status": "ended" })))
 }
 

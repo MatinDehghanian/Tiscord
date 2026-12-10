@@ -1,19 +1,26 @@
 mod api;
 mod auth;
 mod config;
+mod dm;
 mod error;
 mod hub;
+mod livekit;
 mod remote;
+mod uploads;
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::{
+    net::SocketAddr,
+    str::FromStr,
+    time::{Duration, SystemTime, UNIX_EPOCH},
+};
 
 use axum::{
     Router,
-    routing::{get, post, put},
+    extract::DefaultBodyLimit,
+    http::Request,
+    routing::{delete, get, patch, post, put},
 };
-use std::str::FromStr;
-
-use sqlx::sqlite::{SqliteConnectOptions, SqlitePool, SqlitePoolOptions};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePool, SqlitePoolOptions};
 use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 
 #[derive(Clone)]
@@ -21,6 +28,7 @@ pub struct AppState {
     pub db: SqlitePool,
     pub config: config::Config,
     pub hub: hub::Hub,
+    pub auth_limiter: auth::AuthRateLimiter,
 }
 
 pub fn now() -> i64 {
@@ -33,21 +41,43 @@ pub fn new_id() -> String {
 
 pub fn router(state: AppState) -> Router {
     let web = ServeDir::new(state.config.web_dir.clone());
+    // Log method + path only so query strings (e.g. legacy /ws?token=...) never hit logs.
+    let trace = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
+        tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
+    });
     Router::new()
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/refresh", post(api::refresh))
         .route("/api/me", get(api::me))
+        .route("/api/me/password", post(api::change_password))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
+        .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
+        .route("/api/guilds/{id}/leave", post(api::leave_guild))
+        .route("/api/guilds/{id}/invite", post(api::regenerate_invite))
         .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
+        .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
         .route("/api/guilds/{id}/members", get(api::list_members))
+        .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
+        .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
         .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
+        .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))
+        .route("/api/friends/{id}", delete(api::friend_remove))
         .route("/api/friends/{id}/accept", post(api::friend_accept))
         .route("/api/friends/{id}/close", put(api::friend_close))
+        .route("/api/blocks/{id}", post(dm::block_user).delete(dm::unblock_user))
+        .route("/api/dms", get(dm::list_conversations))
+        .route("/api/dms/{id}/messages", get(dm::list_dm_messages).post(dm::post_dm_message))
+        .route("/api/dms/{id}/messages/{mid}", patch(dm::edit_dm_message).delete(dm::delete_dm_message))
+        .route(
+            "/api/uploads",
+            post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
+        )
+        .route("/api/uploads/{id}", get(uploads::download))
         .route("/api/remote/request", post(remote::request))
         .route("/api/remote/{id}/respond", post(remote::respond))
         .route("/api/remote/{id}/token", post(remote::token))
@@ -55,12 +85,15 @@ pub fn router(state: AppState) -> Router {
         .route("/ws", get(api::ws))
         .fallback_service(web)
         .layer(CorsLayer::permissive())
-        .layer(TraceLayer::new_for_http())
+        .layer(trace)
         .with_state(state)
 }
 
 pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
-    let opts = SqliteConnectOptions::from_str(url)?.foreign_keys(true);
+    let opts = SqliteConnectOptions::from_str(url)?
+        .foreign_keys(true)
+        .journal_mode(SqliteJournalMode::Wal)
+        .busy_timeout(Duration::from_secs(5));
     let pool = SqlitePoolOptions::new().max_connections(8).connect_with(opts).await?;
     sqlx::migrate!("./migrations").run(&pool).await?;
     Ok(pool)
@@ -81,7 +114,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let db = connect(&config.database_url).await?;
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
-    axum::serve(listener, router(AppState { db, config, hub: hub::Hub::default() })).await?;
+    let state = AppState {
+        db,
+        config,
+        hub: hub::Hub::default(),
+        auth_limiter: auth::AuthRateLimiter::default(),
+    };
+    axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
 
@@ -99,11 +138,19 @@ mod tests {
 
     async fn test_state() -> AppState {
         let path = std::env::temp_dir().join(format!("tiscord-test-{}.db", new_id()));
+        let uploads = std::env::temp_dir().join(format!("tiscord-uploads-{}", new_id()));
         let mut config = config::Config::from_env();
         config.database_url = format!("sqlite://{}?mode=rwc", path.display());
         config.web_dir = "does-not-exist".into();
+        config.upload_dir = uploads.display().to_string();
+        config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
         let db = connect(&config.database_url).await.unwrap();
-        AppState { db, config, hub: hub::Hub::default() }
+        AppState {
+            db,
+            config,
+            hub: hub::Hub::default(),
+            auth_limiter: auth::AuthRateLimiter::default(),
+        }
     }
 
     async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
@@ -283,5 +330,255 @@ mod tests {
         let (st, me) = call(&app, "GET", "/api/me", Some(r["token"].as_str().unwrap()), Value::Null).await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(me["username"], "erin");
+    }
+
+    #[tokio::test]
+    async fn remote_end_and_revoke_evict_livekit_room() {
+        use std::sync::{Arc, Mutex};
+
+        let evicted: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = evicted.clone();
+        let lk_app = Router::new().route(
+            "/twirp/livekit.RoomService/DeleteRoom",
+            post(move |body: axum::body::Bytes| {
+                let sink = sink.clone();
+                async move {
+                    // Twirp protobuf body contains the room name string; store raw UTF-8 lossily for assertion.
+                    sink.lock().unwrap().push(String::from_utf8_lossy(&body).into_owned());
+                    (StatusCode::OK, [("content-type", "application/protobuf")], Vec::<u8>::new())
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, lk_app).await;
+        });
+
+        let mut state = test_state().await;
+        state.config.livekit_http_url = format!("http://{addr}");
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (ta, ida) = register(&app, "hostuser").await;
+        let (tb, idb) = register(&app, "ctrluser").await;
+        let mut host_ws = hub.register(&ida).await;
+        let mut ctrl_ws = hub.register(&idb).await;
+
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "ctrluser"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        call(&app, "PUT", &format!("/api/friends/{idb}/close"), Some(&ta), json!({"close": true})).await;
+        call(&app, "PUT", &format!("/api/friends/{ida}/close"), Some(&tb), json!({"close": true})).await;
+
+        // Session 1: ended explicitly via /api/remote/{id}/end -> notifies BOTH sides & deletes LiveKit room
+        let (st, r1) = call(&app, "POST", "/api/remote/request", Some(&tb), json!({"host_id": ida})).await;
+        assert_eq!(st, StatusCode::OK);
+        let sid1 = r1["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/api/remote/{sid1}/respond"), Some(&ta), json!({"accept": true, "mode": "view"})).await;
+        while host_ws.try_recv().is_ok() {}
+        while ctrl_ws.try_recv().is_ok() {}
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid1}/end"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let e_host: Value = serde_json::from_str(&host_ws.recv().await.unwrap()).unwrap();
+        let e_ctrl: Value = serde_json::from_str(&ctrl_ws.recv().await.unwrap()).unwrap();
+        assert_eq!(e_host["t"], "remote.ended");
+        assert_eq!(e_ctrl["t"], "remote.ended");
+        assert!(evicted.lock().unwrap().iter().any(|b| b.contains(&format!("remote-{sid1}"))));
+
+        // Session 2: host drops offline -> end_sessions_for_user ends session & deletes LiveKit room
+        let (_, r2) = call(&app, "POST", "/api/remote/request", Some(&tb), json!({"host_id": ida})).await;
+        let sid2 = r2["id"].as_str().unwrap().to_string();
+        call(&app, "POST", &format!("/api/remote/{sid2}/respond"), Some(&ta), json!({"accept": true, "mode": "control"})).await;
+        remote::end_sessions_for_user(&state, &ida).await.unwrap();
+        let (st, _) = call(&app, "POST", &format!("/api/remote/{sid2}/token"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::CONFLICT);
+        assert!(evicted.lock().unwrap().iter().any(|b| b.contains(&format!("remote-{sid2}"))));
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn auth_rate_limiter_blocks_burst() {
+        let mut state = test_state().await;
+        state.auth_limiter = auth::AuthRateLimiter::new(Duration::from_secs(60), 3);
+        let app = router(state);
+        for i in 0..3 {
+            let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": format!("u{i}"), "password": "wrongpassword"})).await;
+            assert_eq!(st, StatusCode::UNAUTHORIZED);
+        }
+        let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": "u3", "password": "wrongpassword"})).await;
+        assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+    }
+
+    #[tokio::test]
+    async fn guild_roles_moderation_and_message_lifecycle() {
+        let state = test_state().await;
+        let app = router(state);
+        let (to, ido) = register(&app, "owner1").await;
+        let (ta, ida) = register(&app, "admin1").await;
+        let (tm, idm) = register(&app, "member1").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "OldName"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        let code = g["invite_code"].as_str().unwrap().to_string();
+
+        call(&app, "POST", "/api/guilds/join", Some(&ta), json!({"code": code})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+
+        // member cannot create channels or rename guild
+        let (st, _) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&tm), json!({"name": "Hack"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // owner promotes admin1 -> admin1 can rename guild, create/rename/delete channel
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{ida}/role"), Some(&to), json!({"role": "admin"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, g2) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&ta), json!({"name": "NewName"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(g2["name"], "NewName");
+        let (st, ch) = call(&app, "POST", &format!("/api/guilds/{gid}/channels"), Some(&ta), json!({"name": "dev", "kind": "text"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let cid = ch["id"].as_str().unwrap().to_string();
+        let (st, ch2) = call(&app, "PATCH", &format!("/api/guilds/{gid}/channels/{cid}"), Some(&ta), json!({"name": "engineering"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(ch2["name"], "engineering");
+
+        // message edit (author only) & delete (admin can moderate others' messages)
+        let (st, m) = call(&app, "POST", &format!("/api/channels/{cid}/messages"), Some(&tm), json!({"content": "typo"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let mid = m["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "PATCH", &format!("/api/channels/{cid}/messages/{mid}"), Some(&ta), json!({"content": "hijack"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, m2) = call(&app, "PATCH", &format!("/api/channels/{cid}/messages/{mid}"), Some(&tm), json!({"content": "fixed"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(m2["content"], "fixed");
+        assert!(m2["edited_at"].is_i64());
+        let (st, _) = call(&app, "DELETE", &format!("/api/channels/{cid}/messages/{mid}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // admin cannot kick owner, CAN ban regular member
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{ido}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{idm}?ban=true"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/guilds/join", Some(&tm), json!({"code": code})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // admin can leave, owner cannot leave (must delete)
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/leave"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/leave"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn friends_blocks_dms_and_password_change() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, ida) = register(&app, "dm_alice").await;
+        let (tb, idb) = register(&app, "dm_bob").await;
+
+        // cannot DM before being friends
+        let (st, _) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hi"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // send & cancel outgoing friend request
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "dm_bob"})).await;
+        let (st, _) = call(&app, "DELETE", &format!("/api/friends/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // become friends -> DM send, edit, list, delete
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "dm_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await;
+        let (st, dm) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hello bob"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let dmid = dm["id"].as_str().unwrap().to_string();
+        let (st, dm2) = call(&app, "PATCH", &format!("/api/dms/{idb}/messages/{dmid}"), Some(&ta), json!({"content": "hello bob!"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(dm2["content"], "hello bob!");
+        let (st, hist) = call(&app, "GET", &format!("/api/dms/{ida}/messages"), Some(&tb), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(hist[0]["content"], "hello bob!");
+        let (st, _) = call(&app, "DELETE", &format!("/api/dms/{idb}/messages/{dmid}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // block removes friendship and blocks future friend requests & DMs
+        let (st, _) = call(&app, "POST", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/friends", Some(&tb), json!({"username": "dm_alice"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", &format!("/api/dms/{ida}/messages"), Some(&tb), json!({"content": "hey"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "DELETE", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+
+        // change password -> old fails, new works
+        let (st, _) = call(&app, "POST", "/api/me/password", Some(&ta), json!({"current_password": "wrong", "new_password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "POST", "/api/me/password", Some(&ta), json!({"current_password": "password123", "new_password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": "dm_alice", "password": "newpassword123"})).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn attachments_upload_access_control_and_sanitization() {
+        let state = test_state().await;
+        let app = router(state);
+        let (ta, _) = register(&app, "up_alice").await;
+        let (tb, _) = register(&app, "up_bob").await;
+        let (tc, _) = register(&app, "up_outsider").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "Files"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Upload an SVG (should be downgraded to application/octet-stream to prevent stored XSS)
+        let boundary = "----tiscordtest";
+        let multipart_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nchannel\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{text}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"evil.svg\"\r\nContent-Type: image/svg+xml\r\n\r\n<svg onload=alert(1)/>\r\n\
+             --{boundary}--\r\n"
+        );
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(multipart_body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let up: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(up["mime"], "application/octet-stream");
+        let aid = up["id"].as_str().unwrap().to_string();
+
+        // Attach to message with empty caption
+        let (st, msg) = call(&app, "POST", &format!("/api/channels/{text}/messages"), Some(&ta), json!({"attachment_id": aid})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(msg["attachment"]["filename"], "evil.svg");
+
+        // Guild member can download with nosniff; outsider gets 403
+        let req_ok = Request::builder()
+            .method("GET")
+            .uri(format!("/api/uploads/{aid}"))
+            .header("authorization", format!("Bearer {tb}"))
+            .body(Body::empty())
+            .unwrap();
+        let res_ok = app.clone().oneshot(req_ok).await.unwrap();
+        assert_eq!(res_ok.status(), StatusCode::OK);
+        assert_eq!(res_ok.headers().get("x-content-type-options").unwrap(), "nosniff");
+
+        let req_deny = Request::builder()
+            .method("GET")
+            .uri(format!("/api/uploads/{aid}"))
+            .header("authorization", format!("Bearer {tc}"))
+            .body(Body::empty())
+            .unwrap();
+        let res_deny = app.clone().oneshot(req_deny).await.unwrap();
+        assert_eq!(res_deny.status(), StatusCode::FORBIDDEN);
     }
 }

@@ -28,19 +28,33 @@ pub struct Event<'a, T: Serialize> {
 
 impl Hub {
     pub async fn register(&self, user_id: &str) -> mpsc::UnboundedReceiver<String> {
-        let (tx, rx) = mpsc::unbounded_channel();
-        self.inner.write().await.entry(user_id.to_string()).or_default().push(tx);
-        rx
+        self.register_with_status(user_id).await.0
     }
 
-    pub async fn prune(&self, user_id: &str) {
+    /// Registers a socket and returns `(rx, went_online)` where `went_online` is true
+    /// when the user transitioned from offline (0 live sockets) to online.
+    pub async fn register_with_status(&self, user_id: &str) -> (mpsc::UnboundedReceiver<String>, bool) {
+        let (tx, rx) = mpsc::unbounded_channel();
+        let mut map = self.inner.write().await;
+        let entry = map.entry(user_id.to_string()).or_default();
+        entry.retain(|t| !t.is_closed());
+        let went_online = entry.is_empty();
+        entry.push(tx);
+        (rx, went_online)
+    }
+
+    /// Prunes closed sockets and returns true if the user is now offline.
+    pub async fn prune(&self, user_id: &str) -> bool {
         let mut map = self.inner.write().await;
         if let Some(v) = map.get_mut(user_id) {
             v.retain(|tx| !tx.is_closed());
             if v.is_empty() {
                 map.remove(user_id);
+                return true;
             }
+            return false;
         }
+        true
     }
 
     /// Record that `state.user_id` is in a voice channel (replacing any previous one).
