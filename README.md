@@ -1,8 +1,70 @@
-# Tiscord
+<div align="center">
+  <img src="apps/ui/public/icon-512.png" alt="Tiscord Logo" width="104" height="104" />
+  <h1>Tiscord</h1>
+  <p>
+    <strong>Lightweight, self-hosted private voice &amp; community chat</strong> — TeamSpeak-grade audio simplicity meets Discord-grade community features, plus mutually consented <strong>Ask to Remote Desktop</strong> for Close Friends.
+  </p>
+  <p>
+    <img src="https://img.shields.io/badge/Backend-Rust%20%2F%20Axum-orange?style=flat-square&logo=rust" alt="Rust Axum" />
+    <img src="https://img.shields.io/badge/Frontend-React%2019%20%2F%20Vite-61dafb?style=flat-square&logo=react" alt="React 19" />
+    <img src="https://img.shields.io/badge/Desktop-Tauri%202-24C8DB?style=flat-square&logo=tauri" alt="Tauri 2" />
+    <img src="https://img.shields.io/badge/Voice%20%26%20Video-LiveKit%20SFU-5865F2?style=flat-square" alt="LiveKit SFU" />
+    <img src="https://img.shields.io/badge/License-MIT-23a55a?style=flat-square" alt="MIT License" />
+  </p>
+  <p>
+    <a href="#screenshots">Screenshots</a> &bull;
+    <a href="#key-features">Key Features</a> &bull;
+    <a href="#quick-start-docker-compose">Quick Start</a> &bull;
+    <a href="#desktop-app-tauri-2">Desktop App</a> &bull;
+    <a href="#ask-to-remote-desktop-security-rules">Remote Desktop</a> &bull;
+    <a href="SECURITY.md">Security</a>
+  </p>
+</div>
 
-**Lightweight, self-hosted private voice & community chat** — TeamSpeak-grade audio simplicity meets Discord-grade community features, plus mutually consented **Ask to Remote Desktop** for Close Friends. Runs on **Web**, **Windows**, **macOS**, and **Linux**.
+<p align="center">
+  <img src="docs/screenshots/dark-workspace.png" alt="Tiscord Dark Theme — Default Squad Hub Server" width="100%" />
+</p>
 
-Built for **private self-hosted communities**: every fresh deployment automatically boots with a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas so your private host never turns into an unmanaged public free-for-all.
+Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**, and **Linux**: every fresh deployment automatically boots with a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas so your private host stays organized and secure.
+
+---
+
+## Screenshots
+
+<table>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/dark-workspace.png" alt="Dark Theme Workspace" />
+      <br />
+      <strong>Dark Theme &amp; Default Squad Hub</strong>
+      <br />
+      <sub>Bundled server icon &amp; banner, hoisted roles, pinned guides, voice rooms &amp; AFK lounge</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/light-theme-profile.png" alt="Light Theme & Mini Profile" />
+      <br />
+      <strong>Light Theme, Mini Profile &amp; Game Activity</strong>
+      <br />
+      <sub>Custom status bubble, user banner, role badges &amp; live detected game presence</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/server-roles-quota.png" alt="Roles & Server Creation Quotas" />
+      <br />
+      <strong>24-Bit RBAC, Drag-Sort Roles &amp; Creation Quotas</strong>
+      <br />
+      <sub>Hoisted role icons, drag-and-drop hierarchy &amp; Primary Hub per-role server quotas</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/security-governance.png" alt="Security & Platform Governance" />
+      <br />
+      <strong>Security, Anti-Raid &amp; Platform Governance</strong>
+      <br />
+      <sub>Invite lockdown, verification levels, open/closed signups, auto-join &amp; anti-abuse caps</sub>
+    </td>
+  </tr>
+</table>
 
 ---
 
@@ -22,7 +84,7 @@ Built for **private self-hosted communities**: every fresh deployment automatica
 - **24-Bit Granular Permissions & Per-Channel Overrides** with strict anti-privilege-escalation and role hierarchy enforcement
 
 ### Discord-Grade Community & UX
-- **Zero-Lag React 19 UI** with Dark/Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** (full English + Persian/RTL support)
+- **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** (full English + Persian/RTL support)
 - **Drag & Drop Sorting** for servers in the rail, categories, channels (within & across categories), voice participants, and role hierarchy
 - **Rich Chat**: Markdown, replies, emoji reactions, pins, threads, full-text search (`Ctrl+F`), slowmode, AutoMod (word filter, link blocking, mention cap, auto-timeout), instant attachment preview & image lightbox, and **SSRF-safe Website Link Previews** (with automatic `https://` normalization for bare domains)
 - **Server Pro Tools**: Custom Server Icon & Banner with cropper, User Profile Banner/Bio/Status bubble, Custom Emojis & Stickers, Managed Invites (expiry & max uses), Bans with reasons + message purge, Audit Log, and Server Templates
