@@ -28,11 +28,21 @@ pub struct GameActivity {
     pub socket: u64,
 }
 
+type WhisperMap = HashMap<String, (String, Vec<String>)>;
+
 #[derive(Clone, Default)]
 pub struct Hub {
     inner: Arc<RwLock<HashMap<String, Vec<mpsc::UnboundedSender<String>>>>>,
     voice: Arc<RwLock<HashMap<String, VoiceState>>>,
     activity: Arc<RwLock<HashMap<String, GameActivity>>>,
+    /// User's chosen presence preference ('online' | 'idle' | 'dnd' | 'invisible').
+    presence_pref: Arc<RwLock<HashMap<String, String>>>,
+    /// Active whisper targets per sender `(sender_id -> (guild_id, Vec<target_user_id>))`.
+    whispers: Arc<RwLock<WhisperMap>>,
+    /// Rate-limit map for pokes `(from_id, to_id) -> last_unix_sec`.
+    poke_last: Arc<RwLock<HashMap<(String, String), i64>>>,
+    /// Rate-limit map for soundboard `user_id -> last_unix_sec`.
+    sound_last: Arc<RwLock<HashMap<String, i64>>>,
 }
 
 #[derive(Serialize)]
@@ -72,6 +82,45 @@ impl Hub {
         true
     }
 
+    pub async fn set_presence_pref(&self, user_id: &str, status: &str) {
+        self.presence_pref.write().await.insert(user_id.to_string(), status.to_string());
+    }
+
+    pub async fn get_presence_pref(&self, user_id: &str) -> String {
+        self.presence_pref
+            .read()
+            .await
+            .get(user_id)
+            .cloned()
+            .unwrap_or_else(|| "online".to_string())
+    }
+
+    /// Whether the user has an active WebSocket connection (ignores invisible mode).
+    pub async fn is_connected(&self, user_id: &str) -> bool {
+        self.inner.read().await.get(user_id).is_some_and(|v| v.iter().any(|t| !t.is_closed()))
+    }
+
+    /// Public presence status as visible to other users (`online` | `idle` | `dnd` | `offline`).
+    pub async fn public_presence(&self, user_id: &str, db_pref: Option<&str>) -> String {
+        if !self.is_connected(user_id).await {
+            return "offline".to_string();
+        }
+        let pref = match db_pref {
+            Some(p) => p.to_string(),
+            None => self.get_presence_pref(user_id).await,
+        };
+        if pref == "invisible" {
+            "offline".to_string()
+        } else {
+            pref
+        }
+    }
+
+    /// Whether the user appears online to peers (false when disconnected OR invisible).
+    pub async fn is_online(&self, user_id: &str) -> bool {
+        self.public_presence(user_id, None).await != "offline"
+    }
+
     /// Record that `state.user_id` is in a voice channel (replacing any previous one).
     pub async fn voice_join(&self, state: VoiceState) {
         self.voice.write().await.insert(state.user_id.clone(), state);
@@ -91,6 +140,10 @@ impl Hub {
         self.voice.read().await.values().filter(|v| v.guild_id == guild_id).cloned().collect()
     }
 
+    pub async fn voice_in_channel(&self, channel_id: &str) -> Vec<VoiceState> {
+        self.voice.read().await.values().filter(|v| v.channel_id == channel_id).cloned().collect()
+    }
+
     pub async fn voice_get(&self, user_id: &str) -> Option<VoiceState> {
         self.voice.read().await.get(user_id).cloned()
     }
@@ -100,6 +153,37 @@ impl Hub {
         let st = map.get_mut(user_id)?;
         f(st);
         Some(st.clone())
+    }
+
+    pub async fn set_whisper(&self, sender_id: &str, guild_id: String, targets: Vec<String>) -> Option<(String, Vec<String>)> {
+        self.whispers.write().await.insert(sender_id.to_string(), (guild_id, targets))
+    }
+
+    pub async fn clear_whisper(&self, sender_id: &str) -> Option<(String, Vec<String>)> {
+        self.whispers.write().await.remove(sender_id)
+    }
+
+    pub async fn check_poke_cooldown(&self, from_id: &str, to_id: &str, now_sec: i64, cooldown_secs: i64) -> bool {
+        let mut map = self.poke_last.write().await;
+        let key = (from_id.to_string(), to_id.to_string());
+        if let Some(&last) = map.get(&key)
+            && now_sec - last < cooldown_secs
+        {
+            return false;
+        }
+        map.insert(key, now_sec);
+        true
+    }
+
+    pub async fn check_sound_cooldown(&self, user_id: &str, now_sec: i64, cooldown_secs: i64) -> bool {
+        let mut map = self.sound_last.write().await;
+        if let Some(&last) = map.get(user_id)
+            && now_sec - last < cooldown_secs
+        {
+            return false;
+        }
+        map.insert(user_id.to_string(), now_sec);
+        true
     }
 
     pub async fn set_activity(&self, user_id: &str, act: GameActivity) -> GameActivity {
@@ -126,10 +210,6 @@ impl Hub {
 
     pub async fn get_activity(&self, user_id: &str) -> Option<GameActivity> {
         self.activity.read().await.get(user_id).cloned()
-    }
-
-    pub async fn is_online(&self, user_id: &str) -> bool {
-        self.inner.read().await.get(user_id).is_some_and(|v| v.iter().any(|t| !t.is_closed()))
     }
 
     pub async fn send<T: Serialize>(&self, user_id: &str, kind: &str, data: T) {

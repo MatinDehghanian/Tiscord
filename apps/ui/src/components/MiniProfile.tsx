@@ -1,4 +1,6 @@
 import {
+  BellRing,
+  Clock,
   Gamepad2,
   HeadphoneOff,
   MessageSquare,
@@ -15,7 +17,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
-import { type GameActivity, gameIconUrl, type MemberRoleTag } from "../lib/api";
+import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus } from "../lib/api";
 import { hueFor } from "../lib/util";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
@@ -25,12 +27,15 @@ export interface MiniProfileData {
   id: string;
   username: string;
   online?: boolean;
+  presenceStatus?: PresenceStatus;
   role?: "owner" | "admin" | "member";
   roles?: MemberRoleTag[];
   serverMuted?: boolean;
   serverDeafened?: boolean;
+  timedOutUntil?: number | null;
   canVoiceMute?: boolean;
   canVoiceDeafen?: boolean;
+  canPoke?: boolean;
   statusText?: string | null;
   avatarUpdatedAt?: number | null;
   activity?: GameActivity | null;
@@ -39,6 +44,30 @@ export interface MiniProfileData {
   isClose?: boolean;
   isMutualClose?: boolean;
   anchor: { x: number; y: number };
+}
+
+const PRESENCE_OPTS: { value: PresenceStatus; label: string; dot: string }[] = [
+  { value: "online", label: "Online", dot: "st-online" },
+  { value: "idle", label: "Idle", dot: "st-idle" },
+  { value: "dnd", label: "DND", dot: "st-dnd" },
+  { value: "invisible", label: "Invisible", dot: "st-invisible" },
+];
+
+function presenceLabel(st?: PresenceStatus, online?: boolean): string {
+  switch (st) {
+    case "online":
+      return "Online";
+    case "idle":
+      return "Idle (AFK)";
+    case "dnd":
+      return "Do Not Disturb";
+    case "invisible":
+      return "Invisible";
+    case "offline":
+      return "Offline";
+    default:
+      return online ? "Online" : "Offline";
+  }
 }
 
 export function MiniProfile({
@@ -52,6 +81,8 @@ export function MiniProfile({
   onToggleClose,
   onToggleServerMute,
   onToggleServerDeafen,
+  onPoke,
+  onChangePresence,
   onOpenSettings,
 }: {
   profile: MiniProfileData | null;
@@ -64,6 +95,8 @@ export function MiniProfile({
   onToggleClose: () => void;
   onToggleServerMute?: () => void;
   onToggleServerDeafen?: () => void;
+  onPoke?: () => void;
+  onChangePresence?: (status: PresenceStatus) => void;
   onOpenSettings: () => void;
 }) {
   useVoice();
@@ -99,37 +132,44 @@ export function MiniProfile({
     const pad = 12;
     let left = profile.anchor.x;
     let top = profile.anchor.y;
-    if (left + rect.width + pad > window.innerWidth) {
-      left = Math.max(pad, profile.anchor.x - rect.width - 12);
+    if (left + rect.width > window.innerWidth - pad) {
+      left = Math.max(pad, window.innerWidth - rect.width - pad);
     }
-    if (top + rect.height + pad > window.innerHeight) {
+    if (top + rect.height > window.innerHeight - pad) {
       top = Math.max(pad, window.innerHeight - rect.height - pad);
     }
-    setPos({ left: Math.max(pad, left), top: Math.max(pad, top) });
+    if (left < pad) left = pad;
+    if (top < pad) top = pad;
+    setPos({ left, top });
   }, [profile]);
 
   if (!profile) return null;
 
   const hue = hueFor(profile.username);
-  const elapsed = profile.activity ? formatElapsed(profile.activity.started_at, Date.now() + tick * 0) : "";
-  const localMuted = !profile.isSelf && voice.isUserMuted(profile.id);
-  const userVol = !profile.isSelf ? voice.getUserVolume(profile.id) : 100;
   const topColor = profile.roles?.[0]?.color;
+  const elapsed = profile.activity ? formatElapsed(profile.activity.started_at) : "";
+  void tick;
+  const localMuted = !profile.isSelf && voice.isUserMuted(profile.id);
+  const userVol = voice.getUserVolume(profile.id);
+  const timedOutMins =
+    profile.timedOutUntil && profile.timedOutUntil > Date.now() / 1000
+      ? Math.max(1, Math.ceil((profile.timedOutUntil - Date.now() / 1000) / 60))
+      : 0;
 
   return (
     <div
       ref={ref}
       className="mini-profile"
+      style={{ left: pos.left, top: pos.top }}
       role="dialog"
       aria-label={`${profile.username} profile`}
-      style={{ left: pos.left, top: pos.top }}
     >
       <div
         className="mp-banner"
         style={{
           background: topColor
-            ? `linear-gradient(135deg, ${topColor}, #1b1d26)`
-            : `linear-gradient(135deg, oklch(0.58 0.16 ${hue}), oklch(0.36 0.14 ${hue + 38}))`,
+            ? `linear-gradient(135deg, ${topColor}, oklch(0.32 0.08 ${hue}))`
+            : `linear-gradient(135deg, oklch(0.55 0.16 ${hue}), oklch(0.38 0.18 ${hue + 45}))`,
         }}
       />
       <div className="mp-head">
@@ -140,21 +180,51 @@ export function MiniProfile({
             avatarUpdatedAt={profile.avatarUpdatedAt}
             size={64}
             online={profile.online}
+            presenceStatus={profile.presenceStatus}
           />
         </div>
         <div className="mp-badges">
           {profile.role && profile.role !== "member" && (
-            <span className={"role-pill " + profile.role}>{profile.role === "owner" ? "Owner" : "Admin"}</span>
+            <span className={"role-pill " + profile.role}>
+              {profile.role === "owner" ? "Owner" : "Admin"}
+            </span>
           )}
-          {profile.isMutualClose && <span className="pill pill-accent">★ Close Friend</span>}
+          {profile.isMutualClose && (
+            <span className="pill pill-accent" title="Mutual Close Friend">
+              <Star size={11} fill="currentColor" />
+            </span>
+          )}
         </div>
       </div>
 
       <div className="mp-body">
         <div className="mp-identity">
           <h3 style={topColor ? { color: topColor } : undefined}>{profile.username}</h3>
-          <small>{profile.online ? "Online" : "Offline"}</small>
+          <small>{presenceLabel(profile.presenceStatus, profile.online)}</small>
         </div>
+
+        {timedOutMins > 0 && (
+          <div className="mp-timeout-badge">
+            <Clock size={12} strokeWidth={2} />
+            <span>Timed out ({timedOutMins}m left)</span>
+          </div>
+        )}
+
+        {profile.isSelf && onChangePresence && (
+          <div className="mp-presence-picker">
+            {PRESENCE_OPTS.map((opt) => (
+              <button
+                key={opt.value}
+                type="button"
+                className={"mp-pres-btn" + ((profile.presenceStatus ?? "online") === opt.value ? " active" : "")}
+                onClick={() => onChangePresence(opt.value)}
+              >
+                <i className={`pres-mini-dot ${opt.dot}`} />
+                <span>{opt.label}</span>
+              </button>
+            ))}
+          </div>
+        )}
 
         {profile.statusText && (
           <div className="mp-status" dir="auto">
@@ -257,6 +327,9 @@ export function MiniProfile({
                 <>
                   <Button size="sm" variant="secondary" icon={<Phone size={14} strokeWidth={1.8} />} title="Voice call" aria-label="Voice call" onClick={() => { onClose(); onVoiceCall(); }} />
                   <Button size="sm" variant="secondary" icon={<Video size={14} strokeWidth={1.8} />} title="Video call" aria-label="Video call" onClick={() => { onClose(); onVideoCall(); }} />
+                  {onPoke && (
+                    <Button size="sm" variant="secondary" icon={<BellRing size={14} strokeWidth={1.8} />} title="Poke user" aria-label="Poke user" onClick={() => { onClose(); onPoke(); }} />
+                  )}
                 </>
               )}
               {profile.isMutualClose && profile.online && (
@@ -272,9 +345,16 @@ export function MiniProfile({
               />
             </>
           ) : (
-            <Button size="sm" variant="primary" icon={<UserPlus size={14} strokeWidth={1.8} />} block onClick={() => { onAddFriend(); onClose(); }}>
-              Add Friend
-            </Button>
+            <>
+              <Button size="sm" variant="primary" icon={<UserPlus size={14} strokeWidth={1.8} />} onClick={() => { onAddFriend(); onClose(); }}>
+                Add Friend
+              </Button>
+              {profile.canPoke && profile.online && onPoke && (
+                <Button size="sm" variant="secondary" icon={<BellRing size={14} strokeWidth={1.8} />} title="Poke user" aria-label="Poke user" onClick={() => { onClose(); onPoke(); }}>
+                  Poke
+                </Button>
+              )}
+            </>
           )}
         </div>
       </div>

@@ -10,12 +10,15 @@ import {
   Globe,
   Hash,
   MessageSquare,
+  MessageSquareText,
   Music,
   Paperclip,
   Pencil,
+  Pin,
   Reply,
   Search,
   SendHorizontal,
+  Smile,
   SmilePlus,
   Trash2,
   User as UserIcon,
@@ -31,10 +34,12 @@ import {
   fetchAttachmentBlob,
   fetchLinkPreview,
   fetchLinkPreviewImage,
+  type GuildEmoji,
   type LinkPreview,
   type Message,
   type Reaction,
   type ReplyRef,
+  type ThreadInfo,
   uploadFile,
   type User,
 } from "../lib/api";
@@ -44,7 +49,9 @@ import { mentionsUser, RichMessage } from "../lib/markdown";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
+import { PinsDrawer } from "./ChatPanels";
 import { type CtxItem, openContextMenu } from "./ContextMenu";
+import { EmojiPicker, ReactionIcon } from "./EmojiPicker";
 import { Button, Spinner } from "./ui";
 
 const QUICK_EMOJIS = ["👍", "❤️", "😂", "🔥", "🎉", "👀", "😮", "😢", "🙏", "💯"];
@@ -57,6 +64,9 @@ interface TimelineMsg {
   content: string;
   createdAt: number;
   editedAt?: number | null;
+  pinnedAt?: number | null;
+  threadId?: string | null;
+  threadCount?: number;
   attachment?: Attachment | null;
   replyTo?: ReplyRef | null;
   reactions: Reaction[];
@@ -317,9 +327,15 @@ interface TimelineProps {
   canModerate: boolean;
   mentionUsers: MentionCandidate[];
   avatarVersions: Record<string, number | null>;
+  guildEmojis?: GuildEmoji[];
+  pinsChannelId?: string;
+  pinsOpen?: boolean;
+  onClosePins?: () => void;
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+  onPin?: (id: string, pin: boolean) => Promise<unknown>;
+  onOpenThread?: (msgId: string) => void;
   loadPage: (before?: number) => Promise<TimelineMsg[]>;
   onSearch: (query: string) => Promise<TimelineMsg[]>;
   onSend: (content: string, attachmentId?: string, replyToId?: string) => Promise<unknown>;
@@ -332,6 +348,8 @@ interface TimelineProps {
     onUpdate: (m: TimelineMsg) => void;
     onDelete: (id: string) => void;
     onReaction: (ev: ReactionEvent) => void;
+    onPinChange?: (id: string, pinnedAt: number | null) => void;
+    onThreadChange?: (parentMsgId: string, threadId: string, count: number) => void;
     onTyping: (username: string) => void;
   }) => () => void;
 }
@@ -349,9 +367,15 @@ function MessageTimeline({
   canModerate,
   mentionUsers,
   avatarVersions,
+  guildEmojis,
+  pinsChannelId,
+  pinsOpen,
+  onClosePins,
   searchOpen,
   onSetSearchOpen,
   onOpenProfile,
+  onPin,
+  onOpenThread,
   loadPage,
   onSearch,
   onSend,
@@ -366,6 +390,7 @@ function MessageTimeline({
   const [pending, setPending] = useState<PendingFile | null>(null);
   const [replyingTo, setReplyingTo] = useState<TimelineMsg | null>(null);
   const [pickerMsgId, setPickerMsgId] = useState<string | null>(null);
+  const [composerEmojiOpen, setComposerEmojiOpen] = useState(false);
   const [flashId, setFlashId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -448,6 +473,12 @@ function MessageTimeline({
         setMessages((prev) =>
           prev.map((m) => (m.id === ev.messageId ? { ...m, reactions: applyReactionEvent(m.reactions, ev, selfId) } : m)),
         ),
+      onPinChange: (id, pinnedAt) =>
+        setMessages((prev) => prev.map((m) => (m.id === id ? { ...m, pinnedAt } : m))),
+      onThreadChange: (parentMsgId, threadId, count) =>
+        setMessages((prev) =>
+          prev.map((m) => (m.id === parentMsgId ? { ...m, threadId, threadCount: count } : m)),
+        ),
       onTyping: (username) => setTypers((prev) => ({ ...prev, [username]: Date.now() + 4000 })),
     });
     return () => {
@@ -465,6 +496,7 @@ function MessageTimeline({
         window.setTimeout(() => searchInputRef.current?.focus(), 0);
       } else if (e.key === "Escape") {
         if (pickerMsgId) setPickerMsgId(null);
+        else if (composerEmojiOpen) setComposerEmojiOpen(false);
         else if (searchOpen) onSetSearchOpen(false);
         else if (replyingTo) setReplyingTo(null);
       }
@@ -679,6 +711,18 @@ function MessageTimeline({
         void handleFile(e.dataTransfer.files?.[0]);
       }}
     >
+      {pinsChannelId && pinsOpen && onClosePins && (
+        <PinsDrawer
+          open={pinsOpen}
+          channelId={pinsChannelId}
+          selfName={selfName}
+          canManagePins={canModerate}
+          guildEmojis={guildEmojis}
+          onJump={jumpToMessage}
+          onClose={onClosePins}
+        />
+      )}
+
       {searchOpen && (
         <div className="search-bar">
           <div className="search-input-wrap">
@@ -781,6 +825,20 @@ function MessageTimeline({
                       icon: <Reply size={14} strokeWidth={1.8} />,
                       onSelect: () => { setReplyingTo(m); composerRef.current?.focus(); },
                     },
+                    ...(onOpenThread
+                      ? [{
+                          label: m.threadId ? "Open Thread" : "Start Thread",
+                          icon: <MessageSquareText size={14} strokeWidth={1.8} />,
+                          onSelect: () => onOpenThread(m.id),
+                        }]
+                      : []),
+                    ...(onPin && canModerate
+                      ? [{
+                          label: m.pinnedAt ? "Unpin Message" : "Pin Message",
+                          icon: <Pin size={14} strokeWidth={1.8} />,
+                          onSelect: () => void onPin(m.id, !m.pinnedAt).catch((err) => toast((err as Error).message, "error")),
+                        }]
+                      : []),
                     ...(sel
                       ? [{
                           label: "Copy Selection",
@@ -875,6 +933,12 @@ function MessageTimeline({
                       </button>
                       <time>{timeOf(m.createdAt)}</time>
                       {m.editedAt && <span className="edited">(edited)</span>}
+                      {m.pinnedAt && (
+                        <span className="pinned-tag" title="Pinned message">
+                          <Pin size={11} strokeWidth={2} />
+                          <span>Pinned</span>
+                        </span>
+                      )}
                     </div>
                   )}
                   {isEditing ? (
@@ -899,7 +963,12 @@ function MessageTimeline({
                   ) : (
                     <>
                       {m.content && (
-                        <RichMessage content={m.content} selfName={selfName} edited={grouped && !!m.editedAt} />
+                        <RichMessage
+                          content={m.content}
+                          selfName={selfName}
+                          edited={grouped && !!m.editedAt}
+                          guildEmojis={guildEmojis}
+                        />
                       )}
                       {m.content && extractUrls(m.content).length > 0 && (
                         <div className="link-previews">
@@ -923,7 +992,7 @@ function MessageTimeline({
                               className={"reaction-pill" + (r.me ? " me" : "")}
                               onClick={() => triggerReact(m.id, r.emoji)}
                             >
-                              <span className="rx-emoji">{r.emoji}</span>
+                              <ReactionIcon emoji={r.emoji} />
                               <span className="rx-count">{r.count}</span>
                             </button>
                           ))}
@@ -937,6 +1006,16 @@ function MessageTimeline({
                             <SmilePlus size={13} strokeWidth={1.8} />
                           </button>
                         </div>
+                      )}
+                      {m.threadId && onOpenThread && (
+                        <button type="button" className="thread-chip" onClick={() => onOpenThread(m.id)}>
+                          <MessageSquareText size={13} strokeWidth={2} />
+                          <span>
+                            {m.threadCount && m.threadCount > 0
+                              ? `${m.threadCount} ${m.threadCount === 1 ? "reply" : "replies"} in Thread`
+                              : "View Thread"}
+                          </span>
+                        </button>
                       )}
                     </>
                   )}
@@ -965,6 +1044,28 @@ function MessageTimeline({
                     >
                       <Reply size={14} strokeWidth={1.8} />
                     </button>
+                    {onOpenThread && (
+                      <button
+                        type="button"
+                        className="msg-act"
+                        aria-label={m.threadId ? "Open thread" : "Start thread"}
+                        title={m.threadId ? "Open thread" : "Start thread"}
+                        onClick={() => onOpenThread(m.id)}
+                      >
+                        <MessageSquareText size={14} strokeWidth={1.8} />
+                      </button>
+                    )}
+                    {onPin && canModerate && (
+                      <button
+                        type="button"
+                        className="msg-act"
+                        aria-label={m.pinnedAt ? "Unpin message" : "Pin message"}
+                        title={m.pinnedAt ? "Unpin" : "Pin"}
+                        onClick={() => void onPin(m.id, !m.pinnedAt).catch((e) => toast((e as Error).message, "error"))}
+                      >
+                        <Pin size={14} strokeWidth={1.8} />
+                      </button>
+                    )}
                     {mine && (
                       <button
                         type="button"
@@ -988,12 +1089,12 @@ function MessageTimeline({
                       </button>
                     )}
                     {pickerMsgId === m.id && (
-                      <div className="emoji-pop" role="menu" aria-label="Quick reactions">
-                        {QUICK_EMOJIS.map((em) => (
-                          <button key={em} type="button" className="emoji-btn" onClick={() => triggerReact(m.id, em)}>
-                            {em}
-                          </button>
-                        ))}
+                      <div className="emoji-pop-rich" role="menu" aria-label="Pick reaction">
+                        <EmojiPicker
+                          guildEmojis={guildEmojis}
+                          mode="reaction"
+                          onPick={(em) => triggerReact(m.id, em)}
+                        />
                       </div>
                     )}
                   </div>
@@ -1089,6 +1190,20 @@ function MessageTimeline({
           </div>
         )}
 
+        {composerEmojiOpen && (
+          <div className="composer-emoji-pop">
+            <EmojiPicker
+              guildEmojis={guildEmojis}
+              mode="text"
+              onPick={(txt) => {
+                setDraft((d) => d + txt);
+                setComposerEmojiOpen(false);
+                composerRef.current?.focus();
+              }}
+            />
+          </div>
+        )}
+
         <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
           <input ref={fileRef} type="file" hidden onChange={(e) => handleFile(e.target.files?.[0])} />
           <Button
@@ -1141,6 +1256,14 @@ function MessageTimeline({
             }}
           />
           <Button
+            size="sm"
+            variant={composerEmojiOpen ? "secondary" : "ghost"}
+            icon={<Smile size={17} strokeWidth={1.8} />}
+            aria-label="Insert emoji"
+            title="Emoji picker"
+            onClick={() => setComposerEmojiOpen((o) => !o)}
+          />
+          <Button
             type="submit"
             size="sm"
             variant="primary"
@@ -1183,6 +1306,9 @@ const fromChannelMsg = (m: Message): TimelineMsg => ({
   content: m.content,
   createdAt: m.created_at,
   editedAt: m.edited_at,
+  pinnedAt: m.pinned_at,
+  threadId: m.thread_id,
+  threadCount: m.thread_count ?? 0,
   attachment: m.attachment,
   replyTo: m.reply_to,
   reactions: m.reactions ?? [],
@@ -1208,6 +1334,10 @@ export function ChatView({
   canModerate,
   mentionUsers,
   avatarVersions,
+  guildEmojis,
+  pinsOpen,
+  onClosePins,
+  onOpenThread,
   searchOpen,
   onSetSearchOpen,
   onOpenProfile,
@@ -1218,6 +1348,10 @@ export function ChatView({
   canModerate: boolean;
   mentionUsers: MentionCandidate[];
   avatarVersions: Record<string, number | null>;
+  guildEmojis?: GuildEmoji[];
+  pinsOpen?: boolean;
+  onClosePins?: () => void;
+  onOpenThread?: (thread: ThreadInfo) => void;
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
@@ -1236,9 +1370,23 @@ export function ChatView({
       canModerate={canModerate}
       mentionUsers={mentionUsers}
       avatarVersions={avatarVersions}
+      guildEmojis={guildEmojis}
+      pinsChannelId={channel.id}
+      pinsOpen={pinsOpen}
+      onClosePins={onClosePins}
       searchOpen={searchOpen}
       onSetSearchOpen={onSetSearchOpen}
       onOpenProfile={onOpenProfile}
+      onPin={(id, pin) => api(`/channels/${channel.id}/pins/${id}`, pin ? "PUT" : "DELETE")}
+      onOpenThread={
+        onOpenThread
+          ? (msgId) => {
+              void api<ThreadInfo>(`/channels/${channel.id}/messages/${msgId}/thread`, "POST", {})
+                .then((t) => onOpenThread(t))
+                .catch((e) => toast((e as Error).message, "error"));
+            }
+          : undefined
+      }
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
         return (await api<Message[]>(`/channels/${channel.id}/messages${q}`)).map(fromChannelMsg);
@@ -1253,7 +1401,7 @@ export function ChatView({
       onDelete={(id) => api(`/channels/${channel.id}/messages/${id}`, "DELETE")}
       onReact={(id, emoji) => api(`/channels/${channel.id}/messages/${id}/reactions`, "PUT", { emoji })}
       onTyping={() => sendWs("typing.channel", { channel_id: channel.id })}
-      subscribe={({ onAdd, onUpdate, onDelete, onReaction, onTyping }) => {
+      subscribe={({ onAdd, onUpdate, onDelete, onReaction, onPinChange, onThreadChange, onTyping }) => {
         const u1 = on("message", (m: Message) => { if (m.channel_id === channel.id) onAdd(fromChannelMsg(m)); });
         const u2 = on("message.updated", (m: Message) => { if (m.channel_id === channel.id) onUpdate(fromChannelMsg(m)); });
         const u3 = on("message.deleted", (d: { id: string; channel_id: string }) => { if (d.channel_id === channel.id) onDelete(d.id); });
@@ -1265,7 +1413,16 @@ export function ChatView({
         const u5 = on("typing", (d: { scope: string; channel_id?: string; username: string }) => {
           if (d.scope === "channel" && d.channel_id === channel.id) onTyping(d.username);
         });
-        return () => { u1(); u2(); u3(); u4(); u5(); };
+        const u6 = on("message.pinned", (d: { channel_id: string; id: string; pinned_at: number | null }) => {
+          if (d.channel_id === channel.id) onPinChange?.(d.id, d.pinned_at);
+        });
+        const u7 = on("thread.created", (t: ThreadInfo) => {
+          if (t.channel_id === channel.id) onThreadChange?.(t.parent_message_id, t.id, t.message_count ?? 0);
+        });
+        const u8 = on("thread.message", (d: { channel_id: string; parent_message_id: string; message_count: number; message: { thread_id: string } }) => {
+          if (d.channel_id === channel.id) onThreadChange?.(d.parent_message_id, d.message.thread_id, d.message_count);
+        });
+        return () => { u1(); u2(); u3(); u4(); u5(); u6(); u7(); u8(); };
       }}
     />
   );

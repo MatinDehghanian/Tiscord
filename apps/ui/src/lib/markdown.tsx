@@ -1,6 +1,7 @@
 import { Check, Copy } from "lucide-react";
 import { Fragment, type ReactNode, useState } from "react";
 
+import { emojiUrl, type GuildEmoji } from "./api";
 import { findLinks } from "./links";
 
 function Spoiler({ children }: { children: ReactNode }) {
@@ -51,7 +52,40 @@ export function mentionsUser(text: string, username: string): boolean {
   return false;
 }
 
-function renderMentions(text: string, selfName: string, keyPrefix: string): ReactNode {
+const CUSTOM_EMOJI_RE = /:([a-zA-Z0-9_]{2,32}):/g;
+
+function renderCustomEmojis(text: string, emojiMap: Map<string, GuildEmoji> | null, keyPrefix: string): ReactNode {
+  if (!emojiMap || emojiMap.size === 0 || !text.includes(":")) return text;
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  let i = 0;
+  for (const m of text.matchAll(CUSTOM_EMOJI_RE)) {
+    const idx = m.index ?? 0;
+    const found = emojiMap.get(m[1].toLowerCase());
+    if (!found) continue;
+    if (idx > cursor) out.push(text.slice(cursor, idx));
+    out.push(
+      <img
+        key={`${keyPrefix}-ce-${i++}`}
+        className="inline-custom-emoji"
+        src={emojiUrl(found.id)}
+        alt={`:${found.name}:`}
+        title={`:${found.name}:`}
+      />,
+    );
+    cursor = idx + m[0].length;
+  }
+  if (out.length === 0) return text;
+  if (cursor < text.length) out.push(text.slice(cursor));
+  return out;
+}
+
+function renderMentions(
+  text: string,
+  selfName: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+): ReactNode {
   const selfLow = selfName.toLowerCase();
   const out: ReactNode[] = [];
   let cursor = 0;
@@ -61,7 +95,13 @@ function renderMentions(text: string, selfName: string, keyPrefix: string): Reac
     const prefix = m[1];
     const user = m[2];
     const mentionStart = idx + prefix.length;
-    if (mentionStart > cursor) out.push(text.slice(cursor, mentionStart));
+    if (mentionStart > cursor) {
+      out.push(
+        <Fragment key={`${keyPrefix}-t-${i}`}>
+          {renderCustomEmojis(text.slice(cursor, mentionStart), emojiMap, `${keyPrefix}-ct-${i}`)}
+        </Fragment>,
+      );
+    }
     const isMe = user.toLowerCase() === selfLow;
     out.push(
       <span key={`${keyPrefix}-m-${i++}`} className={"md-mention" + (isMe ? " me" : "")}>
@@ -70,57 +110,73 @@ function renderMentions(text: string, selfName: string, keyPrefix: string): Reac
     );
     cursor = mentionStart + 1 + user.length;
   }
-  if (out.length === 0) return text;
-  if (cursor < text.length) out.push(text.slice(cursor));
+  if (out.length === 0) return renderCustomEmojis(text, emojiMap, keyPrefix);
+  if (cursor < text.length) {
+    out.push(
+      <Fragment key={`${keyPrefix}-tail`}>
+        {renderCustomEmojis(text.slice(cursor), emojiMap, `${keyPrefix}-ctail`)}
+      </Fragment>,
+    );
+  }
   return out;
 }
 
 const INLINE_FMT_RE = /(\|\|[^\n]+?\|\||\*\*[^\n*]+?\*\*|~~[^\n~]+?~~|\*(?!\s)[^\n*]+?(?<!\s)\*)/g;
 
-function renderFormattedSegment(text: string, selfName: string, keyPrefix: string): ReactNode {
+function renderFormattedSegment(
+  text: string,
+  selfName: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+): ReactNode {
   const out: ReactNode[] = [];
   let cursor = 0;
   let i = 0;
   for (const m of text.matchAll(INLINE_FMT_RE)) {
     const idx = m.index ?? 0;
     const tok = m[0];
-    if (idx > cursor) out.push(renderMentions(text.slice(cursor, idx), selfName, `${keyPrefix}-t-${i}`));
+    if (idx > cursor) out.push(renderMentions(text.slice(cursor, idx), selfName, emojiMap, `${keyPrefix}-t-${i}`));
     if (tok.startsWith("||") && tok.endsWith("||")) {
       out.push(
         <Spoiler key={`${keyPrefix}-s-${i}`}>
-          {renderMentions(tok.slice(2, -2), selfName, `${keyPrefix}-si-${i}`)}
+          {renderMentions(tok.slice(2, -2), selfName, emojiMap, `${keyPrefix}-si-${i}`)}
         </Spoiler>,
       );
     } else if (tok.startsWith("**") && tok.endsWith("**")) {
       out.push(
         <strong key={`${keyPrefix}-b-${i}`}>
-          {renderMentions(tok.slice(2, -2), selfName, `${keyPrefix}-bi-${i}`)}
+          {renderMentions(tok.slice(2, -2), selfName, emojiMap, `${keyPrefix}-bi-${i}`)}
         </strong>,
       );
     } else if (tok.startsWith("~~") && tok.endsWith("~~")) {
       out.push(
         <del key={`${keyPrefix}-d-${i}`}>
-          {renderMentions(tok.slice(2, -2), selfName, `${keyPrefix}-di-${i}`)}
+          {renderMentions(tok.slice(2, -2), selfName, emojiMap, `${keyPrefix}-di-${i}`)}
         </del>,
       );
     } else if (tok.startsWith("*") && tok.endsWith("*")) {
       out.push(
         <em key={`${keyPrefix}-e-${i}`}>
-          {renderMentions(tok.slice(1, -1), selfName, `${keyPrefix}-ei-${i}`)}
+          {renderMentions(tok.slice(1, -1), selfName, emojiMap, `${keyPrefix}-ei-${i}`)}
         </em>,
       );
     }
     cursor = idx + tok.length;
     i++;
   }
-  if (out.length === 0) return renderMentions(text, selfName, keyPrefix);
-  if (cursor < text.length) out.push(renderMentions(text.slice(cursor), selfName, `${keyPrefix}-tail`));
+  if (out.length === 0) return renderMentions(text, selfName, emojiMap, keyPrefix);
+  if (cursor < text.length) out.push(renderMentions(text.slice(cursor), selfName, emojiMap, `${keyPrefix}-tail`));
   return out;
 }
 
-function renderLinksAndFormat(text: string, selfName: string, keyPrefix: string): ReactNode {
+function renderLinksAndFormat(
+  text: string,
+  selfName: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+): ReactNode {
   const links = findLinks(text);
-  if (links.length === 0) return renderFormattedSegment(text, selfName, keyPrefix);
+  if (links.length === 0) return renderFormattedSegment(text, selfName, emojiMap, keyPrefix);
   const nodes: ReactNode[] = [];
   let cursor = 0;
   for (let i = 0; i < links.length; i++) {
@@ -128,7 +184,7 @@ function renderLinksAndFormat(text: string, selfName: string, keyPrefix: string)
     if (link.start > cursor) {
       nodes.push(
         <Fragment key={`${keyPrefix}-p-${i}`}>
-          {renderFormattedSegment(text.slice(cursor, link.start), selfName, `${keyPrefix}-f-${i}`)}
+          {renderFormattedSegment(text.slice(cursor, link.start), selfName, emojiMap, `${keyPrefix}-f-${i}`)}
         </Fragment>,
       );
     }
@@ -142,7 +198,7 @@ function renderLinksAndFormat(text: string, selfName: string, keyPrefix: string)
   if (cursor < text.length) {
     nodes.push(
       <Fragment key={`${keyPrefix}-end`}>
-        {renderFormattedSegment(text.slice(cursor), selfName, `${keyPrefix}-fe`)}
+        {renderFormattedSegment(text.slice(cursor), selfName, emojiMap, `${keyPrefix}-fe`)}
       </Fragment>,
     );
   }
@@ -151,7 +207,12 @@ function renderLinksAndFormat(text: string, selfName: string, keyPrefix: string)
 
 const INLINE_CODE_RE = /`([^`\n]+)`/g;
 
-function renderInline(text: string, selfName: string, keyPrefix: string): ReactNode {
+function renderInline(
+  text: string,
+  selfName: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+): ReactNode {
   const nodes: ReactNode[] = [];
   let cursor = 0;
   let i = 0;
@@ -160,7 +221,7 @@ function renderInline(text: string, selfName: string, keyPrefix: string): ReactN
     if (idx > cursor) {
       nodes.push(
         <Fragment key={`${keyPrefix}-pre-${i}`}>
-          {renderLinksAndFormat(text.slice(cursor, idx), selfName, `${keyPrefix}-l-${i}`)}
+          {renderLinksAndFormat(text.slice(cursor, idx), selfName, emojiMap, `${keyPrefix}-l-${i}`)}
         </Fragment>,
       );
     }
@@ -172,18 +233,24 @@ function renderInline(text: string, selfName: string, keyPrefix: string): ReactN
     cursor = idx + m[0].length;
     i++;
   }
-  if (nodes.length === 0) return renderLinksAndFormat(text, selfName, keyPrefix);
+  if (nodes.length === 0) return renderLinksAndFormat(text, selfName, emojiMap, keyPrefix);
   if (cursor < text.length) {
     nodes.push(
       <Fragment key={`${keyPrefix}-post`}>
-        {renderLinksAndFormat(text.slice(cursor), selfName, `${keyPrefix}-le`)}
+        {renderLinksAndFormat(text.slice(cursor), selfName, emojiMap, `${keyPrefix}-le`)}
       </Fragment>,
     );
   }
   return nodes;
 }
 
-function renderTextBlocks(segment: string, selfName: string, keyPrefix: string, suffix?: ReactNode): ReactNode[] {
+function renderTextBlocks(
+  segment: string,
+  selfName: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+  suffix?: ReactNode,
+): ReactNode[] {
   const lines = segment.split("\n");
   const blocks: ReactNode[] = [];
   let quoteBuf: string[] = [];
@@ -195,7 +262,7 @@ function renderTextBlocks(segment: string, selfName: string, keyPrefix: string, 
     const text = quoteBuf.join("\n");
     blocks.push(
       <blockquote key={`${keyPrefix}-q-${bi++}`} className="md-quote">
-        {renderInline(text, selfName, `${keyPrefix}-qi-${bi}`)}
+        {renderInline(text, selfName, emojiMap, `${keyPrefix}-qi-${bi}`)}
       </blockquote>,
     );
     quoteBuf = [];
@@ -206,7 +273,7 @@ function renderTextBlocks(segment: string, selfName: string, keyPrefix: string, 
     const text = paraBuf.join("\n");
     blocks.push(
       <p key={`${keyPrefix}-p-${bi++}`}>
-        {renderInline(text, selfName, `${keyPrefix}-pi-${bi}`)}
+        {renderInline(text, selfName, emojiMap, `${keyPrefix}-pi-${bi}`)}
         {withSuffix ? suffix : null}
       </p>,
     );
@@ -233,11 +300,17 @@ export function RichMessage({
   content,
   selfName,
   edited,
+  guildEmojis,
 }: {
   content: string;
   selfName: string;
   edited?: boolean;
+  guildEmojis?: GuildEmoji[];
 }) {
+  const emojiMap =
+    guildEmojis && guildEmojis.length > 0
+      ? new Map(guildEmojis.map((e) => [e.name.toLowerCase(), e]))
+      : null;
   const editedEl = edited ? <span className="edited"> (edited)</span> : null;
   const parts: ReactNode[] = [];
   let cursor = 0;
@@ -247,7 +320,7 @@ export function RichMessage({
     const start = m.index ?? 0;
     const before = content.slice(cursor, start).replace(/\n$/, "");
     if (before.length > 0) {
-      parts.push(...renderTextBlocks(before, selfName, `b-${idx}`));
+      parts.push(...renderTextBlocks(before, selfName, emojiMap, `b-${idx}`));
     }
     parts.push(<CodeBlock key={`cb-${idx}`} lang={m[1]} code={m[2].replace(/\n$/, "")} />);
     cursor = start + m[0].length;
@@ -258,7 +331,7 @@ export function RichMessage({
 
   const tail = content.slice(cursor);
   if (tail.length > 0) {
-    parts.push(...renderTextBlocks(tail, selfName, `b-tail`, editedEl));
+    parts.push(...renderTextBlocks(tail, selfName, emojiMap, `b-tail`, editedEl));
   } else if (editedEl) {
     parts.push(<div key="ed-tail">{editedEl}</div>);
   }

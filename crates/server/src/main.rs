@@ -1,10 +1,12 @@
 mod api;
 mod auth;
 mod calls;
+mod community;
 mod config;
 mod dm;
 mod error;
 mod games;
+mod guild_extras;
 mod hub;
 mod livekit;
 mod remote;
@@ -69,20 +71,59 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
         .route("/api/guilds/{id}/leave", post(api::leave_guild))
         .route("/api/guilds/{id}/invite", post(api::regenerate_invite))
+        .route("/api/guilds/{id}/invites", get(guild_extras::list_invites).post(guild_extras::create_invite))
+        .route("/api/guilds/{id}/invites/{code}", delete(guild_extras::delete_invite))
+        .route("/api/guilds/{id}/categories", get(guild_extras::list_categories).post(guild_extras::create_category))
+        .route("/api/guilds/{id}/categories/{cat}", patch(guild_extras::update_category).delete(guild_extras::delete_category))
         .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
         .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
+        .route("/api/guilds/{id}/channels/{cid}/overrides", get(guild_extras::list_overrides))
+        .route(
+            "/api/guilds/{id}/channels/{cid}/overrides/{rid}",
+            put(guild_extras::set_override).delete(guild_extras::delete_override),
+        )
         .route("/api/guilds/{id}/members", get(api::list_members))
         .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
         .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
         .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
+        .route("/api/guilds/{id}/members/{uid}/timeout", put(guild_extras::timeout_member))
+        .route("/api/guilds/{id}/bans", get(guild_extras::list_bans))
+        .route("/api/guilds/{id}/bans/{uid}", delete(guild_extras::unban_member))
+        .route("/api/guilds/{id}/audit-logs", get(guild_extras::list_audit_logs))
         .route("/api/guilds/{id}/roles", get(roles::list_roles).post(roles::create_role))
         .route("/api/guilds/{id}/roles/{rid}", patch(roles::update_role).delete(roles::delete_role))
+        .route(
+            "/api/guilds/{id}/emojis",
+            get(community::list_emojis)
+                .post(community::upload_emoji)
+                .layer(DefaultBodyLimit::max(community::MAX_EMOJI_BYTES + 256 * 1024)),
+        )
+        .route("/api/guilds/{id}/emojis/{eid}", delete(community::delete_emoji))
+        .route("/api/emojis/{eid}", get(community::get_emoji))
+        .route(
+            "/api/guilds/{id}/soundboard",
+            get(community::list_sounds)
+                .post(community::upload_sound)
+                .layer(DefaultBodyLimit::max(community::MAX_SOUND_BYTES + 512 * 1024)),
+        )
+        .route("/api/guilds/{id}/soundboard/play", post(community::play_sound))
+        .route("/api/guilds/{id}/soundboard/{sid}", delete(community::delete_sound))
+        .route("/api/sounds/{sid}", get(community::get_sound))
         .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
+        .route("/api/guilds/{id}/voice/afk", post(community::move_self_afk))
+        .route("/api/guilds/{id}/voice/whisper/start", post(community::whisper_start))
+        .route("/api/guilds/{id}/voice/whisper/stop", post(community::whisper_stop))
         .route("/api/guilds/{id}/voice/{uid}", post(roles::moderate_voice))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
         .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
         .route("/api/channels/{id}/messages/{mid}/reactions", put(rich::toggle_channel_reaction))
+        .route("/api/channels/{id}/messages/{mid}/thread", post(community::open_or_create_thread))
+        .route("/api/channels/{id}/pins", get(community::list_pins))
+        .route("/api/channels/{id}/pins/{mid}", put(community::pin_message).delete(community::unpin_message))
+        .route("/api/channels/{id}/threads", get(community::list_threads))
+        .route("/api/threads/{tid}/messages", get(community::list_thread_messages).post(community::post_thread_message))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
+        .route("/api/poke/{uid}", post(community::poke_user))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))
         .route("/api/friends/{id}", delete(api::friend_remove))
         .route("/api/friends/{id}/accept", post(api::friend_accept))
@@ -852,7 +893,7 @@ mod tests {
             "PATCH",
             &format!("/api/guilds/{gid}/roles/{everyone_id}"),
             Some(&to),
-            json!({"permissions": roles::PERM_VOICE_CONNECT}),
+            json!({"permissions": roles::PERM_VOICE_CONNECT | roles::PERM_VIEW_CHANNEL}),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -864,5 +905,172 @@ mod tests {
             call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&tu), Value::Null).await.0,
             StatusCode::OK
         );
+    }
+
+    #[tokio::test]
+    async fn community_suite_features_end_to_end() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+        let (to, _ido) = register(&app, "suite_owner").await;
+        let (tu, idu) = register(&app, "suite_member").await;
+        let (tb, idb) = register(&app, "suite_banned").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "ProGuild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+
+        // 1. Managed invite link with max_uses=1 -> suite_member joins, suite_banned fails max_uses
+        let (st, inv) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/invites"),
+            Some(&to),
+            json!({"max_uses": 1, "expires_in_secs": 3600}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{inv}");
+        let mcode = inv["code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": mcode})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": mcode})).await.0, StatusCode::BAD_REQUEST);
+
+        // Ban + List Bans + Unban flow
+        let base_code = g["invite_code"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": base_code})).await;
+        assert_eq!(call(&app, "DELETE", &format!("/api/guilds/{gid}/members/{idb}?ban=true"), Some(&to), Value::Null).await.0, StatusCode::OK);
+        let (st, bans) = call(&app, "GET", &format!("/api/guilds/{gid}/bans"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(bans.as_array().unwrap().len(), 1);
+        assert_eq!(call(&app, "DELETE", &format!("/api/guilds/{gid}/bans/{idb}"), Some(&to), Value::Null).await.0, StatusCode::OK);
+
+        // 2. Categories + per-channel overrides (private VIP channel hidden from @everyone)
+        let (st, cat) = call(&app, "POST", &format!("/api/guilds/{gid}/categories"), Some(&to), json!({"name": "Staff Only"})).await;
+        assert_eq!(st, StatusCode::OK, "{cat}");
+        let cat_id = cat["id"].as_str().unwrap().to_string();
+        let (st, secret_ch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "secret", "kind": "text", "category_id": cat_id}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{secret_ch}");
+        let secret_id = secret_ch["id"].as_str().unwrap().to_string();
+
+        let (_, roles_val) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&to), Value::Null).await;
+        let everyone_id = roles_val.as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap()["id"].as_str().unwrap().to_string();
+
+        let (st, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_id}/overrides/{everyone_id}"),
+            Some(&to),
+            json!({"allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // suite_member cannot see or read #secret
+        let (_, mem_chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&tu), Value::Null).await;
+        assert!(!mem_chans.as_array().unwrap().iter().any(|c| c["id"] == secret_id));
+        assert_eq!(call(&app, "GET", &format!("/api/channels/{secret_id}/messages"), Some(&tu), Value::Null).await.0, StatusCode::FORBIDDEN);
+
+        // 3. Voice channel settings: password, user_limit, bitrate + AFK channel
+        let (st, vch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&to),
+            json!({"name": "VIP Voice", "kind": "voice", "user_limit": 1, "bitrate": 128000, "password": "secret42"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{vch}");
+        let vid = vch["id"].as_str().unwrap().to_string();
+        assert_eq!(vch["has_password"], true);
+        assert_eq!(vch["bitrate"], 128000);
+        assert_eq!(vch["user_limit"], 1);
+        // Wrong/missing password rejected for non-admin; correct password succeeds
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{vid}/voice-token"), Some(&tu), json!({"password": "wrong"})).await.0, StatusCode::FORBIDDEN);
+        let (st, tok) = call(&app, "POST", &format!("/api/channels/{vid}/voice-token"), Some(&tu), json!({"password": "secret42"})).await;
+        assert_eq!(st, StatusCode::OK, "{tok}");
+        assert_eq!(tok["bitrate"], 128000);
+
+        // Guild AFK setting
+        let (st, gupd) = call(&app, "PATCH", &format!("/api/guilds/{gid}"), Some(&to), json!({"afk_channel_id": vid, "afk_timeout_secs": 120})).await;
+        assert_eq!(st, StatusCode::OK, "{gupd}");
+        assert_eq!(gupd["afk_channel_id"], vid);
+        assert_eq!(gupd["afk_timeout_secs"], 120);
+
+        // 4. Member Timeout blocks messaging
+        let general = mem_chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/timeout"), Some(&to), json!({"duration_secs": 300})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "muted!"})).await.0, StatusCode::FORBIDDEN);
+        // Clear timeout -> messaging works again
+        assert_eq!(call(&app, "PUT", &format!("/api/guilds/{gid}/members/{idu}/timeout"), Some(&to), json!({"duration_secs": 0})).await.0, StatusCode::OK);
+        let (st, m) = call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&tu), json!({"content": "hello world"})).await;
+        assert_eq!(st, StatusCode::OK, "{m}");
+        let mid = m["id"].as_str().unwrap().to_string();
+
+        // 5. Pinned messages & Threads
+        assert_eq!(call(&app, "PUT", &format!("/api/channels/{general}/pins/{mid}"), Some(&to), Value::Null).await.0, StatusCode::OK);
+        let (st, pins) = call(&app, "GET", &format!("/api/channels/{general}/pins"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pins.as_array().unwrap().len(), 1);
+
+        let (st, thread) = call(&app, "POST", &format!("/api/channels/{general}/messages/{mid}/thread"), Some(&tu), json!({"name": "Discussion"})).await;
+        assert_eq!(st, StatusCode::OK, "{thread}");
+        let tid = thread["id"].as_str().unwrap().to_string();
+        let (st, tmsg) = call(&app, "POST", &format!("/api/threads/{tid}/messages"), Some(&to), json!({"content": "Inside thread!"})).await;
+        assert_eq!(st, StatusCode::OK, "{tmsg}");
+        let (_, tlist) = call(&app, "GET", &format!("/api/threads/{tid}/messages"), Some(&tu), Value::Null).await;
+        assert_eq!(tlist.as_array().unwrap().len(), 1);
+
+        // 6. Presence status (DND / Invisible)
+        let (st, me_upd) = call(&app, "PATCH", "/api/me", Some(&tu), json!({"presence_status": "invisible"})).await;
+        assert_eq!(st, StatusCode::OK, "{me_upd}");
+        assert_eq!(me_upd["presence_status"], "invisible");
+        let mut wsu = hub.register(&idu).await;
+        hub.set_presence_pref(&idu, "invisible").await;
+        let (_, mems) = call(&app, "GET", &format!("/api/guilds/{gid}/members"), Some(&to), Value::Null).await;
+        let mem_u = mems.as_array().unwrap().iter().find(|x| x["id"] == idu).unwrap();
+        assert_eq!(mem_u["online"], false);
+        assert_eq!(mem_u["presence_status"], "offline");
+
+        // 7. TeamSpeak Poke & Soundboard & Whisper Lists
+        let (st, _) = call(&app, "POST", &format!("/api/poke/{idu}"), Some(&to), json!({"message": "Jump in!", "guild_id": gid})).await;
+        assert_eq!(st, StatusCode::OK);
+        let mut saw_poke = false;
+        while let Ok(raw) = wsu.try_recv() {
+            if raw.contains("\"user.poke\"") && raw.contains("Jump in!") {
+                saw_poke = true;
+            }
+        }
+        assert!(saw_poke, "expected user.poke event");
+
+        // Join voice and play built-in soundboard clip + start/stop whisper
+        api::handle_client_msg(&state, &idu, 2, &json!({"t": "voice.join", "d": {"channel_id": vid}}).to_string()).await;
+        let (st, sounds) = call(&app, "GET", &format!("/api/guilds/{gid}/soundboard"), Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(sounds.as_array().unwrap().len() >= 6);
+        let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/soundboard/play"), Some(&tu), json!({"sound_id": "builtin:airhorn"})).await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (st, wh) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/voice/whisper/start"),
+            Some(&to),
+            json!({"target_channel_ids": [vid]}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{wh}");
+        assert_eq!(wh["recipient_count"], 1);
+        assert_eq!(call(&app, "POST", &format!("/api/guilds/{gid}/voice/whisper/stop"), Some(&to), Value::Null).await.0, StatusCode::OK);
+
+        // 8. Audit Log captured our server actions
+        let (st, logs) = call(&app, "GET", &format!("/api/guilds/{gid}/audit-logs"), Some(&to), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert!(logs.as_array().unwrap().len() >= 5);
     }
 }

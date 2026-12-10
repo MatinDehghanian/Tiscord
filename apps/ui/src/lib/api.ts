@@ -106,6 +106,45 @@ export function gameIconUrl(gameId: string): string {
   return `${getServer()}/api/games/${encodeURIComponent(gameId)}/icon`;
 }
 
+export function emojiUrl(emojiId: string): string {
+  return `${getServer()}/api/emojis/${encodeURIComponent(emojiId)}`;
+}
+
+export function soundUrl(soundId: string): string {
+  return `${getServer()}/api/sounds/${encodeURIComponent(soundId)}`;
+}
+
+export async function uploadGuildEmoji(guildId: string, name: string, file: File): Promise<GuildEmoji> {
+  const form = new FormData();
+  form.append("name", name);
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/guilds/${encodeURIComponent(guildId)}/emojis`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as GuildEmoji;
+}
+
+export async function uploadGuildSound(guildId: string, name: string, emoji: string, file: File): Promise<SoundboardClip> {
+  const form = new FormData();
+  form.append("name", name);
+  form.append("emoji", emoji);
+  form.append("file", file);
+  const token = getToken();
+  const res = await fetch(`${getServer()}/api/guilds/${encodeURIComponent(guildId)}/soundboard`, {
+    method: "POST",
+    headers: token ? { authorization: "Bearer " + token } : {},
+    body: form,
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new ApiError(res.status, (data as { error?: string }).error ?? res.statusText);
+  return data as SoundboardClip;
+}
+
 export interface GameInfo {
   id: string;
   name: string;
@@ -127,13 +166,50 @@ export interface CallToken {
   video: boolean;
 }
 
+export type PresenceStatus = "online" | "idle" | "dnd" | "invisible" | "offline";
+
 export interface Attachment { id: string; filename: string; mime: string; size: number }
 export interface ReplyRef { id: string; author: string; content: string }
 export interface Reaction { emoji: string; count: number; me: boolean }
-export interface User { id: string; username: string; status_text?: string | null; avatar_updated_at?: number | null }
+export interface User {
+  id: string;
+  username: string;
+  status_text?: string | null;
+  avatar_updated_at?: number | null;
+  presence_status?: PresenceStatus;
+}
 export interface AuthResult { token: string; user: User }
-export interface Guild { id: string; name: string; owner_id: string; invite_code: string }
-export interface Channel { id: string; guild_id: string; name: string; kind: "text" | "voice" }
+export interface Guild {
+  id: string;
+  name: string;
+  owner_id: string;
+  invite_code: string;
+  afk_channel_id?: string | null;
+  afk_timeout_secs?: number;
+}
+export interface ChannelCategory {
+  id: string;
+  guild_id: string;
+  name: string;
+  position: number;
+}
+export interface Channel {
+  id: string;
+  guild_id: string;
+  name: string;
+  kind: "text" | "voice";
+  category_id?: string | null;
+  position?: number;
+  user_limit?: number;
+  bitrate?: number;
+  has_password?: boolean;
+}
+export interface ChannelOverride {
+  channel_id: string;
+  role_id: string;
+  allow_perms: number;
+  deny_perms: number;
+}
 export interface Message {
   id: string;
   channel_id: string;
@@ -143,9 +219,43 @@ export interface Message {
   content: string;
   created_at: number;
   edited_at?: number | null;
+  pinned_at?: number | null;
+  thread_id?: string | null;
+  thread_count?: number;
   attachment?: Attachment | null;
   reply_to?: ReplyRef | null;
   reactions?: Reaction[];
+}
+export interface PinnedMessage {
+  id: string;
+  channel_id: string;
+  author_id: string;
+  author: string;
+  author_avatar_updated_at?: number | null;
+  content: string;
+  created_at: number;
+  pinned_at: number;
+  pinned_by?: string | null;
+}
+export interface ThreadInfo {
+  id: string;
+  guild_id: string;
+  channel_id: string;
+  parent_message_id: string;
+  name: string;
+  created_by: string;
+  created_at: number;
+  archived: boolean;
+  message_count: number;
+}
+export interface ThreadMessage {
+  id: string;
+  thread_id: string;
+  author_id: string;
+  author: string;
+  author_avatar_updated_at?: number | null;
+  content: string;
+  created_at: number;
 }
 export interface DmMessage {
   id: string;
@@ -166,6 +276,7 @@ export interface Friend {
   close: boolean;
   close_back: boolean;
   online: boolean;
+  presence_status?: PresenceStatus;
   status_text?: string | null;
   avatar_updated_at?: number | null;
   activity?: GameActivity | null;
@@ -196,10 +307,62 @@ export interface Member {
   permissions?: number;
   server_muted?: boolean;
   server_deafened?: boolean;
+  timed_out_until?: number | null;
   online: boolean;
+  presence_status?: PresenceStatus;
   status_text?: string | null;
   avatar_updated_at?: number | null;
   activity?: GameActivity | null;
+}
+export interface BanEntry {
+  user_id: string;
+  username: string;
+  avatar_updated_at?: number | null;
+  created_at: number;
+}
+export interface AuditLogEntry {
+  id: string;
+  guild_id: string;
+  actor_id: string;
+  actor_name: string;
+  action: string;
+  target_id?: string | null;
+  target_name?: string | null;
+  details: string;
+  created_at: number;
+}
+export interface GuildInvite {
+  code: string;
+  guild_id: string;
+  created_by: string;
+  creator_name: string;
+  max_uses: number;
+  uses: number;
+  expires_at?: number | null;
+  created_at: number;
+}
+export interface GuildEmoji {
+  id: string;
+  guild_id: string;
+  name: string;
+  mime: string;
+  created_at: number;
+}
+export interface SoundboardClip {
+  id: string;
+  guild_id?: string | null;
+  name: string;
+  emoji: string;
+  builtin: boolean;
+}
+export interface PokeEvent {
+  id: string;
+  from_id: string;
+  from_username: string;
+  from_avatar_updated_at?: number | null;
+  guild_id?: string | null;
+  message: string;
+  created_at: number;
 }
 export interface VoiceMember {
   user_id: string;
@@ -220,5 +383,6 @@ export interface VoiceToken {
   priority?: boolean;
   server_muted?: boolean;
   server_deafened?: boolean;
+  bitrate?: number;
 }
 export interface RemoteToken { url: string; token: string; room: string; role: "host" | "controller"; mode: "view" | "control" }

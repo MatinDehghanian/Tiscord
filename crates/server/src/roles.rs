@@ -30,9 +30,17 @@ pub const PERM_VOICE_MUTE_MEMBERS: i64 = 1 << 10;
 pub const PERM_VOICE_DEAFEN_MEMBERS: i64 = 1 << 11;
 pub const PERM_VOICE_MOVE_MEMBERS: i64 = 1 << 12;
 pub const PERM_PRIORITY_SPEAKER: i64 = 1 << 13;
+pub const PERM_VIEW_CHANNEL: i64 = 1 << 14;
+pub const PERM_USE_SOUNDBOARD: i64 = 1 << 15;
+pub const PERM_POKE_MEMBERS: i64 = 1 << 16;
 
-pub const PERM_ALL: i64 = (1 << 14) - 1;
-pub const DEFAULT_EVERYONE_PERMS: i64 = PERM_SEND_MESSAGES | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK;
+pub const PERM_ALL: i64 = (1 << 17) - 1;
+pub const DEFAULT_EVERYONE_PERMS: i64 = PERM_SEND_MESSAGES
+    | PERM_VOICE_CONNECT
+    | PERM_VOICE_SPEAK
+    | PERM_VIEW_CHANNEL
+    | PERM_USE_SOUNDBOARD
+    | PERM_POKE_MEMBERS;
 pub const DEFAULT_MOD_PERMS: i64 = PERM_MANAGE_MESSAGES
     | PERM_KICK_MEMBERS
     | PERM_VOICE_MUTE_MEMBERS
@@ -178,6 +186,120 @@ pub async fn require_perm(s: &AppState, guild_id: &str, user_id: &str, perm: i64
     Ok(perms)
 }
 
+/// Computes effective permissions inside a specific channel, applying per-channel
+/// `@everyone` and custom role allow/deny overrides on top of guild role permissions.
+pub async fn effective_channel_permissions(
+    s: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+    user_id: &str,
+) -> ApiResult<Option<i64>> {
+    let Some(base) = effective_permissions(s, guild_id, user_id).await? else {
+        return Ok(None);
+    };
+    if (base & PERM_ADMINISTRATOR) != 0 {
+        return Ok(Some(PERM_ALL));
+    }
+
+    let mut mask = base;
+
+    // 1. Apply @everyone override first (if any).
+    let everyone_ov: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT o.allow_perms, o.deny_perms
+         FROM channel_overrides o
+         JOIN guild_roles r ON r.id = o.role_id
+         WHERE o.channel_id = ? AND r.guild_id = ? AND r.is_default = 1
+         LIMIT 1",
+    )
+    .bind(channel_id)
+    .bind(guild_id)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some((allow, deny)) = everyone_ov {
+        mask = (mask & !deny) | allow;
+    }
+
+    // 2. Apply union of member's custom role overrides (allow beats deny within role tier).
+    let role_ovs: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT o.allow_perms, o.deny_perms
+         FROM channel_overrides o
+         JOIN member_roles mr ON mr.role_id = o.role_id
+         WHERE o.channel_id = ? AND mr.guild_id = ? AND mr.user_id = ?",
+    )
+    .bind(channel_id)
+    .bind(guild_id)
+    .bind(user_id)
+    .fetch_all(&s.db)
+    .await?;
+    let mut allow_union = 0i64;
+    let mut deny_union = 0i64;
+    for (a, d) in role_ovs {
+        allow_union |= a;
+        deny_union |= d;
+    }
+    mask = (mask & !deny_union) | allow_union;
+
+    Ok(Some(mask))
+}
+
+pub async fn require_channel_perm(
+    s: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+    user_id: &str,
+    perm: i64,
+    msg: &'static str,
+) -> ApiResult<i64> {
+    let perms = effective_channel_permissions(s, guild_id, channel_id, user_id)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, perm) {
+        return Err(ApiError::Forbidden(msg));
+    }
+    Ok(perms)
+}
+
+/// Returns `Err(Forbidden)` if the member is currently timed out in this guild.
+pub async fn check_not_timed_out(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<()> {
+    let row: Option<(Option<i64>,)> = sqlx::query_as(
+        "SELECT timed_out_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(guild_id)
+    .bind(user_id)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some((Some(until),)) = row
+        && until > now()
+    {
+        return Err(ApiError::Forbidden("you are temporarily timed out in this server"));
+    }
+    Ok(())
+}
+
+/// Append a server audit log entry (best-effort, never fails the parent request).
+pub async fn log_audit(
+    s: &AppState,
+    guild_id: &str,
+    actor_id: &str,
+    action: &str,
+    target_id: Option<&str>,
+    details: &str,
+) {
+    let _ = sqlx::query(
+        "INSERT INTO audit_logs (id, guild_id, actor_id, action, target_id, details, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(new_id())
+    .bind(guild_id)
+    .bind(actor_id)
+    .bind(action)
+    .bind(target_id)
+    .bind(details)
+    .bind(now())
+    .execute(&s.db)
+    .await;
+}
+
 async fn hierarchy_rank(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<Option<i64>> {
     let legacy: Option<(String,)> =
         sqlx::query_as("SELECT role FROM guild_members WHERE guild_id = ? AND user_id = ?")
@@ -250,7 +372,7 @@ pub async fn load_guild_member_roles(
     Ok((default_perms, tags, extra_perms))
 }
 
-async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: &str, kind: &str, data: &T) {
+pub(crate) async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: &str, kind: &str, data: &T) {
     let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
         .bind(guild_id)
         .fetch_all(&s.db)
@@ -344,6 +466,7 @@ pub async fn create_role(
         position,
         is_default: false,
     };
+    log_audit(&s, &guild, &me, "role.created", Some(&role.id), &role.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
     Ok(Json(role))
 }
@@ -417,6 +540,7 @@ pub async fn update_role(
         position,
         is_default: existing.is_default != 0,
     };
+    log_audit(&s, &guild, &me, "role.updated", Some(&out.id), &out.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
     Ok(Json(out))
 }
@@ -427,17 +551,18 @@ pub async fn delete_role(
     Path((guild, role_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT is_default FROM guild_roles WHERE id = ? AND guild_id = ?")
+    let row: Option<(i64, String)> =
+        sqlx::query_as("SELECT is_default, name FROM guild_roles WHERE id = ? AND guild_id = ?")
             .bind(&role_id)
             .bind(&guild)
             .fetch_optional(&s.db)
             .await?;
-    let (is_default,) = row.ok_or(ApiError::NotFound)?;
+    let (is_default, rname) = row.ok_or(ApiError::NotFound)?;
     if is_default != 0 {
         return Err(ApiError::BadRequest("cannot delete the @everyone role"));
     }
     sqlx::query("DELETE FROM guild_roles WHERE id = ?").bind(&role_id).execute(&s.db).await?;
+    log_audit(&s, &guild, &me, "role.deleted", Some(&role_id), &rname).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -511,6 +636,7 @@ pub async fn assign_member_roles(
         }
     }
 
+    log_audit(&s, &guild, &me, "member.roles_updated", Some(&target), &format!("{} custom role(s)", b.role_ids.len())).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild, "user_id": target })).await;
     Ok(Json(json!({ "role_ids": b.role_ids })))
 }
@@ -612,6 +738,15 @@ pub async fn moderate_voice(
             &json!({ "guild_id": guild, "user_id": target, "server_muted": sm, "server_deafened": sd }),
         )
         .await;
+        log_audit(
+            &s,
+            &guild,
+            &me,
+            "voice.moderate",
+            Some(&target),
+            &format!("server_muted={sm}, server_deafened={sd}"),
+        )
+        .await;
     }
 
     if b.disconnect {
@@ -626,6 +761,7 @@ pub async fn moderate_voice(
         s.hub
             .send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me }))
             .await;
+        log_audit(&s, &guild, &me, "voice.disconnect", Some(&target), "disconnected from voice").await;
     } else if let Some(ref dest_id) = b.move_channel_id {
         let dest: Option<(String, String)> = sqlx::query_as(
             "SELECT name, kind FROM channels WHERE id = ? AND guild_id = ?",
@@ -645,6 +781,7 @@ pub async fn moderate_voice(
                 json!({ "guild_id": guild, "channel_id": dest_id, "channel_name": dest_name, "by": me }),
             )
             .await;
+        log_audit(&s, &guild, &me, "voice.move", Some(&target), &format!("moved to {dest_name}")).await;
     }
 
     Ok(Json(json!({

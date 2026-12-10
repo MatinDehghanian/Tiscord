@@ -62,7 +62,7 @@ pub async fn register(
     let token = issue_token(&s.config.jwt_secret, &id)?;
     Ok(Json(json!({
         "token": token,
-        "user": { "id": id, "username": c.username, "status_text": null, "avatar_updated_at": null }
+        "user": { "id": id, "username": c.username, "status_text": null, "avatar_updated_at": null, "presence_status": "online" }
     })))
 }
 
@@ -73,6 +73,7 @@ struct LoginRow {
     password_hash: String,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
+    presence_status: String,
 }
 
 pub async fn login(
@@ -82,7 +83,7 @@ pub async fn login(
 ) -> ApiResult<Json<Value>> {
     s.auth_limiter.check(&ip)?;
     let row: Option<LoginRow> = sqlx::query_as(
-        "SELECT id, username, password_hash, status_text, avatar_updated_at FROM users WHERE username = ?",
+        "SELECT id, username, password_hash, status_text, avatar_updated_at, presence_status FROM users WHERE username = ?",
     )
     .bind(&c.username)
     .fetch_optional(&s.db)
@@ -99,14 +100,23 @@ pub async fn login(
             "username": r.username,
             "status_text": r.status_text,
             "avatar_updated_at": r.avatar_updated_at,
+            "presence_status": r.presence_status,
         }
     })))
 }
 
+#[derive(sqlx::FromRow)]
+struct MeRow {
+    username: String,
+    status_text: Option<String>,
+    avatar_updated_at: Option<i64>,
+    presence_status: String,
+}
+
 /// Roll the session forward so an active client never has to log in again.
 pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
-    let (username, status_text, avatar_updated_at): (String, Option<String>, Option<i64>) =
-        sqlx::query_as("SELECT username, status_text, avatar_updated_at FROM users WHERE id = ?")
+    let r: MeRow =
+        sqlx::query_as("SELECT username, status_text, avatar_updated_at, presence_status FROM users WHERE id = ?")
             .bind(&me)
             .fetch_optional(&s.db)
             .await?
@@ -116,25 +126,27 @@ pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiRe
         "token": token,
         "user": {
             "id": me,
-            "username": username,
-            "status_text": status_text,
-            "avatar_updated_at": avatar_updated_at,
+            "username": r.username,
+            "status_text": r.status_text,
+            "avatar_updated_at": r.avatar_updated_at,
+            "presence_status": r.presence_status,
         }
     })))
 }
 
 pub async fn me(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
-    let (username, status_text, avatar_updated_at): (String, Option<String>, Option<i64>) =
-        sqlx::query_as("SELECT username, status_text, avatar_updated_at FROM users WHERE id = ?")
+    let r: MeRow =
+        sqlx::query_as("SELECT username, status_text, avatar_updated_at, presence_status FROM users WHERE id = ?")
             .bind(&me)
             .fetch_optional(&s.db)
             .await?
             .ok_or(ApiError::Unauthorized)?;
     Ok(Json(json!({
         "id": me,
-        "username": username,
-        "status_text": status_text,
-        "avatar_updated_at": avatar_updated_at,
+        "username": r.username,
+        "status_text": r.status_text,
+        "avatar_updated_at": r.avatar_updated_at,
+        "presence_status": r.presence_status,
     })))
 }
 
@@ -177,19 +189,63 @@ pub struct Guild {
     name: String,
     owner_id: String,
     invite_code: String,
+    afk_channel_id: Option<String>,
+    afk_timeout_secs: i64,
 }
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, Clone)]
 pub struct Channel {
     id: String,
     guild_id: String,
     name: String,
     kind: String,
+    category_id: Option<String>,
+    position: i64,
+    user_limit: i64,
+    bitrate: i64,
+    has_password: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct ChannelRow {
+    id: String,
+    guild_id: String,
+    name: String,
+    kind: String,
+    category_id: Option<String>,
+    position: i64,
+    user_limit: i64,
+    bitrate: i64,
+    password_hash: Option<String>,
+}
+
+impl ChannelRow {
+    fn into_out(self) -> Channel {
+        Channel {
+            id: self.id,
+            guild_id: self.guild_id,
+            name: self.name,
+            kind: self.kind,
+            category_id: self.category_id,
+            position: self.position,
+            user_limit: self.user_limit,
+            bitrate: self.bitrate,
+            has_password: self.password_hash.is_some(),
+        }
+    }
 }
 
 #[derive(Deserialize)]
 pub struct NameBody {
     name: String,
+}
+
+#[derive(Deserialize)]
+pub struct GuildUpdateBody {
+    name: Option<String>,
+    /// Empty string clears AFK channel; Some(id) sets it.
+    afk_channel_id: Option<String>,
+    afk_timeout_secs: Option<i64>,
 }
 
 async fn member_role(s: &AppState, guild: &str, user: &str) -> ApiResult<Option<String>> {
@@ -255,29 +311,74 @@ pub async fn create_guild(
     }
     crate::roles::seed_guild_roles_conn(&mut *tx, &id).await?;
     tx.commit().await?;
-    Ok(Json(Guild { id, name: name.to_string(), owner_id: me, invite_code: invite }))
+    Ok(Json(Guild {
+        id,
+        name: name.to_string(),
+        owner_id: me,
+        invite_code: invite,
+        afk_channel_id: None,
+        afk_timeout_secs: 300,
+    }))
 }
 
 pub async fn update_guild(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
-    Json(b): Json<NameBody>,
+    Json(b): Json<GuildUpdateBody>,
 ) -> ApiResult<Json<Guild>> {
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_SERVER, "only owners and managers can edit the server").await?;
-    let name = b.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest("name must be 1-64 characters"));
-    }
-    sqlx::query("UPDATE guilds SET name = ? WHERE id = ?")
-        .bind(name)
+    let existing: Guild = sqlx::query_as(
+        "SELECT id, name, owner_id, invite_code, afk_channel_id, afk_timeout_secs FROM guilds WHERE id = ?",
+    )
+    .bind(&guild)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+
+    let name = match b.name {
+        Some(ref n) => {
+            let t = n.trim();
+            if t.is_empty() || t.len() > 64 {
+                return Err(ApiError::BadRequest("name must be 1-64 characters"));
+            }
+            t.to_string()
+        }
+        None => existing.name,
+    };
+
+    let afk_channel_id = match b.afk_channel_id {
+        Some(ref cid) if cid.trim().is_empty() => None,
+        Some(ref cid) => {
+            let valid: Option<(String,)> =
+                sqlx::query_as("SELECT kind FROM channels WHERE id = ? AND guild_id = ?")
+                    .bind(cid)
+                    .bind(&guild)
+                    .fetch_optional(&s.db)
+                    .await?;
+            match valid {
+                Some((k,)) if k == "voice" => Some(cid.clone()),
+                _ => return Err(ApiError::BadRequest("AFK channel must be a voice channel in this server")),
+            }
+        }
+        None => existing.afk_channel_id,
+    };
+    let afk_timeout_secs = b.afk_timeout_secs.unwrap_or(existing.afk_timeout_secs).clamp(0, 3600);
+
+    sqlx::query("UPDATE guilds SET name = ?, afk_channel_id = ?, afk_timeout_secs = ? WHERE id = ?")
+        .bind(&name)
+        .bind(&afk_channel_id)
+        .bind(afk_timeout_secs)
         .bind(&guild)
         .execute(&s.db)
         .await?;
-    let g: Guild = sqlx::query_as("SELECT id, name, owner_id, invite_code FROM guilds WHERE id = ?")
-        .bind(&guild)
-        .fetch_one(&s.db)
-        .await?;
+    let g: Guild = sqlx::query_as(
+        "SELECT id, name, owner_id, invite_code, afk_channel_id, afk_timeout_secs FROM guilds WHERE id = ?",
+    )
+    .bind(&guild)
+    .fetch_one(&s.db)
+    .await?;
+    crate::roles::log_audit(&s, &guild, &me, "guild.updated", Some(&guild), &g.name).await;
     broadcast_guild(&s, &guild, "guild.updated", &g).await;
     Ok(Json(g))
 }
@@ -347,17 +448,19 @@ pub async fn regenerate_invite(
         .bind(&guild)
         .execute(&s.db)
         .await?;
-    let g: Guild = sqlx::query_as("SELECT id, name, owner_id, invite_code FROM guilds WHERE id = ?")
-        .bind(&guild)
-        .fetch_one(&s.db)
-        .await?;
+    let g: Guild = sqlx::query_as(
+        "SELECT id, name, owner_id, invite_code, afk_channel_id, afk_timeout_secs FROM guilds WHERE id = ?",
+    )
+    .bind(&guild)
+    .fetch_one(&s.db)
+    .await?;
     broadcast_guild(&s, &guild, "guild.updated", &g).await;
     Ok(Json(g))
 }
 
 pub async fn list_guilds(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Vec<Guild>>> {
     let rows = sqlx::query_as(
-        "SELECT g.id, g.name, g.owner_id, g.invite_code FROM guilds g
+        "SELECT g.id, g.name, g.owner_id, g.invite_code, g.afk_channel_id, g.afk_timeout_secs FROM guilds g
          JOIN guild_members m ON m.guild_id = g.id WHERE m.user_id = ? ORDER BY g.created_at",
     )
     .bind(&me)
@@ -371,16 +474,54 @@ pub struct JoinBody {
     code: String,
 }
 
+#[derive(sqlx::FromRow)]
+struct ManagedInviteRow {
+    code: String,
+    guild_id: String,
+    max_uses: i64,
+    uses: i64,
+    expires_at: Option<i64>,
+}
+
 pub async fn join_guild(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Json(b): Json<JoinBody>,
 ) -> ApiResult<Json<Guild>> {
-    let g: Guild = sqlx::query_as("SELECT id, name, owner_id, invite_code FROM guilds WHERE invite_code = ?")
-        .bind(b.code.trim())
+    let code = b.code.trim();
+    let mut managed_code: Option<String> = None;
+
+    let g: Guild = if let Some(inv) = sqlx::query_as::<_, ManagedInviteRow>(
+        "SELECT code, guild_id, max_uses, uses, expires_at FROM guild_invites WHERE code = ?",
+    )
+    .bind(code)
+    .fetch_optional(&s.db)
+    .await?
+    {
+        if inv.expires_at.is_some_and(|exp| exp <= now()) {
+            return Err(ApiError::BadRequest("this invite link has expired"));
+        }
+        if inv.max_uses > 0 && inv.uses >= inv.max_uses {
+            return Err(ApiError::BadRequest("this invite link has reached its maximum uses"));
+        }
+        managed_code = Some(inv.code);
+        sqlx::query_as(
+            "SELECT id, name, owner_id, invite_code, afk_channel_id, afk_timeout_secs FROM guilds WHERE id = ?",
+        )
+        .bind(&inv.guild_id)
         .fetch_optional(&s.db)
         .await?
-        .ok_or(ApiError::NotFound)?;
+        .ok_or(ApiError::NotFound)?
+    } else {
+        sqlx::query_as(
+            "SELECT id, name, owner_id, invite_code, afk_channel_id, afk_timeout_secs FROM guilds WHERE invite_code = ?",
+        )
+        .bind(code)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or(ApiError::NotFound)?
+    };
+
     let banned: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?")
             .bind(&g.id)
@@ -397,6 +538,12 @@ pub async fn join_guild(
         .execute(&s.db)
         .await?;
     if res.rows_affected() > 0 {
+        if let Some(ref mc) = managed_code {
+            let _ = sqlx::query("UPDATE guild_invites SET uses = uses + 1 WHERE code = ?")
+                .bind(mc)
+                .execute(&s.db)
+                .await;
+        }
         let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
             .bind(&me)
             .fetch_one(&s.db)
@@ -420,17 +567,33 @@ pub async fn list_channels(
     if !is_member(&s, &guild, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
-    let rows = sqlx::query_as("SELECT id, guild_id, name, kind FROM channels WHERE guild_id = ? ORDER BY created_at")
-        .bind(&guild)
-        .fetch_all(&s.db)
-        .await?;
-    Ok(Json(rows))
+    let rows: Vec<ChannelRow> = sqlx::query_as(
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, password_hash
+         FROM channels WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+    )
+    .bind(&guild)
+    .fetch_all(&s.db)
+    .await?;
+    let mut visible = Vec::with_capacity(rows.len());
+    for row in rows {
+        if let Some(perms) = crate::roles::effective_channel_permissions(&s, &guild, &row.id, &me).await?
+            && crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL)
+        {
+            visible.push(row.into_out());
+        }
+    }
+    Ok(Json(visible))
 }
 
 #[derive(Deserialize)]
 pub struct NewChannel {
     name: String,
     kind: String,
+    category_id: Option<String>,
+    #[serde(default)]
+    user_limit: i64,
+    bitrate: Option<i64>,
+    password: Option<String>,
 }
 
 pub async fn create_channel(
@@ -454,44 +617,161 @@ pub async fn create_channel(
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("name must be 1-64 characters"));
     }
+    let category_id = match b.category_id.as_deref().map(str::trim).filter(|c| !c.is_empty()) {
+        Some(cid) => {
+            let ok: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM channel_categories WHERE id = ? AND guild_id = ?")
+                    .bind(cid)
+                    .bind(&guild)
+                    .fetch_optional(&s.db)
+                    .await?;
+            if ok.is_none() {
+                return Err(ApiError::BadRequest("category not found in this server"));
+            }
+            Some(cid.to_string())
+        }
+        None => None,
+    };
+    let user_limit = if b.kind == "voice" { b.user_limit.clamp(0, 99) } else { 0 };
+    let bitrate = if b.kind == "voice" { b.bitrate.unwrap_or(64_000).clamp(32_000, 384_000) } else { 64_000 };
+    let password_hash = match b.password.as_deref().map(str::trim).filter(|p| !p.is_empty()) {
+        Some(pw) if b.kind == "voice" => {
+            if pw.len() > 64 {
+                return Err(ApiError::BadRequest("channel password must be at most 64 characters"));
+            }
+            Some(hash_password(pw.to_string()).await?)
+        }
+        _ => None,
+    };
+
     let id = new_id();
-    sqlx::query("INSERT INTO channels (id, guild_id, name, kind, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&id)
-        .bind(&guild)
-        .bind(name)
-        .bind(&b.kind)
-        .bind(now())
-        .execute(&s.db)
-        .await?;
-    let ch = Channel { id, guild_id: guild.clone(), name: name.to_string(), kind: b.kind };
+    sqlx::query(
+        "INSERT INTO channels (id, guild_id, name, kind, category_id, position, user_limit, bitrate, password_hash, created_at)
+         VALUES (?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&guild)
+    .bind(name)
+    .bind(&b.kind)
+    .bind(&category_id)
+    .bind(user_limit)
+    .bind(bitrate)
+    .bind(&password_hash)
+    .bind(now())
+    .execute(&s.db)
+    .await?;
+    let ch = Channel {
+        id: id.clone(),
+        guild_id: guild.clone(),
+        name: name.to_string(),
+        kind: b.kind,
+        category_id,
+        position: 0,
+        user_limit,
+        bitrate,
+        has_password: password_hash.is_some(),
+    };
+    crate::roles::log_audit(&s, &guild, &me, "channel.created", Some(&id), &ch.name).await;
     broadcast_guild(&s, &guild, "guild.channel_created", &ch).await;
     Ok(Json(ch))
+}
+
+#[derive(Deserialize)]
+pub struct ChannelUpdateBody {
+    name: Option<String>,
+    /// Empty string unsets category; Some(id) sets it.
+    category_id: Option<String>,
+    position: Option<i64>,
+    user_limit: Option<i64>,
+    bitrate: Option<i64>,
+    /// Empty string clears channel password; non-empty sets a new password.
+    password: Option<String>,
 }
 
 pub async fn update_channel(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path((guild, cid)): Path<(String, String)>,
-    Json(b): Json<NameBody>,
+    Json(b): Json<ChannelUpdateBody>,
 ) -> ApiResult<Json<Channel>> {
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
-    let name = b.name.trim();
-    if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest("name must be 1-64 characters"));
-    }
-    let r = sqlx::query("UPDATE channels SET name = ? WHERE id = ? AND guild_id = ?")
-        .bind(name)
-        .bind(&cid)
-        .bind(&guild)
-        .execute(&s.db)
-        .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
-    let ch: Channel = sqlx::query_as("SELECT id, guild_id, name, kind FROM channels WHERE id = ?")
-        .bind(&cid)
-        .fetch_one(&s.db)
-        .await?;
+    let existing: ChannelRow = sqlx::query_as(
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, password_hash
+         FROM channels WHERE id = ? AND guild_id = ?",
+    )
+    .bind(&cid)
+    .bind(&guild)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
+
+    let name = match b.name {
+        Some(ref n) => {
+            let t = n.trim();
+            if t.is_empty() || t.len() > 64 {
+                return Err(ApiError::BadRequest("name must be 1-64 characters"));
+            }
+            t.to_string()
+        }
+        None => existing.name,
+    };
+    let category_id = match b.category_id {
+        Some(ref c) if c.trim().is_empty() => None,
+        Some(ref c) => {
+            let ok: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM channel_categories WHERE id = ? AND guild_id = ?")
+                    .bind(c)
+                    .bind(&guild)
+                    .fetch_optional(&s.db)
+                    .await?;
+            if ok.is_none() {
+                return Err(ApiError::BadRequest("category not found in this server"));
+            }
+            Some(c.clone())
+        }
+        None => existing.category_id,
+    };
+    let position = b.position.unwrap_or(existing.position).clamp(0, 10_000);
+    let user_limit = b.user_limit.unwrap_or(existing.user_limit).clamp(0, 99);
+    let bitrate = b.bitrate.unwrap_or(existing.bitrate).clamp(32_000, 384_000);
+    let password_hash = match b.password {
+        Some(ref p) if p.trim().is_empty() => None,
+        Some(ref p) => {
+            if p.len() > 64 {
+                return Err(ApiError::BadRequest("channel password must be at most 64 characters"));
+            }
+            Some(hash_password(p.trim().to_string()).await?)
+        }
+        None => existing.password_hash,
+    };
+
+    sqlx::query(
+        "UPDATE channels SET name = ?, category_id = ?, position = ?, user_limit = ?, bitrate = ?, password_hash = ?
+         WHERE id = ? AND guild_id = ?",
+    )
+    .bind(&name)
+    .bind(&category_id)
+    .bind(position)
+    .bind(user_limit)
+    .bind(bitrate)
+    .bind(&password_hash)
+    .bind(&cid)
+    .bind(&guild)
+    .execute(&s.db)
+    .await?;
+
+    let ch = Channel {
+        id: cid.clone(),
+        guild_id: guild.clone(),
+        name,
+        kind: existing.kind,
+        category_id,
+        position,
+        user_limit,
+        bitrate,
+        has_password: password_hash.is_some(),
+    };
+    crate::roles::log_audit(&s, &guild, &me, "channel.updated", Some(&cid), &ch.name).await;
     broadcast_guild(&s, &guild, "guild.channel_updated", &ch).await;
     Ok(Json(ch))
 }
@@ -502,14 +782,19 @@ pub async fn delete_channel(
     Path((guild, cid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
-    let r = sqlx::query("DELETE FROM channels WHERE id = ? AND guild_id = ?")
+    let existing: Option<(String,)> =
+        sqlx::query_as("SELECT name FROM channels WHERE id = ? AND guild_id = ?")
+            .bind(&cid)
+            .bind(&guild)
+            .fetch_optional(&s.db)
+            .await?;
+    let (cname,) = existing.ok_or(ApiError::NotFound)?;
+    sqlx::query("DELETE FROM channels WHERE id = ? AND guild_id = ?")
         .bind(&cid)
         .bind(&guild)
         .execute(&s.db)
         .await?;
-    if r.rows_affected() == 0 {
-        return Err(ApiError::NotFound);
-    }
+    crate::roles::log_audit(&s, &guild, &me, "channel.deleted", Some(&cid), &cname).await;
     broadcast_guild(&s, &guild, "guild.channel_deleted", &json!({ "guild_id": guild, "id": cid })).await;
     Ok(Json(json!({ "deleted": true })))
 }
@@ -521,8 +806,10 @@ struct MemberRow {
     role: String,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
+    presence_status: String,
     server_muted: i64,
     server_deafened: i64,
+    timed_out_until: Option<i64>,
 }
 
 pub async fn list_members(
@@ -534,7 +821,8 @@ pub async fn list_members(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at, m.server_muted, m.server_deafened
+        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at, u.presence_status,
+                m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
@@ -543,6 +831,7 @@ pub async fn list_members(
     .fetch_all(&s.db)
     .await?;
     let (default_perms, mut role_tags, extra_perms) = crate::roles::load_guild_member_roles(&s, &guild).await?;
+    let now_ts = now();
     let mut out = Vec::with_capacity(rows.len());
     for m in rows {
         let activity = s.hub.get_activity(&m.id).await;
@@ -557,6 +846,13 @@ pub async fn list_members(
                 combined
             }
         };
+        let pub_status = if m.id == me && s.hub.is_connected(&m.id).await {
+            m.presence_status.clone()
+        } else {
+            s.hub.public_presence(&m.id, Some(&m.presence_status)).await
+        };
+        let online = pub_status != "offline";
+        let timed_out_until = m.timed_out_until.filter(|&u| u > now_ts);
         out.push(json!({
             "id": m.id,
             "username": m.username,
@@ -565,7 +861,9 @@ pub async fn list_members(
             "permissions": perms,
             "server_muted": m.server_muted != 0,
             "server_deafened": m.server_deafened != 0,
-            "online": s.hub.is_online(&m.id).await,
+            "timed_out_until": timed_out_until,
+            "online": online,
+            "presence_status": pub_status,
             "status_text": m.status_text,
             "avatar_updated_at": m.avatar_updated_at,
             "activity": activity,
@@ -658,6 +956,15 @@ pub async fn kick_member(
         }
     }
     let payload = json!({ "guild_id": guild, "user_id": target, "kicked": true, "banned": q.ban });
+    crate::roles::log_audit(
+        &s,
+        &guild,
+        &me,
+        if q.ban { "member.banned" } else { "member.kicked" },
+        Some(&target),
+        "",
+    )
+    .await;
     broadcast_guild(&s, &guild, "guild.member_left", &payload).await;
     s.hub.send(&target, "guild.member_left", &payload).await;
     Ok(Json(json!({ "removed": true, "banned": q.ban })))
@@ -674,16 +981,23 @@ pub async fn voice_snapshot(
     Ok(Json(s.hub.voice_in_guild(&guild).await))
 }
 
-async fn channel_info(s: &AppState, channel: &str, user: &str) -> ApiResult<Channel> {
-    let c: Channel = sqlx::query_as("SELECT id, guild_id, name, kind FROM channels WHERE id = ?")
-        .bind(channel)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+async fn channel_row_info(s: &AppState, channel: &str, user: &str) -> ApiResult<ChannelRow> {
+    let c: ChannelRow = sqlx::query_as(
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, password_hash
+         FROM channels WHERE id = ?",
+    )
+    .bind(channel)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or(ApiError::NotFound)?;
     if !is_member(s, &c.guild_id, user).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
     Ok(c)
+}
+
+async fn channel_info(s: &AppState, channel: &str, user: &str) -> ApiResult<Channel> {
+    Ok(channel_row_info(s, channel, user).await?.into_out())
 }
 
 // ---------- messages ----------
@@ -698,6 +1012,9 @@ pub struct MessageOut {
     content: String,
     created_at: i64,
     edited_at: Option<i64>,
+    pinned_at: Option<i64>,
+    thread_id: Option<String>,
+    thread_count: i64,
     attachment: Option<crate::uploads::AttachmentOut>,
     reply_to: Option<crate::rich::ReplyRef>,
     reactions: Vec<crate::rich::ReactionOut>,
@@ -713,6 +1030,9 @@ struct MessageRow {
     content: String,
     created_at: i64,
     edited_at: Option<i64>,
+    pinned_at: Option<i64>,
+    thread_id: Option<String>,
+    thread_count: i64,
     att_id: Option<String>,
     att_filename: Option<String>,
     att_mime: Option<String>,
@@ -740,6 +1060,9 @@ impl MessageRow {
             content: self.content,
             created_at: self.created_at,
             edited_at: self.edited_at,
+            pinned_at: self.pinned_at,
+            thread_id: self.thread_id,
+            thread_count: self.thread_count,
             attachment,
             reply_to,
             reactions,
@@ -764,6 +1087,7 @@ pub async fn list_messages(
     if c.kind != "text" {
         return Err(ApiError::BadRequest("not a text channel"));
     }
+    crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_VIEW_CHANNEL, "cannot view this channel").await?;
     let search = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
     let mut rows: Vec<MessageRow> = if let Some(term) = search {
         if term.chars().count() > 100 {
@@ -771,11 +1095,13 @@ pub async fn list_messages(
         }
         sqlx::query_as(
             "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                    m.content, m.created_at, m.edited_at,
+                    m.content, m.created_at, m.edited_at, m.pinned_at,
+                    t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
                     a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
                     rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
              FROM messages m
              JOIN users u ON u.id = m.author_id
+             LEFT JOIN threads t ON t.parent_message_id = m.id
              LEFT JOIN attachments a ON a.id = m.attachment_id
              LEFT JOIN messages rm ON rm.id = m.reply_to_id
              LEFT JOIN users ru ON ru.id = rm.author_id
@@ -791,11 +1117,13 @@ pub async fn list_messages(
     } else {
         sqlx::query_as(
             "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                    m.content, m.created_at, m.edited_at,
+                    m.content, m.created_at, m.edited_at, m.pinned_at,
+                    t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
                     a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
                     rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
              FROM messages m
              JOIN users u ON u.id = m.author_id
+             LEFT JOIN threads t ON t.parent_message_id = m.id
              LEFT JOIN attachments a ON a.id = m.attachment_id
              LEFT JOIN messages rm ON rm.id = m.reply_to_id
              LEFT JOIN users ru ON ru.id = rm.author_id
@@ -854,7 +1182,8 @@ pub async fn post_message(
     if c.kind != "text" {
         return Err(ApiError::BadRequest("not a text channel"));
     }
-    crate::roles::require_perm(&s, &c.guild_id, &me, crate::roles::PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
+    crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
+    crate::roles::check_not_timed_out(&s, &c.guild_id, &me).await?;
     let content = b.content.trim();
     if content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be at most 4000 characters"));
@@ -899,12 +1228,26 @@ pub async fn post_message(
         content: content.to_string(),
         created_at,
         edited_at: None,
+        pinned_at: None,
+        thread_id: None,
+        thread_count: 0,
         attachment,
         reply_to,
         reactions: Vec::new(),
     };
     broadcast_guild(&s, &c.guild_id, "message", &msg).await;
     Ok(Json(msg))
+}
+
+#[derive(sqlx::FromRow)]
+struct EditMsgRow {
+    author_id: String,
+    created_at: i64,
+    attachment_id: Option<String>,
+    reply_to_id: Option<String>,
+    pinned_at: Option<i64>,
+    thread_id: Option<String>,
+    thread_count: i64,
 }
 
 pub async fn edit_message(
@@ -918,15 +1261,18 @@ pub async fn edit_message(
     if content.is_empty() || content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be 1-4000 characters"));
     }
-    let row: Option<(String, i64, Option<String>, Option<String>)> = sqlx::query_as(
-        "SELECT author_id, created_at, attachment_id, reply_to_id FROM messages WHERE id = ? AND channel_id = ?",
+    let row: Option<EditMsgRow> = sqlx::query_as(
+        "SELECT m.author_id, m.created_at, m.attachment_id, m.reply_to_id, m.pinned_at,
+                t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count
+         FROM messages m LEFT JOIN threads t ON t.parent_message_id = m.id
+         WHERE m.id = ? AND m.channel_id = ?",
     )
     .bind(&msg_id)
     .bind(&channel)
     .fetch_optional(&s.db)
     .await?;
-    let (author_id, created_at, att_id, rep_id) = row.ok_or(ApiError::NotFound)?;
-    if author_id != me {
+    let r = row.ok_or(ApiError::NotFound)?;
+    if r.author_id != me {
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
     let edited_at = now();
@@ -941,11 +1287,11 @@ pub async fn edit_message(
             .bind(&me)
             .fetch_one(&s.db)
             .await?;
-    let attachment = match att_id {
+    let attachment = match r.attachment_id {
         Some(aid) => crate::uploads::load_attachment(&s, &aid).await?,
         None => None,
     };
-    let reply_to = match rep_id {
+    let reply_to = match r.reply_to_id {
         Some(rid) => load_channel_reply(&s, &channel, &rid).await.ok(),
         None => None,
     };
@@ -954,12 +1300,15 @@ pub async fn edit_message(
     let msg = MessageOut {
         id: msg_id,
         channel_id: channel,
-        author_id,
+        author_id: r.author_id,
         author,
         author_avatar_updated_at,
         content: content.to_string(),
-        created_at,
+        created_at: r.created_at,
         edited_at: Some(edited_at),
+        pinned_at: r.pinned_at,
+        thread_id: r.thread_id,
+        thread_count: r.thread_count,
         attachment,
         reply_to,
         reactions,
@@ -982,11 +1331,14 @@ pub async fn delete_message(
             .await?;
     let (author_id, att_id) = row.ok_or(ApiError::NotFound)?;
     if author_id != me {
-        crate::roles::require_perm(&s, &c.guild_id, &me, crate::roles::PERM_MANAGE_MESSAGES, "you can only delete your own messages").await?;
+        crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_MANAGE_MESSAGES, "you can only delete your own messages").await?;
     }
     sqlx::query("DELETE FROM messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
     if let Some(aid) = att_id {
         crate::uploads::cleanup_attachment(&s, &aid).await;
+    }
+    if author_id != me {
+        crate::roles::log_audit(&s, &c.guild_id, &me, "message.deleted", Some(&author_id), &format!("#{}", c.name)).await;
     }
     broadcast_guild(&s, &c.guild_id, "message.deleted", &json!({ "id": msg_id, "channel_id": channel })).await;
     Ok(Json(json!({ "deleted": true })))
@@ -994,32 +1346,62 @@ pub async fn delete_message(
 
 // ---------- voice ----------
 
+#[derive(Deserialize, Default)]
+pub struct VoiceTokenBody {
+    password: Option<String>,
+}
+
 pub async fn voice_token(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(channel): Path<String>,
+    body: String,
 ) -> ApiResult<Json<Value>> {
-    let c = channel_info(&s, &channel, &me).await?;
+    let parsed_body: VoiceTokenBody = serde_json::from_str(&body).unwrap_or_default();
+    let c = channel_row_info(&s, &channel, &me).await?;
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
     }
-    let perms = crate::roles::require_perm(
+    let perms = crate::roles::require_channel_perm(
         &s,
         &c.guild_id,
+        &channel,
         &me,
         crate::roles::PERM_VOICE_CONNECT,
         "missing Connect to Voice permission",
     )
     .await?;
-    let can_speak = crate::roles::has_perm(perms, crate::roles::PERM_VOICE_SPEAK);
-    let priority = crate::roles::has_perm(perms, crate::roles::PERM_PRIORITY_SPEAKER);
-    let (server_muted, server_deafened): (i64, i64) = sqlx::query_as(
-        "SELECT server_muted, server_deafened FROM guild_members WHERE guild_id = ? AND user_id = ?",
+
+    // Check voice channel password (Administrators bypass).
+    if let Some(ref pw_hash) = c.password_hash
+        && !crate::roles::has_perm(perms, crate::roles::PERM_ADMINISTRATOR)
+    {
+        let provided = parsed_body.password.unwrap_or_default();
+        if provided.is_empty() || !verify_password(provided, pw_hash.clone()).await {
+            return Err(ApiError::Forbidden("incorrect channel password"));
+        }
+    }
+
+    // Check voice user limit (Move Members permission bypasses).
+    if c.user_limit > 0 && !crate::roles::has_perm(perms, crate::roles::PERM_VOICE_MOVE_MEMBERS) {
+        let inside = s.hub.voice_in_channel(&c.id).await;
+        let already_in = inside.iter().any(|v| v.user_id == me);
+        if !already_in && (inside.len() as i64) >= c.user_limit {
+            return Err(ApiError::Forbidden("voice channel is full"));
+        }
+    }
+
+    let (server_muted, server_deafened, timed_out_until): (i64, i64, Option<i64>) = sqlx::query_as(
+        "SELECT server_muted, server_deafened, timed_out_until FROM guild_members WHERE guild_id = ? AND user_id = ?",
     )
     .bind(&c.guild_id)
     .bind(&me)
     .fetch_one(&s.db)
     .await?;
+    let timed_out = timed_out_until.is_some_and(|u| u > now());
+    let can_speak = crate::roles::has_perm(perms, crate::roles::PERM_VOICE_SPEAK) && !timed_out;
+    let priority = crate::roles::has_perm(perms, crate::roles::PERM_PRIORITY_SPEAKER);
+
     let (username,): (String,) = sqlx::query_as("SELECT username FROM users WHERE id = ?")
         .bind(&me)
         .fetch_one(&s.db)
@@ -1046,6 +1428,7 @@ pub async fn voice_token(
         "priority": priority,
         "server_muted": server_muted != 0,
         "server_deafened": server_deafened != 0,
+        "bitrate": c.bitrate,
     })))
 }
 
@@ -1059,6 +1442,7 @@ struct FriendRow {
     close_back: i64,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
+    presence_status: String,
 }
 
 #[derive(Serialize)]
@@ -1070,6 +1454,7 @@ struct FriendOut {
     /// They marked me as Close Friend (remote desktop needs both)
     close_back: bool,
     online: bool,
+    presence_status: String,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
     activity: Option<crate::hub::GameActivity>,
@@ -1077,7 +1462,8 @@ struct FriendOut {
 
 pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
     let mine: Vec<FriendRow> = sqlx::query_as(
-        "SELECT u.id, u.username, f.close, COALESCE(b.close, 0) AS close_back, u.status_text, u.avatar_updated_at
+        "SELECT u.id, u.username, f.close, COALESCE(b.close, 0) AS close_back,
+                u.status_text, u.avatar_updated_at, u.presence_status
          FROM friendships f
          JOIN users u ON u.id = f.friend_id
          LEFT JOIN friendships b ON b.owner_id = f.friend_id AND b.friend_id = f.owner_id AND b.status = 'accepted'
@@ -1090,8 +1476,11 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
     let mut friends = Vec::with_capacity(mine.len());
     for f in mine {
         let activity = s.hub.get_activity(&f.id).await;
+        let pub_status = s.hub.public_presence(&f.id, Some(&f.presence_status)).await;
+        let online = pub_status != "offline";
         friends.push(FriendOut {
-            online: s.hub.is_online(&f.id).await,
+            online,
+            presence_status: pub_status,
             close: f.close != 0,
             close_back: f.close_back != 0,
             id: f.id,
@@ -1320,7 +1709,9 @@ async fn broadcast_voice(s: &AppState, guild_id: &str, v: &crate::hub::VoiceStat
     broadcast_voice_state(s, guild_id, v, joined).await;
 }
 
-async fn broadcast_presence(s: &AppState, user_id: &str, online: bool) {
+pub(crate) async fn broadcast_presence_status(s: &AppState, user_id: &str) {
+    let pub_status = s.hub.public_presence(user_id, None).await;
+    let online = pub_status != "offline";
     let peers: Vec<(String,)> = sqlx::query_as(
         "SELECT friend_id AS uid FROM friendships WHERE owner_id = ?1 AND status = 'accepted'
          UNION
@@ -1332,10 +1723,23 @@ async fn broadcast_presence(s: &AppState, user_id: &str, online: bool) {
     .fetch_all(&s.db)
     .await
     .unwrap_or_default();
-    let payload = json!({ "user_id": user_id, "online": online });
+    let payload = json!({ "user_id": user_id, "online": online, "presence_status": pub_status });
     for (uid,) in peers {
         s.hub.send(&uid, "presence.update", &payload).await;
     }
+    // Echo the user's true preference back to their own connected clients.
+    let self_status = if s.hub.is_connected(user_id).await {
+        s.hub.get_presence_pref(user_id).await
+    } else {
+        "offline".to_string()
+    };
+    s.hub
+        .send(
+            user_id,
+            "presence.update",
+            json!({ "user_id": user_id, "online": self_status != "offline", "presence_status": self_status }),
+        )
+        .await;
 }
 
 pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, text: &str) {
@@ -1347,9 +1751,10 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
             if c.kind != "voice" {
                 return;
             }
-            let Ok(perms) = crate::roles::require_perm(
+            let Ok(perms) = crate::roles::require_channel_perm(
                 s,
                 &c.guild_id,
+                &c.id,
                 user,
                 crate::roles::PERM_VOICE_CONNECT,
                 "missing Connect permission",
@@ -1514,6 +1919,14 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
         },
     };
     let socket_id = SOCKET_IDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    if let Ok(Some((pref,))) =
+        sqlx::query_as::<_, (String,)>("SELECT presence_status FROM users WHERE id = ?")
+            .bind(&user)
+            .fetch_optional(&s.db)
+            .await
+    {
+        s.hub.set_presence_pref(&user, &pref).await;
+    }
     let (mut rx, went_online) = s.hub.register_with_status(&user).await;
     let ready = json!({ "t": "ready", "d": { "user_id": user } }).to_string();
     if socket.send(Message::Text(ready.into())).await.is_err() {
@@ -1522,7 +1935,7 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
         return;
     }
     if went_online {
-        broadcast_presence(&s, &user, true).await;
+        broadcast_presence_status(&s, &user).await;
     }
 
     let mut ping = tokio::time::interval(Duration::from_secs(30));
@@ -1568,9 +1981,16 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
     if let Some(old) = s.hub.voice_leave(&user, Some(socket_id)).await {
         broadcast_voice(&s, &old.guild_id.clone(), &old, false).await;
     }
-    // If the user now has no active connections, broadcast offline presence, clear activity, and end open sessions/calls.
+    // If the user now has no active connections, broadcast offline presence, clear activity/whisper, and end open sessions/calls.
     if went_offline {
-        broadcast_presence(&s, &user, false).await;
+        broadcast_presence_status(&s, &user).await;
+        if let Some((old_guild, targets)) = s.hub.clear_whisper(&user).await {
+            for uid in targets {
+                s.hub
+                    .send(&uid, "voice.whisper_stop", json!({ "guild_id": old_guild, "from_id": user }))
+                    .await;
+            }
+        }
         if s.hub.clear_activity(&user, None).await {
             crate::games::broadcast_activity(&s, &user, None).await;
         }

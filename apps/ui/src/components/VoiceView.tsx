@@ -3,7 +3,10 @@ import {
   HeadphoneOff,
   MicOff,
   Monitor,
+  MonitorOff,
+  Music,
   PhoneOff,
+  Radio,
   ShieldAlert,
   Star,
   User as UserIcon,
@@ -229,6 +232,9 @@ export function VoiceView({
   myPerms,
   onModerate,
   onOpenProfile,
+  onOpenSoundboard,
+  onOpenWhisper,
+  onOpenStreamPicker,
 }: {
   voiceChannels: Channel[];
   presence: VoiceMember[];
@@ -236,6 +242,9 @@ export function VoiceView({
   myPerms: number;
   onModerate: (userId: string, body: VoiceModPayload) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+  onOpenSoundboard: () => void;
+  onOpenWhisper: () => void;
+  onOpenStreamPicker: () => void;
 }) {
   const v = useVoice();
   const [focus, setFocus] = useState<string | null>(null);
@@ -243,6 +252,8 @@ export function VoiceView({
   const focused = screens.find((p) => p.identity === focus) ?? screens[0];
 
   if (!v.channel) return null;
+  const bitrateKbps = Math.round((v.channel.bitrate ?? 64000) / 1000);
+
   return (
     <section className="voice-view">
       <header className="view-head">
@@ -250,24 +261,66 @@ export function VoiceView({
           <Volume2 size={18} strokeWidth={1.8} />
           <h2>{v.channel.name}</h2>
           <span className="head-meta">
-            {v.status === "connecting" ? "Connecting…" : `${v.peers.length} connected`}
+            {v.status === "connecting"
+              ? "Connecting…"
+              : `${v.peers.length}${v.channel.user_limit ? ` / ${v.channel.user_limit}` : ""} connected · ${bitrateKbps} kbps`}
           </span>
         </div>
-        {(v.serverMuted || v.serverDeafened || !v.canSpeak) && (
-          <div className="v-enforced-pill">
-            <ShieldAlert size={14} strokeWidth={2} />
-            <span>
-              {v.serverDeafened
-                ? "Server Deafened"
-                : v.serverMuted
-                  ? "Server Muted"
-                  : "Listen-only role"}
-            </span>
-          </div>
-        )}
+        <div className="head-actions">
+          {(v.serverMuted || v.serverDeafened || !v.canSpeak) && (
+            <div className="v-enforced-pill">
+              <ShieldAlert size={14} strokeWidth={2} />
+              <span>
+                {v.serverDeafened
+                  ? "Server Deafened"
+                  : v.serverMuted
+                    ? "Server Muted"
+                    : "Listen-only"}
+              </span>
+            </div>
+          )}
+          <Button
+            size="sm"
+            variant={v.whispering ? "danger" : "ghost"}
+            icon={<Radio size={14} strokeWidth={1.8} />}
+            title="TeamSpeak Whisper Lists"
+            onClick={() => (v.whispering ? void voice.stopWhisper() : onOpenWhisper())}
+          >
+            {v.whispering ? "Stop Whisper" : "Whisper"}
+          </Button>
+          <Button
+            size="sm"
+            variant="ghost"
+            icon={<Music size={14} strokeWidth={1.8} />}
+            title="Server Soundboard"
+            onClick={onOpenSoundboard}
+          >
+            Soundboard
+          </Button>
+          <Button
+            size="sm"
+            variant={v.sharing ? "primary" : "secondary"}
+            icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
+            onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
+          >
+            {v.sharing ? "Stop Stream" : "Stream"}
+          </Button>
+        </div>
       </header>
 
       <div className="voice-body">
+        {v.incomingWhisper && (
+          <div className="voice-live-banner whisper">
+            <Radio size={15} strokeWidth={2} />
+            <span>Incoming whisper from <b>{v.incomingWhisper.fromUsername}</b></span>
+          </div>
+        )}
+        {v.lastSound && (
+          <div className="voice-live-banner sound">
+            <span>{v.lastSound.emoji}</span>
+            <span><b>{v.lastSound.byUsername}</b> played <b>{v.lastSound.name}</b></span>
+          </div>
+        )}
         {focused?.screen && (
           <div className="stage">
             <TrackView track={focused.screen} className="stage-video" />

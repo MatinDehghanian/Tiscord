@@ -1,4 +1,5 @@
-// Voice engine: LiveKit room + mic chain + mute/deafen/PTT + server moderation + 200% Web Audio per-user boost + Priority Speaker ducking.
+// Voice engine: LiveKit room + mic chain + mute/deafen/PTT + server moderation
+// + 200% Web Audio boost + Priority Speaker ducking + Whisper Lists + Soundboard + AFK + Stream Quality Picker.
 import {
   type LocalAudioTrack,
   type Participant,
@@ -15,7 +16,7 @@ import { on, send } from "./events";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings, subscribeSettings } from "./settings";
 import { tauri } from "./session";
-import { playMuteSound, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
+import { playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 
 export interface Peer {
   identity: string;
@@ -25,6 +26,25 @@ export interface Peer {
   isLocal: boolean;
   screen?: Track;
   camera?: Track;
+}
+
+export interface StreamShareOptions {
+  resolution: "720p" | "1080p" | "source";
+  fps: 15 | 30 | 60;
+  audio: boolean;
+}
+
+export interface SoundboardBanner {
+  emoji: string;
+  name: string;
+  byUsername: string;
+  at: number;
+}
+
+export interface IncomingWhisper {
+  fromId: string;
+  fromUsername: string;
+  guildId: string;
 }
 
 export interface VoiceSnapshot {
@@ -39,6 +59,10 @@ export interface VoiceSnapshot {
   sharing: boolean;
   cameraOn: boolean;
   pttDown: boolean;
+  whispering: boolean;
+  whisperLabel: string | null;
+  incomingWhisper: IncomingWhisper | null;
+  lastSound: SoundboardBanner | null;
   error: string | null;
   notice: string | null;
 }
@@ -55,6 +79,10 @@ const IDLE: VoiceSnapshot = {
   sharing: false,
   cameraOn: false,
   pttDown: false,
+  whispering: false,
+  whisperLabel: null,
+  incomingWhisper: null,
+  lastSound: null,
   error: null,
   notice: null,
 };
@@ -90,6 +118,10 @@ class VoiceEngine {
   private snap: VoiceSnapshot = IDLE;
   private listeners = new Set<() => void>();
   private room: Room | null = null;
+  private whisperSendRoom: Room | null = null;
+  private whisperSendGuildId: string | null = null;
+  private whisperRecvRoom: Room | null = null;
+  private whisperHost: HTMLDivElement;
   private processor: MicProcessor | null = null;
   private audioHost: HTMLDivElement;
   private outCtx: AudioContext | null = null;
@@ -98,6 +130,12 @@ class VoiceEngine {
   private locallyMuted: Set<string>;
   private userVolume: Map<string, number>;
   private appliedCapture = "";
+  private soundBannerTimer: number | null = null;
+
+  // AFK auto-move state
+  private afkConfig: { guildId: string; channelId: string | null; timeoutSecs: number } | null = null;
+  private lastSpokeAt = Date.now();
+  private afkTimer: number | null = null;
 
   constructor() {
     const prefs = loadPrefs();
@@ -108,6 +146,10 @@ class VoiceEngine {
     this.audioHost.style.display = "none";
     document.body.append(this.audioHost);
 
+    this.whisperHost = document.createElement("div");
+    this.whisperHost.style.display = "none";
+    document.body.append(this.whisperHost);
+
     subscribeSettings(() => void this.applySettings());
     window.addEventListener("keydown", (e) => this.key(e, true));
     window.addEventListener("keyup", (e) => this.key(e, false));
@@ -116,7 +158,7 @@ class VoiceEngine {
     void tauri()?.event.listen("tray-toggle-mute", () => void this.toggleMute());
     void tauri()?.event.listen("tray-toggle-deafen", () => void this.toggleDeafen());
 
-    // Re-announce voice presence after any WebSocket reconnect so sidebar stays accurate.
+    // Re-announce voice presence after any WebSocket reconnect.
     on("open", () => {
       if (this.snap.status === "connected" && this.snap.channel) {
         send("voice.join", {
@@ -127,7 +169,7 @@ class VoiceEngine {
       }
     });
 
-    // Server moderation enforcement (Server Mute / Server Deafen / Voice Kick / Voice Move)
+    // Server moderation enforcement
     on("voice.enforced", (d: { guild_id: string; server_muted: boolean; server_deafened: boolean }) => {
       if (this.snap.channel?.guild_id !== d.guild_id) return;
       const msg =
@@ -152,11 +194,46 @@ class VoiceEngine {
       }
     });
 
-    on("voice.moved", (d: { guild_id: string; channel_id: string; channel_name: string }) => {
+    on("voice.moved", (d: { guild_id: string; channel_id: string; channel_name: string; afk?: boolean }) => {
       if (this.snap.channel?.guild_id === d.guild_id && this.snap.status !== "idle") {
         const dest: Channel = { id: d.channel_id, guild_id: d.guild_id, name: d.channel_name, kind: "voice" };
-        this.set({ notice: `Moved to ${d.channel_name}` });
+        if (d.afk) {
+          this.set({ muted: true, notice: `Moved to ${d.channel_name} due to inactivity` });
+        } else {
+          this.set({ notice: `Moved to ${d.channel_name}` });
+        }
         void this.join(dest);
+      }
+    });
+
+    // Server Soundboard broadcast
+    on(
+      "voice.soundboard_play",
+      (d: { channel_id: string; sound_id: string; name: string; emoji: string; builtin: boolean; by_username: string }) => {
+        if (this.snap.channel?.id !== d.channel_id) return;
+        if (this.snap.deafened || this.snap.serverDeafened) return;
+        playSoundboardClip(d.sound_id, d.builtin);
+        this.set({ lastSound: { emoji: d.emoji, name: d.name, byUsername: d.by_username, at: Date.now() } });
+        if (this.soundBannerTimer) window.clearTimeout(this.soundBannerTimer);
+        this.soundBannerTimer = window.setTimeout(() => {
+          this.set({ lastSound: null });
+          this.soundBannerTimer = null;
+        }, 4200);
+      },
+    );
+
+    // Incoming TeamSpeak-style Whisper
+    on(
+      "voice.whisper_start",
+      (d: { guild_id: string; from_id: string; from_username: string; url: string; token: string }) => {
+        if (this.snap.deafened || this.snap.serverDeafened) return;
+        void this.receiveWhisper(d);
+      },
+    );
+
+    on("voice.whisper_stop", (d: { from_id: string }) => {
+      if (this.snap.incomingWhisper?.fromId === d.from_id) {
+        void this.stopReceivingWhisper();
       }
     });
   }
@@ -180,7 +257,34 @@ class VoiceEngine {
     }
   }
 
-  /** Sync which user IDs currently hold Priority Speaker in the active guild (for ducking). */
+  /** Configure server AFK auto-move for the active guild. */
+  configureAfk(guildId: string, channelId: string | null, timeoutSecs: number) {
+    this.afkConfig = { guildId, channelId, timeoutSecs };
+    this.restartAfkTimer();
+  }
+
+  private restartAfkTimer() {
+    if (this.afkTimer) {
+      window.clearInterval(this.afkTimer);
+      this.afkTimer = null;
+    }
+    const cfg = this.afkConfig;
+    if (!cfg || !cfg.channelId || cfg.timeoutSecs <= 0) return;
+    if (this.snap.status !== "connected" || !this.snap.channel) return;
+    if (this.snap.channel.guild_id !== cfg.guildId || this.snap.channel.id === cfg.channelId) return;
+
+    this.lastSpokeAt = Date.now();
+    this.afkTimer = window.setInterval(() => {
+      if (!this.afkConfig || !this.snap.channel || this.snap.status !== "connected") return;
+      if (this.snap.channel.id === this.afkConfig.channelId) return;
+      const elapsedSec = (Date.now() - this.lastSpokeAt) / 1000;
+      if (elapsedSec >= this.afkConfig.timeoutSecs) {
+        this.lastSpokeAt = Date.now();
+        void api(`/guilds/${this.afkConfig.guildId}/voice/afk`, "POST").catch(() => {});
+      }
+    }, 5000);
+  }
+
   setPriorityUsers(ids: Iterable<string>) {
     this.priorityIds = new Set(ids);
     this.applyAllOutputs();
@@ -201,7 +305,7 @@ class VoiceEngine {
   }
 
   // ---- connection ----
-  async join(channel: Channel) {
+  async join(channel: Channel, password?: string) {
     if (this.snap.channel?.id === channel.id && this.snap.status !== "idle") return;
     const preserveMuted = this.snap.muted;
     const preserveDeafened = this.snap.deafened;
@@ -216,12 +320,19 @@ class VoiceEngine {
       notice: preserveNotice,
     });
     try {
-      const t = await api<VoiceToken>(`/channels/${channel.id}/voice-token`, "POST");
+      const t = await api<VoiceToken>(
+        `/channels/${channel.id}/voice-token`,
+        "POST",
+        password ? { password } : {},
+      );
       const s = getSettings();
       const room = new Room({
         adaptiveStream: true,
         dynacast: true,
         audioOutput: { deviceId: s.outputDeviceId },
+        publishDefaults: {
+          audioPreset: { maxBitrate: t.bitrate ?? 64000 },
+        },
       });
       this.room = room;
       this.wire(room);
@@ -245,6 +356,8 @@ class VoiceEngine {
         serverMuted,
         serverDeafened,
       });
+      this.lastSpokeAt = Date.now();
+      this.restartAfkTimer();
       playVoiceJoinSound();
       send("voice.join", {
         channel_id: channel.id,
@@ -262,6 +375,11 @@ class VoiceEngine {
   }
 
   async leave() {
+    if (this.afkTimer) {
+      window.clearInterval(this.afkTimer);
+      this.afkTimer = null;
+    }
+    if (this.snap.whispering) await this.stopWhisper();
     const wasConnected = this.snap.status === "connected";
     if (this.snap.channel) send("voice.leave");
     const room = this.room;
@@ -275,13 +393,89 @@ class VoiceEngine {
     this.remoteNodes.clear();
     this.audioHost.replaceChildren();
     if (room) await room.disconnect().catch(() => {});
-    this.set({ ...IDLE, error: this.snap.error, notice: this.snap.notice });
+    this.set({
+      ...IDLE,
+      incomingWhisper: this.snap.incomingWhisper,
+      error: this.snap.error,
+      notice: this.snap.notice,
+    });
     if (wasConnected) playVoiceLeaveSound();
     void this.syncGlobalPtt();
   }
 
+  // ---- TeamSpeak-style Whisper Lists ----
+  async startWhisper(guildId: string, label: string, targetUserIds: string[], targetChannelIds: string[]) {
+    if (this.snap.whispering) await this.stopWhisper();
+    try {
+      const res = await api<{ url: string; token: string; recipient_count: number }>(
+        `/guilds/${guildId}/voice/whisper/start`,
+        "POST",
+        { target_user_ids: targetUserIds, target_channel_ids: targetChannelIds },
+      );
+      const wRoom = new Room({ adaptiveStream: false, dynacast: false });
+      this.whisperSendRoom = wRoom;
+      this.whisperSendGuildId = guildId;
+      await wRoom.connect(res.url, res.token);
+      await wRoom.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      this.set({ whispering: true, whisperLabel: `${label} (${res.recipient_count})` });
+      // Mute main channel mic while whispering so you only transmit to whisper targets!
+      await this.syncMic();
+    } catch (e) {
+      await this.stopWhisper();
+      this.set({ error: e instanceof Error ? e.message : "Could not start whisper" });
+    }
+  }
+
+  async stopWhisper() {
+    const wRoom = this.whisperSendRoom;
+    const gid = this.whisperSendGuildId;
+    this.whisperSendRoom = null;
+    this.whisperSendGuildId = null;
+    if (wRoom) await wRoom.disconnect().catch(() => {});
+    if (gid) void api(`/guilds/${gid}/voice/whisper/stop`, "POST").catch(() => {});
+    this.set({ whispering: false, whisperLabel: null });
+    await this.syncMic();
+  }
+
+  private async receiveWhisper(d: { guild_id: string; from_id: string; from_username: string; url: string; token: string }) {
+    await this.stopReceivingWhisper();
+    try {
+      const s = getSettings();
+      const r = new Room({ adaptiveStream: false, dynacast: false, audioOutput: { deviceId: s.outputDeviceId } });
+      this.whisperRecvRoom = r;
+      r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
+        if (track.kind === Track.Kind.Audio) {
+          const el = track.attach();
+          el.volume = Math.min(1, s.outputVolume / 100);
+          this.whisperHost.append(el);
+        }
+      }).on(RoomEvent.Disconnected, () => {
+        if (this.whisperRecvRoom === r) void this.stopReceivingWhisper();
+      });
+      await r.connect(d.url, d.token);
+      this.set({ incomingWhisper: { fromId: d.from_id, fromUsername: d.from_username, guildId: d.guild_id } });
+      this.applyAllOutputs();
+    } catch {
+      await this.stopReceivingWhisper();
+    }
+  }
+
+  private async stopReceivingWhisper() {
+    const r = this.whisperRecvRoom;
+    this.whisperRecvRoom = null;
+    this.whisperHost.replaceChildren();
+    if (r) await r.disconnect().catch(() => {});
+    if (this.snap.incomingWhisper) {
+      this.set({ incomingWhisper: null });
+      this.applyAllOutputs();
+    }
+  }
+
   private wire(room: Room) {
     const refresh = () => {
+      if (room.localParticipant.isSpeaking) {
+        this.lastSpokeAt = Date.now();
+      }
       this.refresh();
       this.applyAllOutputs();
     };
@@ -298,7 +492,6 @@ class VoiceEngine {
           const el = track.attach();
           el.dataset.identity = p.identity;
           const node: RemoteAudioNode = { el };
-          // Route remote audio through Web Audio GainNode so per-user volume can boost up to 200%!
           const ctx = this.ensureOutCtx();
           if (ctx && track.mediaStream) {
             try {
@@ -306,11 +499,11 @@ class VoiceEngine {
               const gain = ctx.createGain();
               src.connect(gain);
               gain.connect(ctx.destination);
-              el.muted = true; // audio comes from GainNode (supports 0..2.0 gain!)
+              el.muted = true;
               node.src = src;
               node.gain = gain;
             } catch {
-              /* fall back to direct <audio> element volume */
+              /* fallback to <audio> volume */
             }
           }
           this.audioHost.append(el);
@@ -366,8 +559,8 @@ class VoiceEngine {
   // ---- mic state ----
   private effectiveMicOn() {
     const s = getSettings();
-    const { muted, deafened, serverMuted, serverDeafened, canSpeak, pttDown } = this.snap;
-    return canSpeak && !serverMuted && !serverDeafened && !muted && !deafened && (!s.pttEnabled || pttDown);
+    const { muted, deafened, serverMuted, serverDeafened, canSpeak, pttDown, whispering } = this.snap;
+    return !whispering && canSpeak && !serverMuted && !serverDeafened && !muted && !deafened && (!s.pttEnabled || pttDown);
   }
   private async syncMic() {
     const lp = this.room?.localParticipant;
@@ -385,6 +578,7 @@ class VoiceEngine {
     const nextMuted = !unmuting;
     const nextDeafened = unmuting ? false : this.snap.deafened;
     this.set({ muted: nextMuted, deafened: nextDeafened });
+    if (!nextMuted) this.lastSpokeAt = Date.now();
     playMuteSound(nextMuted);
     if (this.snap.status === "connected") {
       send("voice.self_state", { self_muted: nextMuted, self_deafened: nextDeafened });
@@ -408,6 +602,7 @@ class VoiceEngine {
   }
   setPtt(down: boolean) {
     if (!getSettings().pttEnabled || this.snap.pttDown === down) return;
+    if (down) this.lastSpokeAt = Date.now();
     this.set({ pttDown: down });
     void this.syncMic();
   }
@@ -459,7 +654,7 @@ class VoiceEngine {
     await this.syncMic();
   }
 
-  // ---- personal output controls (0-200% boost + personal mute + Priority Speaker ducking) ----
+  // ---- personal output controls (0-200% boost + personal mute + Priority Speaker & Whisper ducking) ----
   setUserMuted(identity: string, muted: boolean) {
     if (muted) this.locallyMuted.add(identity);
     else this.locallyMuted.delete(identity);
@@ -484,10 +679,11 @@ class VoiceEngine {
 
   private applyNodeOutput(identity: string, node: RemoteAudioNode) {
     const muted = this.snap.deafened || this.snap.serverDeafened || this.locallyMuted.has(identity);
-    const userGain = (this.userVolume.get(identity) ?? 100) / 100; // 0..2.0
-    const master = getSettings().outputVolume / 100; // 0..1.0
-    const duck = this.isPrioritySpeaking() && !this.priorityIds.has(identity) ? 0.25 : 1.0;
-    const targetGain = muted ? 0 : master * userGain * duck;
+    const userGain = (this.userVolume.get(identity) ?? 100) / 100;
+    const master = getSettings().outputVolume / 100;
+    const prioDuck = this.isPrioritySpeaking() && !this.priorityIds.has(identity) ? 0.25 : 1.0;
+    const whisperDuck = this.snap.incomingWhisper ? 0.3 : 1.0;
+    const targetGain = muted ? 0 : master * userGain * Math.min(prioDuck, whisperDuck);
 
     if (node.gain) {
       node.el.muted = true;
@@ -504,17 +700,31 @@ class VoiceEngine {
     }
   }
 
-  // ---- sharing & camera ----
-  async toggleShare() {
+  // ---- sharing (with quality/FPS/system-audio picker) & camera ----
+  async toggleShare(opts?: StreamShareOptions) {
     const lp = this.room?.localParticipant;
     if (!lp) return;
     try {
-      await lp.setScreenShareEnabled(!lp.isScreenShareEnabled, { audio: true, resolution: { width: 1920, height: 1080, frameRate: 30 } });
+      if (lp.isScreenShareEnabled) {
+        await lp.setScreenShareEnabled(false);
+      } else {
+        const res = opts?.resolution ?? "1080p";
+        const fps = opts?.fps ?? 30;
+        const audio = opts?.audio ?? true;
+        const dims =
+          res === "720p"
+            ? { width: 1280, height: 720, frameRate: fps }
+            : res === "1080p"
+              ? { width: 1920, height: 1080, frameRate: fps }
+              : { width: 2560, height: 1440, frameRate: fps };
+        await lp.setScreenShareEnabled(true, { audio, resolution: dims });
+      }
     } catch (e) {
       this.set({ error: e instanceof Error ? e.message : "Screen share failed" });
     }
     this.refresh();
   }
+
   async toggleCamera() {
     const lp = this.room?.localParticipant;
     if (!lp) return;

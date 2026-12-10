@@ -72,6 +72,20 @@ pub fn escape_like(q: &str) -> String {
 
 pub fn validate_emoji(raw: &str) -> Result<String, ApiError> {
     let s = raw.trim();
+    if let Some(rest) = s.strip_prefix("custom:") {
+        let mut parts = rest.splitn(2, ':');
+        let id = parts.next().unwrap_or("");
+        let name = parts.next().unwrap_or("");
+        if id.len() >= 8
+            && id.len() <= 40
+            && (2..=32).contains(&name.len())
+            && id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+            && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        {
+            return Ok(s.to_string());
+        }
+        return Err(ApiError::BadRequest("invalid custom emoji"));
+    }
     let count = s.chars().count();
     if count == 0 || count > 16 {
         return Err(ApiError::BadRequest("invalid emoji"));
@@ -159,6 +173,16 @@ pub async fn toggle_channel_reaction(
     .fetch_optional(&s.db)
     .await?;
     let (guild_id,) = row.ok_or(ApiError::NotFound)?;
+    crate::roles::require_channel_perm(
+        &s,
+        &guild_id,
+        &channel,
+        &me,
+        crate::roles::PERM_VIEW_CHANNEL,
+        "cannot view this channel",
+    )
+    .await?;
+    crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
 
     let deleted = sqlx::query("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
         .bind(&msg_id)
@@ -317,7 +341,10 @@ async fn notify_user_updated(s: &AppState, user_id: &str, status_text: Option<&s
 
 #[derive(Deserialize)]
 pub struct UpdateProfileBody {
+    /// If omitted, existing status_text is preserved; if provided (including empty string), it is updated.
     status_text: Option<String>,
+    /// Optional presence mode: 'online' | 'idle' | 'dnd' | 'invisible'.
+    presence_status: Option<String>,
 }
 
 pub async fn update_profile(
@@ -325,33 +352,55 @@ pub async fn update_profile(
     AuthUser(me): AuthUser,
     Json(b): Json<UpdateProfileBody>,
 ) -> ApiResult<Json<Value>> {
-    let clean = b
-        .status_text
-        .as_deref()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .map(|t| t.to_string());
-    if let Some(ref st) = clean
-        && st.chars().count() > 100
-    {
-        return Err(ApiError::BadRequest("status must be at most 100 characters"));
-    }
-    sqlx::query("UPDATE users SET status_text = ? WHERE id = ?")
-        .bind(&clean)
-        .bind(&me)
-        .execute(&s.db)
-        .await?;
-    let (username, avatar_updated_at): (String, Option<i64>) =
-        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+    let (username, existing_status, avatar_updated_at, existing_presence): (String, Option<String>, Option<i64>, String) =
+        sqlx::query_as("SELECT username, status_text, avatar_updated_at, presence_status FROM users WHERE id = ?")
             .bind(&me)
             .fetch_one(&s.db)
             .await?;
-    notify_user_updated(&s, &me, clean.as_deref(), avatar_updated_at).await;
+
+    let final_status = match b.status_text {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.chars().count() > 100 {
+                return Err(ApiError::BadRequest("status must be at most 100 characters"));
+            }
+            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+        }
+        None => existing_status,
+    };
+
+    let mut presence_changed = false;
+    let final_presence = match b.presence_status {
+        Some(raw) => {
+            let st = raw.trim().to_ascii_lowercase();
+            if !matches!(st.as_str(), "online" | "idle" | "dnd" | "invisible") {
+                return Err(ApiError::BadRequest("presence_status must be online, idle, dnd, or invisible"));
+            }
+            presence_changed = st != existing_presence;
+            st
+        }
+        None => existing_presence,
+    };
+
+    sqlx::query("UPDATE users SET status_text = ?, presence_status = ? WHERE id = ?")
+        .bind(&final_status)
+        .bind(&final_presence)
+        .bind(&me)
+        .execute(&s.db)
+        .await?;
+
+    if presence_changed {
+        s.hub.set_presence_pref(&me, &final_presence).await;
+        crate::api::broadcast_presence_status(&s, &me).await;
+    }
+
+    notify_user_updated(&s, &me, final_status.as_deref(), avatar_updated_at).await;
     Ok(Json(json!({
         "id": me,
         "username": username,
-        "status_text": clean,
+        "status_text": final_status,
         "avatar_updated_at": avatar_updated_at,
+        "presence_status": final_presence,
     })))
 }
 

@@ -1,11 +1,16 @@
 import {
   ArrowRightLeft,
   Ban,
+  BellRing,
   ChevronDown,
+  ChevronRight,
+  Clock,
   Copy,
+  FolderPlus,
   Hash,
   HeadphoneOff,
   Headphones,
+  Lock,
   LogOut,
   Menu as MenuIcon,
   MessageSquare,
@@ -15,14 +20,18 @@ import {
   MonitorOff,
   MonitorUp,
   MoreHorizontal,
+  Music,
   Pencil,
   Phone,
   PhoneOff,
+  Pin,
   Plus,
+  Radio,
   RefreshCw,
   Search,
   Settings,
   Shield,
+  SlidersHorizontal,
   Star,
   SunMoon,
   Trash2,
@@ -40,37 +49,53 @@ import { useActivity } from "../lib/activity";
 import {
   api,
   type Channel,
+  type ChannelCategory,
   type DmMessage,
   type FriendsResponse,
   type GameActivity,
   gameIconUrl,
   type Guild,
+  type GuildEmoji,
   type GuildRole,
   type Member,
   type Message,
+  type PresenceStatus,
+  type SoundboardClip,
+  type ThreadInfo,
   type User,
   type VoiceMember,
 } from "../lib/api";
 import { callEngine } from "../lib/call";
 import { connectionStatus, on, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
-import { hasPerm, PERM } from "../lib/permissions";
+import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { getSettings, updateSettings } from "../lib/settings";
-import { notifyDesktop, playMessageSound } from "../lib/sound";
+import { notifyDesktop, playMessageSound, setDndMode } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
 import { CallLayer } from "./CallLayer";
+import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
+import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
 import { RemoteLayer } from "./RemoteLayer";
-import { MemberRolesModal, RolesModal } from "./RolesModal";
+import { MemberRolesModal } from "./RolesModal";
+import { ServerSettingsModal, type ServerSettingsTab } from "./ServerSettingsModal";
 import { SettingsModal } from "./SettingsModal";
+import {
+  ChannelPasswordModal,
+  PokeLayer,
+  PokeSendModal,
+  SoundboardModal,
+  StreamPickerModal,
+  WhisperModal,
+} from "./VoiceExtras";
 import { type VoiceModPayload, VoiceView } from "./VoiceView";
-import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented } from "./ui";
+import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select } from "./ui";
 
 const EMPTY_FRIENDS: FriendsResponse = { friends: [], incoming: [], outgoing: [], blocked: [] };
 
@@ -103,14 +128,20 @@ export function Shell({
   const [section, setSection] = useState<"home" | "guild">(localStorage.getItem("tiscord.guild") ? "guild" : "home");
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
   const [channels, setChannels] = useState<Channel[]>([]);
+  const [categories, setCategories] = useState<ChannelCategory[]>([]);
+  const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
   const [members, setMembers] = useState<Member[]>([]);
   const [roles, setRoles] = useState<GuildRole[]>([]);
+  const [emojis, setEmojis] = useState<GuildEmoji[]>([]);
+  const [sounds, setSounds] = useState<SoundboardClip[]>([]);
   const [textId, setTextId] = useState<string | null>(null);
   const [dmPeer, setDmPeer] = useState<User | null>(null);
   const [homeTab, setHomeTab] = useState<"friends" | "dm">("friends");
   const [guildView, setGuildView] = useState<"chat" | "voice">("chat");
   const [showMembers, setShowMembers] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
+  const [pinsOpen, setPinsOpen] = useState(false);
+  const [activeThread, setActiveThread] = useState<ThreadInfo | null>(null);
   const [mobileNav, setMobileNav] = useState(false);
 
   const [presence, setPresence] = useState<VoiceMember[]>([]);
@@ -118,12 +149,20 @@ export function Shell({
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
 
-  const [dialog, setDialog] = useState<null | "guild" | "channel" | "settings" | "roles">(null);
+  const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings">(null);
+  const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
+  const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
   const [channelDefaultKind, setChannelDefaultKind] = useState<"text" | "voice">("text");
+  const [channelDefaultCat, setChannelDefaultCat] = useState<string>("");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [rename, setRename] = useState<RenameState>(null);
   const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
+  const [pokeTarget, setPokeTarget] = useState<{ id: string; username: string; guildId?: string | null } | null>(null);
+  const [pwChannel, setPwChannel] = useState<Channel | null>(null);
+  const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [whisperOpen, setWhisperOpen] = useState(false);
+  const [streamPickerOpen, setStreamPickerOpen] = useState(false);
 
   const v = useVoice();
   const act = useActivity();
@@ -135,7 +174,7 @@ export function Shell({
   const textChannel = textChannels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
   const myMember = members.find((m) => m.id === user.id);
   const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
-  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? (1 << 14) - 1 : 0);
+  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
   const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canManageRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
   const canManageChannels = hasPerm(myPerms, PERM.MANAGE_CHANNELS);
@@ -145,6 +184,9 @@ export function Shell({
   const canVoiceMute = hasPerm(myPerms, PERM.VOICE_MUTE_MEMBERS);
   const canVoiceDeafen = hasPerm(myPerms, PERM.VOICE_DEAFEN_MEMBERS);
   const canVoiceMove = hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
+  const canUseSoundboard = hasPerm(myPerms, PERM.USE_SOUNDBOARD);
+  const canPokeGuild = hasPerm(myPerms, PERM.POKE_MEMBERS);
+  const canOpenServerSettings = canManageServer || canManageRoles || canBanPerm || canKickPerm;
 
   const memberRank = (m: Member) =>
     m.role === "owner" ? Number.MAX_SAFE_INTEGER : m.role === "admin" ? 1_000_000 : Math.max(0, ...(m.roles ?? []).map((r) => r.position));
@@ -167,16 +209,22 @@ export function Shell({
   }, []);
 
   const loadChannels = useCallback(async (id: string) => {
-    const [ch, mem, vs, rl] = await Promise.all([
+    const [ch, mem, vs, rl, cats, ems, snds] = await Promise.all([
       api<Channel[]>(`/guilds/${id}/channels`),
       api<Member[]>(`/guilds/${id}/members`),
       api<VoiceMember[]>(`/guilds/${id}/voice`),
       api<GuildRole[]>(`/guilds/${id}/roles`).catch(() => [] as GuildRole[]),
+      api<ChannelCategory[]>(`/guilds/${id}/categories`).catch(() => [] as ChannelCategory[]),
+      api<GuildEmoji[]>(`/guilds/${id}/emojis`).catch(() => [] as GuildEmoji[]),
+      api<SoundboardClip[]>(`/guilds/${id}/soundboard`).catch(() => [] as SoundboardClip[]),
     ]);
     setChannels(ch);
     setMembers(mem);
     setPresence(vs);
     setRoles(rl);
+    setCategories(cats);
+    setEmojis(ems);
+    setSounds(snds);
   }, []);
 
   useEffect(() => {
@@ -185,16 +233,33 @@ export function Shell({
   }, [loadGuilds, loadFriends]);
 
   useEffect(() => {
+    setDndMode(user.presence_status === "dnd");
+  }, [user.presence_status]);
+
+  useEffect(() => {
+    if (guild) {
+      voice.configureAfk(guild.id, guild.afk_channel_id ?? null, guild.afk_timeout_secs ?? 300);
+    }
+  }, [guild?.id, guild?.afk_channel_id, guild?.afk_timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
     if (guildId && guilds.some((g) => g.id === guildId)) {
       localStorage.setItem("tiscord.guild", guildId);
       setTextId(null);
+      setPinsOpen(false);
+      setActiveThread(null);
       loadChannels(guildId).catch((e) => toast(e.message, "error"));
     } else if (!guildId) {
       localStorage.removeItem("tiscord.guild");
       setChannels([]);
+      setCategories([]);
       setMembers([]);
       setPresence([]);
       setRoles([]);
+      setEmojis([]);
+      setSounds([]);
+      setPinsOpen(false);
+      setActiveThread(null);
     }
   }, [guildId, guilds.length, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -297,14 +362,23 @@ export function Shell({
 
   useEffect(
     () =>
-      on("presence.update", (d: { user_id: string; online: boolean }) => {
+      on("presence.update", (d: { user_id: string; online: boolean; presence_status?: PresenceStatus }) => {
+        if (d.user_id === user.id && d.presence_status) {
+          onUserUpdate({ presence_status: d.presence_status });
+        }
         setFriends((prev) => ({
           ...prev,
-          friends: prev.friends.map((f) => (f.id === d.user_id ? { ...f, online: d.online } : f)),
+          friends: prev.friends.map((f) =>
+            f.id === d.user_id ? { ...f, online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : f,
+          ),
         }));
-        setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, online: d.online } : m)));
+        setMembers((prev) =>
+          prev.map((m) =>
+            m.id === d.user_id ? { ...m, online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : m,
+          ),
+        );
       }),
-    [],
+    [onUserUpdate, user.id],
   );
 
   useEffect(() => on("guild.updated", (g: Guild) => setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)))), []);
@@ -370,6 +444,37 @@ export function Shell({
         if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
       }),
     [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.categories_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.emojis_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.sounds_updated", (d: { guild_id: string }) => {
+        if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+      }),
+    [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.member_timeout", (d: { guild_id: string; user_id: string; timed_out_until: number | null }) => {
+        if (d.guild_id !== guildId) return;
+        setMembers((prev) =>
+          prev.map((m) => (m.id === d.user_id ? { ...m, timed_out_until: d.timed_out_until } : m)),
+        );
+      }),
+    [guildId],
   );
   useEffect(
     () =>
@@ -493,6 +598,30 @@ export function Shell({
     [guildId],
   );
 
+  const changePresence = useCallback(
+    (st: PresenceStatus) => {
+      api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: st })
+        .then((res) => {
+          onUserUpdate({ presence_status: res.presence_status });
+          toast(`Status set to ${st === "dnd" ? "Do Not Disturb" : st}`);
+        })
+        .catch((e) => toast((e as Error).message, "error"));
+    },
+    [onUserUpdate],
+  );
+
+  const timeoutMember = useCallback(
+    (targetId: string, username: string, durationSecs: number) => {
+      if (!guildId) return;
+      api(`/guilds/${guildId}/members/${targetId}/timeout`, "PUT", { duration_secs: durationSecs })
+        .then(() => {
+          toast(durationSecs > 0 ? `Timed out ${username}` : `Removed timeout for ${username}`);
+        })
+        .catch((e) => toast((e as Error).message, "error"));
+    },
+    [guildId],
+  );
+
   const byChannel = useMemo(() => {
     const m = new Map<string, VoiceMember[]>();
     for (const p of presence) m.set(p.channel_id, [...(m.get(p.channel_id) ?? []), p]);
@@ -504,6 +633,8 @@ export function Shell({
     setSection("guild");
     setGuildView("chat");
     setSearchOpen(false);
+    setPinsOpen(false);
+    setActiveThread(null);
     setMobileNav(false);
   }
 
@@ -512,6 +643,8 @@ export function Shell({
     setSection("guild");
     setGuildView("chat");
     setSearchOpen(false);
+    setPinsOpen(false);
+    setActiveThread(null);
     setMobileNav(false);
     setUnreadChannels((prev) => {
       if (!prev[c.id]) return prev;
@@ -521,12 +654,16 @@ export function Shell({
     });
   }
 
-  function openVoice(c: Channel) {
+  function openVoice(c: Channel, password?: string) {
+    if (c.has_password && !password && !hasPerm(myPerms, PERM.ADMINISTRATOR)) {
+      setPwChannel(c);
+      return;
+    }
     setSection("guild");
     setGuildView("voice");
     setSearchOpen(false);
     setMobileNav(false);
-    void voice.join(c);
+    void voice.join(c, password);
   }
 
   function openDm(peer: User) {
@@ -543,8 +680,9 @@ export function Shell({
     });
   }
 
-  function openCreateChannel(kind: "text" | "voice") {
+  function openCreateChannel(kind: "text" | "voice", categoryId = "") {
     setChannelDefaultKind(kind);
+    setChannelDefaultCat(categoryId);
     setDialog("channel");
   }
 
@@ -571,48 +709,50 @@ export function Shell({
         },
       },
     ];
+    if (canOpenServerSettings) {
+      items.push({
+        label: "Server Settings",
+        icon: <Settings size={14} strokeWidth={1.8} />,
+        onSelect: () =>
+          setServerSettingsTab(
+            canManageServer ? "overview" : canManageRoles ? "roles" : canBanPerm ? "bans" : "audit",
+          ),
+      });
+    }
     if (canManageRoles) {
       items.push({
         label: "Roles & Permissions",
         icon: <Shield size={14} strokeWidth={1.8} />,
-        onSelect: () => setDialog("roles"),
+        onSelect: () => setServerSettingsTab("roles"),
       });
     }
     if (canManageChannels) {
-      items.push({
-        label: "Create channel",
-        icon: <Plus size={14} strokeWidth={1.8} />,
-        onSelect: () => openCreateChannel("text"),
-      });
-    }
-    if (canManageServer) {
       items.push(
         {
-          label: "Regenerate invite",
-          icon: <RefreshCw size={14} strokeWidth={1.8} />,
-          onSelect: () => {
-            api<Guild>(`/guilds/${guild.id}/invite`, "POST")
-              .then((g) => {
-                setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)));
-                toast(`New invite code: ${g.invite_code}`);
-              })
-              .catch((e) => toast((e as Error).message, "error"));
-          },
+          label: "Create channel",
+          icon: <Plus size={14} strokeWidth={1.8} />,
+          onSelect: () => openCreateChannel("text"),
         },
         {
-          label: "Rename server",
-          icon: <Pencil size={14} strokeWidth={1.8} />,
-          onSelect: () =>
-            setRename({
-              title: "Rename server",
-              initial: guild.name,
-              save: async (name) => {
-                await api(`/guilds/${guild.id}`, "PATCH", { name });
-                toast("Server renamed");
-              },
-            }),
+          label: "Create category",
+          icon: <FolderPlus size={14} strokeWidth={1.8} />,
+          onSelect: () => setDialog("category"),
         },
       );
+    }
+    if (canManageServer) {
+      items.push({
+        label: "Regenerate invite",
+        icon: <RefreshCw size={14} strokeWidth={1.8} />,
+        onSelect: () => {
+          api<Guild>(`/guilds/${guild.id}/invite`, "POST")
+            .then((g) => {
+              setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)));
+              toast(`New invite code: ${g.invite_code}`);
+            })
+            .catch((e) => toast((e as Error).message, "error"));
+        },
+      });
     }
     items.push("separator");
     if (guild.owner_id === user.id) {
@@ -672,12 +812,17 @@ export function Shell({
         id: targetId,
         username: isSelf ? user.username : (mem?.username ?? fr?.username ?? fallbackName),
         online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? false),
+        presenceStatus: isSelf
+          ? (conn === "open" ? (user.presence_status ?? "online") : "offline")
+          : (mem?.presence_status ?? fr?.presence_status),
         role: mem?.role,
         roles: mem?.roles,
         serverMuted: mem?.server_muted,
         serverDeafened: mem?.server_deafened,
+        timedOutUntil: mem?.timed_out_until,
         canVoiceMute: canTarget && canVoiceMute,
         canVoiceDeafen: canTarget && canVoiceDeafen,
+        canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
         statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
         avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
         activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
@@ -689,7 +834,7 @@ export function Shell({
       });
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [act.current, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, myRank, user.avatar_updated_at, user.id, user.status_text, user.username],
+    [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, myRank, user.avatar_updated_at, user.id, user.presence_status, user.status_text, user.username],
   );
 
   const resolvedMiniProfile = useMemo<MiniProfileData | null>(() => {
@@ -701,12 +846,17 @@ export function Shell({
     return {
       ...miniProfile,
       online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? miniProfile.online),
+      presenceStatus: isSelf
+        ? (conn === "open" ? (user.presence_status ?? "online") : "offline")
+        : (mem?.presence_status ?? fr?.presence_status ?? miniProfile.presenceStatus),
       role: mem?.role ?? miniProfile.role,
       roles: mem?.roles ?? miniProfile.roles,
       serverMuted: mem?.server_muted ?? false,
       serverDeafened: mem?.server_deafened ?? false,
+      timedOutUntil: mem?.timed_out_until ?? null,
       canVoiceMute: canTarget && canVoiceMute,
       canVoiceDeafen: canTarget && canVoiceDeafen,
+      canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
       statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
       avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
       activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
@@ -715,12 +865,13 @@ export function Shell({
       isMutualClose: Boolean(fr && fr.close && fr.close_back),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [act.current, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.id, user.status_text]);
+  }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.id, user.presence_status, user.status_text]);
 
   const renderMember = (m: Member) => {
     const canTarget = canActOn(m);
     const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
     const inVoice = presence.find((p) => p.user_id === m.id);
+    const isTimedOut = Boolean(m.timed_out_until && m.timed_out_until > Date.now() / 1000);
     const items: MenuItem[] = [];
     if (guild && canManageRoles && canTarget) {
       items.push({
@@ -769,6 +920,26 @@ export function Shell({
     if (guild && m.id !== user.id && canTarget && (canKickPerm || canBanPerm)) {
       if (items.length) items.push("separator");
       if (canKickPerm) {
+        if (isTimedOut) {
+          items.push({
+            label: "Remove Timeout",
+            icon: <Clock size={14} strokeWidth={1.8} />,
+            onSelect: () => timeoutMember(m.id, m.username, 0),
+          });
+        } else {
+          items.push(
+            {
+              label: "Timeout (5 minutes)",
+              icon: <Clock size={14} strokeWidth={1.8} />,
+              onSelect: () => timeoutMember(m.id, m.username, 300),
+            },
+            {
+              label: "Timeout (1 hour)",
+              icon: <Clock size={14} strokeWidth={1.8} />,
+              onSelect: () => timeoutMember(m.id, m.username, 3600),
+            },
+          );
+        }
         items.push({
           label: "Kick member",
           icon: <UserMinus size={14} strokeWidth={1.8} />,
@@ -828,6 +999,15 @@ export function Shell({
               icon: <UserIcon size={14} strokeWidth={1.8} />,
               onSelect: () => openProfileFor(m.id, m.username, { x: e.clientX, y: e.clientY }),
             },
+            ...(m.id !== user.id && m.online && (fr || canPokeGuild)
+              ? [
+                  {
+                    label: "Poke User",
+                    icon: <BellRing size={14} strokeWidth={1.8} />,
+                    onSelect: () => setPokeTarget({ id: m.id, username: m.username, guildId }),
+                  },
+                ]
+              : []),
             ...(m.id !== user.id
               ? [
                   {
@@ -874,7 +1054,14 @@ export function Shell({
           openContextMenu(e, ctx);
         }}
       >
-        <Avatar name={m.username} userId={m.id} avatarUpdatedAt={m.avatar_updated_at} size={32} online={m.online} />
+        <Avatar
+          name={m.username}
+          userId={m.id}
+          avatarUpdatedAt={m.avatar_updated_at}
+          size={32}
+          online={m.online}
+          presenceStatus={m.presence_status}
+        />
         <div className="mem-stack">
           <div className="mem-info">
             <b style={topRole ? { color: topRole.color } : undefined}>{m.username}</b>
@@ -886,6 +1073,7 @@ export function Shell({
                 {topRole.name}
               </span>
             )}
+            {isTimedOut && <span className="v-flag danger" title="Timed out"><Clock size={12} strokeWidth={2} /></span>}
             {m.server_muted && <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>}
             {m.server_deafened && <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>}
           </div>
@@ -911,6 +1099,338 @@ export function Shell({
       </div>
     );
   };
+
+  const renderTextChannel = (c: Channel) => {
+    const unread = unreadChannels[c.id] ?? 0;
+    const active = guildView === "chat" && textChannel?.id === c.id;
+    return (
+      <div
+        key={c.id}
+        className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
+        onContextMenu={(e) =>
+          openContextMenu(e, [
+            { kind: "header", label: `#${c.name}` },
+            { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
+            {
+              label: "Copy Channel Name",
+              icon: <Copy size={14} strokeWidth={1.8} />,
+              onSelect: () => { void navigator.clipboard?.writeText(`#${c.name}`); toast("Copied"); },
+            },
+            ...(canManageChannels && guild
+              ? [
+                  "separator" as const,
+                  {
+                    label: "Channel Settings & Permissions",
+                    icon: <SlidersHorizontal size={14} strokeWidth={1.8} />,
+                    onSelect: () => setEditingChannel(c),
+                  },
+                  {
+                    label: "Rename Channel",
+                    icon: <Pencil size={14} strokeWidth={1.8} />,
+                    onSelect: () =>
+                      setRename({
+                        title: "Rename channel",
+                        initial: c.name,
+                        save: async (name) => {
+                          await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                          toast("Channel renamed");
+                        },
+                      }),
+                  },
+                  {
+                    label: "Delete Channel",
+                    icon: <Trash2 size={14} strokeWidth={1.8} />,
+                    destructive: true,
+                    onSelect: () =>
+                      setConfirm({
+                        title: `Delete #${c.name}?`,
+                        description: "Messages in this channel will be permanently removed.",
+                        confirmLabel: "Delete channel",
+                        destructive: true,
+                        run: async () => {
+                          await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                          toast("Channel deleted");
+                        },
+                      }),
+                  },
+                ]
+              : []),
+          ])
+        }
+      >
+        <button type="button" className="chan-btn" onClick={() => openText(c)}>
+          <Hash size={16} strokeWidth={1.8} />
+          <span className="nav-label">{c.name}</span>
+          {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+        </button>
+        {canManageChannels && guild && (
+          <div className="chan-acts">
+            <button
+              type="button"
+              title="Channel settings & permissions"
+              aria-label={`Settings for #${c.name}`}
+              onClick={() => setEditingChannel(c)}
+            >
+              <SlidersHorizontal size={13} strokeWidth={1.8} />
+            </button>
+            <button
+              type="button"
+              className="danger"
+              title="Delete channel"
+              aria-label={`Delete #${c.name}`}
+              onClick={() =>
+                setConfirm({
+                  title: `Delete #${c.name}?`,
+                  description: "Messages in this channel will be permanently removed.",
+                  confirmLabel: "Delete channel",
+                  destructive: true,
+                  run: async () => {
+                    await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                    toast("Channel deleted");
+                  },
+                })
+              }
+            >
+              <Trash2 size={13} strokeWidth={1.8} />
+            </button>
+          </div>
+        )}
+      </div>
+    );
+  };
+
+  const renderVoiceChannel = (c: Channel) => {
+    const inside = byChannel.get(c.id) ?? [];
+    const here = v.channel?.id === c.id && v.status !== "idle";
+    const isAfk = guild?.afk_channel_id === c.id;
+    return (
+      <div key={c.id}>
+        <div
+          className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}
+          onContextMenu={(e) =>
+            openContextMenu(e, [
+              { kind: "header", label: c.name },
+              {
+                label: here ? "View Voice Room" : "Join Voice Channel",
+                icon: <Volume2 size={14} strokeWidth={1.8} />,
+                onSelect: () => (here ? setGuildView("voice") : openVoice(c)),
+              },
+              ...(canManageChannels && guild
+                ? [
+                    "separator" as const,
+                    {
+                      label: "Voice Settings & Permissions",
+                      icon: <SlidersHorizontal size={14} strokeWidth={1.8} />,
+                      onSelect: () => setEditingChannel(c),
+                    },
+                    {
+                      label: "Rename Voice Channel",
+                      icon: <Pencil size={14} strokeWidth={1.8} />,
+                      onSelect: () =>
+                        setRename({
+                          title: "Rename voice channel",
+                          initial: c.name,
+                          save: async (name) => {
+                            await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                            toast("Channel renamed");
+                          },
+                        }),
+                    },
+                    {
+                      label: "Delete Voice Channel",
+                      icon: <Trash2 size={14} strokeWidth={1.8} />,
+                      destructive: true,
+                      onSelect: () =>
+                        setConfirm({
+                          title: `Delete ${c.name}?`,
+                          description: "This voice channel will be permanently removed.",
+                          confirmLabel: "Delete channel",
+                          destructive: true,
+                          run: async () => {
+                            await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                            toast("Channel deleted");
+                          },
+                        }),
+                    },
+                  ]
+                : []),
+            ])
+          }
+        >
+          <button
+            type="button"
+            className="chan-btn"
+            onClick={() => (here ? (setGuildView("voice"), setMobileNav(false)) : openVoice(c))}
+          >
+            {c.has_password ? <Lock size={14} strokeWidth={2} /> : <Volume2 size={16} strokeWidth={1.8} />}
+            <span className="nav-label">{c.name}</span>
+            {isAfk && <span className="chan-mini-tag">AFK</span>}
+            {c.user_limit && c.user_limit > 0 ? (
+              <span className="chan-limit-tag">{inside.length}/{c.user_limit}</span>
+            ) : null}
+          </button>
+          {canManageChannels && guild && (
+            <div className="chan-acts">
+              <button
+                type="button"
+                title="Voice settings & permissions"
+                aria-label={`Settings for ${c.name}`}
+                onClick={() => setEditingChannel(c)}
+              >
+                <SlidersHorizontal size={13} strokeWidth={1.8} />
+              </button>
+              <button
+                type="button"
+                className="danger"
+                title="Delete channel"
+                aria-label={`Delete ${c.name}`}
+                onClick={() =>
+                  setConfirm({
+                    title: `Delete ${c.name}?`,
+                    description: "This voice channel will be permanently removed.",
+                    confirmLabel: "Delete channel",
+                    destructive: true,
+                    run: async () => {
+                      await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                      toast("Channel deleted");
+                    },
+                  })
+                }
+              >
+                <Trash2 size={13} strokeWidth={1.8} />
+              </button>
+            </div>
+          )}
+        </div>
+        {inside.map((p) => {
+          const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
+          const mem = members.find((x) => x.id === p.user_id);
+          const isSelf = p.user_id === user.id;
+          const localMuted = !isSelf && voice.isUserMuted(p.user_id);
+          const vol = voice.getUserVolume(p.user_id);
+          const srvMuted = Boolean(p.server_muted ?? mem?.server_muted);
+          const srvDeaf = Boolean(p.server_deafened ?? mem?.server_deafened);
+          const otherVoice = voiceChannels.filter((vc) => vc.id !== c.id);
+          const canTarget = Boolean(mem && !isSelf && canActOn(mem));
+          return (
+            <div
+              className={"vmember" + (speaking ? " speaking" : "")}
+              key={p.user_id}
+              onClick={(e) => {
+                const r = e.currentTarget.getBoundingClientRect();
+                openProfileFor(p.user_id, p.username, { x: r.right + 8, y: r.top });
+              }}
+              onContextMenu={(e) => {
+                const ctx: CtxItem[] = [
+                  { kind: "header", label: p.username },
+                  {
+                    label: "View Profile",
+                    icon: <UserIcon size={14} strokeWidth={1.8} />,
+                    onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
+                  },
+                ];
+                if (!isSelf) {
+                  if (canPokeGuild) {
+                    ctx.push({
+                      label: "Poke User",
+                      icon: <BellRing size={14} strokeWidth={1.8} />,
+                      onSelect: () => setPokeTarget({ id: p.user_id, username: p.username, guildId }),
+                    });
+                  }
+                  ctx.push(
+                    "separator",
+                    {
+                      label: localMuted ? "Unmute for Me" : "Mute for Me (Local)",
+                      icon: localMuted ? <Volume2 size={14} strokeWidth={1.8} /> : <VolumeX size={14} strokeWidth={1.8} />,
+                      onSelect: () => voice.setUserMuted(p.user_id, !localMuted),
+                    },
+                    {
+                      label: `Volume: 50%${!localMuted && vol === 50 ? " ✓" : ""}`,
+                      icon: <Volume2 size={14} strokeWidth={1.8} />,
+                      onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 50); },
+                    },
+                    {
+                      label: `Volume: 100%${!localMuted && vol === 100 ? " ✓" : ""}`,
+                      icon: <Volume2 size={14} strokeWidth={1.8} />,
+                      onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 100); },
+                    },
+                    {
+                      label: `Volume: 150% Boost${!localMuted && vol === 150 ? " ✓" : ""}`,
+                      icon: <Volume2 size={14} strokeWidth={1.8} />,
+                      onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 150); },
+                    },
+                    {
+                      label: `Volume: 200% Max Boost${!localMuted && vol === 200 ? " ✓" : ""}`,
+                      icon: <Volume2 size={14} strokeWidth={1.8} />,
+                      onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 200); },
+                    },
+                  );
+                }
+                if (canTarget && (canVoiceMute || canVoiceDeafen || canVoiceMove)) {
+                  ctx.push("separator", { kind: "header", label: "Voice Moderation" });
+                  if (canVoiceMute) {
+                    ctx.push({
+                      label: srvMuted ? "Remove Server Mute" : "Server Mute",
+                      icon: <MicOff size={14} strokeWidth={1.8} />,
+                      onSelect: () => moderateVoice(p.user_id, { server_muted: !srvMuted }),
+                    });
+                  }
+                  if (canVoiceDeafen) {
+                    ctx.push({
+                      label: srvDeaf ? "Remove Server Deafen" : "Server Deafen",
+                      icon: <HeadphoneOff size={14} strokeWidth={1.8} />,
+                      onSelect: () => moderateVoice(p.user_id, { server_deafened: !srvDeaf }),
+                    });
+                  }
+                  if (canVoiceMove) {
+                    for (const dest of otherVoice) {
+                      ctx.push({
+                        label: `Move to ${dest.name}`,
+                        icon: <ArrowRightLeft size={14} strokeWidth={1.8} />,
+                        onSelect: () => moderateVoice(p.user_id, { move_channel_id: dest.id }),
+                      });
+                    }
+                    ctx.push({
+                      label: "Disconnect from Voice",
+                      icon: <PhoneOff size={14} strokeWidth={1.8} />,
+                      destructive: true,
+                      onSelect: () => moderateVoice(p.user_id, { disconnect: true }),
+                    });
+                  }
+                }
+                openContextMenu(e, ctx);
+              }}
+            >
+              <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} size={22} speaking={speaking} />
+              <span className="nav-label" style={mem?.roles?.[0] ? { color: mem.roles[0].color } : undefined}>
+                {p.username}
+              </span>
+              <span className="vmember-flags">
+                {p.priority && <Star size={11} className="v-badge-prio" fill="currentColor" />}
+                {srvMuted ? (
+                  <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>
+                ) : p.self_muted ? (
+                  <span className="v-flag" title="Muted"><MicOff size={12} strokeWidth={2} /></span>
+                ) : null}
+                {srvDeaf ? (
+                  <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
+                ) : p.self_deafened ? (
+                  <span className="v-flag" title="Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
+                ) : null}
+                {localMuted && (
+                  <span className="v-flag danger" title="Muted for you"><VolumeX size={12} strokeWidth={2} /></span>
+                )}
+              </span>
+            </div>
+          );
+        })}
+      </div>
+    );
+  };
+
+  const validCatIds = new Set(categories.map((cat) => cat.id));
+  const uncatText = textChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
+  const uncatVoice = voiceChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
 
   return (
     <div className="shell">
@@ -952,25 +1472,20 @@ export function Shell({
                     ...(isOwner
                       ? [
                           {
+                            label: "Server Settings",
+                            icon: <Settings size={14} strokeWidth={1.8} />,
+                            onSelect: () => {
+                              selectGuild(g.id);
+                              setServerSettingsTab("overview");
+                            },
+                          },
+                          {
                             label: "Roles & Permissions",
                             icon: <Shield size={14} strokeWidth={1.8} />,
                             onSelect: () => {
                               selectGuild(g.id);
-                              setDialog("roles");
+                              setServerSettingsTab("roles");
                             },
-                          },
-                          {
-                            label: "Rename Server",
-                            icon: <Pencil size={14} strokeWidth={1.8} />,
-                            onSelect: () =>
-                              setRename({
-                                title: "Rename server",
-                                initial: g.name,
-                                save: async (name) => {
-                                  await api(`/guilds/${g.id}`, "PATCH", { name });
-                                  toast("Server renamed");
-                                },
-                              }),
                           },
                         ]
                       : []),
@@ -1114,7 +1629,14 @@ export function Shell({
                         ]);
                       }}
                     >
-                      <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={28} online={f.online} />
+                      <Avatar
+                        name={f.username}
+                        userId={f.id}
+                        avatarUpdatedAt={f.avatar_updated_at}
+                        size={28}
+                        online={f.online}
+                        presenceStatus={f.presence_status}
+                      />
                       <div className="dm-meta">
                         <span className="nav-label">{f.username}</span>
                         {f.activity && <small className="dm-sub">Playing {f.activity.name}</small>}
@@ -1143,344 +1665,105 @@ export function Shell({
             </div>
 
             <div className="side-scroll">
-              <div className="sec-head">
-                <span>Text Channels</span>
-                {canManageChannels && (
-                  <button type="button" className="sec-add" title="Create text channel" aria-label="Create text channel" onClick={() => openCreateChannel("text")}>
-                    <Plus size={14} strokeWidth={2} />
-                  </button>
-                )}
-              </div>
-
-              {textChannels.map((c) => {
-                const unread = unreadChannels[c.id] ?? 0;
-                const active = guildView === "chat" && textChannel?.id === c.id;
-                return (
-                  <div
-                    key={c.id}
-                    className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
-                    onContextMenu={(e) =>
-                      openContextMenu(e, [
-                        { kind: "header", label: `#${c.name}` },
-                        { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
-                        {
-                          label: "Copy Channel Name",
-                          icon: <Copy size={14} strokeWidth={1.8} />,
-                          onSelect: () => { void navigator.clipboard?.writeText(`#${c.name}`); toast("Copied"); },
-                        },
-                        ...(canManageChannels
-                          ? [
-                              "separator" as const,
-                              {
-                                label: "Rename Channel",
-                                icon: <Pencil size={14} strokeWidth={1.8} />,
-                                onSelect: () =>
-                                  setRename({
-                                    title: "Rename channel",
-                                    initial: c.name,
-                                    save: async (name) => {
-                                      await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
-                                      toast("Channel renamed");
-                                    },
-                                  }),
-                              },
-                              {
-                                label: "Delete Channel",
-                                icon: <Trash2 size={14} strokeWidth={1.8} />,
-                                destructive: true,
-                                onSelect: () =>
-                                  setConfirm({
-                                    title: `Delete #${c.name}?`,
-                                    description: "Messages in this channel will be permanently removed.",
-                                    confirmLabel: "Delete channel",
-                                    destructive: true,
-                                    run: async () => {
-                                      await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                                      toast("Channel deleted");
-                                    },
-                                  }),
-                              },
-                            ]
-                          : []),
-                      ])
-                    }
-                  >
-                    <button type="button" className="chan-btn" onClick={() => openText(c)}>
-                      <Hash size={16} strokeWidth={1.8} />
-                      <span className="nav-label">{c.name}</span>
-                      {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
-                    </button>
+              {(uncatText.length > 0 || categories.length === 0) && (
+                <>
+                  <div className="sec-head">
+                    <span>Text Channels</span>
                     {canManageChannels && (
-                      <div className="chan-acts">
-                        <button
-                          type="button"
-                          title="Rename channel"
-                          aria-label={`Rename #${c.name}`}
-                          onClick={() =>
-                            setRename({
-                              title: "Rename channel",
-                              initial: c.name,
-                              save: async (name) => {
-                                await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
-                                toast("Channel renamed");
-                              },
-                            })
-                          }
-                        >
-                          <Pencil size={13} strokeWidth={1.8} />
-                        </button>
-                        <button
-                          type="button"
-                          className="danger"
-                          title="Delete channel"
-                          aria-label={`Delete #${c.name}`}
-                          onClick={() =>
-                            setConfirm({
-                              title: `Delete #${c.name}?`,
-                              description: "Messages in this channel will be permanently removed.",
-                              confirmLabel: "Delete channel",
-                              destructive: true,
-                              run: async () => {
-                                await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                                toast("Channel deleted");
-                              },
-                            })
-                          }
-                        >
-                          <Trash2 size={13} strokeWidth={1.8} />
-                        </button>
-                      </div>
+                      <button type="button" className="sec-add" title="Create text channel" aria-label="Create text channel" onClick={() => openCreateChannel("text")}>
+                        <Plus size={14} strokeWidth={2} />
+                      </button>
                     )}
                   </div>
-                );
-              })}
+                  {uncatText.map(renderTextChannel)}
+                </>
+              )}
 
-              <div className="sec-head">
-                <span>Voice Channels</span>
-                {canManageChannels && (
-                  <button type="button" className="sec-add" title="Create voice channel" aria-label="Create voice channel" onClick={() => openCreateChannel("voice")}>
-                    <Plus size={14} strokeWidth={2} />
-                  </button>
-                )}
-              </div>
+              {(uncatVoice.length > 0 || categories.length === 0) && (
+                <>
+                  <div className="sec-head">
+                    <span>Voice Channels</span>
+                    {canManageChannels && (
+                      <button type="button" className="sec-add" title="Create voice channel" aria-label="Create voice channel" onClick={() => openCreateChannel("voice")}>
+                        <Plus size={14} strokeWidth={2} />
+                      </button>
+                    )}
+                  </div>
+                  {uncatVoice.map(renderVoiceChannel)}
+                </>
+              )}
 
-              {voiceChannels.map((c) => {
-                const inside = byChannel.get(c.id) ?? [];
-                const here = v.channel?.id === c.id && v.status !== "idle";
+              {categories.map((cat) => {
+                const collapsed = Boolean(collapsedCats[cat.id]);
+                const catChans = channels.filter((c) => c.category_id === cat.id);
                 return (
-                  <div key={c.id}>
+                  <div key={cat.id} className="cat-group">
                     <div
-                      className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}
-                      onContextMenu={(e) =>
+                      className="sec-head cat-head"
+                      onContextMenu={(e) => {
+                        if (!canManageChannels) return;
                         openContextMenu(e, [
-                          { kind: "header", label: c.name },
+                          { kind: "header", label: cat.name },
                           {
-                            label: here ? "View Voice Room" : "Join Voice Channel",
-                            icon: <Volume2 size={14} strokeWidth={1.8} />,
-                            onSelect: () => (here ? setGuildView("voice") : openVoice(c)),
+                            label: "Create Channel in Category",
+                            icon: <Plus size={14} strokeWidth={1.8} />,
+                            onSelect: () => openCreateChannel("text", cat.id),
                           },
-                          ...(canManageChannels
-                            ? [
-                                "separator" as const,
-                                {
-                                  label: "Rename Voice Channel",
-                                  icon: <Pencil size={14} strokeWidth={1.8} />,
-                                  onSelect: () =>
-                                    setRename({
-                                      title: "Rename voice channel",
-                                      initial: c.name,
-                                      save: async (name) => {
-                                        await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
-                                        toast("Channel renamed");
-                                      },
-                                    }),
+                          {
+                            label: "Rename Category",
+                            icon: <Pencil size={14} strokeWidth={1.8} />,
+                            onSelect: () =>
+                              setRename({
+                                title: "Rename category",
+                                initial: cat.name,
+                                save: async (name) => {
+                                  await api(`/guilds/${guild.id}/categories/${cat.id}`, "PATCH", { name });
+                                  toast("Category renamed");
                                 },
-                                {
-                                  label: "Delete Voice Channel",
-                                  icon: <Trash2 size={14} strokeWidth={1.8} />,
-                                  destructive: true,
-                                  onSelect: () =>
-                                    setConfirm({
-                                      title: `Delete ${c.name}?`,
-                                      description: "This voice channel will be permanently removed.",
-                                      confirmLabel: "Delete channel",
-                                      destructive: true,
-                                      run: async () => {
-                                        await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                                        toast("Channel deleted");
-                                      },
-                                    }),
+                              }),
+                          },
+                          "separator",
+                          {
+                            label: "Delete Category",
+                            icon: <Trash2 size={14} strokeWidth={1.8} />,
+                            destructive: true,
+                            onSelect: () =>
+                              setConfirm({
+                                title: `Delete category "${cat.name}"?`,
+                                description: "Channels inside will be kept and moved to uncategorized.",
+                                confirmLabel: "Delete",
+                                destructive: true,
+                                run: async () => {
+                                  await api(`/guilds/${guild.id}/categories/${cat.id}`, "DELETE");
+                                  toast("Category deleted");
                                 },
-                              ]
-                            : []),
-                        ])
-                      }
+                              }),
+                          },
+                        ]);
+                      }}
                     >
                       <button
                         type="button"
-                        className="chan-btn"
-                        onClick={() => (here ? (setGuildView("voice"), setMobileNav(false)) : openVoice(c))}
+                        className="cat-toggle"
+                        onClick={() => setCollapsedCats((prev) => ({ ...prev, [cat.id]: !prev[cat.id] }))}
                       >
-                        <Volume2 size={16} strokeWidth={1.8} />
-                        <span className="nav-label">{c.name}</span>
+                        {collapsed ? <ChevronRight size={12} strokeWidth={2.2} /> : <ChevronDown size={12} strokeWidth={2.2} />}
+                        <span>{cat.name}</span>
                       </button>
                       {canManageChannels && (
-                        <div className="chan-acts">
-                          <button
-                            type="button"
-                            title="Rename channel"
-                            aria-label={`Rename ${c.name}`}
-                            onClick={() =>
-                              setRename({
-                                title: "Rename voice channel",
-                                initial: c.name,
-                                save: async (name) => {
-                                  await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
-                                  toast("Channel renamed");
-                                },
-                              })
-                            }
-                          >
-                            <Pencil size={13} strokeWidth={1.8} />
-                          </button>
-                          <button
-                            type="button"
-                            className="danger"
-                            title="Delete channel"
-                            aria-label={`Delete ${c.name}`}
-                            onClick={() =>
-                              setConfirm({
-                                title: `Delete ${c.name}?`,
-                                description: "This voice channel will be permanently removed.",
-                                confirmLabel: "Delete channel",
-                                destructive: true,
-                                run: async () => {
-                                  await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                                  toast("Channel deleted");
-                                },
-                              })
-                            }
-                          >
-                            <Trash2 size={13} strokeWidth={1.8} />
-                          </button>
-                        </div>
+                        <button
+                          type="button"
+                          className="sec-add"
+                          title={`Add channel to ${cat.name}`}
+                          aria-label={`Add channel to ${cat.name}`}
+                          onClick={() => openCreateChannel("text", cat.id)}
+                        >
+                          <Plus size={14} strokeWidth={2} />
+                        </button>
                       )}
                     </div>
-                    {inside.map((p) => {
-                      const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
-                      const mem = members.find((x) => x.id === p.user_id);
-                      const isSelf = p.user_id === user.id;
-                      const localMuted = !isSelf && voice.isUserMuted(p.user_id);
-                      const vol = voice.getUserVolume(p.user_id);
-                      const srvMuted = Boolean(p.server_muted ?? mem?.server_muted);
-                      const srvDeaf = Boolean(p.server_deafened ?? mem?.server_deafened);
-                      const otherVoice = voiceChannels.filter((vc) => vc.id !== c.id);
-                      const canTarget = Boolean(mem && !isSelf && canActOn(mem));
-                      return (
-                        <div
-                          className={"vmember" + (speaking ? " speaking" : "")}
-                          key={p.user_id}
-                          onClick={(e) => {
-                            const r = e.currentTarget.getBoundingClientRect();
-                            openProfileFor(p.user_id, p.username, { x: r.right + 8, y: r.top });
-                          }}
-                          onContextMenu={(e) => {
-                            const ctx: CtxItem[] = [
-                              { kind: "header", label: p.username },
-                              {
-                                label: "View Profile",
-                                icon: <UserIcon size={14} strokeWidth={1.8} />,
-                                onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
-                              },
-                            ];
-                            if (!isSelf) {
-                              ctx.push(
-                                "separator",
-                                {
-                                  label: localMuted ? "Unmute for Me" : "Mute for Me (Local)",
-                                  icon: localMuted ? <Volume2 size={14} strokeWidth={1.8} /> : <VolumeX size={14} strokeWidth={1.8} />,
-                                  onSelect: () => voice.setUserMuted(p.user_id, !localMuted),
-                                },
-                                {
-                                  label: `Volume: 50%${!localMuted && vol === 50 ? " ✓" : ""}`,
-                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
-                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 50); },
-                                },
-                                {
-                                  label: `Volume: 100%${!localMuted && vol === 100 ? " ✓" : ""}`,
-                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
-                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 100); },
-                                },
-                                {
-                                  label: `Volume: 150% Boost${!localMuted && vol === 150 ? " ✓" : ""}`,
-                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
-                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 150); },
-                                },
-                                {
-                                  label: `Volume: 200% Max Boost${!localMuted && vol === 200 ? " ✓" : ""}`,
-                                  icon: <Volume2 size={14} strokeWidth={1.8} />,
-                                  onSelect: () => { voice.setUserMuted(p.user_id, false); voice.setUserVolume(p.user_id, 200); },
-                                },
-                              );
-                            }
-                            if (canTarget && (canVoiceMute || canVoiceDeafen || canVoiceMove)) {
-                              ctx.push("separator", { kind: "header", label: "Voice Moderation" });
-                              if (canVoiceMute) {
-                                ctx.push({
-                                  label: srvMuted ? "Remove Server Mute" : "Server Mute",
-                                  icon: <MicOff size={14} strokeWidth={1.8} />,
-                                  onSelect: () => moderateVoice(p.user_id, { server_muted: !srvMuted }),
-                                });
-                              }
-                              if (canVoiceDeafen) {
-                                ctx.push({
-                                  label: srvDeaf ? "Remove Server Deafen" : "Server Deafen",
-                                  icon: <HeadphoneOff size={14} strokeWidth={1.8} />,
-                                  onSelect: () => moderateVoice(p.user_id, { server_deafened: !srvDeaf }),
-                                });
-                              }
-                              if (canVoiceMove) {
-                                for (const dest of otherVoice) {
-                                  ctx.push({
-                                    label: `Move to ${dest.name}`,
-                                    icon: <ArrowRightLeft size={14} strokeWidth={1.8} />,
-                                    onSelect: () => moderateVoice(p.user_id, { move_channel_id: dest.id }),
-                                  });
-                                }
-                                ctx.push({
-                                  label: "Disconnect from Voice",
-                                  icon: <PhoneOff size={14} strokeWidth={1.8} />,
-                                  destructive: true,
-                                  onSelect: () => moderateVoice(p.user_id, { disconnect: true }),
-                                });
-                              }
-                            }
-                            openContextMenu(e, ctx);
-                          }}
-                        >
-                          <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} size={22} speaking={speaking} />
-                          <span className="nav-label" style={mem?.roles?.[0] ? { color: mem.roles[0].color } : undefined}>
-                            {p.username}
-                          </span>
-                          <span className="vmember-flags">
-                            {p.priority && <Star size={11} className="v-badge-prio" fill="currentColor" />}
-                            {srvMuted ? (
-                              <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>
-                            ) : p.self_muted ? (
-                              <span className="v-flag" title="Muted"><MicOff size={12} strokeWidth={2} /></span>
-                            ) : null}
-                            {srvDeaf ? (
-                              <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
-                            ) : p.self_deafened ? (
-                              <span className="v-flag" title="Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>
-                            ) : null}
-                            {localMuted && (
-                              <span className="v-flag danger" title="Muted for you"><VolumeX size={12} strokeWidth={2} /></span>
-                            )}
-                          </span>
-                        </div>
-                      );
-                    })}
+                    {!collapsed &&
+                      catChans.map((c) => (c.kind === "voice" ? renderVoiceChannel(c) : renderTextChannel(c)))}
                   </div>
                 );
               })}
@@ -1518,9 +1801,25 @@ export function Shell({
                 size="sm"
                 variant={v.sharing ? "primary" : "ghost"}
                 icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
-                title={v.sharing ? "Stop screen share" : "Share screen"}
+                title={v.sharing ? "Stop screen share" : "Share screen (choose quality & audio)"}
                 aria-label={v.sharing ? "Stop screen share" : "Share screen"}
-                onClick={() => void voice.toggleShare()}
+                onClick={() => (v.sharing ? void voice.toggleShare() : setStreamPickerOpen(true))}
+              />
+              <Button
+                size="sm"
+                variant="ghost"
+                icon={<Music size={15} strokeWidth={1.8} />}
+                title="Soundboard"
+                aria-label="Open soundboard"
+                onClick={() => setSoundboardOpen(true)}
+              />
+              <Button
+                size="sm"
+                variant={v.whispering ? "danger" : "ghost"}
+                icon={<Radio size={15} strokeWidth={1.8} />}
+                title={v.whispering ? "Stop Whisper" : "Whisper Lists"}
+                aria-label="Whisper lists"
+                onClick={() => (v.whispering ? void voice.stopWhisper() : setWhisperOpen(true))}
               />
               <Button
                 size="sm"
@@ -1549,6 +1848,11 @@ export function Shell({
                 icon: <Copy size={14} strokeWidth={1.8} />,
                 onSelect: () => { void navigator.clipboard?.writeText(user.username); toast("Username copied"); },
               },
+              { kind: "header", label: "Presence Status" },
+              { label: `Online${(user.presence_status ?? "online") === "online" ? " ✓" : ""}`, onSelect: () => changePresence("online") },
+              { label: `Idle (AFK)${user.presence_status === "idle" ? " ✓" : ""}`, onSelect: () => changePresence("idle") },
+              { label: `Do Not Disturb${user.presence_status === "dnd" ? " ✓" : ""}`, onSelect: () => changePresence("dnd") },
+              { label: `Invisible${user.presence_status === "invisible" ? " ✓" : ""}`, onSelect: () => changePresence("invisible") },
               "separator",
               {
                 label: v.muted ? "Unmute Microphone" : "Mute Microphone",
@@ -1574,10 +1878,17 @@ export function Shell({
             aria-label="Open your profile"
             onClick={(e) => {
               const r = e.currentTarget.getBoundingClientRect();
-              openProfileFor(user.id, user.username, { x: r.left, y: r.top - 260 });
+              openProfileFor(user.id, user.username, { x: r.left, y: r.top - 290 });
             }}
           >
-            <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={32} online={conn === "open"} />
+            <Avatar
+              name={user.username}
+              userId={user.id}
+              avatarUpdatedAt={user.avatar_updated_at}
+              size={32}
+              online={conn === "open"}
+              presenceStatus={conn === "open" ? (user.presence_status ?? "online") : "offline"}
+            />
             <div className="user-meta">
               <b>{user.username}</b>
               {conn !== "open" ? (
@@ -1588,7 +1899,16 @@ export function Shell({
                   <span>Playing {act.current.name}</span>
                 </small>
               ) : (
-                <small dir="auto">{user.status_text || "Online"}</small>
+                <small dir="auto">
+                  {user.status_text ||
+                    (user.presence_status === "dnd"
+                      ? "Do Not Disturb"
+                      : user.presence_status === "idle"
+                        ? "Idle"
+                        : user.presence_status === "invisible"
+                          ? "Invisible"
+                          : "Online")}
+                </small>
               )}
             </div>
           </button>
@@ -1719,6 +2039,9 @@ export function Shell({
             myPerms={myPerms}
             onModerate={moderateVoice}
             onOpenProfile={openProfileFor}
+            onOpenSoundboard={() => setSoundboardOpen(true)}
+            onOpenWhisper={() => setWhisperOpen(true)}
+            onOpenStreamPicker={() => setStreamPickerOpen(true)}
           />
         ) : textChannel ? (
           <>
@@ -1731,6 +2054,14 @@ export function Shell({
                 <h2>{textChannel.name}</h2>
               </div>
               <div className="head-actions">
+                <Button
+                  size="sm"
+                  variant={pinsOpen ? "secondary" : "ghost"}
+                  icon={<Pin size={15} strokeWidth={1.8} />}
+                  title="Pinned messages"
+                  aria-label="Pinned messages"
+                  onClick={() => setPinsOpen((o) => !o)}
+                />
                 <Button
                   size="sm"
                   variant={searchOpen ? "secondary" : "ghost"}
@@ -1757,17 +2088,31 @@ export function Shell({
                 canModerate={canManageMessages}
                 mentionUsers={members}
                 avatarVersions={avatarVersions}
+                guildEmojis={emojis}
+                pinsOpen={pinsOpen}
+                onClosePins={() => setPinsOpen(false)}
+                onOpenThread={setActiveThread}
                 searchOpen={searchOpen}
                 onSetSearchOpen={setSearchOpen}
                 onOpenProfile={openProfileFor}
               />
-              {showMembers && (
-                <aside className="members-pane" aria-label="Server members">
-                  {onlineMembers.length > 0 && <div className="sec-head"><span>Online — {onlineMembers.length}</span></div>}
-                  {onlineMembers.map(renderMember)}
-                  {offlineMembers.length > 0 && <div className="sec-head"><span>Offline — {offlineMembers.length}</span></div>}
-                  {offlineMembers.map(renderMember)}
-                </aside>
+              {activeThread ? (
+                <ThreadPanel
+                  thread={activeThread}
+                  selfName={user.username}
+                  avatarVersions={avatarVersions}
+                  guildEmojis={emojis}
+                  onClose={() => setActiveThread(null)}
+                />
+              ) : (
+                showMembers && (
+                  <aside className="members-pane" aria-label="Server members">
+                    {onlineMembers.length > 0 && <div className="sec-head"><span>Online — {onlineMembers.length}</span></div>}
+                    {onlineMembers.map(renderMember)}
+                    {offlineMembers.length > 0 && <div className="sec-head"><span>Offline — {offlineMembers.length}</span></div>}
+                    {offlineMembers.map(renderMember)}
+                  </aside>
+                )
               )}
             </div>
           </>
@@ -1795,22 +2140,48 @@ export function Shell({
       <ChannelDialog
         open={dialog === "channel"}
         guild={guild}
+        categories={categories}
         defaultKind={channelDefaultKind}
+        defaultCategoryId={channelDefaultCat}
         onClose={() => setDialog(null)}
         onDone={() => {
           setDialog(null);
           if (guild) void loadChannels(guild.id);
         }}
       />
-      <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
-      <RolesModal
-        open={dialog === "roles"}
+      <CategoryDialog
+        open={dialog === "category"}
         guild={guild}
-        roles={roles}
-        onReload={() => {
+        onDone={() => {
           if (guild) void loadChannels(guild.id);
         }}
         onClose={() => setDialog(null)}
+      />
+      <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
+      <ServerSettingsModal
+        open={!!serverSettingsTab}
+        initialTab={serverSettingsTab ?? "overview"}
+        guild={guild}
+        voiceChannels={voiceChannels}
+        roles={roles}
+        emojis={emojis}
+        sounds={sounds}
+        myPerms={myPerms}
+        onReloadAll={() => {
+          void loadGuilds();
+          if (guild) void loadChannels(guild.id);
+        }}
+        onClose={() => setServerSettingsTab(null)}
+      />
+      <ChannelSettingsModal
+        channel={editingChannel}
+        guild={guild}
+        categories={categories}
+        roles={roles}
+        onSaved={() => {
+          if (guild) void loadChannels(guild.id);
+        }}
+        onClose={() => setEditingChannel(null)}
       />
       <MemberRolesModal
         member={assignRolesFor}
@@ -1820,6 +2191,36 @@ export function Shell({
           if (guild) void loadChannels(guild.id);
         }}
         onClose={() => setAssignRolesFor(null)}
+      />
+      <StreamPickerModal
+        open={streamPickerOpen}
+        onClose={() => setStreamPickerOpen(false)}
+        onStart={(opts) => void voice.toggleShare(opts)}
+      />
+      <SoundboardModal
+        open={soundboardOpen}
+        guildId={guildId}
+        sounds={sounds}
+        canUse={canUseSoundboard}
+        onClose={() => setSoundboardOpen(false)}
+      />
+      <WhisperModal
+        open={whisperOpen}
+        guildId={guildId}
+        selfId={user.id}
+        members={members}
+        voiceChannels={voiceChannels}
+        onClose={() => setWhisperOpen(false)}
+      />
+      <ChannelPasswordModal
+        channel={pwChannel}
+        onClose={() => setPwChannel(null)}
+        onSubmit={(ch, pw) => openVoice(ch, pw)}
+      />
+      <PokeSendModal target={pokeTarget} onClose={() => setPokeTarget(null)} />
+      <PokeLayer
+        onPokeBack={(uid, uname, gid) => setPokeTarget({ id: uid, username: uname, guildId: gid })}
+        onOpenDm={(uid, uname, av) => openDm({ id: uid, username: uname, avatar_updated_at: av })}
       />
       <RenameDialog state={rename} onClose={() => setRename(null)} />
       <ConfirmDialog
@@ -1883,6 +2284,11 @@ export function Shell({
           if (!resolvedMiniProfile) return;
           moderateVoice(resolvedMiniProfile.id, { server_deafened: !resolvedMiniProfile.serverDeafened });
         }}
+        onPoke={() => {
+          if (!resolvedMiniProfile) return;
+          setPokeTarget({ id: resolvedMiniProfile.id, username: resolvedMiniProfile.username, guildId });
+        }}
+        onChangePresence={changePresence}
         onOpenSettings={() => setDialog("settings")}
       />
       <CallLayer />
@@ -1972,29 +2378,41 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
 function ChannelDialog({
   open,
   guild,
+  categories,
   defaultKind,
+  defaultCategoryId,
   onClose,
   onDone,
 }: {
   open: boolean;
   guild: Guild | null;
+  categories: ChannelCategory[];
   defaultKind: "text" | "voice";
+  defaultCategoryId: string;
   onClose: () => void;
   onDone: () => void;
 }) {
   const [name, setName] = useState("");
   const [kind, setKind] = useState<string>(defaultKind);
+  const [catId, setCatId] = useState<string>(defaultCategoryId);
   const [busy, setBusy] = useState(false);
 
   useEffect(() => {
-    if (open) setKind(defaultKind);
-  }, [defaultKind, open]);
+    if (open) {
+      setKind(defaultKind);
+      setCatId(defaultCategoryId);
+    }
+  }, [defaultCategoryId, defaultKind, open]);
 
   async function create() {
     if (!guild || !name.trim()) return;
     setBusy(true);
     try {
-      await api(`/guilds/${guild.id}/channels`, "POST", { name: name.trim(), kind });
+      await api(`/guilds/${guild.id}/channels`, "POST", {
+        name: name.trim(),
+        kind,
+        category_id: catId || undefined,
+      });
       setName("");
       onDone();
     } catch (e) {
@@ -2018,6 +2436,20 @@ function ChannelDialog({
           <label htmlFor="cname">Channel name</label>
           <Input id="cname" placeholder={kind === "text" ? "general-chat" : "Voice Lounge"} value={name} onValueChange={setName} autoFocus />
         </div>
+        {categories.length > 0 && (
+          <div className="field">
+            <label>Category</label>
+            <Select
+              aria-label="Channel category"
+              value={catId || "__none__"}
+              onValueChange={(v) => setCatId(v === "__none__" ? "" : v)}
+              items={[
+                { value: "__none__", label: "Uncategorized" },
+                ...categories.map((c) => ({ value: c.id, label: c.name })),
+              ]}
+            />
+          </div>
+        )}
         <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Channel</Button>
       </form>
     </Modal>

@@ -1,6 +1,6 @@
 import { useState } from "react";
 
-import { avatarUrl } from "../lib/api";
+import { avatarUrl, type PresenceStatus } from "../lib/api";
 import { hueFor } from "../lib/util";
 
 export function Avatar({
@@ -9,6 +9,7 @@ export function Avatar({
   avatarUpdatedAt,
   size = 36,
   online,
+  presenceStatus,
   speaking,
 }: {
   name: string;
@@ -16,12 +17,22 @@ export function Avatar({
   avatarUpdatedAt?: number | null;
   size?: number;
   online?: boolean;
+  presenceStatus?: PresenceStatus;
   speaking?: boolean;
 }) {
   const src = avatarUrl(userId, avatarUpdatedAt);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showImg = !!src && failedSrc !== src;
   const hue = hueFor(name);
+
+  const dotClass =
+    presenceStatus && presenceStatus !== "offline" && presenceStatus !== "invisible"
+      ? `presence st-${presenceStatus}`
+      : online !== undefined
+        ? "presence" + (online ? " on" : "")
+        : presenceStatus
+          ? "presence"
+          : null;
 
   return (
     <span
@@ -41,7 +52,7 @@ export function Avatar({
       ) : (
         name.slice(0, 1).toUpperCase()
       )}
-      {online !== undefined && <i className={"presence" + (online ? " on" : "")} />}
+      {dotClass && <i className={dotClass} />}
     </span>
   );
 }
