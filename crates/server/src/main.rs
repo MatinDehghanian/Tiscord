@@ -6,6 +6,7 @@ mod error;
 mod hub;
 mod livekit;
 mod remote;
+mod unfurl;
 mod uploads;
 
 use std::{
@@ -29,6 +30,7 @@ pub struct AppState {
     pub config: config::Config,
     pub hub: hub::Hub,
     pub auth_limiter: auth::AuthRateLimiter,
+    pub unfurl_cache: unfurl::UnfurlCache,
 }
 
 pub fn now() -> i64 {
@@ -78,6 +80,8 @@ pub fn router(state: AppState) -> Router {
             post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
         .route("/api/uploads/{id}", get(uploads::download))
+        .route("/api/link-preview", get(unfurl::preview))
+        .route("/api/link-preview/image", get(unfurl::preview_image))
         .route("/api/remote/request", post(remote::request))
         .route("/api/remote/{id}/respond", post(remote::respond))
         .route("/api/remote/{id}/token", post(remote::token))
@@ -119,6 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         hub: hub::Hub::default(),
         auth_limiter: auth::AuthRateLimiter::default(),
+        unfurl_cache: unfurl::UnfurlCache::default(),
     };
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
@@ -150,6 +155,7 @@ mod tests {
             config,
             hub: hub::Hub::default(),
             auth_limiter: auth::AuthRateLimiter::default(),
+            unfurl_cache: unfurl::UnfurlCache::default(),
         }
     }
 

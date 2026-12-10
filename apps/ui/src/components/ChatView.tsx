@@ -1,7 +1,19 @@
-import { Check, Download, FileArchive, FileText, Film, Hash, MessageSquare, Music, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
+import { Check, Download, ExternalLink, FileArchive, FileText, Film, Globe, Hash, MessageSquare, Music, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
-import { api, type Attachment, type Channel, type DmMessage, fetchAttachmentBlob, type Message, uploadFile, type User } from "../lib/api";
+import {
+  api,
+  type Attachment,
+  type Channel,
+  type DmMessage,
+  fetchAttachmentBlob,
+  fetchLinkPreview,
+  fetchLinkPreviewImage,
+  type LinkPreview,
+  type Message,
+  uploadFile,
+  type User,
+} from "../lib/api";
 import { on, send as sendWs } from "../lib/events";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
@@ -24,10 +36,105 @@ interface PendingFile {
   kind: "image" | "video" | "audio" | "file";
 }
 
-const URL_RE = /(https?:\/\/[^\s<]+)/g;
+const URL_RE = /(https?:\/\/[^\s<>"]+)/g;
 const blobCache = new Map<string, string>();
+const previewCache = new Map<string, LinkPreview | null>();
+const previewInflight = new Map<string, Promise<LinkPreview | null>>();
+const previewImgCache = new Map<string, string>();
 const formatBytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
+
+function stripTrailingPunct(raw: string): [string, string] {
+  const m = raw.match(/^(.*?)([.,!?;:)\]]+)$/);
+  return m && m[1].length > 8 ? [m[1], m[2]] : [raw, ""];
+}
+
+function extractUrls(text: string): string[] {
+  const found: string[] = [];
+  const seen = new Set<string>();
+  for (const match of text.matchAll(URL_RE)) {
+    const [clean] = stripTrailingPunct(match[1]);
+    if (!seen.has(clean)) {
+      seen.add(clean);
+      found.push(clean);
+      if (found.length >= 2) break;
+    }
+  }
+  return found;
+}
+
+function getLinkPreview(url: string): Promise<LinkPreview | null> {
+  if (previewCache.has(url)) return Promise.resolve(previewCache.get(url) ?? null);
+  let p = previewInflight.get(url);
+  if (!p) {
+    p = fetchLinkPreview(url)
+      .then((res) => {
+        previewCache.set(url, res);
+        previewInflight.delete(url);
+        return res;
+      })
+      .catch(() => {
+        previewCache.set(url, null);
+        previewInflight.delete(url);
+        return null;
+      });
+    previewInflight.set(url, p);
+  }
+  return p;
+}
+
+function LinkPreviewCard({ url }: { url: string }) {
+  const [data, setData] = useState<LinkPreview | null>(() => previewCache.get(url) ?? null);
+  const [imgSrc, setImgSrc] = useState<string | null>(() => {
+    const img = previewCache.get(url)?.image;
+    return img ? previewImgCache.get(img) ?? null : null;
+  });
+
+  useEffect(() => {
+    if (previewCache.has(url)) {
+      setData(previewCache.get(url) ?? null);
+      return;
+    }
+    let live = true;
+    void getLinkPreview(url).then((p) => { if (live) setData(p); });
+    return () => { live = false; };
+  }, [url]);
+
+  useEffect(() => {
+    const imgUrl = data?.image;
+    if (!imgUrl) return;
+    if (previewImgCache.has(imgUrl)) {
+      setImgSrc(previewImgCache.get(imgUrl) ?? null);
+      return;
+    }
+    let live = true;
+    fetchLinkPreviewImage(imgUrl)
+      .then((blob) => {
+        const obj = URL.createObjectURL(blob);
+        previewImgCache.set(imgUrl, obj);
+        if (live) setImgSrc(obj);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [data?.image]);
+
+  if (!data || (!data.title && !data.description && !imgSrc)) return null;
+
+  return (
+    <a className="link-card" href={data.url || url} target="_blank" rel="noopener noreferrer">
+      <div className="link-card-body">
+        <div className="link-site">
+          <Globe size={12} strokeWidth={1.8} />
+          <span>{data.site_name || new URL(url).hostname}</span>
+          <ExternalLink size={11} strokeWidth={1.8} />
+        </div>
+        {data.title && <div className="link-title">{data.title}</div>}
+        {data.description && <p className="link-desc">{data.description}</p>}
+      </div>
+      {imgSrc && <img className="link-img" src={imgSrc} alt="" loading="lazy" />}
+    </a>
+  );
+}
 
 function classifyMime(mime: string): PendingFile["kind"] {
   if (/^image\/(png|jpeg|gif|webp)$/i.test(mime)) return "image";
@@ -46,15 +153,20 @@ function fileIconFor(filename: string, mime: string) {
 function renderRichText(text: string): ReactNode {
   const parts = text.split(URL_RE);
   if (parts.length === 1) return text;
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <a key={idx} className="msg-link" href={part} target="_blank" rel="noopener noreferrer">
-        {part}
-      </a>
-    ) : (
-      part
-    ),
-  );
+  return parts.map((part, idx) => {
+    if (idx % 2 === 1) {
+      const [href, punct] = stripTrailingPunct(part);
+      return (
+        <span key={idx}>
+          <a className="msg-link" href={href} target="_blank" rel="noopener noreferrer">
+            {href}
+          </a>
+          {punct}
+        </span>
+      );
+    }
+    return part;
+  });
 }
 
 function AttachmentView({
@@ -470,6 +582,13 @@ function MessageTimeline({
                           {renderRichText(m.content)}
                           {grouped && m.editedAt && <span className="edited"> (edited)</span>}
                         </p>
+                      )}
+                      {m.content && extractUrls(m.content).length > 0 && (
+                        <div className="link-previews">
+                          {extractUrls(m.content).map((u) => (
+                            <LinkPreviewCard key={u} url={u} />
+                          ))}
+                        </div>
                       )}
                       {m.attachment && (
                         <AttachmentView

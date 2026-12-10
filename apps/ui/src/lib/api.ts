@@ -59,6 +59,28 @@ export async function fetchAttachmentBlob(id: string): Promise<Blob> {
   return res.blob();
 }
 
+export interface LinkPreview {
+  url: string;
+  title?: string | null;
+  description?: string | null;
+  site_name?: string | null;
+  image?: string | null;
+}
+
+export async function fetchLinkPreview(url: string): Promise<LinkPreview | null> {
+  const data = await api<{ preview: LinkPreview | null }>("/link-preview?url=" + encodeURIComponent(url));
+  return data.preview;
+}
+
+export async function fetchLinkPreviewImage(url: string): Promise<Blob> {
+  const token = getToken();
+  const res = await fetch(getServer() + "/api/link-preview/image?url=" + encodeURIComponent(url), {
+    headers: token ? { authorization: "Bearer " + token } : {},
+  });
+  if (!res.ok) throw new ApiError(res.status, res.statusText);
+  return res.blob();
+}
+
 export interface Attachment { id: string; filename: string; mime: string; size: number }
 export interface User { id: string; username: string }
 export interface AuthResult { token: string; user: User }
