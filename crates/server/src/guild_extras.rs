@@ -13,9 +13,9 @@ use crate::{
     error::{ApiError, ApiResult},
     new_id, now,
     roles::{
-        PERM_ADMINISTRATOR, PERM_ALL, PERM_BAN_MEMBERS, PERM_KICK_MEMBERS, PERM_MANAGE_CHANNELS,
-        PERM_MANAGE_ROLES, PERM_MANAGE_SERVER, broadcast_guild_event, can_act_on, effective_permissions,
-        has_perm, log_audit, require_perm,
+        PERM_ADMINISTRATOR, PERM_ALL, PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_KICK_MEMBERS,
+        PERM_MANAGE_CHANNELS, PERM_MANAGE_ROLES, PERM_MANAGE_SERVER, PERM_VIEW_AUDIT_LOG,
+        broadcast_guild_event, can_act_on, effective_permissions, has_perm, log_audit, require_perm,
     },
 };
 
@@ -59,7 +59,16 @@ pub async fn create_category(
     Path(guild): Path<String>,
     Json(b): Json<CategoryBody>,
 ) -> ApiResult<Json<CategoryOut>> {
+    s.action_limiter.check_create(&me)?;
     require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    let inst = crate::governance::load_instance_settings(&s).await?;
+    let (cat_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channel_categories WHERE guild_id = ?")
+        .bind(&guild)
+        .fetch_one(&s.db)
+        .await?;
+    if cat_count >= inst.max_categories_per_guild {
+        return Err(ApiError::BadRequest("server has reached the maximum number of categories"));
+    }
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("category name must be 1-64 characters"));
@@ -438,11 +447,10 @@ pub async fn list_audit_logs(
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
     let allowed = has_perm(perms, PERM_ADMINISTRATOR)
-        || has_perm(perms, PERM_MANAGE_SERVER)
-        || has_perm(perms, PERM_KICK_MEMBERS)
-        || has_perm(perms, PERM_BAN_MEMBERS);
+        || has_perm(perms, PERM_VIEW_AUDIT_LOG)
+        || has_perm(perms, PERM_MANAGE_SERVER);
     if !allowed {
-        return Err(ApiError::Forbidden("missing permission to view audit log"));
+        return Err(ApiError::Forbidden("missing View Audit Log permission"));
     }
     let limit = q.limit.unwrap_or(80).clamp(1, 200);
     let rows: Vec<AuditLogOut> = if let Some(act) = q.action.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
@@ -492,12 +500,22 @@ pub struct InviteOut {
     pub created_at: i64,
 }
 
+async fn require_invite_perm(s: &AppState, guild: &str, me: &str) -> ApiResult<()> {
+    let perms = effective_permissions(s, guild, me)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_CREATE_INVITES) && !has_perm(perms, PERM_MANAGE_SERVER) {
+        return Err(ApiError::Forbidden("missing Create Invites permission"));
+    }
+    Ok(())
+}
+
 pub async fn list_invites(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Vec<InviteOut>>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_invite_perm(&s, &guild, &me).await?;
     let rows: Vec<InviteOut> = sqlx::query_as(
         "SELECT i.code, i.guild_id, i.created_by, u.username AS creator_name,
                 i.max_uses, i.uses, i.expires_at, i.created_at
@@ -527,7 +545,8 @@ pub async fn create_invite(
     Path(guild): Path<String>,
     Json(b): Json<CreateInviteBody>,
 ) -> ApiResult<Json<InviteOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    s.action_limiter.check_create(&me)?;
+    require_invite_perm(&s, &guild, &me).await?;
     let max_uses = b.max_uses.clamp(0, 10_000);
     let ts = now();
     let expires_at = b
@@ -570,7 +589,7 @@ pub async fn delete_invite(
     AuthUser(me): AuthUser,
     Path((guild, code)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_invite_perm(&s, &guild, &me).await?;
     let r = sqlx::query("DELETE FROM guild_invites WHERE guild_id = ? AND code = ?")
         .bind(&guild)
         .bind(&code)

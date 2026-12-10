@@ -18,10 +18,10 @@ use crate::{
     error::{ApiError, ApiResult},
     new_id, now,
     roles::{
-        PERM_MANAGE_MESSAGES, PERM_MANAGE_SERVER, PERM_POKE_MEMBERS, PERM_SEND_MESSAGES,
-        PERM_USE_SOUNDBOARD, PERM_VIEW_CHANNEL, PERM_VOICE_SPEAK, broadcast_guild_event,
-        check_not_timed_out, effective_permissions, has_perm, log_audit, require_channel_perm,
-        require_perm,
+        PERM_CREATE_THREADS, PERM_MANAGE_EXPRESSIONS, PERM_MANAGE_MESSAGES, PERM_MANAGE_SERVER,
+        PERM_MENTION_EVERYONE, PERM_POKE_MEMBERS, PERM_SEND_MESSAGES, PERM_USE_SOUNDBOARD,
+        PERM_VIEW_CHANNEL, PERM_VOICE_SPEAK, broadcast_guild_event, check_not_timed_out,
+        effective_permissions, has_perm, log_audit, require_channel_perm, require_perm,
     },
 };
 
@@ -254,7 +254,15 @@ pub async fn open_or_create_thread(
         return Ok(Json(ThreadOut::from(existing)));
     }
 
-    require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
+    require_channel_perm(
+        &s,
+        &guild_id,
+        &channel_id,
+        &me,
+        PERM_SEND_MESSAGES | PERM_CREATE_THREADS,
+        "missing Create Threads permission",
+    )
+    .await?;
     check_not_timed_out(&s, &guild_id, &me).await?;
 
     let msg: Option<(String,)> = sqlx::query_as("SELECT content FROM messages WHERE id = ? AND channel_id = ?")
@@ -354,12 +362,17 @@ pub async fn post_thread_message(
             .fetch_optional(&s.db)
             .await?;
     let (guild_id, channel_id, parent_message_id) = t.ok_or(ApiError::NotFound)?;
-    require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
+    s.action_limiter.check_message(&me)?;
+    let perms = require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
     check_not_timed_out(&s, &guild_id, &me).await?;
+    crate::governance::check_verification_level(&s, &guild_id, &me, perms).await?;
 
     let content = b.content.trim();
     if content.is_empty() || content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be 1-4000 characters"));
+    }
+    if (content.contains("@everyone") || content.contains("@here")) && !has_perm(perms, PERM_MENTION_EVERYONE) {
+        return Err(ApiError::Forbidden("missing Mention Everyone permission"));
     }
     crate::server_pro::check_automod(&s, &guild_id, &me, content).await?;
     let id = new_id();
@@ -454,13 +467,23 @@ pub async fn list_emojis(
     Ok(Json(rows))
 }
 
+async fn require_manage_expressions(s: &AppState, guild: &str, me: &str) -> ApiResult<()> {
+    let perms = effective_permissions(s, guild, me)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_MANAGE_SERVER) && !has_perm(perms, PERM_MANAGE_EXPRESSIONS) {
+        return Err(ApiError::Forbidden("missing Manage Expressions or Manage Server permission"));
+    }
+    Ok(())
+}
+
 pub async fn upload_emoji(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
     mut mp: Multipart,
 ) -> ApiResult<Json<GuildEmojiOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_manage_expressions(&s, &guild, &me).await?;
     let mut name: Option<String> = None;
     let mut data: Option<Vec<u8>> = None;
     while let Some(field) = mp.next_field().await.map_err(|e| ApiError::BadRequest(Box::leak(e.to_string().into_boxed_str())))? {
@@ -540,7 +563,7 @@ pub async fn delete_emoji(
     AuthUser(me): AuthUser,
     Path((guild, emoji_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_manage_expressions(&s, &guild, &me).await?;
     let row: Option<(String,)> =
         sqlx::query_as("SELECT name FROM guild_emojis WHERE id = ? AND guild_id = ?")
             .bind(&emoji_id)
@@ -650,7 +673,7 @@ pub async fn upload_sound(
     Path(guild): Path<String>,
     mut mp: Multipart,
 ) -> ApiResult<Json<SoundOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_manage_expressions(&s, &guild, &me).await?;
     let mut name: Option<String> = None;
     let mut emoji: Option<String> = None;
     let mut filename = String::new();
@@ -729,7 +752,7 @@ pub async fn delete_sound(
     AuthUser(me): AuthUser,
     Path((guild, sound_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_manage_expressions(&s, &guild, &me).await?;
     let row: Option<(String,)> =
         sqlx::query_as("SELECT name FROM guild_sounds WHERE id = ? AND guild_id = ?")
             .bind(&sound_id)

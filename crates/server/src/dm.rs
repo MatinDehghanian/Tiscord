@@ -302,6 +302,7 @@ pub async fn post_dm_message(
     Path(peer): Path<String>,
     Json(b): Json<DmBody>,
 ) -> ApiResult<Json<DmMessageOut>> {
+    s.action_limiter.check_message(&me)?;
     if peer == me {
         return Err(ApiError::BadRequest("cannot message yourself"));
     }

@@ -6,6 +6,7 @@ mod config;
 mod dm;
 mod error;
 mod games;
+mod governance;
 mod guild_extras;
 mod hub;
 mod livekit;
@@ -37,6 +38,7 @@ pub struct AppState {
     pub config: config::Config,
     pub hub: hub::Hub,
     pub auth_limiter: auth::AuthRateLimiter,
+    pub action_limiter: governance::ActionRateLimiter,
     pub unfurl_cache: unfurl::UnfurlCache,
 }
 
@@ -72,11 +74,13 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
         )
         .route("/api/me/password", post(api::change_password))
+        .route("/api/instance/policy", get(governance::get_instance_policy).put(governance::update_instance_policy))
         .route("/api/users/{id}/avatar", get(rich::get_avatar))
         .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
+        .route("/api/guilds/{id}/transfer", post(governance::transfer_ownership))
         .route(
             "/api/guilds/{id}/icon",
             get(server_pro::get_guild_icon)
@@ -201,6 +205,7 @@ pub async fn connect(url: &str) -> Result<SqlitePool, sqlx::Error> {
     sqlx::migrate!("./migrations").run(&pool).await?;
     games::seed_games(&pool).await?;
     roles::backfill_guild_roles(&pool).await?;
+    governance::init_instance_settings(&pool).await?;
     Ok(pool)
 }
 
@@ -224,6 +229,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config,
         hub: hub::Hub::default(),
         auth_limiter: auth::AuthRateLimiter::default(),
+        action_limiter: governance::ActionRateLimiter::default(),
         unfurl_cache: unfurl::UnfurlCache::default(),
     };
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
@@ -256,6 +262,7 @@ mod tests {
             config,
             hub: hub::Hub::default(),
             auth_limiter: auth::AuthRateLimiter::default(),
+            action_limiter: governance::ActionRateLimiter::default(),
             unfurl_cache: unfurl::UnfurlCache::default(),
         }
     }
@@ -1256,17 +1263,171 @@ mod tests {
         assert_eq!(st, StatusCode::OK, "{prev}");
         assert_eq!(prev["name"], "Gaming Squad");
 
-        let (st, cloned) = call(&app, "POST", &format!("/api/templates/{code}/apply"), Some(&tu), json!({"name": "ClonedHQ"})).await;
+        let (st, cloned) = call(&app, "POST", &format!("/api/templates/{code}/apply"), Some(&to), json!({"name": "ClonedHQ"})).await;
         assert_eq!(st, StatusCode::OK, "{cloned}");
         let cid = cloned["id"].as_str().unwrap().to_string();
-        let (_, cloned_cats) = call(&app, "GET", &format!("/api/guilds/{cid}/categories"), Some(&tu), Value::Null).await;
+        let (_, cloned_cats) = call(&app, "GET", &format!("/api/guilds/{cid}/categories"), Some(&to), Value::Null).await;
         assert_eq!(cloned_cats[0]["name"], "Esports");
-        let (_, cloned_chans) = call(&app, "GET", &format!("/api/guilds/{cid}/channels"), Some(&tu), Value::Null).await;
+        let (_, cloned_chans) = call(&app, "GET", &format!("/api/guilds/{cid}/channels"), Some(&to), Value::Null).await;
         let scrim = cloned_chans.as_array().unwrap().iter().find(|c| c["name"] == "scrims").unwrap();
         assert_eq!(scrim["slowmode_secs"], 15);
-        let (_, cloned_roles) = call(&app, "GET", &format!("/api/guilds/{cid}/roles"), Some(&tu), Value::Null).await;
+        let (_, cloned_roles) = call(&app, "GET", &format!("/api/guilds/{cid}/roles"), Some(&to), Value::Null).await;
         let vip = cloned_roles.as_array().unwrap().iter().find(|r| r["name"] == "VIP").unwrap();
         assert_eq!(vip["hoist"], true);
         assert_eq!(vip["icon"], "👑");
+    }
+
+    #[tokio::test]
+    async fn governance_quotas_and_security_hardening() {
+        let state = test_state().await;
+        let app = router(state);
+        let (t_admin, _id_admin) = register(&app, "hub_admin").await;
+        let (t_mem, id_mem) = register(&app, "hub_member").await;
+        let (t_mod, id_mod) = register(&app, "hub_helper").await;
+
+        // 1. First server becomes Primary Hub Server
+        let (st, main_g) = call(&app, "POST", "/api/guilds", Some(&t_admin), json!({"name": "MainHub"})).await;
+        assert_eq!(st, StatusCode::OK, "{main_g}");
+        assert_eq!(main_g["is_primary"], true);
+        let main_id = main_g["id"].as_str().unwrap().to_string();
+        let main_inv = main_g["invite_code"].as_str().unwrap().to_string();
+
+        // Regular user cannot create servers before joining or with default @everyone quota (0)
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Spam1"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": main_inv})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": main_inv})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Spam2"})).await.0, StatusCode::FORBIDDEN);
+
+        // Regular member without PERM_CREATE_INVITES gets invite_code redacted in list_guilds
+        let (_, mem_guilds) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
+        assert_eq!(mem_guilds[0]["invite_code"], "");
+
+        // Admin grants a role with max_owned_servers = 2 inside MainHub
+        let (st, creator_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{main_id}/roles"),
+            Some(&t_admin),
+            json!({"name": "Creator", "color": "#23a55a", "permissions": 0, "position": 20, "max_owned_servers": 2}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{creator_role}");
+        assert_eq!(creator_role["max_owned_servers"], 2);
+        let creator_rid = creator_role["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mem}/roles"), Some(&t_admin), json!({"role_ids": [creator_rid]})).await.0,
+            StatusCode::OK
+        );
+
+        let (st, pol) = call(&app, "GET", "/api/instance/policy", Some(&t_mem), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(pol["quota"]["max_owned_servers"], 2);
+        assert_eq!(pol["quota"]["can_create_servers"], true);
+
+        // Member can create 2 servers, 3rd is blocked
+        let (st, s1) = call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub1"})).await;
+        assert_eq!(st, StatusCode::OK, "{s1}");
+        assert_eq!(s1["is_primary"], false);
+        let s1_id = s1["id"].as_str().unwrap().to_string();
+        let s1_inv = s1["invite_code"].as_str().unwrap().to_string();
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub2"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/guilds", Some(&t_mem), json!({"name": "Sub3"})).await.0, StatusCode::FORBIDDEN);
+
+        // Non-primary server owner CANNOT configure max_owned_servers on their server's roles
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{s1_id}/roles"), Some(&t_mem), json!({"name": "Sneaky", "max_owned_servers": 99})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 2. Privilege Escalation Prevention in Roles
+        let (_, helper_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{main_id}/roles"),
+            Some(&t_admin),
+            json!({"name": "JuniorMod", "permissions": roles::PERM_MANAGE_ROLES, "position": 5}),
+        )
+        .await;
+        let helper_rid = helper_role["id"].as_str().unwrap().to_string();
+        call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mod}/roles"), Some(&t_admin), json!({"role_ids": [helper_rid]})).await;
+
+        // JuniorMod cannot grant PERM_ADMINISTRATOR (does not hold it)
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{main_id}/roles"), Some(&t_mod), json!({"name": "Escalate", "permissions": roles::PERM_ADMINISTRATOR, "position": 2})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // JuniorMod cannot delete higher-ranked Creator role (pos 20 > pos 5)
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/guilds/{main_id}/roles/{creator_rid}"), Some(&t_mod), Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. @everyone mention guard + verification_level + invites_paused
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{main_id}/channels"), Some(&t_admin), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_mem), json!({"content": "@everyone wake up"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_admin), json!({"content": "@everyone announcement"})).await.0,
+            StatusCode::OK
+        );
+
+        // Verification level 1 blocks brand-new accounts from chatting; owner bypasses
+        assert_eq!(
+            call(&app, "PATCH", &format!("/api/guilds/{main_id}"), Some(&t_admin), json!({"verification_level": 1, "invites_paused": true})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_mem), json!({"content": "too new"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&t_admin), json!({"content": "admin ok"})).await.0,
+            StatusCode::OK
+        );
+
+        // Paused invites block new joiner
+        let (t_new, _) = register(&app, "latecomer").await;
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&t_new), json!({"code": main_inv})).await.0, StatusCode::FORBIDDEN);
+
+        // 4. Instance Policy: Closed Registration & Auto-Join Primary
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_mem), json!({"registration_mode": "closed"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "closed"})).await.0,
+            StatusCode::OK
+        );
+        let (st, _) = call(&app, "POST", "/api/auth/register", None, json!({"username": "blocked_reg", "password": "password123"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Re-open with auto_join_primary = true -> new user automatically joins MainHub!
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "open", "auto_join_primary": true})).await.0,
+            StatusCode::OK
+        );
+        let (t_auto, _) = register(&app, "auto_joined_user").await;
+        let (_, auto_gs) = call(&app, "GET", "/api/guilds", Some(&t_auto), Value::Null).await;
+        assert!(auto_gs.as_array().unwrap().iter().any(|g| g["id"] == main_id));
+
+        // 5. Ownership Transfer (requires owner password)
+        call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": s1_inv})).await;
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{s1_id}/transfer"), Some(&t_mem), json!({"target_user_id": id_mod, "password": "wrongpassword"})).await.0,
+            StatusCode::FORBIDDEN
+        );
+        let (st, tr) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{s1_id}/transfer"),
+            Some(&t_mem),
+            json!({"target_user_id": id_mod, "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{tr}");
+        assert_eq!(tr["owner_id"], id_mod);
     }
 }

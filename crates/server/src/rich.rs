@@ -178,8 +178,8 @@ pub async fn toggle_channel_reaction(
         &guild_id,
         &channel,
         &me,
-        crate::roles::PERM_VIEW_CHANNEL,
-        "cannot view this channel",
+        crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_ADD_REACTIONS,
+        "missing Add Reactions permission in this channel",
     )
     .await?;
     crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;

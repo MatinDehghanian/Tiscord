@@ -16,7 +16,7 @@ use crate::{
     new_id, now,
 };
 
-pub const MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024; // 10 MiB
+pub const MAX_UPLOAD_BYTES: usize = 50 * 1024 * 1024; // Hard cap 50 MiB (instance policy enforces dynamic MB limit)
 
 #[derive(Serialize, Clone, Debug)]
 pub struct AttachmentOut {
@@ -90,6 +90,10 @@ pub async fn upload(
     AuthUser(me): AuthUser,
     mut multipart: Multipart,
 ) -> ApiResult<Json<AttachmentOut>> {
+    s.action_limiter.check_upload(&me)?;
+    let inst = crate::governance::load_instance_settings(&s).await?;
+    let max_bytes = ((inst.max_upload_mb.clamp(1, 50) as usize) * 1024 * 1024).min(MAX_UPLOAD_BYTES);
+
     let mut scope: Option<String> = None;
     let mut scope_id: Option<String> = None;
     let mut filename: Option<String> = None;
@@ -111,8 +115,8 @@ pub async fn upload(
                 if data.is_empty() {
                     return Err(ApiError::BadRequest("empty file"));
                 }
-                if data.len() > MAX_UPLOAD_BYTES {
-                    return Err(ApiError::BadRequest("file exceeds 10 MB limit"));
+                if data.len() > max_bytes {
+                    return Err(ApiError::BadRequest("file exceeds server upload size limit"));
                 }
                 bytes = Some(data.to_vec());
             }
@@ -126,7 +130,7 @@ pub async fn upload(
     let filename = filename.unwrap_or_else(|| "file".to_string());
     let mime = mime.unwrap_or_else(|| "application/octet-stream".to_string());
 
-    // Enforce conversation permission before touching disk.
+    // Enforce channel-level permissions & timeout before touching disk.
     match scope.as_str() {
         "channel" => {
             let row: Option<(String, String)> =
@@ -138,14 +142,16 @@ pub async fn upload(
             if kind != "text" {
                 return Err(ApiError::BadRequest("not a text channel"));
             }
-            crate::roles::require_perm(
+            crate::roles::require_channel_perm(
                 &s,
                 &guild_id,
+                &scope_id,
                 &me,
-                crate::roles::PERM_SEND_MESSAGES,
-                "missing Send Messages permission",
+                crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_SEND_MESSAGES | crate::roles::PERM_ATTACH_FILES,
+                "missing Attach Files or Send Messages permission in this channel",
             )
             .await?;
+            crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
         }
         "dm" => {
             if scope_id == me {
@@ -209,15 +215,17 @@ pub async fn download(
     let allowed = if uploader_id == me {
         true
     } else if scope == "channel" {
-        let member: Option<(i64,)> = sqlx::query_as(
-            "SELECT 1 FROM channels c JOIN guild_members m ON m.guild_id = c.guild_id
-             WHERE c.id = ? AND m.user_id = ?",
-        )
-        .bind(&scope_id)
-        .bind(&me)
-        .fetch_optional(&s.db)
-        .await?;
-        member.is_some()
+        let ch_guild: Option<(String,)> = sqlx::query_as("SELECT guild_id FROM channels WHERE id = ?")
+            .bind(&scope_id)
+            .fetch_optional(&s.db)
+            .await?;
+        if let Some((guild_id,)) = ch_guild {
+            crate::roles::effective_channel_permissions(&s, &guild_id, &scope_id, &me)
+                .await?
+                .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
+        } else {
+            false
+        }
     } else {
         scope == "dm" && scope_id == me
     };

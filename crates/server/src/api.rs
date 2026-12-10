@@ -37,11 +37,15 @@ pub async fn register(
     Json(c): Json<Credentials>,
 ) -> ApiResult<Json<Value>> {
     s.auth_limiter.check(&ip)?;
+    let inst = crate::governance::load_instance_settings(&s).await?;
+    if inst.registration_mode == "closed" {
+        return Err(ApiError::Forbidden("new registrations are currently closed by the administrator"));
+    }
     if !valid_username(&c.username) {
         return Err(ApiError::BadRequest("username must be 2-32 chars: letters, digits, _ . -"));
     }
-    if c.password.len() < 8 {
-        return Err(ApiError::BadRequest("password must be at least 8 characters"));
+    if c.password.len() < 8 || c.password.len() > 128 {
+        return Err(ApiError::BadRequest("password must be 8-128 characters"));
     }
     let id = new_id();
     let hash = hash_password(c.password).await?;
@@ -59,6 +63,7 @@ pub async fn register(
         }
         Err(e) => return Err(e.into()),
     }
+    crate::governance::on_user_registered(&s, &id, &c.username).await;
     let token = issue_token(&s.config.jwt_secret, &id)?;
     Ok(Json(json!({
         "token": token,
@@ -92,6 +97,9 @@ pub async fn login(
     Json(c): Json<Credentials>,
 ) -> ApiResult<Json<Value>> {
     s.auth_limiter.check(&ip)?;
+    if c.password.len() > 128 {
+        return Err(ApiError::Unauthorized);
+    }
     let row: Option<LoginRow> = sqlx::query_as(
         "SELECT id, username, password_hash, status_text, avatar_updated_at, presence_status, bio, banner_updated_at
          FROM users WHERE username = ?",
@@ -182,8 +190,8 @@ pub async fn change_password(
     AuthUser(me): AuthUser,
     Json(b): Json<ChangePasswordBody>,
 ) -> ApiResult<Json<Value>> {
-    if b.new_password.len() < 8 {
-        return Err(ApiError::BadRequest("new password must be at least 8 characters"));
+    if b.new_password.len() < 8 || b.new_password.len() > 128 || b.current_password.len() > 128 {
+        return Err(ApiError::BadRequest("password must be 8-128 characters"));
     }
     let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
         .bind(&me)
@@ -204,7 +212,7 @@ pub async fn change_password(
 
 // ---------- guilds & channels ----------
 
-#[derive(Serialize, sqlx::FromRow)]
+#[derive(Serialize, Clone)]
 pub struct Guild {
     pub id: String,
     pub name: String,
@@ -215,17 +223,58 @@ pub struct Guild {
     pub banner_updated_at: Option<i64>,
     pub afk_channel_id: Option<String>,
     pub afk_timeout_secs: i64,
+    pub verification_level: i64,
+    pub invites_paused: bool,
+    pub is_primary: bool,
+}
+
+#[derive(sqlx::FromRow)]
+struct GuildRow {
+    id: String,
+    name: String,
+    owner_id: String,
+    invite_code: String,
+    description: String,
+    icon_updated_at: Option<i64>,
+    banner_updated_at: Option<i64>,
+    afk_channel_id: Option<String>,
+    afk_timeout_secs: i64,
+    verification_level: i64,
+    invites_paused: i64,
+    is_primary: i64,
+}
+
+impl From<GuildRow> for Guild {
+    fn from(r: GuildRow) -> Self {
+        Self {
+            id: r.id,
+            name: r.name,
+            owner_id: r.owner_id,
+            invite_code: r.invite_code,
+            description: r.description,
+            icon_updated_at: r.icon_updated_at,
+            banner_updated_at: r.banner_updated_at,
+            afk_channel_id: r.afk_channel_id,
+            afk_timeout_secs: r.afk_timeout_secs,
+            verification_level: r.verification_level,
+            invites_paused: r.invites_paused != 0,
+            is_primary: r.is_primary != 0,
+        }
+    }
 }
 
 pub(crate) async fn fetch_guild(s: &AppState, guild_id: &str) -> ApiResult<Guild> {
-    sqlx::query_as(
-        "SELECT id, name, owner_id, invite_code, description, icon_updated_at, banner_updated_at, afk_channel_id, afk_timeout_secs
-         FROM guilds WHERE id = ?",
+    let row: GuildRow = sqlx::query_as(
+        "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
+                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
+         FROM guilds g WHERE g.id = ?",
     )
     .bind(guild_id)
     .fetch_optional(&s.db)
     .await?
-    .ok_or(ApiError::NotFound)
+    .ok_or(ApiError::NotFound)?;
+    Ok(Guild::from(row))
 }
 
 #[derive(Serialize, Clone)]
@@ -285,6 +334,8 @@ pub struct GuildUpdateBody {
     /// Empty string clears AFK channel; Some(id) sets it.
     afk_channel_id: Option<String>,
     afk_timeout_secs: Option<i64>,
+    verification_level: Option<i64>,
+    invites_paused: Option<bool>,
 }
 
 async fn member_role(s: &AppState, guild: &str, user: &str) -> ApiResult<Option<String>> {
@@ -317,6 +368,8 @@ pub async fn create_guild(
     AuthUser(me): AuthUser,
     Json(b): Json<NameBody>,
 ) -> ApiResult<Json<Guild>> {
+    s.action_limiter.check_create(&me)?;
+    crate::governance::require_can_create_server(&s, &me).await?;
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("name must be 1-64 characters"));
@@ -350,17 +403,8 @@ pub async fn create_guild(
     }
     crate::roles::seed_guild_roles_conn(&mut *tx, &id).await?;
     tx.commit().await?;
-    Ok(Json(Guild {
-        id,
-        name: name.to_string(),
-        owner_id: me,
-        invite_code: invite,
-        description: String::new(),
-        icon_updated_at: None,
-        banner_updated_at: None,
-        afk_channel_id: None,
-        afk_timeout_secs: 300,
-    }))
+    crate::governance::maybe_claim_primary_guild(&s, &id, &me).await;
+    Ok(Json(fetch_guild(&s, &id).await?))
 }
 
 pub async fn update_guild(
@@ -411,15 +455,21 @@ pub async fn update_guild(
         None => existing.afk_channel_id,
     };
     let afk_timeout_secs = b.afk_timeout_secs.unwrap_or(existing.afk_timeout_secs).clamp(0, 3600);
+    let verification_level = b.verification_level.unwrap_or(existing.verification_level).clamp(0, 2);
+    let invites_paused = b.invites_paused.unwrap_or(existing.invites_paused);
 
-    sqlx::query("UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ? WHERE id = ?")
-        .bind(&name)
-        .bind(&description)
-        .bind(&afk_channel_id)
-        .bind(afk_timeout_secs)
-        .bind(&guild)
-        .execute(&s.db)
-        .await?;
+    sqlx::query(
+        "UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ?, verification_level = ?, invites_paused = ? WHERE id = ?",
+    )
+    .bind(&name)
+    .bind(&description)
+    .bind(&afk_channel_id)
+    .bind(afk_timeout_secs)
+    .bind(verification_level)
+    .bind(invites_paused as i64)
+    .bind(&guild)
+    .execute(&s.db)
+    .await?;
     let g = fetch_guild(&s, &guild).await?;
     crate::roles::log_audit(&s, &guild, &me, "guild.updated", Some(&guild), &g.name).await;
     broadcast_guild(&s, &guild, "guild.updated", &g).await;
@@ -497,15 +547,29 @@ pub async fn regenerate_invite(
 }
 
 pub async fn list_guilds(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Vec<Guild>>> {
-    let rows = sqlx::query_as(
-        "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at, g.afk_channel_id, g.afk_timeout_secs
+    let rows: Vec<GuildRow> = sqlx::query_as(
+        "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
+                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
          FROM guilds g
          JOIN guild_members m ON m.guild_id = g.id WHERE m.user_id = ? ORDER BY g.created_at",
     )
     .bind(&me)
     .fetch_all(&s.db)
     .await?;
-    Ok(Json(rows))
+    let mut out = Vec::with_capacity(rows.len());
+    for row in rows {
+        let mut g = Guild::from(row);
+        // Hide permanent invite code from members who lack Create Invites / Manage Server permission.
+        let perms = crate::roles::effective_permissions(&s, &g.id, &me).await?.unwrap_or(0);
+        if !crate::roles::has_perm(perms, crate::roles::PERM_CREATE_INVITES)
+            && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_SERVER)
+        {
+            g.invite_code.clear();
+        }
+        out.push(g);
+    }
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -546,15 +610,22 @@ pub async fn join_guild(
         managed_code = Some(inv.code);
         fetch_guild(&s, &inv.guild_id).await?
     } else {
-        sqlx::query_as(
-            "SELECT id, name, owner_id, invite_code, description, icon_updated_at, banner_updated_at, afk_channel_id, afk_timeout_secs
-             FROM guilds WHERE invite_code = ?",
+        let row: GuildRow = sqlx::query_as(
+            "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
+                    g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                    CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
+             FROM guilds g WHERE g.invite_code = ?",
         )
         .bind(code)
         .fetch_optional(&s.db)
         .await?
-        .ok_or(ApiError::NotFound)?
+        .ok_or(ApiError::NotFound)?;
+        Guild::from(row)
     };
+
+    if g.invites_paused {
+        return Err(ApiError::Forbidden("invites are currently paused for this server"));
+    }
 
     let banned: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?")
@@ -564,6 +635,18 @@ pub async fn join_guild(
             .await?;
     if banned.is_some() {
         return Err(ApiError::Forbidden("you are banned from this server"));
+    }
+
+    let already_member = is_member(&s, &g.id, &me).await?;
+    if !already_member {
+        let inst = crate::governance::load_instance_settings(&s).await?;
+        let (mem_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
+            .bind(&g.id)
+            .fetch_one(&s.db)
+            .await?;
+        if mem_count >= inst.max_members_per_guild {
+            return Err(ApiError::Forbidden("this server has reached its maximum member limit"));
+        }
     }
     let res = sqlx::query("INSERT OR IGNORE INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)")
         .bind(&g.id)
@@ -638,6 +721,7 @@ pub async fn create_channel(
     Path(guild): Path<String>,
     Json(b): Json<NewChannel>,
 ) -> ApiResult<Json<Channel>> {
+    s.action_limiter.check_create(&me)?;
     let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM guilds WHERE id = ?")
         .bind(&guild)
         .fetch_optional(&s.db)
@@ -646,6 +730,14 @@ pub async fn create_channel(
         return Err(ApiError::NotFound);
     }
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    let inst = crate::governance::load_instance_settings(&s).await?;
+    let (ch_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channels WHERE guild_id = ?")
+        .bind(&guild)
+        .fetch_one(&s.db)
+        .await?;
+    if ch_count >= inst.max_channels_per_guild {
+        return Err(ApiError::BadRequest("server has reached the maximum number of channels"));
+    }
     if b.kind != "text" && b.kind != "voice" {
         return Err(ApiError::BadRequest("kind must be 'text' or 'voice'"));
     }
@@ -1293,6 +1385,7 @@ pub async fn post_message(
     if c.kind != "text" {
         return Err(ApiError::BadRequest("not a text channel"));
     }
+    s.action_limiter.check_message(&me)?;
     let perms = crate::roles::require_channel_perm(
         &s,
         &c.guild_id,
@@ -1303,9 +1396,18 @@ pub async fn post_message(
     )
     .await?;
     crate::roles::check_not_timed_out(&s, &c.guild_id, &me).await?;
+    crate::governance::check_verification_level(&s, &c.guild_id, &me, perms).await?;
     let content = b.content.trim();
     if content.len() > 4000 {
         return Err(ApiError::BadRequest("message must be at most 4000 characters"));
+    }
+    if (content.contains("@everyone") || content.contains("@here"))
+        && !crate::roles::has_perm(perms, crate::roles::PERM_MENTION_EVERYONE)
+    {
+        return Err(ApiError::Forbidden("missing Mention Everyone permission"));
+    }
+    if b.attachment_id.is_some() && !crate::roles::has_perm(perms, crate::roles::PERM_ATTACH_FILES) {
+        return Err(ApiError::Forbidden("missing Attach Files permission in this channel"));
     }
     crate::server_pro::check_automod(&s, &c.guild_id, &me, content).await?;
     if c.slowmode_secs > 0

@@ -6,6 +6,7 @@ import {
   ChevronRight,
   Clock,
   Copy,
+  Crown,
   FolderPlus,
   Hash,
   HeadphoneOff,
@@ -60,6 +61,7 @@ import {
   guildIconUrl,
   type GuildRole,
   type GuildSticker,
+  type InstancePolicyResponse,
   type Member,
   type Message,
   type PresenceStatus,
@@ -67,6 +69,7 @@ import {
   type SoundboardClip,
   type ThreadInfo,
   type User,
+  type UserServerQuota,
   type VoiceMember,
 } from "../lib/api";
 import { callEngine } from "../lib/call";
@@ -152,6 +155,7 @@ export function Shell({
 
   const [presence, setPresence] = useState<VoiceMember[]>([]);
   const [friends, setFriends] = useState<FriendsResponse>(EMPTY_FRIENDS);
+  const [instancePolicy, setInstancePolicy] = useState<InstancePolicyResponse | null>(null);
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
 
@@ -193,7 +197,23 @@ export function Shell({
   const canVoiceMove = hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
   const canUseSoundboard = hasPerm(myPerms, PERM.USE_SOUNDBOARD);
   const canPokeGuild = hasPerm(myPerms, PERM.POKE_MEMBERS);
-  const canOpenServerSettings = canManageServer || canManageRoles || canBanPerm || canKickPerm;
+  const canCreateInvites = hasPerm(myPerms, PERM.CREATE_INVITES);
+  const canManageExpressions = hasPerm(myPerms, PERM.MANAGE_EXPRESSIONS);
+  const canViewAudit = hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
+  const canOpenSecurity = Boolean(
+    canManageServer ||
+      guild?.owner_id === user.id ||
+      (guild?.is_primary && instancePolicy?.quota.is_instance_admin),
+  );
+  const canOpenServerSettings =
+    canManageServer ||
+    canManageRoles ||
+    canBanPerm ||
+    canKickPerm ||
+    canCreateInvites ||
+    canManageExpressions ||
+    canViewAudit ||
+    canOpenSecurity;
 
   const memberRank = (m: Member) =>
     m.role === "owner" ? Number.MAX_SAFE_INTEGER : m.role === "admin" ? 1_000_000 : Math.max(0, ...(m.roles ?? []).map((r) => r.position));
@@ -213,6 +233,10 @@ export function Shell({
 
   const loadFriends = useCallback(() => {
     api<FriendsResponse>("/friends").then(setFriends).catch(() => {});
+  }, []);
+
+  const loadInstancePolicy = useCallback(() => {
+    api<InstancePolicyResponse>("/instance/policy").then(setInstancePolicy).catch(() => {});
   }, []);
 
   const loadChannels = useCallback(async (id: string) => {
@@ -239,7 +263,8 @@ export function Shell({
   useEffect(() => {
     loadGuilds().catch((e) => toast(e.message, "error"));
     loadFriends();
-  }, [loadGuilds, loadFriends]);
+    loadInstancePolicy();
+  }, [loadGuilds, loadFriends, loadInstancePolicy]);
 
   useEffect(() => {
     setDndMode(user.presence_status === "dnd");
@@ -277,10 +302,11 @@ export function Shell({
     () =>
       on("open", () => {
         loadFriends();
+        loadInstancePolicy();
         void loadGuilds().catch(() => {});
         if (guildId) loadChannels(guildId).catch(() => {});
       }),
-    [guildId, loadFriends, loadGuilds, loadChannels],
+    [guildId, loadFriends, loadInstancePolicy, loadGuilds, loadChannels],
   );
 
   useEffect(
@@ -408,7 +434,14 @@ export function Shell({
     [onUserUpdate, user.id],
   );
 
-  useEffect(() => on("guild.updated", (g: Guild) => setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)))), []);
+  useEffect(
+    () =>
+      on("guild.updated", (g: Guild) => {
+        setGuilds((prev) => prev.map((x) => (x.id === g.id ? { ...x, ...g } : x)));
+        loadInstancePolicy();
+      }),
+    [loadInstancePolicy],
+  );
   useEffect(
     () =>
       on("guild.deleted", (d: { id: string }) => {
@@ -420,9 +453,10 @@ export function Shell({
           }
           return rest;
         });
+        loadInstancePolicy();
         toast("A server was deleted");
       }),
-    [guildId],
+    [guildId, loadInstancePolicy],
   );
   useEffect(
     () =>
@@ -469,8 +503,9 @@ export function Shell({
     () =>
       on("guild.roles_updated", (d: { guild_id: string }) => {
         if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+        loadInstancePolicy();
       }),
-    [guildId, loadChannels],
+    [guildId, loadChannels, loadInstancePolicy],
   );
   useEffect(
     () =>
@@ -534,13 +569,14 @@ export function Shell({
             }
             return rest;
           });
+          loadInstancePolicy();
           if (d.banned) toast("You were banned from a server", "error");
           else if (d.kicked) toast("You were kicked from a server", "error");
           return;
         }
         if (d.guild_id === guildId) setMembers((prev) => prev.filter((m) => m.id !== d.user_id));
       }),
-    [guildId, user.id],
+    [guildId, loadInstancePolicy, user.id],
   );
 
   useEffect(
@@ -772,23 +808,36 @@ export function Shell({
 
   const serverMenuItems = useMemo<MenuItem[]>(() => {
     if (!guild) return [];
-    const items: MenuItem[] = [
-      {
+    const items: MenuItem[] = [];
+    if (guild.invite_code) {
+      items.push({
         label: `Copy invite (${guild.invite_code})`,
         icon: <Copy size={14} strokeWidth={1.8} />,
         onSelect: () => {
           void navigator.clipboard?.writeText(guild.invite_code);
           toast("Invite code copied");
         },
-      },
-    ];
+      });
+    }
     if (canOpenServerSettings) {
       items.push({
         label: "Server Settings",
         icon: <Settings size={14} strokeWidth={1.8} />,
         onSelect: () =>
           setServerSettingsTab(
-            canManageServer ? "overview" : canManageRoles ? "roles" : canBanPerm ? "bans" : "audit",
+            canManageServer
+              ? "overview"
+              : canManageRoles
+                ? "roles"
+                : canOpenSecurity
+                  ? "security"
+                  : canCreateInvites
+                    ? "invites"
+                    : canManageExpressions
+                      ? "emojis"
+                      : canBanPerm
+                        ? "bans"
+                        : "audit",
           ),
       });
     }
@@ -797,6 +846,13 @@ export function Shell({
         label: "Roles & Permissions",
         icon: <Shield size={14} strokeWidth={1.8} />,
         onSelect: () => setServerSettingsTab("roles"),
+      });
+    }
+    if (canOpenSecurity) {
+      items.push({
+        label: "Security & Limits",
+        icon: <Lock size={14} strokeWidth={1.8} />,
+        onSelect: () => setServerSettingsTab("security"),
       });
     }
     if (canManageChannels) {
@@ -827,7 +883,7 @@ export function Shell({
         },
       });
     }
-    items.push("separator");
+    if (items.length > 0) items.push("separator");
     if (guild.owner_id === user.id) {
       items.push({
         label: "Delete server",
@@ -864,7 +920,7 @@ export function Shell({
       });
     }
     return items;
-  }, [canManageChannels, canManageRoles, canManageServer, guild, user.id]);
+  }, [canBanPerm, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
@@ -1535,12 +1591,16 @@ export function Shell({
                   onContextMenu={(e) => {
                     const isOwner = g.owner_id === user.id;
                     openContextMenu(e, [
-                      { kind: "header", label: g.name },
-                      {
-                        label: `Copy Invite (${g.invite_code})`,
-                        icon: <Copy size={14} strokeWidth={1.8} />,
-                        onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
-                      },
+                      { kind: "header", label: g.is_primary ? `${g.name} (Main Hub)` : g.name },
+                      ...(g.invite_code
+                        ? [
+                            {
+                              label: `Copy Invite (${g.invite_code})`,
+                              icon: <Copy size={14} strokeWidth={1.8} />,
+                              onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
+                            },
+                          ]
+                        : []),
                       ...(isOwner
                         ? [
                             {
@@ -1557,6 +1617,14 @@ export function Shell({
                               onSelect: () => {
                                 selectGuild(g.id);
                                 setServerSettingsTab("roles");
+                              },
+                            },
+                            {
+                              label: "Security & Limits",
+                              icon: <Lock size={14} strokeWidth={1.8} />,
+                              onSelect: () => {
+                                selectGuild(g.id);
+                                setServerSettingsTab("security");
                               },
                             },
                           ]
@@ -1613,7 +1681,10 @@ export function Shell({
               className="rail-btn add"
               title="Create or join a server"
               aria-label="Create or join a server"
-              onClick={() => setDialog("guild")}
+              onClick={() => {
+                loadInstancePolicy();
+                setDialog("guild");
+              }}
             >
               <Plus size={20} strokeWidth={2} />
             </button>
@@ -1740,7 +1811,19 @@ export function Shell({
                       align="start"
                       trigger={
                         <button type="button" className="guild-trigger">
-                          <span className="side-title">{guild.name}</span>
+                          <span className="side-title-wrap">
+                            <span className="side-title">{guild.name}</span>
+                            {guild.is_primary && (
+                              <span className="hub-badge" title="Primary Hub Server — governs server creation quotas">
+                                HUB
+                              </span>
+                            )}
+                            {guild.invites_paused && (
+                              <span className="paused-ico" title="Invites paused (lockdown active)">
+                                <Lock size={12} strokeWidth={2.2} />
+                              </span>
+                            )}
+                          </span>
                           <ChevronDown size={16} strokeWidth={2} />
                         </button>
                       }
@@ -2247,9 +2330,11 @@ export function Shell({
 
       <GuildDialog
         open={dialog === "guild"}
+        quota={instancePolicy?.quota ?? null}
         onClose={() => setDialog(null)}
         onDone={(g) => {
           setDialog(null);
+          loadInstancePolicy();
           void loadGuilds().then(() => selectGuild(g.id));
         }}
       />
@@ -2278,6 +2363,9 @@ export function Shell({
         open={!!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}
         guild={guild}
+        ownedGuilds={guilds.filter((g) => g.owner_id === user.id)}
+        instancePolicy={instancePolicy}
+        onPolicyUpdated={setInstancePolicy}
         selfId={user.id}
         voiceChannels={voiceChannels}
         members={members}
@@ -2305,6 +2393,7 @@ export function Shell({
         onBanMember={(m) => setBanTarget(m)}
         onReloadAll={() => {
           void loadGuilds();
+          loadInstancePolicy();
           if (guild) void loadChannels(guild.id);
         }}
         onClose={() => setServerSettingsTab(null)}
@@ -2547,7 +2636,17 @@ function BanMemberModal({
   );
 }
 
-function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: (g: Guild) => void }) {
+function GuildDialog({
+  open,
+  quota,
+  onClose,
+  onDone,
+}: {
+  open: boolean;
+  quota: UserServerQuota | null;
+  onClose: () => void;
+  onDone: (g: Guild) => void;
+}) {
   const [tab, setTab] = useState("create");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
@@ -2556,6 +2655,15 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
   const [tplServerName, setTplServerName] = useState("");
   const [loadingTpl, setLoadingTpl] = useState(false);
   const [busy, setBusy] = useState(false);
+
+  const canCreate = quota ? quota.can_create_servers : true;
+  const hubName = quota?.primary_guild_name || "the main server";
+
+  useEffect(() => {
+    if (open) {
+      setTab(quota && !quota.can_create_servers ? "join" : "create");
+    }
+  }, [open, quota]);
 
   async function run(p: Promise<Guild>) {
     setBusy(true);
@@ -2588,6 +2696,33 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
     }
   }
 
+  const quotaBanner = quota ? (
+    quota.max_owned_servers < 0 ? (
+      <div className="quota-banner">
+        <Crown size={14} strokeWidth={2} />
+        <span>
+          {quota.is_instance_admin ? "Main Server Admin" : `Role in ${hubName}`} · Unlimited servers ({quota.owned_servers_count} owned)
+        </span>
+      </div>
+    ) : quota.can_create_servers ? (
+      <div className="quota-banner">
+        <Shield size={14} strokeWidth={2} />
+        <span>
+          Server Quota: <b>{quota.owned_servers_count} / {quota.max_owned_servers}</b> owned (via {hubName})
+        </span>
+      </div>
+    ) : (
+      <div className="quota-banner blocked">
+        <Lock size={14} strokeWidth={2} />
+        <span>
+          {quota.max_owned_servers === 0
+            ? `Creating servers is restricted by roles in ${hubName}. You can still join servers using an invite code.`
+            : `Server creation limit reached (${quota.owned_servers_count}/${quota.max_owned_servers}). Ask an admin in ${hubName} for a higher role.`}
+        </span>
+      </div>
+    )
+  ) : null;
+
   return (
     <Modal open={open} onClose={onClose} title="Add a Server" size="sm">
       <div className="modal-stack">
@@ -2603,12 +2738,21 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
           onValueChange={setTab}
         />
         {tab === "create" ? (
-          <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (name.trim()) void run(api<Guild>("/guilds", "POST", { name: name.trim() })); }}>
+          <form
+            className="modal-stack"
+            onSubmit={(e) => {
+              e.preventDefault();
+              if (canCreate && name.trim()) void run(api<Guild>("/guilds", "POST", { name: name.trim() }));
+            }}
+          >
+            {quotaBanner}
             <div className="field">
               <label htmlFor="gname">Server name</label>
-              <Input id="gname" placeholder="e.g. Squad, Gaming, Study" value={name} onValueChange={setName} autoFocus />
+              <Input id="gname" placeholder="e.g. Squad, Gaming, Study" value={name} onValueChange={setName} disabled={!canCreate} autoFocus />
             </div>
-            <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Server</Button>
+            <Button type="submit" variant="primary" loading={busy} disabled={!canCreate || !name.trim()} block>
+              {canCreate ? "Create Server" : "Creation Restricted"}
+            </Button>
           </form>
         ) : tab === "join" ? (
           <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void run(api<Guild>("/guilds/join", "POST", { code: code.trim() })); }}>
@@ -2624,12 +2768,15 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
             onSubmit={(e) => {
               e.preventDefault();
               if (tplPreview && tplServerName.trim()) {
-                void run(api<Guild>(`/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", { name: tplServerName.trim() }));
+                if (canCreate) {
+                  void run(api<Guild>(`/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", { name: tplServerName.trim() }));
+                }
               } else {
                 void previewTemplate();
               }
             }}
           >
+            {quotaBanner}
             <div className="field">
               <label htmlFor="tpl-code-in">Template code</label>
               <div className="srv-upload-row">
@@ -2657,10 +2804,10 @@ function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => 
                 </div>
                 <div className="field">
                   <label htmlFor="tpl-srv-name">New Server Name</label>
-                  <Input id="tpl-srv-name" placeholder="Name for your new server" maxLength={64} value={tplServerName} onValueChange={setTplServerName} />
+                  <Input id="tpl-srv-name" placeholder="Name for your new server" maxLength={64} value={tplServerName} onValueChange={setTplServerName} disabled={!canCreate} />
                 </div>
-                <Button type="submit" variant="primary" loading={busy} disabled={!tplServerName.trim()} block>
-                  Create Server from Template
+                <Button type="submit" variant="primary" loading={busy} disabled={!canCreate || !tplServerName.trim()} block>
+                  {canCreate ? "Create Server from Template" : "Creation Restricted"}
                 </Button>
               </>
             )}

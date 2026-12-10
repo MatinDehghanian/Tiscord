@@ -16,8 +16,8 @@ use crate::{
     error::{ApiError, ApiResult},
     new_id, now,
     roles::{
-        PERM_ADMINISTRATOR, PERM_MANAGE_MESSAGES, PERM_MANAGE_SERVER, broadcast_guild_event,
-        effective_permissions, has_perm, log_audit, require_perm,
+        PERM_ADMINISTRATOR, PERM_MANAGE_EXPRESSIONS, PERM_MANAGE_MESSAGES, PERM_MANAGE_SERVER,
+        broadcast_guild_event, effective_permissions, has_perm, log_audit, require_perm,
     },
 };
 
@@ -443,7 +443,12 @@ pub async fn upload_sticker(
     Path(guild): Path<String>,
     mut mp: Multipart,
 ) -> ApiResult<Json<GuildStickerOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    let perms = effective_permissions(&s, &guild, &me)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_MANAGE_SERVER) && !has_perm(perms, PERM_MANAGE_EXPRESSIONS) {
+        return Err(ApiError::Forbidden("missing Manage Expressions or Manage Server permission"));
+    }
     let mut name = String::new();
     let mut description = String::new();
     let mut data: Option<Vec<u8>> = None;
@@ -518,7 +523,12 @@ pub async fn delete_sticker(
     AuthUser(me): AuthUser,
     Path((guild, sid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    let perms = effective_permissions(&s, &guild, &me)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_MANAGE_SERVER) && !has_perm(perms, PERM_MANAGE_EXPRESSIONS) {
+        return Err(ApiError::Forbidden("missing Manage Expressions or Manage Server permission"));
+    }
     let row: Option<(String,)> =
         sqlx::query_as("SELECT name FROM guild_stickers WHERE id = ? AND guild_id = ?")
             .bind(&sid)
@@ -825,6 +835,9 @@ pub async fn apply_template(
     Path(code): Path<String>,
     Json(b): Json<ApplyTemplateBody>,
 ) -> ApiResult<Json<crate::api::Guild>> {
+    s.action_limiter.check_create(&me)?;
+    crate::governance::require_can_create_server(&s, &me).await?;
+    let inst = crate::governance::load_instance_settings(&s).await?;
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
         return Err(ApiError::BadRequest("server name must be 1-64 characters"));
@@ -860,9 +873,9 @@ pub async fn apply_template(
         .execute(&mut *tx)
         .await?;
 
-    // Clone categories
+    // Clone categories (capped by instance policy)
     let mut cat_map: HashMap<String, String> = HashMap::new();
-    for cat in &snap.categories {
+    for cat in snap.categories.iter().take(inst.max_categories_per_guild as usize) {
         let new_cid = new_id();
         sqlx::query(
             "INSERT INTO channel_categories (id, guild_id, name, position, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -877,7 +890,7 @@ pub async fn apply_template(
         cat_map.insert(cat.key.clone(), new_cid);
     }
 
-    // Clone channels (fallback to default general/Lobby if snapshot had none)
+    // Clone channels (capped by instance policy; fallback to default general/Lobby if snapshot had none)
     if snap.channels.is_empty() {
         for (n, k) in [("general", "text"), ("Lobby", "voice")] {
             sqlx::query("INSERT INTO channels (id, guild_id, name, kind, created_at) VALUES (?, ?, ?, ?, ?)")
@@ -890,7 +903,7 @@ pub async fn apply_template(
                 .await?;
         }
     } else {
-        for ch in &snap.channels {
+        for ch in snap.channels.iter().take(inst.max_channels_per_guild as usize) {
             let mapped_cat = ch.category_key.as_ref().and_then(|k| cat_map.get(k)).cloned();
             sqlx::query(
                 "INSERT INTO channels (id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, created_at)
@@ -911,12 +924,12 @@ pub async fn apply_template(
         }
     }
 
-    // Clone roles (ensure @everyone exists)
+    // Clone roles (capped by instance policy; ensure @everyone exists; never copy Primary server quotas)
     let has_default = snap.roles.iter().any(|r| r.is_default);
     if !has_default {
         crate::roles::seed_guild_roles_conn(&mut *tx, &gid).await?;
     } else {
-        for r in &snap.roles {
+        for r in snap.roles.iter().take(inst.max_roles_per_guild as usize) {
             sqlx::query(
                 "INSERT INTO guild_roles (id, guild_id, name, color, permissions, position, is_default, hoist, icon, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -942,6 +955,7 @@ pub async fn apply_template(
         .await?;
     tx.commit().await?;
 
+    crate::governance::maybe_claim_primary_guild(&s, &gid, &me).await;
     let g = crate::api::fetch_guild(&s, &gid).await?;
     Ok(Json(g))
 }

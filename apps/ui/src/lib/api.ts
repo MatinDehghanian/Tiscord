@@ -268,6 +268,33 @@ export interface Guild {
   banner_updated_at?: number | null;
   afk_channel_id?: string | null;
   afk_timeout_secs?: number;
+  verification_level?: number;
+  invites_paused?: boolean;
+  is_primary?: boolean;
+}
+export interface InstanceSettings {
+  primary_guild_id: string | null;
+  primary_guild_name: string | null;
+  instance_owner_id: string | null;
+  registration_mode: "open" | "closed";
+  auto_join_primary: boolean;
+  max_channels_per_guild: number;
+  max_categories_per_guild: number;
+  max_roles_per_guild: number;
+  max_members_per_guild: number;
+  max_upload_mb: number;
+}
+export interface UserServerQuota {
+  is_instance_admin: boolean;
+  primary_guild_id: string | null;
+  primary_guild_name: string | null;
+  max_owned_servers: number;
+  owned_servers_count: number;
+  can_create_servers: boolean;
+}
+export interface InstancePolicyResponse {
+  settings: InstanceSettings;
+  quota: UserServerQuota;
 }
 export interface ChannelCategory {
   id: string;
@@ -377,6 +404,7 @@ export interface GuildRole {
   is_default: boolean;
   hoist?: boolean;
   icon?: string;
+  max_owned_servers?: number;
 }
 
 export interface MemberRoleTag {

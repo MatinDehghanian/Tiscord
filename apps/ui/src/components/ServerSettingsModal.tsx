@@ -9,9 +9,11 @@ import {
   Check,
   Clock,
   Copy,
+  Crown,
   Image as ImageIcon,
   Layers,
   Link2,
+  Lock,
   Music,
   Play,
   Plus,
@@ -43,6 +45,7 @@ import {
   type GuildInvite,
   type GuildRole,
   type GuildSticker,
+  type InstancePolicyResponse,
   type Member,
   type ServerTemplate,
   type SoundboardClip,
@@ -64,6 +67,7 @@ export type ServerSettingsTab =
   | "overview"
   | "roles"
   | "members"
+  | "security"
   | "automod"
   | "invites"
   | "emojis"
@@ -72,6 +76,22 @@ export type ServerSettingsTab =
   | "templates"
   | "bans"
   | "audit";
+
+const SERVER_QUOTA_OPTS = [
+  { value: "0", label: "Not allowed (0 servers)" },
+  { value: "1", label: "Up to 1 server" },
+  { value: "2", label: "Up to 2 servers" },
+  { value: "3", label: "Up to 3 servers" },
+  { value: "5", label: "Up to 5 servers" },
+  { value: "10", label: "Up to 10 servers" },
+  { value: "-1", label: "Unlimited servers" },
+];
+
+const VERIFICATION_OPTS = [
+  { value: "0", label: "None — Unrestricted chat" },
+  { value: "1", label: "Low — Account must be 5+ minutes old" },
+  { value: "2", label: "Medium — Member of server for 10+ minutes" },
+];
 
 const PERM_GROUPS = ["General", "Text", "Voice & Moderation"] as const;
 const ROLE_ICON_PRESETS = ["👑", "🛡️", "⚔️", "⭐", "🎮", "🔥", "💎", "🎵", "🚀", "⚡"];
@@ -130,6 +150,9 @@ export function ServerSettingsModal({
   open,
   initialTab = "overview",
   guild,
+  ownedGuilds,
+  instancePolicy,
+  onPolicyUpdated,
   selfId,
   voiceChannels,
   members,
@@ -149,6 +172,9 @@ export function ServerSettingsModal({
   open: boolean;
   initialTab?: ServerSettingsTab;
   guild: Guild | null;
+  ownedGuilds: Guild[];
+  instancePolicy: InstancePolicyResponse | null;
+  onPolicyUpdated: (p: InstancePolicyResponse) => void;
   selfId: string;
   voiceChannels: Channel[];
   members: Member[];
@@ -167,10 +193,15 @@ export function ServerSettingsModal({
 }) {
   const canServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
+  const canInvites = canServer || hasPerm(myPerms, PERM.CREATE_INVITES);
+  const canExpressions = canServer || hasPerm(myPerms, PERM.MANAGE_EXPRESSIONS);
   const canKick = hasPerm(myPerms, PERM.KICK_MEMBERS);
   const canBans = hasPerm(myPerms, PERM.BAN_MEMBERS);
   const canMembers = canServer || canRoles || canKick || canBans;
-  const canAudit = canServer || canBans || canKick;
+  const canAudit = canServer || hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
+  const isOwner = guild?.owner_id === selfId;
+  const isPrimaryAdmin = Boolean(guild?.is_primary && instancePolicy?.quota.is_instance_admin);
+  const canSecurity = canServer || isOwner || isPrimaryAdmin;
 
   const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
 
@@ -194,6 +225,21 @@ export function ServerSettingsModal({
   const [rolePerms, setRolePerms] = useState(0);
   const [roleHoist, setRoleHoist] = useState(false);
   const [roleIcon, setRoleIcon] = useState("");
+  const [roleMaxServers, setRoleMaxServers] = useState("0");
+
+  // Security & Instance Policy state
+  const [verLevel, setVerLevel] = useState("0");
+  const [invitesPaused, setInvitesPaused] = useState(false);
+  const [regMode, setRegMode] = useState<"open" | "closed">("open");
+  const [autoJoinPrimary, setAutoJoinPrimary] = useState(false);
+  const [primaryGuildPick, setPrimaryGuildPick] = useState("");
+  const [maxChans, setMaxChans] = useState("50");
+  const [maxCats, setMaxCats] = useState("20");
+  const [maxRoles, setMaxRoles] = useState("30");
+  const [maxMems, setMaxMems] = useState("500");
+  const [maxUploadMb, setMaxUploadMb] = useState("10");
+  const [transferTarget, setTransferTarget] = useState("");
+  const [transferPw, setTransferPw] = useState("");
 
   // Members tab state
   const [memberSearch, setMemberSearch] = useState("");
@@ -246,9 +292,26 @@ export function ServerSettingsModal({
     setServerDesc(guild.description ?? "");
     setAfkChanId(guild.afk_channel_id || "__none__");
     setAfkSecs(String(guild.afk_timeout_secs ?? 300));
+    setVerLevel(String(guild.verification_level ?? 0));
+    setInvitesPaused(Boolean(guild.invites_paused));
     setMemberSearch("");
     setMemberRoleFilter("__all__");
+    setTransferTarget("");
+    setTransferPw("");
   }, [open, guild?.id, initialTab]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!open || !instancePolicy) return;
+    const st = instancePolicy.settings;
+    setRegMode(st.registration_mode);
+    setAutoJoinPrimary(st.auto_join_primary);
+    setPrimaryGuildPick(st.primary_guild_id ?? "");
+    setMaxChans(String(st.max_channels_per_guild));
+    setMaxCats(String(st.max_categories_per_guild));
+    setMaxRoles(String(st.max_roles_per_guild));
+    setMaxMems(String(st.max_members_per_guild));
+    setMaxUploadMb(String(st.max_upload_mb));
+  }, [open, instancePolicy]);
 
   useEffect(() => {
     if (!open || !guild) return;
@@ -256,7 +319,9 @@ export function ServerSettingsModal({
     setServerDesc(guild.description ?? "");
     setAfkChanId(guild.afk_channel_id || "__none__");
     setAfkSecs(String(guild.afk_timeout_secs ?? 300));
-  }, [guild?.name, guild?.description, guild?.afk_channel_id, guild?.afk_timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
+    setVerLevel(String(guild.verification_level ?? 0));
+    setInvitesPaused(Boolean(guild.invites_paused));
+  }, [guild?.name, guild?.description, guild?.afk_channel_id, guild?.afk_timeout_secs, guild?.verification_level, guild?.invites_paused]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
@@ -268,11 +333,12 @@ export function ServerSettingsModal({
     setRolePerms(selectedRole.permissions);
     setRoleHoist(Boolean(selectedRole.hoist));
     setRoleIcon(selectedRole.icon ?? "");
-  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.permissions, selectedRole?.hoist, selectedRole?.icon]); // eslint-disable-line react-hooks/exhaustive-deps
+    setRoleMaxServers(String(selectedRole.max_owned_servers ?? 0));
+  }, [selectedRole?.id, selectedRole?.name, selectedRole?.color, selectedRole?.permissions, selectedRole?.hoist, selectedRole?.icon, selectedRole?.max_owned_servers]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const loadTabData = useCallback(async () => {
     if (!open || !guild) return;
-    if (tab === "invites" && canServer) {
+    if (tab === "invites" && canInvites) {
       setLoadingSub(true);
       api<GuildInvite[]>(`/guilds/${guild.id}/invites`).then(setInvites).catch(() => {}).finally(() => setLoadingSub(false));
     } else if (tab === "automod" && canServer) {
@@ -294,7 +360,7 @@ export function ServerSettingsModal({
       setLoadingSub(true);
       api<AuditLogEntry[]>(`/guilds/${guild.id}/audit-logs`).then(setAuditLogs).catch(() => {}).finally(() => setLoadingSub(false));
     }
-  }, [canAudit, canBans, canServer, guild, open, tab]);
+  }, [canAudit, canBans, canInvites, canServer, guild, open, tab]);
 
   useEffect(() => {
     void loadTabData();
@@ -412,15 +478,80 @@ export function ServerSettingsModal({
     if (!guild || !selectedRole || busy) return;
     setBusy(true);
     try {
-      await api(`/guilds/${guild.id}/roles/${selectedRole.id}`, "PATCH", {
+      const body: Record<string, unknown> = {
         name: selectedRole.is_default ? undefined : roleName.trim(),
         color: roleColor,
         permissions: rolePerms,
         hoist: selectedRole.is_default ? false : roleHoist,
         icon: selectedRole.is_default ? "" : roleIcon.trim(),
-      });
+      };
+      if (isPrimaryAdmin) {
+        body.max_owned_servers = Number.parseInt(roleMaxServers, 10) || 0;
+      }
+      await api(`/guilds/${guild.id}/roles/${selectedRole.id}`, "PATCH", body);
       onReloadAll();
       toast("Role saved");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function saveServerSecurity() {
+    if (!guild || busy) return;
+    setBusy(true);
+    try {
+      await api(`/guilds/${guild.id}`, "PATCH", {
+        verification_level: Number.parseInt(verLevel, 10) || 0,
+        invites_paused: invitesPaused,
+      });
+      onReloadAll();
+      toast("Server security settings saved");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function savePlatformPolicy() {
+    if (busy) return;
+    setBusy(true);
+    try {
+      const updated = await api<InstancePolicyResponse>("/instance/policy", "PUT", {
+        primary_guild_id: primaryGuildPick || undefined,
+        registration_mode: regMode,
+        auto_join_primary: autoJoinPrimary,
+        max_channels_per_guild: Number.parseInt(maxChans, 10) || 50,
+        max_categories_per_guild: Number.parseInt(maxCats, 10) || 20,
+        max_roles_per_guild: Number.parseInt(maxRoles, 10) || 30,
+        max_members_per_guild: Number.parseInt(maxMems, 10) || 500,
+        max_upload_mb: Number.parseInt(maxUploadMb, 10) || 10,
+      });
+      onPolicyUpdated(updated);
+      onReloadAll();
+      toast("Platform governance policy saved");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function transferServerOwnership() {
+    if (!guild || !transferTarget || !transferPw || busy) return;
+    setBusy(true);
+    try {
+      await api(`/guilds/${guild.id}/transfer`, "POST", {
+        target_user_id: transferTarget,
+        password: transferPw,
+      });
+      setTransferTarget("");
+      setTransferPw("");
+      onReloadAll();
+      toast("Server ownership transferred");
+      onClose();
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -661,13 +792,20 @@ export function ServerSettingsModal({
       roleColor !== selectedRole.color ||
       rolePerms !== selectedRole.permissions ||
       roleHoist !== Boolean(selectedRole.hoist) ||
-      roleIcon.trim() !== (selectedRole.icon ?? ""));
+      roleIcon.trim() !== (selectedRole.icon ?? "") ||
+      (isPrimaryAdmin && (Number.parseInt(roleMaxServers, 10) || 0) !== (selectedRole.max_owned_servers ?? 0)));
   const customSounds = sounds.filter((s) => !s.builtin);
+  const otherMembers = members.filter((m) => m.id !== selfId);
   const iconSrc = guildIconUrl(guild.id, guild.icon_updated_at);
   const bannerSrc = guildBannerUrl(guild.id, guild.banner_updated_at);
 
   return (
-    <Modal open={open} onClose={onClose} title={`${guild.name} — Server Settings`} size="lg">
+    <Modal
+      open={open}
+      onClose={onClose}
+      title={`${guild.name}${guild.is_primary ? " (Main Server)" : ""} — Server Settings`}
+      size="lg"
+    >
       <div className="set-layout srv-set-layout">
         <nav className="set-nav">
           {canServer && (
@@ -688,17 +826,27 @@ export function ServerSettingsModal({
               <span>Members ({members.length})</span>
             </button>
           )}
+          {canSecurity && (
+            <button type="button" className={"set-nav-item" + (tab === "security" ? " active" : "")} onClick={() => setTab("security")}>
+              <Lock size={15} strokeWidth={1.8} />
+              <span>Security &amp; Limits</span>
+            </button>
+          )}
+          {(canServer || canInvites || canExpressions) && <div className="set-nav-sep" />}
           {canServer && (
+            <button type="button" className={"set-nav-item" + (tab === "automod" ? " active" : "")} onClick={() => setTab("automod")}>
+              <ShieldAlert size={15} strokeWidth={1.8} />
+              <span>AutoMod</span>
+            </button>
+          )}
+          {canInvites && (
+            <button type="button" className={"set-nav-item" + (tab === "invites" ? " active" : "")} onClick={() => setTab("invites")}>
+              <Link2 size={15} strokeWidth={1.8} />
+              <span>Invites</span>
+            </button>
+          )}
+          {canExpressions && (
             <>
-              <div className="set-nav-sep" />
-              <button type="button" className={"set-nav-item" + (tab === "automod" ? " active" : "")} onClick={() => setTab("automod")}>
-                <ShieldAlert size={15} strokeWidth={1.8} />
-                <span>AutoMod</span>
-              </button>
-              <button type="button" className={"set-nav-item" + (tab === "invites" ? " active" : "")} onClick={() => setTab("invites")}>
-                <Link2 size={15} strokeWidth={1.8} />
-                <span>Invites</span>
-              </button>
               <button type="button" className={"set-nav-item" + (tab === "emojis" ? " active" : "")} onClick={() => setTab("emojis")}>
                 <Smile size={15} strokeWidth={1.8} />
                 <span>Emojis</span>
@@ -711,11 +859,13 @@ export function ServerSettingsModal({
                 <Music size={15} strokeWidth={1.8} />
                 <span>Soundboard</span>
               </button>
-              <button type="button" className={"set-nav-item" + (tab === "templates" ? " active" : "")} onClick={() => setTab("templates")}>
-                <Layers size={15} strokeWidth={1.8} />
-                <span>Templates</span>
-              </button>
             </>
+          )}
+          {canServer && (
+            <button type="button" className={"set-nav-item" + (tab === "templates" ? " active" : "")} onClick={() => setTab("templates")}>
+              <Layers size={15} strokeWidth={1.8} />
+              <span>Templates</span>
+            </button>
           )}
           {(canBans || canAudit) && <div className="set-nav-sep" />}
           {canBans && (
@@ -857,6 +1007,11 @@ export function ServerSettingsModal({
                       <span className="role-dot" style={{ background: r.color }} />
                       {r.icon && <span className="role-ico-inline">{r.icon}</span>}
                       <span className="nav-label">{r.name}</span>
+                      {guild.is_primary && r.max_owned_servers && r.max_owned_servers !== 0 ? (
+                        <span className="role-quota-tag" title="Server creation quota">
+                          {r.max_owned_servers < 0 ? "∞" : r.max_owned_servers}
+                        </span>
+                      ) : null}
                       {r.hoist && <span className="role-hoist-tag" title="Displayed separately">↑</span>}
                     </button>
                   ))}
@@ -946,6 +1101,26 @@ export function ServerSettingsModal({
                           <Switch aria-label="Display role members separately" checked={roleHoist} onCheckedChange={setRoleHoist} />
                         </div>
                       </>
+                    )}
+                    {isPrimaryAdmin && (
+                      <div className="gov-card">
+                        <div className="gov-card-head">
+                          <Crown size={14} strokeWidth={2} />
+                          <span>Main Server Policy — Server Creation Quota</span>
+                        </div>
+                        <div className="field">
+                          <label>Maximum Servers Members With This Role Can Own</label>
+                          <Select
+                            aria-label="Role server creation quota"
+                            value={roleMaxServers}
+                            onValueChange={setRoleMaxServers}
+                            items={SERVER_QUOTA_OPTS}
+                          />
+                        </div>
+                        <div className="set-hint">
+                          Members take the highest quota among all their roles in <b>{guild.name}</b>. Set to 0 to prevent server creation.
+                        </div>
+                      </div>
                     )}
                     <div className="field">
                       <label>Role Color</label>
@@ -1094,6 +1269,155 @@ export function ServerSettingsModal({
             </div>
           )}
 
+          {tab === "security" && canSecurity && (
+            <div className="set-section">
+              {canServer && (
+                <div className="perm-group">
+                  <div className="perm-group-title">Server Safety &amp; Anti-Raid Protection</div>
+                  <div className="field">
+                    <label>Chat Verification Level</label>
+                    <Select
+                      aria-label="Chat verification level"
+                      value={verLevel}
+                      onValueChange={setVerLevel}
+                      items={VERIFICATION_OPTS}
+                    />
+                    <div className="set-hint">Blocks brand-new raid accounts from posting in channels or threads. Moderators bypass.</div>
+                  </div>
+                  <div className="set-toggle">
+                    <div>
+                      <div className="set-title">Pause All Invites (Emergency Lockdown)</div>
+                      <div className="set-hint">Temporarily prevents any new users from joining via permanent or managed invite codes.</div>
+                    </div>
+                    <Switch aria-label="Pause all invites" checked={invitesPaused} onCheckedChange={setInvitesPaused} />
+                  </div>
+                  <div>
+                    <Button size="sm" variant="primary" loading={busy} onClick={() => void saveServerSecurity()}>
+                      Save Server Security
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {instancePolicy?.quota.is_instance_admin && (
+                <div className="gov-card">
+                  <div className="gov-card-head">
+                    <Crown size={15} strokeWidth={2} />
+                    <span>Platform Governance &amp; Global Anti-Abuse Limits</span>
+                  </div>
+                  <div className="set-hint">
+                    Controls platform-wide rules for this Tiscord instance. Server creation quotas are governed by roles in the Primary Hub Server.
+                  </div>
+
+                  {ownedGuilds.length > 0 && (
+                    <div className="field">
+                      <label>Primary Hub Server (Controls Role Server-Creation Quotas)</label>
+                      <Select
+                        aria-label="Primary hub server"
+                        value={primaryGuildPick}
+                        onValueChange={setPrimaryGuildPick}
+                        items={ownedGuilds.map((g) => ({ value: g.id, label: g.name }))}
+                      />
+                    </div>
+                  )}
+
+                  <div className="field">
+                    <label>New Account Registrations</label>
+                    <Segmented
+                      block
+                      aria-label="New account registrations"
+                      value={regMode}
+                      onValueChange={(v) => setRegMode(v === "closed" ? "closed" : "open")}
+                      items={[
+                        { value: "open", label: "Open (Anyone can register)" },
+                        { value: "closed", label: "Closed (Pause signups)" },
+                      ]}
+                    />
+                  </div>
+
+                  <div className="set-toggle">
+                    <div>
+                      <div className="set-title">Auto-Join New Users to Main Server</div>
+                      <div className="set-hint">Automatically adds newly registered accounts to your Primary Hub Server so they land inside your community immediately.</div>
+                    </div>
+                    <Switch aria-label="Auto-join new users to main server" checked={autoJoinPrimary} onCheckedChange={setAutoJoinPrimary} />
+                  </div>
+
+                  <div className="set-grid-2">
+                    <div className="field">
+                      <label htmlFor="lim-ch">Max Channels / Server (5–200)</label>
+                      <Input id="lim-ch" type="number" min={5} max={200} value={maxChans} onValueChange={setMaxChans} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="lim-cat">Max Categories / Server (2–50)</label>
+                      <Input id="lim-cat" type="number" min={2} max={50} value={maxCats} onValueChange={setMaxCats} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="lim-role">Max Roles / Server (5–100)</label>
+                      <Input id="lim-role" type="number" min={5} max={100} value={maxRoles} onValueChange={setMaxRoles} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="lim-mem">Max Members / Server (10–10000)</label>
+                      <Input id="lim-mem" type="number" min={10} max={10000} value={maxMems} onValueChange={setMaxMems} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="lim-mb">Max File Upload Size (1–50 MB)</label>
+                      <Input id="lim-mb" type="number" min={1} max={50} value={maxUploadMb} onValueChange={setMaxUploadMb} />
+                    </div>
+                  </div>
+
+                  <div>
+                    <Button size="sm" variant="primary" loading={busy} onClick={() => void savePlatformPolicy()}>
+                      Save Platform Policy
+                    </Button>
+                  </div>
+                </div>
+              )}
+
+              {isOwner && otherMembers.length > 0 && (
+                <div className="danger-zone">
+                  <div className="perm-group-title">Transfer Server Ownership</div>
+                  <div className="set-hint">
+                    Hand full ownership of <b>{guild.name}</b> to another member. You will remain an Admin. Password confirmation is required.
+                  </div>
+                  <div className="set-grid-2">
+                    <div className="field">
+                      <label>New Owner</label>
+                      <Select
+                        aria-label="New server owner"
+                        value={transferTarget}
+                        onValueChange={setTransferTarget}
+                        placeholder="Choose a member…"
+                        items={otherMembers.map((m) => ({ value: m.id, label: m.username }))}
+                      />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="tr-pw">Your Password</label>
+                      <Input
+                        id="tr-pw"
+                        type="password"
+                        placeholder="Confirm your password"
+                        value={transferPw}
+                        onValueChange={setTransferPw}
+                      />
+                    </div>
+                  </div>
+                  <div>
+                    <Button
+                      size="sm"
+                      variant="danger"
+                      loading={busy}
+                      disabled={!transferTarget || !transferPw}
+                      onClick={() => void transferServerOwnership()}
+                    >
+                      Transfer Ownership
+                    </Button>
+                  </div>
+                </div>
+              )}
+            </div>
+          )}
+
           {tab === "automod" && canServer && (
             <div className="set-section">
               {loadingSub ? (
@@ -1186,7 +1510,7 @@ export function ServerSettingsModal({
             </div>
           )}
 
-          {tab === "invites" && canServer && (
+          {tab === "invites" && canInvites && (
             <div className="set-section">
               <div className="perm-group">
                 <div className="perm-group-title">Create Managed Invite Code</div>
@@ -1245,7 +1569,7 @@ export function ServerSettingsModal({
             </div>
           )}
 
-          {tab === "emojis" && canServer && (
+          {tab === "emojis" && canExpressions && (
             <div className="set-section">
               <div className="perm-group">
                 <div className="perm-group-title">Upload Custom Emoji (PNG, JPEG, GIF, WebP — max 512 KB)</div>
@@ -1277,7 +1601,7 @@ export function ServerSettingsModal({
             </div>
           )}
 
-          {tab === "stickers" && canServer && (
+          {tab === "stickers" && canExpressions && (
             <div className="set-section">
               <div className="perm-group">
                 <div className="perm-group-title">Upload Custom Sticker (PNG, JPEG, GIF, WebP — max 1 MB)</div>
@@ -1311,7 +1635,7 @@ export function ServerSettingsModal({
             </div>
           )}
 
-          {tab === "soundboard" && canServer && (
+          {tab === "soundboard" && canExpressions && (
             <div className="set-section">
               <div className="perm-group">
                 <div className="perm-group-title">Add Custom Soundboard Clip (MP3, WAV, OGG, WebM — max 2 MB)</div>

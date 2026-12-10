@@ -33,20 +33,33 @@ pub const PERM_PRIORITY_SPEAKER: i64 = 1 << 13;
 pub const PERM_VIEW_CHANNEL: i64 = 1 << 14;
 pub const PERM_USE_SOUNDBOARD: i64 = 1 << 15;
 pub const PERM_POKE_MEMBERS: i64 = 1 << 16;
+pub const PERM_CREATE_INVITES: i64 = 1 << 17;
+pub const PERM_ATTACH_FILES: i64 = 1 << 18;
+pub const PERM_ADD_REACTIONS: i64 = 1 << 19;
+pub const PERM_CREATE_THREADS: i64 = 1 << 20;
+pub const PERM_MENTION_EVERYONE: i64 = 1 << 21;
+pub const PERM_VIEW_AUDIT_LOG: i64 = 1 << 22;
+pub const PERM_MANAGE_EXPRESSIONS: i64 = 1 << 23;
 
-pub const PERM_ALL: i64 = (1 << 17) - 1;
+pub const PERM_ALL: i64 = (1 << 24) - 1;
 pub const DEFAULT_EVERYONE_PERMS: i64 = PERM_SEND_MESSAGES
     | PERM_VOICE_CONNECT
     | PERM_VOICE_SPEAK
     | PERM_VIEW_CHANNEL
     | PERM_USE_SOUNDBOARD
-    | PERM_POKE_MEMBERS;
+    | PERM_POKE_MEMBERS
+    | PERM_ATTACH_FILES
+    | PERM_ADD_REACTIONS
+    | PERM_CREATE_THREADS;
 pub const DEFAULT_MOD_PERMS: i64 = PERM_MANAGE_MESSAGES
     | PERM_KICK_MEMBERS
     | PERM_VOICE_MUTE_MEMBERS
     | PERM_VOICE_DEAFEN_MEMBERS
     | PERM_VOICE_MOVE_MEMBERS
-    | PERM_PRIORITY_SPEAKER;
+    | PERM_PRIORITY_SPEAKER
+    | PERM_CREATE_INVITES
+    | PERM_VIEW_AUDIT_LOG
+    | PERM_MENTION_EVERYONE;
 
 #[inline]
 pub fn has_perm(perms: i64, required: i64) -> bool {
@@ -64,6 +77,7 @@ pub struct RoleOut {
     pub is_default: bool,
     pub hoist: bool,
     pub icon: String,
+    pub max_owned_servers: i64,
 }
 
 #[derive(sqlx::FromRow)]
@@ -77,6 +91,7 @@ struct RoleRow {
     is_default: i64,
     hoist: i64,
     icon: String,
+    max_owned_servers: i64,
 }
 
 impl From<RoleRow> for RoleOut {
@@ -91,6 +106,7 @@ impl From<RoleRow> for RoleOut {
             is_default: r.is_default != 0,
             hoist: r.hoist != 0,
             icon: r.icon,
+            max_owned_servers: r.max_owned_servers,
         }
     }
 }
@@ -425,7 +441,7 @@ pub async fn list_roles(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<RoleRow> = sqlx::query_as(
-        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon
+        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon, max_owned_servers
          FROM guild_roles WHERE guild_id = ?
          ORDER BY is_default ASC, position DESC, created_at ASC",
     )
@@ -448,6 +464,8 @@ pub struct RoleCreateBody {
     hoist: bool,
     #[serde(default)]
     icon: String,
+    #[serde(default)]
+    max_owned_servers: i64,
 }
 
 fn default_role_color() -> String {
@@ -460,7 +478,20 @@ pub async fn create_role(
     Path(guild): Path<String>,
     Json(b): Json<RoleCreateBody>,
 ) -> ApiResult<Json<RoleOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    s.action_limiter.check_create(&me)?;
+    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
+    let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
+
+    let inst = crate::governance::load_instance_settings(&s).await?;
+    let (role_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_roles WHERE guild_id = ?")
+        .bind(&guild)
+        .fetch_one(&s.db)
+        .await?;
+    if role_count >= inst.max_roles_per_guild {
+        return Err(ApiError::BadRequest("server has reached the maximum number of roles"));
+    }
+
     let name = b.name.trim();
     if name.is_empty() || name.len() > 32 {
         return Err(ApiError::BadRequest("role name must be 1-32 characters"));
@@ -468,6 +499,24 @@ pub async fn create_role(
     if !valid_color(&b.color) {
         return Err(ApiError::BadRequest("color must be a #rrggbb hex value"));
     }
+    let permissions = b.permissions & PERM_ALL;
+    if !is_admin && (permissions & !actor_perms) != 0 {
+        return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
+    }
+
+    let max_owned_servers = if b.max_owned_servers != 0 {
+        if !crate::governance::is_primary_guild(&s, &guild).await?
+            || !crate::governance::is_instance_admin(&s, &me).await?
+        {
+            return Err(ApiError::Forbidden(
+                "only the main server administrator can configure server creation quotas",
+            ));
+        }
+        b.max_owned_servers.clamp(-1, 100)
+    } else {
+        0
+    };
+
     let max_pos: i64 = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(position) FROM guild_roles WHERE guild_id = ?",
     )
@@ -475,13 +524,20 @@ pub async fn create_role(
     .fetch_one(&s.db)
     .await?
     .unwrap_or(0);
-    let position = b.position.unwrap_or(max_pos + 1).clamp(1, 10_000);
-    let permissions = b.permissions & PERM_ALL;
+    let default_pos = if is_admin {
+        max_pos + 1
+    } else {
+        (actor_rank - 1).max(1)
+    };
+    let position = b.position.unwrap_or(default_pos).clamp(1, 10_000);
+    if !is_admin && position >= actor_rank {
+        return Err(ApiError::Forbidden("cannot create a role with equal or higher position than your own"));
+    }
     let icon = clean_role_icon(&b.icon);
     let id = new_id();
     sqlx::query(
-        "INSERT INTO guild_roles (id, guild_id, name, color, permissions, position, is_default, hoist, icon, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?)",
+        "INSERT INTO guild_roles (id, guild_id, name, color, permissions, position, is_default, hoist, icon, max_owned_servers, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&guild)
@@ -491,6 +547,7 @@ pub async fn create_role(
     .bind(position)
     .bind(b.hoist as i64)
     .bind(&icon)
+    .bind(max_owned_servers)
     .bind(now())
     .execute(&s.db)
     .await?;
@@ -505,6 +562,7 @@ pub async fn create_role(
         is_default: false,
         hoist: b.hoist,
         icon,
+        max_owned_servers,
     };
     log_audit(&s, &guild, &me, "role.created", Some(&role.id), &role.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
@@ -519,6 +577,7 @@ pub struct RoleUpdateBody {
     position: Option<i64>,
     hoist: Option<bool>,
     icon: Option<String>,
+    max_owned_servers: Option<i64>,
 }
 
 pub async fn update_role(
@@ -527,9 +586,12 @@ pub async fn update_role(
     Path((guild, role_id)): Path<(String, String)>,
     Json(b): Json<RoleUpdateBody>,
 ) -> ApiResult<Json<RoleOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
+    let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
+
     let existing: RoleRow = sqlx::query_as(
-        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon
+        "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon, max_owned_servers
          FROM guild_roles WHERE id = ? AND guild_id = ?",
     )
     .bind(&role_id)
@@ -537,6 +599,10 @@ pub async fn update_role(
     .fetch_optional(&s.db)
     .await?
     .ok_or(ApiError::NotFound)?;
+
+    if !is_admin && existing.is_default == 0 && existing.position >= actor_rank {
+        return Err(ApiError::Forbidden("cannot modify a role with equal or higher position than your own"));
+    }
 
     let name = match b.name {
         Some(ref n) if existing.is_default == 0 => {
@@ -558,10 +624,20 @@ pub async fn update_role(
         None => existing.color,
     };
     let permissions = b.permissions.map(|p| p & PERM_ALL).unwrap_or(existing.permissions);
+    if !is_admin {
+        let newly_granted = permissions & !existing.permissions;
+        if (newly_granted & !actor_perms) != 0 {
+            return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
+        }
+    }
     let position = if existing.is_default != 0 {
         0
     } else {
-        b.position.unwrap_or(existing.position).clamp(1, 10_000)
+        let p = b.position.unwrap_or(existing.position).clamp(1, 10_000);
+        if !is_admin && p >= actor_rank {
+            return Err(ApiError::Forbidden("cannot move a role to or above your own highest role"));
+        }
+        p
     };
     let hoist = if existing.is_default != 0 {
         false
@@ -573,9 +649,22 @@ pub async fn update_role(
     } else {
         b.icon.as_deref().map(clean_role_icon).unwrap_or(existing.icon)
     };
+    let max_owned_servers = match b.max_owned_servers {
+        Some(q) if q != existing.max_owned_servers => {
+            if !crate::governance::is_primary_guild(&s, &guild).await?
+                || !crate::governance::is_instance_admin(&s, &me).await?
+            {
+                return Err(ApiError::Forbidden(
+                    "only the main server administrator can configure server creation quotas",
+                ));
+            }
+            q.clamp(-1, 100)
+        }
+        _ => existing.max_owned_servers,
+    };
 
     sqlx::query(
-        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ? WHERE id = ?",
+        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ?, max_owned_servers = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&color)
@@ -583,6 +672,7 @@ pub async fn update_role(
     .bind(position)
     .bind(hoist as i64)
     .bind(&icon)
+    .bind(max_owned_servers)
     .bind(&role_id)
     .execute(&s.db)
     .await?;
@@ -597,6 +687,7 @@ pub async fn update_role(
         is_default: existing.is_default != 0,
         hoist,
         icon,
+        max_owned_servers,
     };
     log_audit(&s, &guild, &me, "role.updated", Some(&out.id), &out.name).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
@@ -608,16 +699,21 @@ pub async fn delete_role(
     AuthUser(me): AuthUser,
     Path((guild, role_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
-    let row: Option<(i64, String)> =
-        sqlx::query_as("SELECT is_default, name FROM guild_roles WHERE id = ? AND guild_id = ?")
+    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
+    let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
+    let row: Option<(i64, String, i64)> =
+        sqlx::query_as("SELECT is_default, name, position FROM guild_roles WHERE id = ? AND guild_id = ?")
             .bind(&role_id)
             .bind(&guild)
             .fetch_optional(&s.db)
             .await?;
-    let (is_default, rname) = row.ok_or(ApiError::NotFound)?;
+    let (is_default, rname, pos) = row.ok_or(ApiError::NotFound)?;
     if is_default != 0 {
         return Err(ApiError::BadRequest("cannot delete the @everyone role"));
+    }
+    if !is_admin && pos >= actor_rank {
+        return Err(ApiError::Forbidden("cannot delete a role with equal or higher position than your own"));
     }
     sqlx::query("DELETE FROM guild_roles WHERE id = ?").bind(&role_id).execute(&s.db).await?;
     log_audit(&s, &guild, &me, "role.deleted", Some(&role_id), &rname).await;
@@ -636,7 +732,9 @@ pub async fn assign_member_roles(
     Path((guild, target)): Path<(String, String)>,
     Json(b): Json<AssignRolesBody>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
+    let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
     let exists: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
             .bind(&guild)
@@ -650,17 +748,20 @@ pub async fn assign_member_roles(
         return Err(ApiError::Forbidden("cannot modify roles for a member with equal or higher role"));
     }
 
-    // Validate all requested role IDs belong to this guild and are non-default.
-    let valid_ids: Vec<(String,)> = sqlx::query_as(
-        "SELECT id FROM guild_roles WHERE guild_id = ? AND is_default = 0",
+    // Validate all requested role IDs belong to this guild, are non-default, and obey hierarchy.
+    let valid_rows: Vec<(String, i64)> = sqlx::query_as(
+        "SELECT id, position FROM guild_roles WHERE guild_id = ? AND is_default = 0",
     )
     .bind(&guild)
     .fetch_all(&s.db)
     .await?;
-    let valid_set: std::collections::HashSet<&str> = valid_ids.iter().map(|(id,)| id.as_str()).collect();
+    let pos_map: HashMap<&str, i64> = valid_rows.iter().map(|(id, pos)| (id.as_str(), *pos)).collect();
     for rid in &b.role_ids {
-        if !valid_set.contains(rid.as_str()) {
+        let Some(&pos) = pos_map.get(rid.as_str()) else {
             return Err(ApiError::BadRequest("unknown role id for this server"));
+        };
+        if !is_admin && pos >= actor_rank {
+            return Err(ApiError::Forbidden("cannot assign a role with equal or higher position than your own"));
         }
     }
 
