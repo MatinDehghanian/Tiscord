@@ -304,7 +304,7 @@ export function DropdownMenu({
 
   return (
     <div className="ui-menu-root" ref={root}>
-      <span onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}>{trigger}</span>
+      <span className="ui-menu-trigger" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}>{trigger}</span>
       {open && (
         <div className={`ui-menu ui-menu-${align}`} role="menu">
           {items.map((it, idx) =>
