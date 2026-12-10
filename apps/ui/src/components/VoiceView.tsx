@@ -1,47 +1,77 @@
-import { Button, ContextMenu, Glass, Slider } from "glisse";
-import { MicOff, Monitor, Volume2 } from "lucide-react";
+import { MicOff, Monitor, Volume2, VolumeX } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import type { Track } from "livekit-client";
 
 import { type Peer, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
+import { Button, Slider } from "./ui";
 
-export function TrackView({ track, className, onReady }: { track: Track; className?: string; onReady?: (el: HTMLVideoElement) => (() => void) | void }) {
+export function TrackView({
+  track,
+  className,
+  onReady,
+}: {
+  track: Track;
+  className?: string;
+  onReady?: (el: HTMLVideoElement) => (() => void) | void;
+}) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const el = ref.current!;
     track.attach(el);
-    el.muted = true; // screen-share audio is played through the voice engine's audio host
+    el.muted = true; // screen-share audio plays through voice engine audioHost
     const cleanup = onReady?.(el);
-    return () => { track.detach(el); cleanup?.(); };
+    return () => {
+      track.detach(el);
+      cleanup?.();
+    };
   }, [track]); // eslint-disable-line react-hooks/exhaustive-deps
   return <video ref={ref} className={className} autoPlay playsInline />;
 }
 
 function PeerTile({ peer }: { peer: Peer }) {
-  useVoice(); // re-render on local-mute changes
+  useVoice();
   const muted = voice.isUserMuted(peer.identity);
-  const tile = (
-    <Glass className={"tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")} variant="regular" tabIndex={0}>
-      {peer.camera ? (
-        <TrackView track={peer.camera} className="tile-video" />
-      ) : (
-        <Avatar name={peer.name} size={84} speaking={peer.speaking} />
-      )}
-      <div className="tile-name">
-        {(peer.micMuted || muted) && <MicOff size={14} aria-label="Muted" />}
-        {peer.name}{peer.isLocal && " (you)"}
-      </div>
-    </Glass>
-  );
-  if (peer.isLocal) return tile;
+  const vol = voice.getUserVolume(peer.identity);
+
   return (
-    <ContextMenu aria-label={`Options for ${peer.name}`} items={[
-      { label: muted ? "Unmute for me" : "Mute for me", onSelect: () => voice.setUserMuted(peer.identity, !muted) },
-      { label: "Reset volume", onSelect: () => voice.setUserVolume(peer.identity, 100) },
-    ]}>
-      {tile}
-    </ContextMenu>
+    <div className={"v-tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")}>
+      {peer.camera ? (
+        <TrackView track={peer.camera} className="v-tile-video" />
+      ) : (
+        <Avatar name={peer.name} size={76} speaking={peer.speaking} />
+      )}
+      <div className="v-tile-footer">
+        <span className="v-tile-name">
+          {(peer.micMuted || muted) && <MicOff size={13} strokeWidth={2} aria-label="Muted" />}
+          {peer.name}
+          {peer.isLocal && <span className="you-tag">You</span>}
+        </span>
+        {!peer.isLocal && (
+          <div className="v-tile-vol">
+            <button
+              type="button"
+              className={"v-mute-btn" + (muted ? " on" : "")}
+              title={muted ? "Unmute for me" : "Mute for me"}
+              aria-label={muted ? `Unmute ${peer.name}` : `Mute ${peer.name}`}
+              onClick={() => voice.setUserMuted(peer.identity, !muted)}
+            >
+              {muted ? <VolumeX size={14} strokeWidth={1.8} /> : <Volume2 size={14} strokeWidth={1.8} />}
+            </button>
+            <Slider
+              aria-label={`${peer.name} volume`}
+              min={0}
+              max={100}
+              value={muted ? 0 : vol}
+              onValueChange={(n) => {
+                if (muted && n > 0) voice.setUserMuted(peer.identity, false);
+                voice.setUserVolume(peer.identity, n);
+              }}
+            />
+          </div>
+        )}
+      </div>
+    </div>
   );
 }
 
@@ -54,31 +84,41 @@ export function VoiceView() {
   if (!v.channel) return null;
   return (
     <section className="voice-view">
-      <header className="voice-head"><Volume2 size={18} /><b>{v.channel.name}</b><span>{v.status === "connecting" ? "Connecting…" : `${v.peers.length} in channel`}</span></header>
-      {focused?.screen && (
-        <Glass className="stage" variant="clear">
-          <TrackView track={focused.screen} className="stage-video" />
-          <div className="stage-label"><Monitor size={14} /> {focused.name}'s screen</div>
-        </Glass>
-      )}
-      {screens.length > 1 && (
-        <div className="strip">
-          {screens.map((p) => <Button key={p.identity} size="sm" variant={p === focused ? "filled" : "glass"} onClick={() => setFocus(p.identity)}>{p.name}</Button>)}
+      <header className="view-head">
+        <div className="head-title">
+          <Volume2 size={18} strokeWidth={1.8} />
+          <h2>{v.channel.name}</h2>
+          <span className="head-meta">
+            {v.status === "connecting" ? "Connecting…" : `${v.peers.length} connected`}
+          </span>
         </div>
-      )}
-      <div className={"tiles" + (focused ? " small" : "")}>
-        {v.peers.map((p) => <PeerTile key={p.identity} peer={p} />)}
-      </div>
-      {v.peers.some((p) => !p.isLocal) && (
-        <Glass className="vol-panel" variant="regular">
-          <b>Volumes</b>
-          {v.peers.filter((p) => !p.isLocal).map((p) => (
-            <label key={p.identity}><span>{p.name}</span>
-              <Slider aria-label={`${p.name} volume`} min={0} max={100} value={voice.getUserVolume(p.identity)} onValueChange={(n) => voice.setUserVolume(p.identity, n)} />
-            </label>
+      </header>
+
+      <div className="voice-body">
+        {focused?.screen && (
+          <div className="stage">
+            <TrackView track={focused.screen} className="stage-video" />
+            <div className="stage-label">
+              <Monitor size={14} strokeWidth={1.8} />
+              <span>{focused.name}'s screen</span>
+            </div>
+          </div>
+        )}
+        {screens.length > 1 && (
+          <div className="strip">
+            {screens.map((p) => (
+              <Button key={p.identity} size="sm" variant={p === focused ? "primary" : "secondary"} onClick={() => setFocus(p.identity)}>
+                {p.name}'s screen
+              </Button>
+            ))}
+          </div>
+        )}
+        <div className={"v-grid" + (focused ? " compact" : "")}>
+          {v.peers.map((p) => (
+            <PeerTile key={p.identity} peer={p} />
           ))}
-        </Glass>
-      )}
+        </div>
+      </div>
     </section>
   );
 }

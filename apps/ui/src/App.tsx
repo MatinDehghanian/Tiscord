@@ -33,6 +33,7 @@ export default function App() {
     void remote.end();
     events.disconnect();
     setToken(null);
+    localStorage.removeItem("tiscord.guild");
     setUser(null);
     setPhase("auth");
   }, []);
@@ -53,16 +54,13 @@ export default function App() {
   useEffect(() => { if (phase === "boot") void boot(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <>
-      <div className="backdrop" data-glisse-backdrop aria-hidden="true">
-        <i className="orb o1" /><i className="orb o2" /><i className="orb o3" /><i className="orb o4" />
-      </div>
+    <div className="app-root">
       {phase === "boot" && <Splash />}
       {phase === "connect" && <ConnectScreen onDone={() => void boot()} />}
       {phase === "auth" && <AuthScreen onAuthed={enter} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
       {phase === "offline" && <Offline onRetry={() => void boot()} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
       {phase === "app" && user && <Shell user={user} onLogout={logout} onChangeServer={() => { logout(); setPhase("connect"); }} />}
       <Toasts />
-    </>
+    </div>
   );
 }

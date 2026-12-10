@@ -1,5 +1,4 @@
-import { Button, Glass, ScrollArea } from "glisse";
-import { Check, Download, FileText, Hash, MessageCircle, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
+import { Check, Download, FileText, Hash, MessageSquare, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { api, type Attachment, type Channel, type DmMessage, fetchAttachmentBlob, type Message, uploadFile, type User } from "../lib/api";
@@ -7,6 +6,7 @@ import { on, send as sendWs } from "../lib/events";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
+import { Button } from "./ui";
 
 interface TimelineMsg {
   id: string;
@@ -18,8 +18,24 @@ interface TimelineMsg {
   attachment?: Attachment | null;
 }
 
+const URL_RE = /(https?:\/\/[^\s<]+)/g;
 const blobCache = new Map<string, string>();
-const formatBytes = (n: number) => (n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`);
+const formatBytes = (n: number) =>
+  n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
+
+function renderRichText(text: string): ReactNode {
+  const parts = text.split(URL_RE);
+  if (parts.length === 1) return text;
+  return parts.map((part, idx) =>
+    idx % 2 === 1 ? (
+      <a key={idx} className="msg-link" href={part} target="_blank" rel="noopener noreferrer">
+        {part}
+      </a>
+    ) : (
+      part
+    ),
+  );
+}
 
 function AttachmentView({ att }: { att: Attachment }) {
   const isImage = att.mime.startsWith("image/");
@@ -71,29 +87,13 @@ function AttachmentView({ att }: { att: Attachment }) {
 
   return (
     <div className="att-file">
-      <FileText size={18} />
+      <FileText size={18} strokeWidth={1.8} />
       <div className="att-meta">
         <b>{att.filename}</b>
         <small>{formatBytes(att.size)}</small>
       </div>
-      <Button size="sm" icon={<Download size={14} />} aria-label={`Download ${att.filename}`} onClick={() => void download()} />
+      <Button size="sm" variant="ghost" icon={<Download size={15} strokeWidth={1.8} />} aria-label={`Download ${att.filename}`} onClick={() => void download()} />
     </div>
-  );
-}
-
-const URL_RE = /(https?:\/\/[^\s<]+)/g;
-
-function renderRichText(text: string): ReactNode {
-  const parts = text.split(URL_RE);
-  if (parts.length === 1) return text;
-  return parts.map((part, idx) =>
-    idx % 2 === 1 ? (
-      <a key={idx} className="msg-link" href={part} target="_blank" rel="noopener noreferrer">
-        {part}
-      </a>
-    ) : (
-      part
-    ),
   );
 }
 
@@ -196,15 +196,9 @@ function MessageTimeline({
           return next;
         });
       },
-      onUpdate: (m) => {
-        setMessages((prev) => prev.map((x) => (x.id === m.id ? m : x)));
-      },
-      onDelete: (id) => {
-        setMessages((prev) => prev.filter((x) => x.id !== id));
-      },
-      onTyping: (username) => {
-        setTypers((prev) => ({ ...prev, [username]: Date.now() + 4000 }));
-      },
+      onUpdate: (m) => setMessages((prev) => prev.map((x) => (x.id === m.id ? m : x))),
+      onDelete: (id) => setMessages((prev) => prev.filter((x) => x.id !== id)),
+      onTyping: (username) => setTypers((prev) => ({ ...prev, [username]: Date.now() + 4000 })),
     });
     return () => {
       live = false;
@@ -212,10 +206,8 @@ function MessageTimeline({
     };
   }, [threadKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Expire stale typing indicators.
   useEffect(() => {
-    const names = Object.keys(typers);
-    if (names.length === 0) return;
+    if (Object.keys(typers).length === 0) return;
     const t = window.setInterval(() => {
       const now = Date.now();
       setTypers((prev) => {
@@ -234,8 +226,7 @@ function MessageTimeline({
   useLayoutEffect(() => {
     const el = scrollRef.current;
     if (preserveScroll.current !== null && el) {
-      const delta = el.scrollHeight - preserveScroll.current;
-      el.scrollTop += delta;
+      el.scrollTop += el.scrollHeight - preserveScroll.current;
       preserveScroll.current = null;
       return;
     }
@@ -245,10 +236,9 @@ function MessageTimeline({
   const loadOlder = useCallback(async () => {
     if (loadingOlder || !hasMore || messages.length === 0) return;
     setLoadingOlder(true);
-    const oldest = messages[0].createdAt;
     preserveScroll.current = scrollRef.current?.scrollHeight ?? null;
     try {
-      const older = await loadPage(oldest);
+      const older = await loadPage(messages[0].createdAt);
       setHasMore(older.length >= 50);
       setMessages((prev) => {
         const seen = new Set(prev.map((x) => x.id));
@@ -309,14 +299,6 @@ function MessageTimeline({
     }
   }
 
-  async function remove(id: string) {
-    try {
-      await onDelete(id);
-    } catch (e) {
-      toast((e as Error).message, "error");
-    }
-  }
-
   function onDraftChange(val: string) {
     setDraft(val);
     if (composerRef.current) {
@@ -344,7 +326,7 @@ function MessageTimeline({
         void handleFile(e.dataTransfer.files?.[0]);
       }}
     >
-      <ScrollArea
+      <div
         ref={scrollRef}
         className="messages"
         onScroll={(e) => {
@@ -361,7 +343,7 @@ function MessageTimeline({
           </div>
         )}
         {!loading && messages.length === 0 && (
-          <div className="empty">
+          <div className="empty-state">
             {emptyIcon}
             <h3>{emptyTitle}</h3>
             <p>{emptySubtitle}</p>
@@ -380,7 +362,7 @@ function MessageTimeline({
             <div key={m.id}>
               {newDay && <div className="day"><span>{day}</span></div>}
               <div className={"msg" + (grouped ? " grouped" : "")}>
-                {grouped ? <time className="gutter">{timeOf(m.createdAt)}</time> : <Avatar name={m.author} size={40} />}
+                {grouped ? <time className="gutter">{timeOf(m.createdAt)}</time> : <Avatar name={m.author} size={38} />}
                 <div className="body">
                   {!grouped && (
                     <div className="meta">
@@ -404,8 +386,8 @@ function MessageTimeline({
                         }}
                       />
                       <div className="edit-actions">
-                        <Button size="sm" icon={<Check size={14} />} variant="filled" aria-label="Save edit" onClick={() => void saveEdit()} />
-                        <Button size="sm" icon={<X size={14} />} aria-label="Cancel edit" onClick={() => setEditingId(null)} />
+                        <Button size="sm" variant="primary" icon={<Check size={14} />} onClick={() => void saveEdit()}>Save</Button>
+                        <Button size="sm" variant="ghost" icon={<X size={14} />} onClick={() => setEditingId(null)}>Cancel</Button>
                       </div>
                     </div>
                   ) : (
@@ -423,25 +405,13 @@ function MessageTimeline({
                 {!isEditing && (mine || canDelete) && (
                   <div className="msg-actions">
                     {mine && (
-                      <button
-                        type="button"
-                        className="msg-act"
-                        aria-label="Edit message"
-                        title="Edit"
-                        onClick={() => { setEditingId(m.id); setEditDraft(m.content); }}
-                      >
-                        <Pencil size={14} />
+                      <button type="button" className="msg-act" aria-label="Edit message" title="Edit" onClick={() => { setEditingId(m.id); setEditDraft(m.content); }}>
+                        <Pencil size={14} strokeWidth={1.8} />
                       </button>
                     )}
                     {canDelete && (
-                      <button
-                        type="button"
-                        className="msg-act danger"
-                        aria-label="Delete message"
-                        title="Delete"
-                        onClick={() => void remove(m.id)}
-                      >
-                        <Trash2 size={14} />
+                      <button type="button" className="msg-act danger" aria-label="Delete message" title="Delete" onClick={() => void onDelete(m.id).catch((e) => toast((e as Error).message, "error"))}>
+                        <Trash2 size={14} strokeWidth={1.8} />
                       </button>
                     )}
                   </div>
@@ -451,40 +421,34 @@ function MessageTimeline({
           );
         })}
         <div ref={bottom} />
-      </ScrollArea>
+      </div>
 
       {typingList.length > 0 && (
         <div className="typing-bar" aria-live="polite">
-          {typingList.length === 1
-            ? `${typingList[0]} is typing…`
-            : `${typingList.slice(0, 3).join(", ")} are typing…`}
+          {typingList.length === 1 ? `${typingList[0]} is typing…` : `${typingList.slice(0, 3).join(", ")} are typing…`}
         </div>
       )}
 
       {pendingAtt && (
         <div className="att-pending">
-          <FileText size={15} />
+          <FileText size={15} strokeWidth={1.8} />
           <span>{pendingAtt.filename} ({formatBytes(pendingAtt.size)})</span>
           <button type="button" className="msg-act" aria-label="Remove attachment" onClick={() => setPendingAtt(null)}>
-            <X size={14} />
+            <X size={14} strokeWidth={2} />
           </button>
         </div>
       )}
 
-      <Glass className="composer" variant="regular">
-        <form onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-          <input
-            ref={fileRef}
-            type="file"
-            hidden
-            onChange={(e) => void handleFile(e.target.files?.[0])}
-          />
+      <div className="composer-wrap">
+        <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+          <input ref={fileRef} type="file" hidden onChange={(e) => void handleFile(e.target.files?.[0])} />
           <Button
             size="sm"
+            variant="ghost"
             loading={uploading}
-            icon={<Paperclip size={16} />}
+            icon={<Paperclip size={17} strokeWidth={1.8} />}
             aria-label="Attach file"
-            title="Attach file (max 10 MB)"
+            title="Attach file or paste image (max 10 MB)"
             onClick={() => fileRef.current?.click()}
           />
           <textarea
@@ -510,11 +474,16 @@ function MessageTimeline({
               }
             }}
           />
-          <button type="submit" className="send" aria-label="Send message" disabled={(!draft.trim() && !pendingAtt) || uploading}>
-            <SendHorizontal size={18} />
-          </button>
+          <Button
+            type="submit"
+            size="sm"
+            variant="primary"
+            icon={<SendHorizontal size={16} strokeWidth={1.8} />}
+            aria-label="Send message"
+            disabled={(!draft.trim() && !pendingAtt) || uploading}
+          />
         </form>
-      </Glass>
+      </div>
     </section>
   );
 }
@@ -555,10 +524,10 @@ export function ChatView({
       threadKey={`ch:${channel.id}`}
       uploadScope="channel"
       uploadScopeId={channel.id}
-      placeholder={`Message #${channel.name} (Shift+Enter for new line)`}
+      placeholder={`Message #${channel.name}`}
       emptyTitle={`Welcome to #${channel.name}`}
-      emptySubtitle="This is the start of the channel. Say hi!"
-      emptyIcon={<Hash size={40} />}
+      emptySubtitle="This is the start of the channel. Say hi, drag a file, or paste a screenshot."
+      emptyIcon={<Hash size={36} strokeWidth={1.5} />}
       selfId={selfId}
       selfName={selfName}
       canModerate={canModerate}
@@ -597,10 +566,10 @@ export function DmView({
       threadKey={`dm:${peer.id}`}
       uploadScope="dm"
       uploadScopeId={peer.id}
-      placeholder={`Message @${peer.username} (Shift+Enter for new line)`}
-      emptyTitle={`Direct messages with ${peer.username}`}
-      emptySubtitle="This is the beginning of your private conversation."
-      emptyIcon={<MessageCircle size={40} />}
+      placeholder={`Message @${peer.username}`}
+      emptyTitle={`Chat with ${peer.username}`}
+      emptySubtitle="This is the start of your private conversation."
+      emptyIcon={<MessageSquare size={36} strokeWidth={1.5} />}
       selfId={selfId}
       selfName={selfName}
       canModerate={false}

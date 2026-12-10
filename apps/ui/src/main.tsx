@@ -1,3 +1,5 @@
+import "@fontsource-variable/inter";
+import "@fontsource-variable/vazirmatn";
 import "./styles.css";
 
 import { StrictMode } from "react";

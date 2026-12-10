@@ -1,19 +1,27 @@
-import { Button, ContextMenu, Dialog, Glass, Input, Menu, Modal, ScrollArea, SegmentedControl } from "glisse";
 import {
+  Ban,
   ChevronDown,
+  Copy,
   Hash,
   HeadphoneOff,
   Headphones,
   LogOut,
   Menu as MenuIcon,
-  MessageCircle,
   Mic,
   MicOff,
   Monitor,
   MonitorOff,
+  MonitorUp,
+  MoreHorizontal,
+  Pencil,
   PhoneOff,
   Plus,
+  RefreshCw,
   Settings,
+  Shield,
+  Star,
+  Trash2,
+  UserMinus,
   Users,
   Video,
   VideoOff,
@@ -33,6 +41,7 @@ import {
   type VoiceMember,
 } from "../lib/api";
 import { connectionStatus, on, onStatus } from "../lib/events";
+import { remote } from "../lib/remote";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
@@ -41,6 +50,7 @@ import { FriendsPanel } from "./FriendsPanel";
 import { RemoteLayer } from "./RemoteLayer";
 import { SettingsModal } from "./SettingsModal";
 import { VoiceView } from "./VoiceView";
+import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented } from "./ui";
 
 const EMPTY_FRIENDS: FriendsResponse = { friends: [], incoming: [], outgoing: [], blocked: [] };
 
@@ -60,21 +70,27 @@ type RenameState = {
 
 export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout: () => void; onChangeServer: () => void }) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
+  const [section, setSection] = useState<"home" | "guild">(localStorage.getItem("tiscord.guild") ? "guild" : "home");
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
   const [channels, setChannels] = useState<Channel[]>([]);
   const [members, setMembers] = useState<Member[]>([]);
   const [textId, setTextId] = useState<string | null>(null);
   const [dmPeer, setDmPeer] = useState<User | null>(null);
-  const [view, setView] = useState<"chat" | "voice" | "dm">("chat");
+  const [homeTab, setHomeTab] = useState<"friends" | "dm">("friends");
+  const [guildView, setGuildView] = useState<"chat" | "voice">("chat");
+  const [showMembers, setShowMembers] = useState(true);
+  const [mobileNav, setMobileNav] = useState(false);
+
   const [presence, setPresence] = useState<VoiceMember[]>([]);
   const [friends, setFriends] = useState<FriendsResponse>(EMPTY_FRIENDS);
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
-  const [side, setSide] = useState("friends");
-  const [drawer, setDrawer] = useState<null | "channels" | "right">(null);
+
   const [dialog, setDialog] = useState<null | "guild" | "channel" | "settings">(null);
+  const [channelDefaultKind, setChannelDefaultKind] = useState<"text" | "voice">("text");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [rename, setRename] = useState<RenameState>(null);
+
   const v = useVoice();
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
@@ -88,11 +104,18 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   const loadGuilds = useCallback(async () => {
     const gs = await api<Guild[]>("/guilds");
     setGuilds(gs);
-    setGuildId((cur) => (gs.some((g) => g.id === cur) ? cur : gs[0]?.id ?? null));
+    if (gs.length === 0) {
+      setGuildId(null);
+      setSection("home");
+    } else {
+      setGuildId((cur) => (gs.some((g) => g.id === cur) ? cur : gs[0].id));
+    }
   }, []);
+
   const loadFriends = useCallback(() => {
     api<FriendsResponse>("/friends").then(setFriends).catch(() => {});
   }, []);
+
   const loadChannels = useCallback(async (id: string) => {
     const [ch, mem, vs] = await Promise.all([
       api<Channel[]>(`/guilds/${id}/channels`),
@@ -110,18 +133,18 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   }, [loadGuilds, loadFriends]);
 
   useEffect(() => {
-    if (guildId) {
+    if (guildId && guilds.some((g) => g.id === guildId)) {
       localStorage.setItem("tiscord.guild", guildId);
       setTextId(null);
       loadChannels(guildId).catch((e) => toast(e.message, "error"));
-    } else {
+    } else if (!guildId) {
+      localStorage.removeItem("tiscord.guild");
       setChannels([]);
       setMembers([]);
       setPresence([]);
     }
-  }, [guildId, loadChannels]);
+  }, [guildId, guilds.length, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  // Re-sync after reconnect
   useEffect(
     () =>
       on("open", () => {
@@ -132,10 +155,10 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     [guildId, loadFriends, loadGuilds, loadChannels],
   );
 
-  // Friends & live presence events
   useEffect(() => on("friend.request", loadFriends), [loadFriends]);
   useEffect(() => on("friend.accepted", loadFriends), [loadFriends]);
   useEffect(() => on("friend.updated", loadFriends), [loadFriends]);
+
   useEffect(
     () =>
       on("presence.update", (d: { user_id: string; online: boolean }) => {
@@ -148,20 +171,16 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     [],
   );
 
-  // Live guild / channel / member sync
-  useEffect(
-    () =>
-      on("guild.updated", (g: Guild) => {
-        setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)));
-      }),
-    [],
-  );
+  useEffect(() => on("guild.updated", (g: Guild) => setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)))), []);
   useEffect(
     () =>
       on("guild.deleted", (d: { id: string }) => {
         setGuilds((prev) => {
           const rest = prev.filter((x) => x.id !== d.id);
-          if (guildId === d.id) setGuildId(rest[0]?.id ?? null);
+          if (guildId === d.id) {
+            setGuildId(rest[0]?.id ?? null);
+            if (rest.length === 0) setSection("home");
+          }
           return rest;
         });
         toast("A server was deleted");
@@ -171,18 +190,14 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   useEffect(
     () =>
       on("guild.channel_created", (ch: Channel) => {
-        if (ch.guild_id === guildId) {
-          setChannels((prev) => (prev.some((x) => x.id === ch.id) ? prev : [...prev, ch]));
-        }
+        if (ch.guild_id === guildId) setChannels((prev) => (prev.some((x) => x.id === ch.id) ? prev : [...prev, ch]));
       }),
     [guildId],
   );
   useEffect(
     () =>
       on("guild.channel_updated", (ch: Channel) => {
-        if (ch.guild_id === guildId) {
-          setChannels((prev) => prev.map((x) => (x.id === ch.id ? ch : x)));
-        }
+        if (ch.guild_id === guildId) setChannels((prev) => prev.map((x) => (x.id === ch.id ? ch : x)));
       }),
     [guildId],
   );
@@ -206,9 +221,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   useEffect(
     () =>
       on("guild.member_role", (d: { guild_id: string; user_id: string; role: Member["role"] }) => {
-        if (d.guild_id === guildId) {
-          setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, role: d.role } : m)));
-        }
+        if (d.guild_id === guildId) setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, role: d.role } : m)));
       }),
     [guildId],
   );
@@ -218,21 +231,21 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
         if (d.user_id === user.id) {
           setGuilds((prev) => {
             const rest = prev.filter((g) => g.id !== d.guild_id);
-            if (guildId === d.guild_id) setGuildId(rest[0]?.id ?? null);
+            if (guildId === d.guild_id) {
+              setGuildId(rest[0]?.id ?? null);
+              if (rest.length === 0) setSection("home");
+            }
             return rest;
           });
           if (d.banned) toast("You were banned from a server", "error");
           else if (d.kicked) toast("You were kicked from a server", "error");
           return;
         }
-        if (d.guild_id === guildId) {
-          setMembers((prev) => prev.filter((m) => m.id !== d.user_id));
-        }
+        if (d.guild_id === guildId) setMembers((prev) => prev.filter((m) => m.id !== d.user_id));
       }),
     [guildId, user.id],
   );
 
-  // Voice presence & unread counters
   useEffect(
     () =>
       on("voice.state", (d: VoiceMember & { joined: boolean }) => {
@@ -244,24 +257,26 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
       }),
     [guildId],
   );
+
   useEffect(
     () =>
       on("message", (m: Message) => {
         if (m.author_id === user.id) return;
-        if (view === "chat" && textChannel?.id === m.channel_id) return;
+        if (section === "guild" && guildView === "chat" && textChannel?.id === m.channel_id) return;
         setUnreadChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
       }),
-    [textChannel?.id, user.id, view],
+    [guildView, section, textChannel?.id, user.id],
   );
+
   useEffect(
     () =>
       on("dm.message", (m: DmMessage) => {
         if (m.sender_id === user.id) return;
-        if (view === "dm" && dmPeer?.id === m.sender_id) return;
+        if (section === "home" && homeTab === "dm" && dmPeer?.id === m.sender_id) return;
         setUnreadDms((prev) => ({ ...prev, [m.sender_id]: (prev[m.sender_id] ?? 0) + 1 }));
         toast(`New message from ${m.sender}`);
       }),
-    [dmPeer?.id, user.id, view],
+    [dmPeer?.id, homeTab, section, user.id],
   );
 
   useEffect(() => {
@@ -270,9 +285,10 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
       voice.clearError();
     }
   }, [v.error]);
+
   useEffect(() => {
-    if (v.status === "idle" && view === "voice") setView("chat");
-  }, [v.status, view]);
+    if (v.status === "idle" && guildView === "voice") setGuildView("chat");
+  }, [v.status, guildView]);
 
   const byChannel = useMemo(() => {
     const m = new Map<string, VoiceMember[]>();
@@ -280,10 +296,18 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     return m;
   }, [presence]);
 
+  function selectGuild(id: string) {
+    setGuildId(id);
+    setSection("guild");
+    setGuildView("chat");
+    setMobileNav(false);
+  }
+
   function openText(c: Channel) {
     setTextId(c.id);
-    setView("chat");
-    setDrawer(null);
+    setSection("guild");
+    setGuildView("chat");
+    setMobileNav(false);
     setUnreadChannels((prev) => {
       if (!prev[c.id]) return prev;
       const next = { ...prev };
@@ -293,15 +317,17 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
   }
 
   function openVoice(c: Channel) {
-    setView("voice");
-    setDrawer(null);
+    setSection("guild");
+    setGuildView("voice");
+    setMobileNav(false);
     void voice.join(c);
   }
 
   function openDm(peer: User) {
     setDmPeer(peer);
-    setView("dm");
-    setDrawer(null);
+    setSection("home");
+    setHomeTab("dm");
+    setMobileNav(false);
     setUnreadDms((prev) => {
       if (!prev[peer.id]) return prev;
       const next = { ...prev };
@@ -310,13 +336,28 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     });
   }
 
-  const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
+  function openCreateChannel(kind: "text" | "voice") {
+    setChannelDefaultKind(kind);
+    setDialog("channel");
+  }
 
-  const serverMenuItems = useMemo(() => {
+  const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
+  const homeBadge = totalUnreadDms + friends.incoming.length;
+
+  const sortedFriends = useMemo(
+    () => [...friends.friends].sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username)),
+    [friends.friends],
+  );
+
+  const onlineMembers = members.filter((m) => m.online);
+  const offlineMembers = members.filter((m) => !m.online);
+
+  const serverMenuItems = useMemo<MenuItem[]>(() => {
     if (!guild) return [];
-    const items: Parameters<typeof Menu>[0]["items"] = [
+    const items: MenuItem[] = [
       {
-        label: `Copy invite code (${guild.invite_code})`,
+        label: `Copy invite (${guild.invite_code})`,
+        icon: <Copy size={14} strokeWidth={1.8} />,
         onSelect: () => {
           void navigator.clipboard?.writeText(guild.invite_code);
           toast("Invite code copied");
@@ -326,7 +367,8 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     if (canManage) {
       items.push(
         {
-          label: "Regenerate invite code",
+          label: "Regenerate invite",
+          icon: <RefreshCw size={14} strokeWidth={1.8} />,
           onSelect: () => {
             api<Guild>(`/guilds/${guild.id}/invite`, "POST")
               .then((g) => {
@@ -337,7 +379,13 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
           },
         },
         {
+          label: "Create channel",
+          icon: <Plus size={14} strokeWidth={1.8} />,
+          onSelect: () => openCreateChannel("text"),
+        },
+        {
           label: "Rename server",
+          icon: <Pencil size={14} strokeWidth={1.8} />,
           onSelect: () =>
             setRename({
               title: "Rename server",
@@ -348,13 +396,13 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
               },
             }),
         },
-        { label: "Create channel", onSelect: () => setDialog("channel") },
       );
     }
     items.push("separator");
     if (guild.owner_id === user.id) {
       items.push({
         label: "Delete server",
+        icon: <Trash2 size={14} strokeWidth={1.8} />,
         destructive: true,
         onSelect: () =>
           setConfirm({
@@ -371,6 +419,7 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     } else {
       items.push({
         label: "Leave server",
+        icon: <LogOut size={14} strokeWidth={1.8} />,
         destructive: true,
         onSelect: () =>
           setConfirm({
@@ -388,358 +437,506 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
     return items;
   }, [canManage, guild, user.id]);
 
-  function renderChannelRow(c: Channel, el: React.ReactElement) {
-    if (!canManage || !guild) return <div key={c.id}>{el}</div>;
+  const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
+
+  const renderMember = (m: Member) => {
+    const canKick =
+      guild &&
+      m.id !== user.id &&
+      ((myRole === "owner" && m.role !== "owner") || (myRole === "admin" && m.role === "member"));
+    const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
+    const items: MenuItem[] = [];
+    if (canPromote && guild) {
+      const nextRole = m.role === "admin" ? "member" : "admin";
+      items.push({
+        label: nextRole === "admin" ? "Make Admin" : "Remove Admin",
+        icon: <Shield size={14} strokeWidth={1.8} />,
+        onSelect: () => {
+          api(`/guilds/${guild.id}/members/${m.id}/role`, "PUT", { role: nextRole })
+            .then(() => toast(`${m.username} is now ${nextRole}`))
+            .catch((e) => toast((e as Error).message, "error"));
+        },
+      });
+    }
+    if (canKick && guild) {
+      if (items.length) items.push("separator");
+      items.push(
+        {
+          label: "Kick member",
+          icon: <UserMinus size={14} strokeWidth={1.8} />,
+          destructive: true,
+          onSelect: () =>
+            setConfirm({
+              title: `Kick ${m.username}?`,
+              description: "They can rejoin later with an invite code.",
+              confirmLabel: "Kick",
+              destructive: true,
+              run: async () => {
+                await api(`/guilds/${guild.id}/members/${m.id}`, "DELETE");
+                toast(`Kicked ${m.username}`);
+              },
+            }),
+        },
+        {
+          label: "Ban member",
+          icon: <Ban size={14} strokeWidth={1.8} />,
+          destructive: true,
+          onSelect: () =>
+            setConfirm({
+              title: `Ban ${m.username}?`,
+              description: "They will be removed and blocked from rejoining this server.",
+              confirmLabel: "Ban",
+              destructive: true,
+              run: async () => {
+                await api(`/guilds/${guild.id}/members/${m.id}?ban=true`, "DELETE");
+                toast(`Banned ${m.username}`);
+              },
+            }),
+        },
+      );
+    }
+
     return (
-      <ContextMenu
-        key={c.id}
-        aria-label={`Options for ${c.name}`}
-        items={[
-          {
-            label: "Rename channel",
-            onSelect: () =>
-              setRename({
-                title: "Rename channel",
-                initial: c.name,
-                save: async (name) => {
-                  await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
-                  toast("Channel renamed");
-                },
-              }),
-          },
-          "separator",
-          {
-            label: "Delete channel",
-            destructive: true,
-            onSelect: () =>
-              setConfirm({
-                title: `Delete #${c.name}?`,
-                description: "Messages in this channel will be permanently removed.",
-                confirmLabel: "Delete channel",
-                destructive: true,
-                run: async () => {
-                  await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                  toast("Channel deleted");
-                },
-              }),
-          },
-        ]}
-      >
-        {el}
-      </ContextMenu>
+      <div className={"mem-row" + (m.online ? "" : " off")} key={m.id}>
+        <Avatar name={m.username} size={32} online={m.online} />
+        <div className="mem-info">
+          <b>{m.username}</b>
+          {m.role !== "member" && (
+            <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
+          )}
+        </div>
+        {items.length > 0 && (
+          <DropdownMenu
+            trigger={
+              <button type="button" className="row-more" aria-label={`Manage ${m.username}`}>
+                <MoreHorizontal size={15} strokeWidth={1.8} />
+              </button>
+            }
+            items={items}
+          />
+        )}
+      </div>
     );
-  }
+  };
 
   return (
     <div className="shell">
-      <nav className="rail" aria-label="Servers">
-        <Glass className="rail-inner" variant="regular">
+      {/* 1. Server Rail */}
+      <nav className="rail" aria-label="Navigation">
+        <div className={"rail-item" + (section === "home" ? " active" : "")}>
+          <button
+            type="button"
+            className="rail-btn home"
+            title="Home — Friends & Direct Messages"
+            aria-label="Home"
+            onClick={() => { setSection("home"); setHomeTab("friends"); setMobileNav(false); }}
+          >
+            <Headphones size={21} strokeWidth={2} />
+            {homeBadge > 0 && <span className="rail-badge">{homeBadge > 99 ? "99+" : homeBadge}</span>}
+          </button>
+        </div>
+
+        <div className="rail-sep" />
+
+        <div className="rail-guilds">
           {guilds.map((g) => (
-            <Button
-              key={g.id}
-              className={"guild" + (g.id === guildId && view !== "dm" ? " active" : "")}
-              aria-label={g.name}
-              title={g.name}
-              variant={g.id === guildId && view !== "dm" ? "filled" : "glass"}
-              onClick={() => {
-                setGuildId(g.id);
-                if (view === "dm") setView("chat");
-              }}
-            >
-              {g.name.slice(0, 2)}
-            </Button>
+            <div key={g.id} className={"rail-item" + (section === "guild" && guildId === g.id ? " active" : "")}>
+              <button
+                type="button"
+                className="rail-btn"
+                title={g.name}
+                aria-label={g.name}
+                onClick={() => selectGuild(g.id)}
+              >
+                {g.name.slice(0, 2).toUpperCase()}
+              </button>
+            </div>
           ))}
-          <Button
-            className="guild"
-            aria-label="Create or join a server"
-            title="Create or join a server"
-            icon={<Plus size={20} />}
-            onClick={() => setDialog("guild")}
-          />
-        </Glass>
+          <div className="rail-item">
+            <button
+              type="button"
+              className="rail-btn add"
+              title="Create or join a server"
+              aria-label="Create or join a server"
+              onClick={() => setDialog("guild")}
+            >
+              <Plus size={20} strokeWidth={2} />
+            </button>
+          </div>
+        </div>
       </nav>
 
-      <aside className={"sidebar" + (drawer === "channels" ? " drawer-open" : "")}>
-        <Glass className="panel channels" variant="regular">
-          <div className="guild-head">
-            <b>{guild?.name ?? "Tiscord"}</b>
-            {guild && <Menu aria-label="Server menu" icon={<ChevronDown size={16} />} align="end" items={serverMenuItems} />}
-          </div>
-          <ScrollArea className="channel-scroll">
-            {!guild && <p className="hint pad">Create a server or join one with an invite code.</p>}
-            {textChannels.length > 0 && <h4>Text channels</h4>}
-            {textChannels.map((c) => {
-              const unread = unreadChannels[c.id] ?? 0;
-              return renderChannelRow(
-                c,
-                <button
-                  className={"chan" + (view === "chat" && textChannel?.id === c.id ? " sel" : "") + (unread > 0 ? " unread" : "")}
-                  onClick={() => openText(c)}
-                >
-                  <Hash size={17} /> <span className="chan-name">{c.name}</span>
-                  {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
-                </button>,
-              );
-            })}
-            {voiceChannels.length > 0 && <h4>Voice channels</h4>}
-            {voiceChannels.map((c) => {
-              const inside = byChannel.get(c.id) ?? [];
-              const here = v.channel?.id === c.id && v.status !== "idle";
-              return renderChannelRow(
-                c,
-                <div>
-                  <button
-                    className={"chan" + (here && view === "voice" ? " sel" : "")}
-                    onClick={() => (here ? (setView("voice"), setDrawer(null)) : openVoice(c))}
-                  >
-                    <Volume2 size={17} /> <span className="chan-name">{c.name}</span>
-                  </button>
-                  {inside.map((p) => (
-                    <div
-                      className={"vmember" + (v.peers.find((x) => x.identity === p.user_id)?.speaking ? " speaking" : "")}
-                      key={p.user_id}
-                    >
-                      <Avatar name={p.username} size={22} speaking={v.peers.find((x) => x.identity === p.user_id)?.speaking} />{" "}
-                      {p.username}
-                    </div>
-                  ))}
-                </div>,
-              );
-            })}
-          </ScrollArea>
-
-          {v.status !== "idle" && v.channel && (
-            <div className="dock">
-              <button className="dock-info" onClick={() => setView("voice")}>
-                <span className={"dot" + (v.status === "connected" ? " ok" : "")} />
-                <span>
-                  <b>{v.status === "connected" ? "Voice connected" : "Connecting…"}</b>
-                  <small>{v.channel.name}</small>
-                </span>
+      {/* 2. Context Sidebar (Home DMs or Server Channels) */}
+      {mobileNav && <div className="scrim" onClick={() => setMobileNav(false)} aria-hidden="true" />}
+      <aside className={"sidebar" + (mobileNav ? " open" : "")}>
+        {section === "home" || !guild ? (
+          <>
+            <div className="side-head">
+              <span className="side-title">Home</span>
+            </div>
+            <div className="side-scroll">
+              <button
+                type="button"
+                className={"nav-row" + (section === "home" && homeTab === "friends" ? " sel" : "")}
+                onClick={() => { setSection("home"); setHomeTab("friends"); setMobileNav(false); }}
+              >
+                <Users size={17} strokeWidth={1.8} />
+                <span className="nav-label">Friends</span>
+                {friends.incoming.length > 0 && <span className="badge">{friends.incoming.length}</span>}
               </button>
+
+              <div className="sec-head">
+                <span>Direct Messages</span>
+              </div>
+
+              {sortedFriends.length === 0 ? (
+                <p className="side-empty">Add friends to start messaging or share screens.</p>
+              ) : (
+                sortedFriends.map((f) => {
+                  const unread = unreadDms[f.id] ?? 0;
+                  const active = section === "home" && homeTab === "dm" && dmPeer?.id === f.id;
+                  return (
+                    <button
+                      type="button"
+                      key={f.id}
+                      className={"dm-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
+                      onClick={() => openDm({ id: f.id, username: f.username })}
+                    >
+                      <Avatar name={f.username} size={28} online={f.online} />
+                      <span className="nav-label">{f.username}</span>
+                      {f.close && f.close_back && <Star size={12} className="star-mini" fill="currentColor" />}
+                      {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+                    </button>
+                  );
+                })
+              )}
+            </div>
+          </>
+        ) : (
+          <>
+            <div className="side-head">
+              <DropdownMenu
+                align="start"
+                trigger={
+                  <button type="button" className="guild-trigger">
+                    <span className="side-title">{guild.name}</span>
+                    <ChevronDown size={16} strokeWidth={2} />
+                  </button>
+                }
+                items={serverMenuItems}
+              />
+            </div>
+
+            <div className="side-scroll">
+              <div className="sec-head">
+                <span>Text Channels</span>
+                {canManage && (
+                  <button type="button" className="sec-add" title="Create text channel" aria-label="Create text channel" onClick={() => openCreateChannel("text")}>
+                    <Plus size={14} strokeWidth={2} />
+                  </button>
+                )}
+              </div>
+
+              {textChannels.map((c) => {
+                const unread = unreadChannels[c.id] ?? 0;
+                const active = guildView === "chat" && textChannel?.id === c.id;
+                return (
+                  <div key={c.id} className={"chan-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}>
+                    <button type="button" className="chan-btn" onClick={() => openText(c)}>
+                      <Hash size={16} strokeWidth={1.8} />
+                      <span className="nav-label">{c.name}</span>
+                      {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+                    </button>
+                    {canManage && (
+                      <div className="chan-acts">
+                        <button
+                          type="button"
+                          title="Rename channel"
+                          aria-label={`Rename #${c.name}`}
+                          onClick={() =>
+                            setRename({
+                              title: "Rename channel",
+                              initial: c.name,
+                              save: async (name) => {
+                                await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                                toast("Channel renamed");
+                              },
+                            })
+                          }
+                        >
+                          <Pencil size={13} strokeWidth={1.8} />
+                        </button>
+                        <button
+                          type="button"
+                          className="danger"
+                          title="Delete channel"
+                          aria-label={`Delete #${c.name}`}
+                          onClick={() =>
+                            setConfirm({
+                              title: `Delete #${c.name}?`,
+                              description: "Messages in this channel will be permanently removed.",
+                              confirmLabel: "Delete channel",
+                              destructive: true,
+                              run: async () => {
+                                await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                                toast("Channel deleted");
+                              },
+                            })
+                          }
+                        >
+                          <Trash2 size={13} strokeWidth={1.8} />
+                        </button>
+                      </div>
+                    )}
+                  </div>
+                );
+              })}
+
+              <div className="sec-head">
+                <span>Voice Channels</span>
+                {canManage && (
+                  <button type="button" className="sec-add" title="Create voice channel" aria-label="Create voice channel" onClick={() => openCreateChannel("voice")}>
+                    <Plus size={14} strokeWidth={2} />
+                  </button>
+                )}
+              </div>
+
+              {voiceChannels.map((c) => {
+                const inside = byChannel.get(c.id) ?? [];
+                const here = v.channel?.id === c.id && v.status !== "idle";
+                return (
+                  <div key={c.id}>
+                    <div className={"chan-row" + (here && guildView === "voice" ? " sel" : "")}>
+                      <button
+                        type="button"
+                        className="chan-btn"
+                        onClick={() => (here ? (setGuildView("voice"), setMobileNav(false)) : openVoice(c))}
+                      >
+                        <Volume2 size={16} strokeWidth={1.8} />
+                        <span className="nav-label">{c.name}</span>
+                      </button>
+                      {canManage && (
+                        <div className="chan-acts">
+                          <button
+                            type="button"
+                            title="Rename channel"
+                            aria-label={`Rename ${c.name}`}
+                            onClick={() =>
+                              setRename({
+                                title: "Rename voice channel",
+                                initial: c.name,
+                                save: async (name) => {
+                                  await api(`/guilds/${guild.id}/channels/${c.id}`, "PATCH", { name });
+                                  toast("Channel renamed");
+                                },
+                              })
+                            }
+                          >
+                            <Pencil size={13} strokeWidth={1.8} />
+                          </button>
+                          <button
+                            type="button"
+                            className="danger"
+                            title="Delete channel"
+                            aria-label={`Delete ${c.name}`}
+                            onClick={() =>
+                              setConfirm({
+                                title: `Delete ${c.name}?`,
+                                description: "This voice channel will be permanently removed.",
+                                confirmLabel: "Delete channel",
+                                destructive: true,
+                                run: async () => {
+                                  await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                                  toast("Channel deleted");
+                                },
+                              })
+                            }
+                          >
+                            <Trash2 size={13} strokeWidth={1.8} />
+                          </button>
+                        </div>
+                      )}
+                    </div>
+                    {inside.map((p) => {
+                      const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
+                      return (
+                        <div className={"vmember" + (speaking ? " speaking" : "")} key={p.user_id}>
+                          <Avatar name={p.username} size={22} speaking={speaking} />
+                          <span>{p.username}</span>
+                        </div>
+                      );
+                    })}
+                  </div>
+                );
+              })}
+            </div>
+          </>
+        )}
+
+        {v.status !== "idle" && v.channel && (
+          <div className="voice-dock">
+            <button type="button" className="dock-info" onClick={() => { setSection("guild"); setGuildView("voice"); }}>
+              <span className={"status-dot" + (v.status === "connected" ? " ok" : "")} />
+              <div className="dock-text">
+                <b>{v.status === "connected" ? "Voice Connected" : "Connecting…"}</b>
+                <small>{v.channel.name}</small>
+              </div>
+            </button>
+            <div className="dock-btns">
               <Button
                 size="sm"
-                aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
+                variant={v.cameraOn ? "primary" : "ghost"}
+                icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
                 title={v.cameraOn ? "Turn off camera" : "Turn on camera"}
-                variant={v.cameraOn ? "filled" : "glass"}
-                icon={v.cameraOn ? <VideoOff size={16} /> : <Video size={16} />}
+                aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
                 onClick={() => void voice.toggleCamera()}
               />
               <Button
                 size="sm"
-                aria-label={v.sharing ? "Stop sharing screen" : "Share your screen"}
-                title={v.sharing ? "Stop sharing" : "Share your screen"}
-                variant={v.sharing ? "filled" : "glass"}
-                icon={v.sharing ? <MonitorOff size={16} /> : <Monitor size={16} />}
+                variant={v.sharing ? "primary" : "ghost"}
+                icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
+                title={v.sharing ? "Stop screen share" : "Share screen"}
+                aria-label={v.sharing ? "Stop screen share" : "Share screen"}
                 onClick={() => void voice.toggleShare()}
               />
               <Button
                 size="sm"
-                destructive
-                aria-label="Disconnect from voice"
+                variant="danger"
+                icon={<PhoneOff size={15} strokeWidth={1.8} />}
                 title="Disconnect"
-                icon={<PhoneOff size={16} />}
+                aria-label="Disconnect from voice"
                 onClick={() => void voice.leave()}
               />
             </div>
-          )}
-
-          <div className="userbar">
-            <Avatar name={user.username} size={36} online={conn === "open"} />
-            <div className="who">
-              <b>{user.username}</b>
-              <small>{conn === "open" ? "Online" : "Reconnecting…"}</small>
-            </div>
-            <Button
-              size="sm"
-              variant={v.muted ? "filled" : "glass"}
-              destructive={v.muted}
-              aria-label={v.muted ? "Unmute" : "Mute"}
-              title={v.muted ? "Unmute" : "Mute"}
-              icon={v.muted ? <MicOff size={17} /> : <Mic size={17} />}
-              onClick={() => void voice.toggleMute()}
-            />
-            <Button
-              size="sm"
-              variant={v.deafened ? "filled" : "glass"}
-              destructive={v.deafened}
-              aria-label={v.deafened ? "Undeafen" : "Deafen"}
-              title={v.deafened ? "Undeafen" : "Deafen"}
-              icon={v.deafened ? <HeadphoneOff size={17} /> : <Headphones size={17} />}
-              onClick={() => void voice.toggleDeafen()}
-            />
-            <Button size="sm" aria-label="Settings" title="Settings" icon={<Settings size={17} />} onClick={() => setDialog("settings")} />
           </div>
-        </Glass>
+        )}
+
+        <div className="user-bar">
+          <Avatar name={user.username} size={32} online={conn === "open"} />
+          <div className="user-meta">
+            <b>{user.username}</b>
+            <small>{conn === "open" ? "Online" : "Reconnecting…"}</small>
+          </div>
+          <div className="user-btns">
+            <button
+              type="button"
+              className={"ico-btn" + (v.muted ? " danger" : "")}
+              title={v.muted ? "Unmute" : "Mute"}
+              aria-label={v.muted ? "Unmute" : "Mute"}
+              onClick={() => void voice.toggleMute()}
+            >
+              {v.muted ? <MicOff size={16} strokeWidth={1.8} /> : <Mic size={16} strokeWidth={1.8} />}
+            </button>
+            <button
+              type="button"
+              className={"ico-btn" + (v.deafened ? " danger" : "")}
+              title={v.deafened ? "Undeafen" : "Deafen"}
+              aria-label={v.deafened ? "Undeafen" : "Deafen"}
+              onClick={() => void voice.toggleDeafen()}
+            >
+              {v.deafened ? <HeadphoneOff size={16} strokeWidth={1.8} /> : <Headphones size={16} strokeWidth={1.8} />}
+            </button>
+            <button
+              type="button"
+              className="ico-btn"
+              title="Settings"
+              aria-label="Settings"
+              onClick={() => setDialog("settings")}
+            >
+              <Settings size={16} strokeWidth={1.8} />
+            </button>
+          </div>
+        </div>
       </aside>
 
+      {/* 3. Main Workspace */}
       <main className="main">
-        <Glass className="panel main-panel" variant="regular">
-          <div className="drawer-bar">
-            <Button
-              className="show-channels"
-              size="sm"
-              icon={<MenuIcon size={16} />}
-              aria-label="Toggle channels"
-              onClick={() => setDrawer((d) => (d === "channels" ? null : "channels"))}
-            />
-            <span className="drawer-spacer" />
-            <Button
-              className="show-right"
-              size="sm"
-              icon={<Users size={16} />}
-              aria-label="Toggle friends and members"
-              onClick={() => setDrawer((d) => (d === "right" ? null : "right"))}
-            >
-              {totalUnreadDms > 0 ? String(totalUnreadDms) : undefined}
-            </Button>
-          </div>
-
-          {view === "voice" && v.channel ? (
-            <VoiceView />
-          ) : view === "dm" && dmPeer ? (
+        {section === "home" ? (
+          homeTab === "dm" && dmPeer ? (
             <>
-              <header className="main-head">
-                <MessageCircle size={19} />
-                <Avatar name={dmPeer.username} size={26} online={friends.friends.find((f) => f.id === dmPeer.id)?.online} />
-                <b>{dmPeer.username}</b>
-                <span className="head-sub">Direct Message</span>
+              <header className="view-head">
+                <div className="head-title">
+                  <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
+                    <MenuIcon size={18} strokeWidth={1.8} />
+                  </button>
+                  <Avatar name={dmPeer.username} size={26} online={activeDmFriend?.online} />
+                  <h2>{dmPeer.username}</h2>
+                  <span className="head-meta">{activeDmFriend?.online ? "Online" : "Offline"}</span>
+                </div>
+                {activeDmFriend && activeDmFriend.close && activeDmFriend.close_back && activeDmFriend.online && (
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<MonitorUp size={15} strokeWidth={1.8} />}
+                    onClick={() => void remote.request(activeDmFriend.id, activeDmFriend.username)}
+                  >
+                    Ask to Remote Desktop
+                  </Button>
+                )}
               </header>
               <DmView peer={dmPeer} selfId={user.id} selfName={user.username} />
             </>
-          ) : textChannel ? (
-            <>
-              <header className="main-head">
-                <Hash size={20} />
-                <b>{textChannel.name}</b>
-              </header>
-              <ChatView channel={textChannel} selfId={user.id} selfName={user.username} canModerate={canManage} />
-            </>
           ) : (
-            <div className="empty">
-              <Hash size={44} />
-              <h3>No channel selected</h3>
-              <p>Pick a channel on the left, message a friend on the right, or create a server with the + button.</p>
+            <FriendsPanel data={friends} reload={loadFriends} onOpenDm={openDm} unreadDms={unreadDms} />
+          )
+        ) : guildView === "voice" && v.channel ? (
+          <VoiceView />
+        ) : textChannel ? (
+          <>
+            <header className="view-head">
+              <div className="head-title">
+                <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
+                  <MenuIcon size={18} strokeWidth={1.8} />
+                </button>
+                <Hash size={18} strokeWidth={1.8} />
+                <h2>{textChannel.name}</h2>
+              </div>
+              <Button
+                size="sm"
+                variant={showMembers ? "secondary" : "ghost"}
+                icon={<Users size={15} strokeWidth={1.8} />}
+                onClick={() => setShowMembers((s) => !s)}
+              >
+                {members.length}
+              </Button>
+            </header>
+            <div className="guild-split">
+              <ChatView channel={textChannel} selfId={user.id} selfName={user.username} canModerate={canManage} />
+              {showMembers && (
+                <aside className="members-pane" aria-label="Server members">
+                  {onlineMembers.length > 0 && <div className="sec-head"><span>Online — {onlineMembers.length}</span></div>}
+                  {onlineMembers.map(renderMember)}
+                  {offlineMembers.length > 0 && <div className="sec-head"><span>Offline — {offlineMembers.length}</span></div>}
+                  {offlineMembers.map(renderMember)}
+                </aside>
+              )}
             </div>
-          )}
-        </Glass>
-      </main>
-
-      {drawer && <div className="drawer-scrim" onClick={() => setDrawer(null)} aria-hidden="true" />}
-
-      <aside className={"right" + (drawer === "right" ? " drawer-open" : "")}>
-        <SegmentedControl
-          aria-label="Side panel"
-          items={[
-            { value: "friends", label: totalUnreadDms > 0 ? `Friends (${totalUnreadDms})` : "Friends" },
-            { value: "members", label: "Members" },
-          ]}
-          value={side}
-          onValueChange={setSide}
-        />
-        {side === "friends" ? (
-          <FriendsPanel
-            data={friends}
-            reload={loadFriends}
-            onOpenDm={openDm}
-            activeDmId={view === "dm" ? dmPeer?.id ?? null : null}
-            unreadDms={unreadDms}
-          />
+          </>
         ) : (
-          <Glass className="panel friends" variant="regular">
-            <h3>Members — {members.length}</h3>
-            <ScrollArea className="friend-scroll">
-              {members.map((m) => {
-                const canKick =
-                  guild &&
-                  m.id !== user.id &&
-                  ((myRole === "owner" && m.role !== "owner") || (myRole === "admin" && m.role === "member"));
-                const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
-                const rowEl = (
-                  <div className={"friend" + (m.online ? "" : " off")}>
-                    <Avatar name={m.username} size={34} online={m.online} />
-                    <div className="who">
-                      <b>{m.username}</b>
-                      {m.role !== "member" && <small className="role-tag">{m.role === "owner" ? "Owner" : "Admin"}</small>}
-                    </div>
-                  </div>
-                );
-                if (!canKick && !canPromote) return <div key={m.id}>{rowEl}</div>;
-                const items: Parameters<typeof ContextMenu>[0]["items"] = [];
-                if (canPromote && guild) {
-                  const nextRole = m.role === "admin" ? "member" : "admin";
-                  items.push({
-                    label: nextRole === "admin" ? "Make Admin" : "Remove Admin",
-                    onSelect: () => {
-                      api(`/guilds/${guild.id}/members/${m.id}/role`, "PUT", { role: nextRole })
-                        .then(() => toast(`${m.username} is now ${nextRole}`))
-                        .catch((e) => toast((e as Error).message, "error"));
-                    },
-                  });
-                }
-                if (canKick && guild) {
-                  if (items.length) items.push("separator");
-                  items.push(
-                    {
-                      label: "Kick member",
-                      destructive: true,
-                      onSelect: () =>
-                        setConfirm({
-                          title: `Kick ${m.username}?`,
-                          description: "They can rejoin later if they have a valid invite code.",
-                          confirmLabel: "Kick",
-                          destructive: true,
-                          run: async () => {
-                            await api(`/guilds/${guild.id}/members/${m.id}`, "DELETE");
-                            toast(`Kicked ${m.username}`);
-                          },
-                        }),
-                    },
-                    {
-                      label: "Ban member",
-                      destructive: true,
-                      onSelect: () =>
-                        setConfirm({
-                          title: `Ban ${m.username}?`,
-                          description: "They will be removed and prevented from rejoining this server.",
-                          confirmLabel: "Ban",
-                          destructive: true,
-                          run: async () => {
-                            await api(`/guilds/${guild.id}/members/${m.id}?ban=true`, "DELETE");
-                            toast(`Banned ${m.username}`);
-                          },
-                        }),
-                    },
-                  );
-                }
-                return (
-                  <ContextMenu key={m.id} aria-label={`Options for ${m.username}`} items={items}>
-                    {rowEl}
-                  </ContextMenu>
-                );
-              })}
-            </ScrollArea>
-          </Glass>
+          <div className="empty-state">
+            <Headphones size={40} strokeWidth={1.5} />
+            <h3>Welcome to Tiscord</h3>
+            <p>Create your own server, join a friend's server with an invite code, or chat with friends.</p>
+            <div className="empty-actions">
+              <Button variant="primary" icon={<Plus size={16} />} onClick={() => setDialog("guild")}>Create or Join Server</Button>
+              <Button icon={<Users size={16} />} onClick={() => { setSection("home"); setHomeTab("friends"); }}>Open Friends</Button>
+            </div>
+          </div>
         )}
-        <Button className="logout" size="sm" icon={<LogOut size={15} />} onClick={onLogout}>
-          Log out
-        </Button>
-      </aside>
+      </main>
 
       <GuildDialog
         open={dialog === "guild"}
         onClose={() => setDialog(null)}
         onDone={(g) => {
           setDialog(null);
-          void loadGuilds().then(() => {
-            setGuildId(g.id);
-            setView("chat");
-          });
+          void loadGuilds().then(() => selectGuild(g.id));
         }}
       />
       <ChannelDialog
         open={dialog === "channel"}
         guild={guild}
+        defaultKind={channelDefaultKind}
         onClose={() => setDialog(null)}
         onDone={() => {
           setDialog(null);
@@ -748,18 +945,17 @@ export function Shell({ user, onLogout, onChangeServer }: { user: User; onLogout
       />
       <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onLogout={onLogout} onChangeServer={onChangeServer} />
       <RenameDialog state={rename} onClose={() => setRename(null)} />
-      <Dialog
+      <ConfirmDialog
         open={!!confirm}
-        onOpenChange={(o) => !o && setConfirm(null)}
+        onClose={() => setConfirm(null)}
         title={confirm?.title ?? ""}
         description={confirm?.description}
         actions={
           confirm && (
             <>
-              <Button onClick={() => setConfirm(null)}>Cancel</Button>
+              <Button variant="ghost" onClick={() => setConfirm(null)}>Cancel</Button>
               <Button
-                variant="filled"
-                destructive={confirm.destructive}
+                variant={confirm.destructive ? "danger" : "primary"}
                 onClick={() => {
                   const fn = confirm.run;
                   setConfirm(null);
@@ -792,65 +988,119 @@ function RenameDialog({ state, onClose }: { state: RenameState; onClose: () => v
     }
   }
   return (
-    <Modal open={!!state} onOpenChange={(o) => !o && onClose()} title={state?.title ?? "Rename"} size="sm">
-      <form className="stack" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+    <Modal open={!!state} onClose={onClose} title={state?.title ?? "Rename"} size="sm">
+      <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
         <Input aria-label="New name" placeholder="Name" value={name} onValueChange={setName} autoFocus />
-        <Button type="submit" variant="filled" disabled={!name.trim()}>Save</Button>
+        <div className="ui-dialog-actions">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" disabled={!name.trim()}>Save</Button>
+        </div>
       </form>
     </Modal>
   );
 }
 
 function GuildDialog({ open, onClose, onDone }: { open: boolean; onClose: () => void; onDone: (g: Guild) => void }) {
+  const [tab, setTab] = useState("create");
   const [name, setName] = useState("");
   const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+
   async function run(p: Promise<Guild>) {
+    setBusy(true);
     try {
       onDone(await p);
       setName("");
       setCode("");
     } catch (e) {
       toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
     }
   }
+
   return (
-    <Modal open={open} onOpenChange={(o) => !o && onClose()} title="Add a server" size="sm">
-      <div className="stack">
-        <form className="stack" onSubmit={(e) => { e.preventDefault(); if (name.trim()) void run(api<Guild>("/guilds", "POST", { name })); }}>
-          <label className="field-label" htmlFor="gname">Create your own</label>
-          <Input id="gname" placeholder="Server name" value={name} onValueChange={setName} />
-          <Button type="submit" variant="filled" disabled={!name.trim()}>Create server</Button>
-        </form>
-        <div className="or"><span>or</span></div>
-        <form className="stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void run(api<Guild>("/guilds/join", "POST", { code })); }}>
-          <label className="field-label" htmlFor="gcode">Join with an invite code</label>
-          <Input id="gcode" placeholder="Invite code" value={code} onValueChange={setCode} />
-          <Button type="submit" disabled={!code.trim()}>Join server</Button>
-        </form>
+    <Modal open={open} onClose={onClose} title="Add a Server" size="sm">
+      <div className="modal-stack">
+        <Segmented
+          block
+          aria-label="Create or join server"
+          items={[{ value: "create", label: "Create Server" }, { value: "join", label: "Join with Code" }]}
+          value={tab}
+          onValueChange={setTab}
+        />
+        {tab === "create" ? (
+          <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (name.trim()) void run(api<Guild>("/guilds", "POST", { name: name.trim() })); }}>
+            <div className="field">
+              <label htmlFor="gname">Server name</label>
+              <Input id="gname" placeholder="e.g. Squad, Gaming, Study" value={name} onValueChange={setName} autoFocus />
+            </div>
+            <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Server</Button>
+          </form>
+        ) : (
+          <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void run(api<Guild>("/guilds/join", "POST", { code: code.trim() })); }}>
+            <div className="field">
+              <label htmlFor="gcode">Invite code</label>
+              <Input id="gcode" placeholder="e.g. a1b2c3d4" value={code} onValueChange={setCode} autoFocus />
+            </div>
+            <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()} block>Join Server</Button>
+          </form>
+        )}
       </div>
     </Modal>
   );
 }
 
-function ChannelDialog({ open, guild, onClose, onDone }: { open: boolean; guild: Guild | null; onClose: () => void; onDone: () => void }) {
+function ChannelDialog({
+  open,
+  guild,
+  defaultKind,
+  onClose,
+  onDone,
+}: {
+  open: boolean;
+  guild: Guild | null;
+  defaultKind: "text" | "voice";
+  onClose: () => void;
+  onDone: () => void;
+}) {
   const [name, setName] = useState("");
-  const [kind, setKind] = useState("text");
+  const [kind, setKind] = useState<string>(defaultKind);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) setKind(defaultKind);
+  }, [defaultKind, open]);
+
   async function create() {
     if (!guild || !name.trim()) return;
+    setBusy(true);
     try {
-      await api(`/guilds/${guild.id}/channels`, "POST", { name, kind });
+      await api(`/guilds/${guild.id}/channels`, "POST", { name: name.trim(), kind });
       setName("");
       onDone();
     } catch (e) {
       toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
     }
   }
+
   return (
-    <Modal open={open} onOpenChange={(o) => !o && onClose()} title="Create channel" size="sm">
-      <form className="stack" onSubmit={(e) => { e.preventDefault(); void create(); }}>
-        <SegmentedControl aria-label="Channel type" items={[{ value: "text", label: "Text" }, { value: "voice", label: "Voice" }]} value={kind} onValueChange={setKind} />
-        <Input aria-label="Channel name" placeholder="new-channel" value={name} onValueChange={setName} />
-        <Button type="submit" variant="filled" disabled={!name.trim()}>Create channel</Button>
+    <Modal open={open} onClose={onClose} title="Create Channel" size="sm">
+      <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void create(); }}>
+        <Segmented
+          block
+          aria-label="Channel type"
+          items={[{ value: "text", label: "# Text" }, { value: "voice", label: "Voice" }]}
+          value={kind}
+          onValueChange={setKind}
+        />
+        <div className="field">
+          <label htmlFor="cname">Channel name</label>
+          <Input id="cname" placeholder={kind === "text" ? "general-chat" : "Voice Lounge"} value={name} onValueChange={setName} autoFocus />
+        </div>
+        <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Channel</Button>
       </form>
     </Modal>
   );

@@ -11,7 +11,7 @@ for Close Friends. Windows, macOS and web.
 | Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + livekit-client / Rust SDK | Apache-2.0 |
 | API + realtime | axum, tokio, sqlx (SQLite) | MIT / Apache-2.0 |
 | Auth | argon2 password hashes, JWT | MIT / Apache-2.0 |
-| UI | React + [Glisse](https://github.com/0kzh/glisse) (Liquid Glass components, MIT) | MIT |
+| UI | React 19 + Vite (lightweight zero-lag Dark/Light UI, bundled Inter + Vazirmatn) | MIT |
 | Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (runs on-device) | MIT / BSD-3 |
 | Desktop app | Tauri 2 wrapping `apps/ui` | MIT / Apache-2.0 |
 | Remote input injection | enigo | MIT |
