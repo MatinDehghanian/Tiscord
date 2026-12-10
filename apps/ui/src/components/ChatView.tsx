@@ -1,4 +1,4 @@
-import { Check, Download, FileText, Hash, MessageSquare, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
+import { Check, Download, FileArchive, FileText, Film, Hash, MessageSquare, Music, Paperclip, Pencil, SendHorizontal, Trash2, X } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { api, type Attachment, type Channel, type DmMessage, fetchAttachmentBlob, type Message, uploadFile, type User } from "../lib/api";
@@ -6,7 +6,7 @@ import { on, send as sendWs } from "../lib/events";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
-import { Button } from "./ui";
+import { Button, Spinner } from "./ui";
 
 interface TimelineMsg {
   id: string;
@@ -18,10 +18,30 @@ interface TimelineMsg {
   attachment?: Attachment | null;
 }
 
+interface PendingFile {
+  file: File;
+  previewUrl: string;
+  kind: "image" | "video" | "audio" | "file";
+}
+
 const URL_RE = /(https?:\/\/[^\s<]+)/g;
 const blobCache = new Map<string, string>();
 const formatBytes = (n: number) =>
   n < 1024 ? `${n} B` : n < 1024 * 1024 ? `${(n / 1024).toFixed(1)} KB` : `${(n / (1024 * 1024)).toFixed(1)} MB`;
+
+function classifyMime(mime: string): PendingFile["kind"] {
+  if (/^image\/(png|jpeg|gif|webp)$/i.test(mime)) return "image";
+  if (/^video\/(mp4|webm)$/i.test(mime)) return "video";
+  if (/^audio\/(mpeg|ogg|wav)$/i.test(mime)) return "audio";
+  return "file";
+}
+
+function fileIconFor(filename: string, mime: string) {
+  if (mime.startsWith("video/")) return <Film size={22} strokeWidth={1.7} />;
+  if (mime.startsWith("audio/")) return <Music size={22} strokeWidth={1.7} />;
+  if (mime === "application/zip" || /\.(zip|rar|7z|tar|gz)$/i.test(filename)) return <FileArchive size={22} strokeWidth={1.7} />;
+  return <FileText size={22} strokeWidth={1.7} />;
+}
 
 function renderRichText(text: string): ReactNode {
   const parts = text.split(URL_RE);
@@ -37,12 +57,19 @@ function renderRichText(text: string): ReactNode {
   );
 }
 
-function AttachmentView({ att }: { att: Attachment }) {
-  const isImage = att.mime.startsWith("image/");
-  const [url, setUrl] = useState<string | null>(() => (isImage ? blobCache.get(att.id) ?? null : null));
+function AttachmentView({
+  att,
+  onZoomImage,
+}: {
+  att: Attachment;
+  onZoomImage: (src: string, filename: string) => void;
+}) {
+  const kind = classifyMime(att.mime);
+  const needsBlob = kind !== "file";
+  const [url, setUrl] = useState<string | null>(() => (needsBlob ? blobCache.get(att.id) ?? null : null));
 
   useEffect(() => {
-    if (!isImage || url) return;
+    if (!needsBlob || url) return;
     let live = true;
     fetchAttachmentBlob(att.id)
       .then((blob) => {
@@ -52,7 +79,7 @@ function AttachmentView({ att }: { att: Attachment }) {
       })
       .catch(() => {});
     return () => { live = false; };
-  }, [att.id, isImage, url]);
+  }, [att.id, needsBlob, url]);
 
   async function download() {
     try {
@@ -71,13 +98,13 @@ function AttachmentView({ att }: { att: Attachment }) {
     }
   }
 
-  if (isImage) {
+  if (kind === "image") {
     return (
       <div className="att-img-wrap">
         {url ? (
-          <a href={url} target="_blank" rel="noopener noreferrer" title={att.filename}>
+          <button type="button" className="att-img-btn" title={`View ${att.filename}`} onClick={() => onZoomImage(url, att.filename)}>
             <img className="att-img" src={url} alt={att.filename} loading="lazy" />
-          </a>
+          </button>
         ) : (
           <div className="att-loading">Loading {att.filename}…</div>
         )}
@@ -85,9 +112,34 @@ function AttachmentView({ att }: { att: Attachment }) {
     );
   }
 
+  if (kind === "video") {
+    return (
+      <div className="att-img-wrap">
+        {url ? (
+          <video className="att-video" src={url} controls preload="metadata" />
+        ) : (
+          <div className="att-loading">Loading {att.filename}…</div>
+        )}
+      </div>
+    );
+  }
+
+  if (kind === "audio") {
+    return (
+      <div className="att-audio-card">
+        <div className="att-audio-head">
+          <Music size={15} strokeWidth={1.8} />
+          <b>{att.filename}</b>
+          <small>{formatBytes(att.size)}</small>
+        </div>
+        {url ? <audio className="att-audio" src={url} controls preload="metadata" /> : <div className="att-loading">Loading…</div>}
+      </div>
+    );
+  }
+
   return (
     <div className="att-file">
-      <FileText size={18} strokeWidth={1.8} />
+      {fileIconFor(att.filename, att.mime)}
       <div className="att-meta">
         <b>{att.filename}</b>
         <small>{formatBytes(att.size)}</small>
@@ -141,8 +193,8 @@ function MessageTimeline({
 }: TimelineProps) {
   const [messages, setMessages] = useState<TimelineMsg[]>([]);
   const [draft, setDraft] = useState("");
-  const [pendingAtt, setPendingAtt] = useState<Attachment | null>(null);
-  const [uploading, setUploading] = useState(false);
+  const [pending, setPending] = useState<PendingFile | null>(null);
+  const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
   const [loading, setLoading] = useState(true);
   const [loadingOlder, setLoadingOlder] = useState(false);
@@ -150,6 +202,7 @@ function MessageTimeline({
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
   const [typers, setTypers] = useState<Record<string, number>>({});
+  const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(null);
 
   const bottom = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -159,11 +212,18 @@ function MessageTimeline({
   const lastTypingSent = useRef(0);
   const preserveScroll = useRef<number | null>(null);
 
+  const clearPending = useCallback((revoke = true) => {
+    setPending((prev) => {
+      if (prev && revoke) URL.revokeObjectURL(prev.previewUrl);
+      return null;
+    });
+  }, []);
+
   useEffect(() => {
     let live = true;
     setLoading(true);
     setMessages([]);
-    setPendingAtt(null);
+    clearPending(true);
     setHasMore(false);
     setEditingId(null);
     setTypers({});
@@ -253,36 +313,49 @@ function MessageTimeline({
     }
   }, [hasMore, loadPage, loadingOlder, messages]);
 
-  async function handleFile(file: File | undefined | null) {
+  useEffect(() => {
+    if (!lightbox) return;
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setLightbox(null); };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [lightbox]);
+
+  function handleFile(file: File | undefined | null) {
     if (!file) return;
     if (file.size > 10 * 1024 * 1024) {
       toast("File exceeds the 10 MB limit", "error");
       return;
     }
-    setUploading(true);
-    try {
-      setPendingAtt(await uploadFile(uploadScope, uploadScopeId, file));
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setUploading(false);
-      if (fileRef.current) fileRef.current.value = "";
-    }
+    const previewUrl = URL.createObjectURL(file);
+    setPending((prev) => {
+      if (prev) URL.revokeObjectURL(prev.previewUrl);
+      return { file, previewUrl, kind: classifyMime(file.type) };
+    });
+    if (fileRef.current) fileRef.current.value = "";
+    composerRef.current?.focus();
   }
 
   async function submit() {
     const content = draft.trim();
-    const att = pendingAtt;
-    if (!content && !att) return;
-    setDraft("");
-    setPendingAtt(null);
-    if (composerRef.current) composerRef.current.style.height = "";
+    const staged = pending;
+    if ((!content && !staged) || sending) return;
+    setSending(true);
     try {
-      await onSend(content, att?.id);
+      let attachmentId: string | undefined;
+      if (staged) {
+        const uploaded = await uploadFile(uploadScope, uploadScopeId, staged.file);
+        attachmentId = uploaded.id;
+        // Reuse local object URL so the sent message renders immediately with zero re-download.
+        blobCache.set(uploaded.id, staged.previewUrl);
+      }
+      setDraft("");
+      clearPending(false);
+      if (composerRef.current) composerRef.current.style.height = "";
+      await onSend(content, attachmentId);
     } catch (e) {
       toast((e as Error).message, "error");
-      setDraft(content);
-      setPendingAtt(att);
+    } finally {
+      setSending(false);
     }
   }
 
@@ -398,7 +471,12 @@ function MessageTimeline({
                           {grouped && m.editedAt && <span className="edited"> (edited)</span>}
                         </p>
                       )}
-                      {m.attachment && <AttachmentView att={m.attachment} />}
+                      {m.attachment && (
+                        <AttachmentView
+                          att={m.attachment}
+                          onZoomImage={(src, filename) => setLightbox({ src, filename })}
+                        />
+                      )}
                     </>
                   )}
                 </div>
@@ -429,23 +507,56 @@ function MessageTimeline({
         </div>
       )}
 
-      {pendingAtt && (
-        <div className="att-pending">
-          <FileText size={15} strokeWidth={1.8} />
-          <span>{pendingAtt.filename} ({formatBytes(pendingAtt.size)})</span>
-          <button type="button" className="msg-act" aria-label="Remove attachment" onClick={() => setPendingAtt(null)}>
-            <X size={14} strokeWidth={2} />
-          </button>
+      {pending && (
+        <div className="att-preview-tray">
+          <div className={"att-preview-card" + (sending ? " busy" : "")}>
+            <button
+              type="button"
+              className="att-preview-remove"
+              aria-label="Remove attachment"
+              title="Remove attachment"
+              disabled={sending}
+              onClick={() => clearPending(true)}
+            >
+              <X size={14} strokeWidth={2.2} />
+            </button>
+
+            {pending.kind === "image" ? (
+              <div className="att-preview-media">
+                <img src={pending.previewUrl} alt={pending.file.name} />
+                {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
+              </div>
+            ) : pending.kind === "video" ? (
+              <div className="att-preview-media">
+                <video src={pending.previewUrl} muted preload="metadata" />
+                {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
+              </div>
+            ) : pending.kind === "audio" ? (
+              <div className="att-preview-audio">
+                <Music size={20} strokeWidth={1.8} />
+                <audio src={pending.previewUrl} controls preload="metadata" />
+              </div>
+            ) : (
+              <div className="att-preview-icon">
+                {fileIconFor(pending.file.name, pending.file.type)}
+              </div>
+            )}
+
+            <div className="att-preview-caption">
+              <b title={pending.file.name}>{pending.file.name}</b>
+              <small>{sending ? "Uploading…" : formatBytes(pending.file.size)}</small>
+            </div>
+          </div>
         </div>
       )}
 
       <div className="composer-wrap">
         <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-          <input ref={fileRef} type="file" hidden onChange={(e) => void handleFile(e.target.files?.[0])} />
+          <input ref={fileRef} type="file" hidden onChange={(e) => handleFile(e.target.files?.[0])} />
           <Button
             size="sm"
             variant="ghost"
-            loading={uploading}
+            disabled={sending}
             icon={<Paperclip size={17} strokeWidth={1.8} />}
             aria-label="Attach file"
             title="Attach file or paste image (max 10 MB)"
@@ -464,7 +575,7 @@ function MessageTimeline({
               const file = [...e.clipboardData.items].find((i) => i.kind === "file")?.getAsFile();
               if (file) {
                 e.preventDefault();
-                void handleFile(file);
+                handleFile(file);
               }
             }}
             onKeyDown={(e) => {
@@ -478,12 +589,33 @@ function MessageTimeline({
             type="submit"
             size="sm"
             variant="primary"
+            loading={sending}
             icon={<SendHorizontal size={16} strokeWidth={1.8} />}
             aria-label="Send message"
-            disabled={(!draft.trim() && !pendingAtt) || uploading}
+            disabled={!draft.trim() && !pending}
           />
         </form>
       </div>
+
+      {lightbox && (
+        <div className="lightbox" role="dialog" aria-modal="true" aria-label={lightbox.filename} onClick={() => setLightbox(null)}>
+          <div className="lightbox-inner" onClick={(e) => e.stopPropagation()}>
+            <div className="lightbox-bar">
+              <span>{lightbox.filename}</span>
+              <div className="lightbox-actions">
+                <a className="ui-btn ui-btn-secondary ui-btn-sm" href={lightbox.src} download={lightbox.filename}>
+                  <Download size={14} strokeWidth={1.8} />
+                  <span>Download</span>
+                </a>
+                <button type="button" className="ui-close" aria-label="Close" onClick={() => setLightbox(null)}>
+                  <X size={16} strokeWidth={2} />
+                </button>
+              </div>
+            </div>
+            <img className="lightbox-img" src={lightbox.src} alt={lightbox.filename} />
+          </div>
+        </div>
+      )}
     </section>
   );
 }
