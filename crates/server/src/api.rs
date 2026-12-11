@@ -6,6 +6,7 @@ use axum::{
         Path, Query, State, WebSocketUpgrade,
         ws::{CloseFrame, Message, WebSocket},
     },
+    http::HeaderMap,
     response::Response,
 };
 use livekit_api::access_token::{AccessToken, VideoGrants};
@@ -14,7 +15,7 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{AuthUser, ClientIp, hash_password, issue_token, verify_password, verify_token},
+    auth::{AuthUser, ClientIp, hash_password, issue_token, verify_password},
     error::{ApiError, ApiResult},
     new_id, now,
 };
@@ -226,6 +227,9 @@ pub struct Guild {
     pub verification_level: i64,
     pub invites_paused: bool,
     pub is_primary: bool,
+    pub is_encrypted: bool,
+    pub e2ee_suite: Option<String>,
+    pub e2ee_admission_mode: String,
 }
 
 #[derive(sqlx::FromRow)]
@@ -242,6 +246,9 @@ struct GuildRow {
     verification_level: i64,
     invites_paused: i64,
     is_primary: i64,
+    is_encrypted: i64,
+    e2ee_suite: Option<String>,
+    e2ee_admission_mode: String,
 }
 
 impl From<GuildRow> for Guild {
@@ -259,6 +266,9 @@ impl From<GuildRow> for Guild {
             verification_level: r.verification_level,
             invites_paused: r.invites_paused != 0,
             is_primary: r.is_primary != 0,
+            is_encrypted: r.is_encrypted != 0,
+            e2ee_suite: r.e2ee_suite,
+            e2ee_admission_mode: r.e2ee_admission_mode,
         }
     }
 }
@@ -267,7 +277,8 @@ pub(crate) async fn fetch_guild(s: &AppState, guild_id: &str) -> ApiResult<Guild
     let row: GuildRow = sqlx::query_as(
         "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
                 g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
-                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
+                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
+                g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
          FROM guilds g WHERE g.id = ?",
     )
     .bind(guild_id)
@@ -279,16 +290,16 @@ pub(crate) async fn fetch_guild(s: &AppState, guild_id: &str) -> ApiResult<Guild
 
 #[derive(Serialize, Clone)]
 pub struct Channel {
-    id: String,
-    guild_id: String,
-    name: String,
-    kind: String,
-    category_id: Option<String>,
-    position: i64,
-    user_limit: i64,
-    bitrate: i64,
-    slowmode_secs: i64,
-    has_password: bool,
+    pub(crate) id: String,
+    pub(crate) guild_id: String,
+    pub(crate) name: String,
+    pub(crate) kind: String,
+    pub(crate) category_id: Option<String>,
+    pub(crate) position: i64,
+    pub(crate) user_limit: i64,
+    pub(crate) bitrate: i64,
+    pub(crate) slowmode_secs: i64,
+    pub(crate) has_password: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -325,6 +336,10 @@ impl ChannelRow {
 #[derive(Deserialize)]
 pub struct NameBody {
     name: String,
+    #[serde(default)]
+    is_encrypted: bool,
+    #[serde(default)]
+    e2ee_admission_mode: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -376,21 +391,54 @@ pub async fn create_guild(
     }
     let id = new_id();
     let invite: String = new_id().chars().filter(|c| *c != '-').take(8).collect();
+    let e2ee_suite = if b.is_encrypted {
+        Some(tiscord_crypto::CIPHERSUITE_ID.to_string())
+    } else {
+        None
+    };
+    let e2ee_admission_mode = match b.e2ee_admission_mode.as_deref() {
+        Some("signed_ticket") => "signed_ticket",
+        _ => "admin_approve",
+    };
     let mut tx = s.db.begin().await?;
-    sqlx::query("INSERT INTO guilds (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&id)
-        .bind(name)
-        .bind(&me)
-        .bind(&invite)
-        .bind(now())
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO guilds (id, name, owner_id, invite_code, created_at, is_encrypted, e2ee_suite, e2ee_admission_mode)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(name)
+    .bind(&me)
+    .bind(&invite)
+    .bind(now())
+    .bind(b.is_encrypted as i64)
+    .bind(&e2ee_suite)
+    .bind(e2ee_admission_mode)
+    .execute(&mut *tx)
+    .await?;
     sqlx::query("INSERT INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)")
         .bind(&id)
         .bind(&me)
         .bind(now())
         .execute(&mut *tx)
         .await?;
+    // Auto-admit all active devices belonging to the server creator into the encrypted guild.
+    if b.is_encrypted {
+        let ts = now();
+        sqlx::query(
+            "INSERT OR IGNORE INTO e2ee_admission_requests
+             (guild_id, user_id, device_id, status, decided_by, created_at, updated_at)
+             SELECT ?, ?, id, 'admitted', ?, ?, ?
+             FROM user_devices WHERE user_id = ? AND revoked_at IS NULL",
+        )
+        .bind(&id)
+        .bind(&me)
+        .bind(&me)
+        .bind(ts)
+        .bind(ts)
+        .bind(&me)
+        .execute(&mut *tx)
+        .await?;
+    }
     for (n, k) in [("general", "text"), ("Lobby", "voice")] {
         sqlx::query("INSERT INTO channels (id, guild_id, name, kind, created_at) VALUES (?, ?, ?, ?, ?)")
             .bind(new_id())
@@ -546,22 +594,23 @@ pub async fn regenerate_invite(
     Ok(Json(g))
 }
 
-pub async fn list_guilds(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Vec<Guild>>> {
+pub(crate) async fn load_user_guilds(s: &AppState, user_id: &str) -> ApiResult<Vec<Guild>> {
     let rows: Vec<GuildRow> = sqlx::query_as(
         "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
                 g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
-                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
+                CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
+                g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
          FROM guilds g
          JOIN guild_members m ON m.guild_id = g.id WHERE m.user_id = ? ORDER BY g.created_at",
     )
-    .bind(&me)
+    .bind(user_id)
     .fetch_all(&s.db)
     .await?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let mut g = Guild::from(row);
         // Hide permanent invite code from members who lack Create Invites / Manage Server permission.
-        let perms = crate::roles::effective_permissions(&s, &g.id, &me).await?.unwrap_or(0);
+        let perms = crate::roles::effective_permissions(s, &g.id, user_id).await?.unwrap_or(0);
         if !crate::roles::has_perm(perms, crate::roles::PERM_CREATE_INVITES)
             && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_SERVER)
         {
@@ -569,7 +618,11 @@ pub async fn list_guilds(State(s): State<AppState>, AuthUser(me): AuthUser) -> A
         }
         out.push(g);
     }
-    Ok(Json(out))
+    Ok(out)
+}
+
+pub async fn list_guilds(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Vec<Guild>>> {
+    Ok(Json(load_user_guilds(&s, &me).await?))
 }
 
 #[derive(Deserialize)]
@@ -613,7 +666,8 @@ pub async fn join_guild(
         let row: GuildRow = sqlx::query_as(
             "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
                     g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
-                    CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary
+                    CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
+                    g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
              FROM guilds g WHERE g.invite_code = ?",
         )
         .bind(code)
@@ -676,6 +730,17 @@ pub async fn join_guild(
     Ok(Json(g))
 }
 
+pub(crate) async fn load_guild_channels(s: &AppState, guild_id: &str) -> ApiResult<Vec<Channel>> {
+    let rows: Vec<ChannelRow> = sqlx::query_as(
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash
+         FROM channels WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
+    )
+    .bind(guild_id)
+    .fetch_all(&s.db)
+    .await?;
+    Ok(rows.into_iter().map(ChannelRow::into_out).collect())
+}
+
 pub async fn list_channels(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -684,19 +749,13 @@ pub async fn list_channels(
     if !is_member(&s, &guild, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
-    let rows: Vec<ChannelRow> = sqlx::query_as(
-        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash
-         FROM channels WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
-    )
-    .bind(&guild)
-    .fetch_all(&s.db)
-    .await?;
-    let mut visible = Vec::with_capacity(rows.len());
-    for row in rows {
-        if let Some(perms) = crate::roles::effective_channel_permissions(&s, &guild, &row.id, &me).await?
+    let all = load_guild_channels(&s, &guild).await?;
+    let mut visible = Vec::with_capacity(all.len());
+    for ch in all {
+        if let Some(perms) = crate::roles::effective_channel_permissions(&s, &guild, &ch.id, &me).await?
             && crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL)
         {
-            visible.push(row.into_out());
+            visible.push(ch);
         }
     }
     Ok(Json(visible))
@@ -814,7 +873,7 @@ pub async fn create_channel(
         has_password: password_hash.is_some(),
     };
     crate::roles::log_audit(&s, &guild, &me, "channel.created", Some(&id), &ch.name).await;
-    broadcast_guild(&s, &guild, "guild.channel_created", &ch).await;
+    crate::roles::broadcast_channel_viewers(&s, &guild, &id, "guild.channel_created", &ch).await;
     Ok(Json(ch))
 }
 
@@ -922,7 +981,7 @@ pub async fn update_channel(
         has_password: password_hash.is_some(),
     };
     crate::roles::log_audit(&s, &guild, &me, "channel.updated", Some(&cid), &ch.name).await;
-    broadcast_guild(&s, &guild, "guild.channel_updated", &ch).await;
+    crate::roles::broadcast_channel_viewers(&s, &guild, &cid, "guild.channel_updated", &ch).await;
     Ok(Json(ch))
 }
 
@@ -1008,6 +1067,7 @@ pub async fn reorder_channels(
 struct MemberRow {
     id: String,
     username: String,
+    is_bot: i64,
     role: String,
     status_text: Option<String>,
     avatar_updated_at: Option<i64>,
@@ -1029,7 +1089,7 @@ pub async fn list_members(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
+        "SELECT u.id, u.username, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
                 u.presence_status, m.joined_at, m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
@@ -1064,6 +1124,7 @@ pub async fn list_members(
         out.push(json!({
             "id": m.id,
             "username": m.username,
+            "is_bot": m.is_bot != 0,
             "role": m.role,
             "roles": roles,
             "permissions": perms,
@@ -1104,6 +1165,7 @@ pub async fn set_member_role(
     if b.role != "admin" && b.role != "member" {
         return Err(ApiError::BadRequest("role must be 'admin' or 'member'"));
     }
+    let before_vis = crate::roles::snapshot_connected_visibility(&s, &guild, Some(&target)).await;
     let r = sqlx::query("UPDATE guild_members SET role = ? WHERE guild_id = ? AND user_id = ?")
         .bind(&b.role)
         .bind(&guild)
@@ -1113,6 +1175,7 @@ pub async fn set_member_role(
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
+    crate::roles::apply_visibility_diffs(&s, &guild, before_vis).await;
     broadcast_guild(
         &s,
         &guild,
@@ -1205,10 +1268,8 @@ pub async fn kick_member(
 
     let deleted_count = deleted_msgs.len();
     for (mid, cid, att_id) in deleted_msgs {
-        if let Some(aid) = att_id {
-            crate::uploads::cleanup_attachment(&s, &aid).await;
-        }
-        broadcast_guild(&s, &guild, "message.deleted", &json!({ "id": mid, "channel_id": cid })).await;
+        crate::uploads::cleanup_message_attachments(&s, "channel", &mid, att_id.as_deref()).await;
+        crate::roles::broadcast_channel_viewers(&s, &guild, &cid, "message.deleted", &json!({ "id": mid, "channel_id": cid })).await;
     }
 
     if let Some(old) = s.hub.voice_leave(&target, None).await {
@@ -1247,7 +1308,17 @@ pub async fn voice_snapshot(
     if !is_member(&s, &guild, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
-    Ok(Json(s.hub.voice_in_guild(&guild).await))
+    let all = s.hub.voice_in_guild(&guild).await;
+    let mut visible = Vec::with_capacity(all.len());
+    for vs in all {
+        if crate::roles::effective_channel_permissions(&s, &guild, &vs.channel_id, &me)
+            .await?
+            .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
+        {
+            visible.push(vs);
+        }
+    }
+    Ok(Json(visible))
 }
 
 async fn channel_row_info(s: &AppState, channel: &str, user: &str) -> ApiResult<ChannelRow> {
@@ -1271,22 +1342,32 @@ async fn channel_info(s: &AppState, channel: &str, user: &str) -> ApiResult<Chan
 
 // ---------- messages ----------
 
-#[derive(Serialize, Clone)]
+#[derive(Serialize, Deserialize, Clone)]
 pub struct MessageOut {
-    id: String,
-    channel_id: String,
-    author_id: String,
-    author: String,
-    author_avatar_updated_at: Option<i64>,
-    content: String,
-    created_at: i64,
-    edited_at: Option<i64>,
-    pinned_at: Option<i64>,
-    thread_id: Option<String>,
-    thread_count: i64,
-    attachment: Option<crate::uploads::AttachmentOut>,
-    reply_to: Option<crate::rich::ReplyRef>,
-    reactions: Vec<crate::rich::ReactionOut>,
+    pub id: String,
+    pub channel_id: String,
+    pub author_id: String,
+    pub author: String,
+    pub author_avatar_updated_at: Option<i64>,
+    #[serde(default)]
+    pub author_is_bot: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub webhook_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub masquerade: Option<crate::webhooks::MasqueradeOut>,
+    pub content: String,
+    pub created_at: i64,
+    pub edited_at: Option<i64>,
+    pub pinned_at: Option<i64>,
+    pub thread_id: Option<String>,
+    pub thread_count: i64,
+    pub attachment: Option<crate::uploads::AttachmentOut>,
+    pub attachments: Vec<crate::uploads::AttachmentOut>,
+    pub reply_to: Option<crate::rich::ReplyRef>,
+    pub reactions: Vec<crate::rich::ReactionOut>,
+    pub encryption_version: i64,
+    pub e2ee_epoch: Option<i64>,
+    pub sender_device_id: Option<String>,
 }
 
 #[derive(sqlx::FromRow)]
@@ -1296,6 +1377,11 @@ struct MessageRow {
     author_id: String,
     author: String,
     author_avatar_updated_at: Option<i64>,
+    author_is_bot: i64,
+    webhook_id: Option<String>,
+    masquerade_name: Option<String>,
+    masquerade_avatar: Option<String>,
+    masquerade_color: Option<String>,
     content: String,
     created_at: i64,
     edited_at: Option<i64>,
@@ -1309,23 +1395,70 @@ struct MessageRow {
     rep_id: Option<String>,
     rep_author: Option<String>,
     rep_content: Option<String>,
+    encryption_version: i64,
+    e2ee_epoch: Option<i64>,
+    sender_device_id: Option<String>,
+    rep_enc_ver: Option<i64>,
 }
 
 impl MessageRow {
-    fn into_out(self, reactions: Vec<crate::rich::ReactionOut>) -> MessageOut {
-        let attachment = match (self.att_id, self.att_filename, self.att_mime, self.att_size) {
-            (Some(id), Some(filename), Some(mime), Some(size)) => {
-                Some(crate::uploads::AttachmentOut { id, filename, mime, size })
+    fn into_out(
+        self,
+        reactions: Vec<crate::rich::ReactionOut>,
+        mut attachments: Vec<crate::uploads::AttachmentOut>,
+    ) -> MessageOut {
+        if attachments.is_empty()
+            && let (Some(id), Some(filename), Some(mime), Some(size)) =
+                (self.att_id, self.att_filename, self.att_mime, self.att_size)
+        {
+            attachments.push(crate::uploads::AttachmentOut {
+                id,
+                filename,
+                mime,
+                size,
+                width: None,
+                height: None,
+                thumbhash_b64: None,
+                spoiler: false,
+                has_preview: false,
+            });
+        }
+        let attachment = attachments.first().cloned();
+        // Never slice encrypted ciphertext in reply_to; client resolves decrypted snippet locally.
+        let reply_to = if self.rep_enc_ver.unwrap_or(0) > 0 {
+            match (self.rep_id, self.rep_author) {
+                (Some(id), Some(author)) => Some(crate::rich::ReplyRef {
+                    id,
+                    author,
+                    content: String::new(),
+                }),
+                _ => None,
             }
-            _ => None,
+        } else {
+            crate::rich::make_reply_ref(self.rep_id, self.rep_author, self.rep_content)
         };
-        let reply_to = crate::rich::make_reply_ref(self.rep_id, self.rep_author, self.rep_content);
+        let masquerade = if self.masquerade_name.is_some()
+            || self.masquerade_avatar.is_some()
+            || self.masquerade_color.is_some()
+        {
+            Some(crate::webhooks::MasqueradeOut {
+                name: self.masquerade_name.clone(),
+                avatar: self.masquerade_avatar,
+                color: self.masquerade_color,
+            })
+        } else {
+            None
+        };
+        let display_author = self.masquerade_name.unwrap_or(self.author);
         MessageOut {
             id: self.id,
             channel_id: self.channel_id,
             author_id: self.author_id,
-            author: self.author,
+            author: display_author,
             author_avatar_updated_at: self.author_avatar_updated_at,
+            author_is_bot: self.author_is_bot != 0,
+            webhook_id: self.webhook_id,
+            masquerade,
             content: self.content,
             created_at: self.created_at,
             edited_at: self.edited_at,
@@ -1333,18 +1466,47 @@ impl MessageRow {
             thread_id: self.thread_id,
             thread_count: self.thread_count,
             attachment,
+            attachments,
             reply_to,
             reactions,
+            encryption_version: self.encryption_version,
+            e2ee_epoch: self.e2ee_epoch,
+            sender_device_id: self.sender_device_id,
         }
     }
+}
+
+async fn guild_is_encrypted(s: &AppState, guild_id: &str) -> ApiResult<bool> {
+    let r: Option<(i64,)> = sqlx::query_as("SELECT is_encrypted FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&s.db)
+        .await?;
+    Ok(r.is_some_and(|(v,)| v != 0))
 }
 
 #[derive(Deserialize)]
 pub struct HistoryQuery {
     before: Option<i64>,
+    after: Option<i64>,
+    nearby: Option<String>,
     limit: Option<i64>,
     q: Option<String>,
 }
+
+const CHANNEL_MSG_SELECT: &str =
+    "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
+            u.is_bot AS author_is_bot, m.webhook_id, m.masquerade_name, m.masquerade_avatar, m.masquerade_color,
+            m.content, m.created_at, m.edited_at, m.pinned_at,
+            t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
+            a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
+            rm.id AS rep_id, COALESCE(rm.masquerade_name, ru.username) AS rep_author, rm.content AS rep_content,
+            m.encryption_version, m.e2ee_epoch, m.sender_device_id, rm.encryption_version AS rep_enc_ver
+     FROM messages m
+     JOIN users u ON u.id = m.author_id
+     LEFT JOIN threads t ON t.parent_message_id = m.id
+     LEFT JOIN attachments a ON a.id = m.attachment_id
+     LEFT JOIN messages rm ON rm.id = m.reply_to_id
+     LEFT JOIN users ru ON ru.id = rm.author_id";
 
 pub async fn list_messages(
     State(s): State<AppState>,
@@ -1353,66 +1515,110 @@ pub async fn list_messages(
     Query(q): Query<HistoryQuery>,
 ) -> ApiResult<Json<Vec<MessageOut>>> {
     let c = channel_info(&s, &channel, &me).await?;
-    if c.kind != "text" {
-        return Err(ApiError::BadRequest("not a text channel"));
+    if c.kind != "text" && c.kind != "voice" {
+        return Err(ApiError::BadRequest("not a text or voice channel"));
     }
     crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_VIEW_CHANNEL, "cannot view this channel").await?;
+    let is_enc = guild_is_encrypted(&s, &c.guild_id).await?;
     let search = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
-    let mut rows: Vec<MessageRow> = if let Some(term) = search {
+    if is_enc && search.is_some() {
+        return Err(ApiError::BadRequest("server-side search is disabled in encrypted servers; use local client search"));
+    }
+    let lim = q.limit.unwrap_or(50).clamp(1, 100);
+
+    let rows: Vec<MessageRow> = if let Some(nearby_id) = q.nearby.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+        let target: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT created_at, rowid FROM messages WHERE id = ? AND channel_id = ?",
+        )
+        .bind(nearby_id)
+        .bind(&channel)
+        .fetch_optional(&s.db)
+        .await?;
+        let (t_ts, t_rowid) = target.ok_or(ApiError::NotFound)?;
+        let eff_lim = lim.max(3);
+        let half_before = eff_lim / 2;
+        let half_after = eff_lim - half_before - 1;
+
+        let mut before_rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CHANNEL_MSG_SELECT}
+             WHERE m.channel_id = ? AND (m.created_at < ? OR (m.created_at = ? AND m.rowid <= ?))
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
+        )))
+        .bind(&channel)
+        .bind(t_ts)
+        .bind(t_ts)
+        .bind(t_rowid)
+        .bind(half_before + 1)
+        .fetch_all(&s.db)
+        .await?;
+        before_rows.reverse();
+
+        let after_rows: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CHANNEL_MSG_SELECT}
+             WHERE m.channel_id = ? AND (m.created_at > ? OR (m.created_at = ? AND m.rowid > ?))
+             ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?"
+        )))
+        .bind(&channel)
+        .bind(t_ts)
+        .bind(t_ts)
+        .bind(t_rowid)
+        .bind(half_after)
+        .fetch_all(&s.db)
+        .await?;
+
+        before_rows.extend(after_rows);
+        before_rows
+    } else if let Some(term) = search {
         if term.chars().count() > 100 {
             return Err(ApiError::BadRequest("search query too long"));
         }
-        sqlx::query_as(
-            "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                    m.content, m.created_at, m.edited_at, m.pinned_at,
-                    t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
-                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
-                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
-             FROM messages m
-             JOIN users u ON u.id = m.author_id
-             LEFT JOIN threads t ON t.parent_message_id = m.id
-             LEFT JOIN attachments a ON a.id = m.attachment_id
-             LEFT JOIN messages rm ON rm.id = m.reply_to_id
-             LEFT JOIN users ru ON ru.id = rm.author_id
+        let mut r: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CHANNEL_MSG_SELECT}
              WHERE m.channel_id = ? AND m.created_at < ? AND m.content LIKE ? ESCAPE '\\'
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
-        )
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
+        )))
         .bind(&channel)
         .bind(q.before.unwrap_or(i64::MAX))
         .bind(crate::rich::escape_like(term))
-        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .bind(lim)
+        .fetch_all(&s.db)
+        .await?;
+        r.reverse();
+        r
+    } else if let Some(after_ts) = q.after {
+        sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CHANNEL_MSG_SELECT}
+             WHERE m.channel_id = ? AND m.created_at > ?
+             ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?"
+        )))
+        .bind(&channel)
+        .bind(after_ts)
+        .bind(lim)
         .fetch_all(&s.db)
         .await?
     } else {
-        sqlx::query_as(
-            "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                    m.content, m.created_at, m.edited_at, m.pinned_at,
-                    t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
-                    a.id AS att_id, a.filename AS att_filename, a.mime AS att_mime, a.size AS att_size,
-                    rm.id AS rep_id, ru.username AS rep_author, rm.content AS rep_content
-             FROM messages m
-             JOIN users u ON u.id = m.author_id
-             LEFT JOIN threads t ON t.parent_message_id = m.id
-             LEFT JOIN attachments a ON a.id = m.attachment_id
-             LEFT JOIN messages rm ON rm.id = m.reply_to_id
-             LEFT JOIN users ru ON ru.id = rm.author_id
+        let mut r: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "{CHANNEL_MSG_SELECT}
              WHERE m.channel_id = ? AND m.created_at < ?
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?",
-        )
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
+        )))
         .bind(&channel)
         .bind(q.before.unwrap_or(i64::MAX))
-        .bind(q.limit.unwrap_or(50).clamp(1, 100))
+        .bind(lim)
         .fetch_all(&s.db)
-        .await?
+        .await?;
+        r.reverse();
+        r
     };
-    rows.reverse();
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
     let mut rx_map = crate::rich::load_reactions(&s, false, &ids, &me).await?;
+    let mut att_map = crate::uploads::load_message_attachments_map(&s, "channel", &ids).await?;
     let out = rows
         .into_iter()
         .map(|r| {
             let rx = rx_map.remove(&r.id).unwrap_or_default();
-            r.into_out(rx)
+            let atts = att_map.remove(&r.id).unwrap_or_default();
+            r.into_out(rx, atts)
         })
         .collect();
     Ok(Json(out))
@@ -1425,57 +1631,115 @@ pub struct NewMessage {
     #[serde(default)]
     attachment_id: Option<String>,
     #[serde(default)]
+    attachment_ids: Vec<String>,
+    #[serde(default)]
     reply_to_id: Option<String>,
+    #[serde(default)]
+    masquerade: Option<crate::webhooks::MasqueradeIn>,
+    #[serde(default)]
+    encryption_version: i64,
+    #[serde(default)]
+    e2ee_epoch: Option<i64>,
+    #[serde(default)]
+    sender_device_id: Option<String>,
 }
 
 async fn load_channel_reply(s: &AppState, channel: &str, reply_id: &str) -> ApiResult<crate::rich::ReplyRef> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT m.id, u.username, m.content FROM messages m JOIN users u ON u.id = m.author_id
+    let row: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT m.id, COALESCE(m.masquerade_name, u.username), m.content, m.encryption_version FROM messages m JOIN users u ON u.id = m.author_id
          WHERE m.id = ? AND m.channel_id = ?",
     )
     .bind(reply_id)
     .bind(channel)
     .fetch_optional(&s.db)
     .await?;
-    let (id, author, content) = row.ok_or(ApiError::BadRequest("referenced message not found in this channel"))?;
+    let (id, author, content, enc_ver) =
+        row.ok_or(ApiError::BadRequest("referenced message not found in this channel"))?;
+    if enc_ver > 0 {
+        return Ok(crate::rich::ReplyRef { id, author, content: String::new() });
+    }
     Ok(crate::rich::make_reply_ref(Some(id), Some(author), Some(content)).expect("id and author present"))
 }
 
 pub async fn post_message(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
+    headers: HeaderMap,
     Path(channel): Path<String>,
     Json(b): Json<NewMessage>,
 ) -> ApiResult<Json<MessageOut>> {
-    let c = channel_info(&s, &channel, &me).await?;
-    if c.kind != "text" {
-        return Err(ApiError::BadRequest("not a text channel"));
+    let scope_key = format!("channel_msg:{channel}");
+    let idemp_key = match s.idempotency.begin(&me, &scope_key, &headers).await? {
+        crate::unreads::IdempCheck::Cached(v) => {
+            let cached: MessageOut =
+                serde_json::from_value(v).map_err(|e| ApiError::Internal(e.to_string()))?;
+            return Ok(Json(cached));
+        }
+        crate::unreads::IdempCheck::Proceed(k) => Some(k),
+        crate::unreads::IdempCheck::NoKey => None,
+    };
+
+    let res = post_message_inner(&s, &me, channel, b).await;
+    if let Some(ref k) = idemp_key {
+        match &res {
+            Ok(msg) => s.idempotency.complete(&me, &scope_key, k, msg).await,
+            Err(_) => s.idempotency.abort(&me, &scope_key, k).await,
+        }
     }
-    s.action_limiter.check_message(&me)?;
+    Ok(Json(res?))
+}
+
+async fn post_message_inner(
+    s: &AppState,
+    me: &str,
+    channel: String,
+    b: NewMessage,
+) -> ApiResult<MessageOut> {
+    let c = channel_info(s, &channel, me).await?;
+    if c.kind != "text" && c.kind != "voice" {
+        return Err(ApiError::BadRequest("not a text or voice channel"));
+    }
+    s.action_limiter.check_message(me)?;
     let perms = crate::roles::require_channel_perm(
-        &s,
+        s,
         &c.guild_id,
         &channel,
-        &me,
+        me,
         crate::roles::PERM_SEND_MESSAGES,
         "missing Send Messages permission",
     )
     .await?;
-    crate::roles::check_not_timed_out(&s, &c.guild_id, &me).await?;
-    crate::governance::check_verification_level(&s, &c.guild_id, &me, perms).await?;
+    crate::roles::check_not_timed_out(s, &c.guild_id, me).await?;
+    crate::governance::check_verification_level(s, &c.guild_id, me, perms).await?;
+
+    let is_enc = guild_is_encrypted(s, &c.guild_id).await?;
     let content = b.content.trim();
-    if content.len() > 4000 {
-        return Err(ApiError::BadRequest("message must be at most 4000 characters"));
-    }
-    if (content.contains("@everyone") || content.contains("@here"))
-        && !crate::roles::has_perm(perms, crate::roles::PERM_MENTION_EVERYONE)
+    let resolved_mentions = if is_enc {
+        if b.encryption_version != 1 {
+            return Err(ApiError::BadRequest("encrypted server requires PQ-E2EE envelope (encryption_version = 1)"));
+        }
+        if content.len() > 24_000 {
+            return Err(ApiError::BadRequest("encrypted message payload exceeds maximum size"));
+        }
+        crate::parser::ResolvedGuildMentions::default()
+    } else {
+        if content.len() > 4000 {
+            return Err(ApiError::BadRequest("message must be at most 4000 characters"));
+        }
+        let m = crate::parser::resolve_guild_mentions(s, &c.guild_id, content).await?;
+        if m.mentions_everyone
+            && !crate::roles::has_perm(perms, crate::roles::PERM_MENTION_EVERYONE)
+        {
+            return Err(ApiError::Forbidden("missing Mention Everyone permission"));
+        }
+        crate::server_pro::check_automod(s, &c.guild_id, me, content).await?;
+        m
+    };
+    if (b.attachment_id.is_some() || !b.attachment_ids.is_empty())
+        && !crate::roles::has_perm(perms, crate::roles::PERM_ATTACH_FILES)
     {
-        return Err(ApiError::Forbidden("missing Mention Everyone permission"));
-    }
-    if b.attachment_id.is_some() && !crate::roles::has_perm(perms, crate::roles::PERM_ATTACH_FILES) {
         return Err(ApiError::Forbidden("missing Attach Files permission in this channel"));
     }
-    crate::server_pro::check_automod(&s, &c.guild_id, &me, content).await?;
     if c.slowmode_secs > 0
         && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_MESSAGES)
         && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_CHANNELS)
@@ -1484,7 +1748,7 @@ pub async fn post_message(
             "SELECT MAX(created_at) FROM messages WHERE channel_id = ? AND author_id = ?",
         )
         .bind(&channel)
-        .bind(&me)
+        .bind(me)
         .fetch_one(&s.db)
         .await?;
         if let Some(last) = last_ts
@@ -1493,43 +1757,81 @@ pub async fn post_message(
             return Err(ApiError::BadRequest("slowmode is active; please wait before sending another message"));
         }
     }
-    let attachment = match b.attachment_id.as_deref() {
-        Some(aid) => Some(crate::uploads::verify_owned_attachment(&s, &me, "channel", &channel, aid).await?),
-        None => None,
-    };
+    let attachments = crate::uploads::resolve_and_verify_attachments(
+        s,
+        me,
+        "channel",
+        &channel,
+        b.attachment_id.as_deref(),
+        &b.attachment_ids,
+    )
+    .await?;
+    let attachment = attachments.first().cloned();
     let reply_to = match b.reply_to_id.as_deref() {
-        Some(rid) if !rid.is_empty() => Some(load_channel_reply(&s, &channel, rid).await?),
+        Some(rid) if !rid.is_empty() => Some(load_channel_reply(s, &channel, rid).await?),
         _ => None,
     };
-    if content.is_empty() && attachment.is_none() {
+    if content.is_empty() && attachments.is_empty() {
         return Err(ApiError::BadRequest("message must not be empty"));
+    }
+    let masquerade = crate::webhooks::validate_masquerade(b.masquerade.as_ref())?;
+    if masquerade.is_some() {
+        if is_enc {
+            return Err(ApiError::BadRequest(
+                "masquerade is disabled in Post-Quantum E2EE servers",
+            ));
+        }
+        if !crate::roles::has_perm(perms, crate::roles::PERM_MASQUERADE) {
+            return Err(ApiError::Forbidden("missing Masquerade permission"));
+        }
     }
     let id = new_id();
     let created_at = now();
+    let enc_ver = if is_enc { 1 } else { b.encryption_version.clamp(0, 1) };
+    let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
+    let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
+    let mentions_json =
+        serde_json::to_string(&resolved_mentions.mentioned_user_ids).unwrap_or_else(|_| "[]".to_string());
     sqlx::query(
-        "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id, reply_to_id)
-         VALUES (?, ?, ?, ?, ?, ?, ?)",
+        "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id, mentions_json, mentions_everyone, masquerade_name, masquerade_avatar, masquerade_color)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
     .bind(&channel)
-    .bind(&me)
+    .bind(me)
     .bind(content)
     .bind(created_at)
     .bind(attachment.as_ref().map(|a| a.id.as_str()))
     .bind(reply_to.as_ref().map(|r| r.id.as_str()))
+    .bind(enc_ver)
+    .bind(e2ee_epoch)
+    .bind(&sender_device_id)
+    .bind(&mentions_json)
+    .bind(i64::from(resolved_mentions.mentions_everyone))
+    .bind(masquerade.as_ref().and_then(|m| m.name.as_deref()))
+    .bind(masquerade.as_ref().and_then(|m| m.avatar.as_deref()))
+    .bind(masquerade.as_ref().and_then(|m| m.color.as_deref()))
     .execute(&s.db)
     .await?;
-    let (author, author_avatar_updated_at): (String, Option<i64>) =
-        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
-            .bind(&me)
+    crate::uploads::link_message_attachments(s, "channel", &id, &attachments).await?;
+    let (raw_author, author_avatar_updated_at, author_is_bot): (String, Option<i64>, i64) =
+        sqlx::query_as("SELECT username, avatar_updated_at, is_bot FROM users WHERE id = ?")
+            .bind(me)
             .fetch_one(&s.db)
             .await?;
+    let author = masquerade
+        .as_ref()
+        .and_then(|m| m.name.clone())
+        .unwrap_or(raw_author);
     let msg = MessageOut {
         id,
         channel_id: channel,
-        author_id: me,
+        author_id: me.to_string(),
         author,
         author_avatar_updated_at,
+        author_is_bot: author_is_bot != 0,
+        webhook_id: None,
+        masquerade,
         content: content.to_string(),
         created_at,
         edited_at: None,
@@ -1537,11 +1839,26 @@ pub async fn post_message(
         thread_id: None,
         thread_count: 0,
         attachment,
+        attachments,
         reply_to,
         reactions: Vec::new(),
+        encryption_version: enc_ver,
+        e2ee_epoch,
+        sender_device_id,
     };
-    broadcast_guild(&s, &c.guild_id, "message", &msg).await;
-    Ok(Json(msg))
+    crate::unreads::bump_channel_unreads(
+        s,
+        &c.guild_id,
+        &msg.channel_id,
+        &msg.author_id,
+        &msg.id,
+        msg.created_at,
+        &resolved_mentions.mentioned_user_ids,
+        resolved_mentions.mentions_everyone,
+    )
+    .await;
+    crate::roles::broadcast_channel_viewers(s, &c.guild_id, &msg.channel_id, "message", &msg).await;
+    Ok(msg)
 }
 
 #[derive(sqlx::FromRow)]
@@ -1553,6 +1870,13 @@ struct EditMsgRow {
     pinned_at: Option<i64>,
     thread_id: Option<String>,
     thread_count: i64,
+    encryption_version: i64,
+    e2ee_epoch: Option<i64>,
+    sender_device_id: Option<String>,
+    webhook_id: Option<String>,
+    masquerade_name: Option<String>,
+    masquerade_avatar: Option<String>,
+    masquerade_color: Option<String>,
 }
 
 pub async fn edit_message(
@@ -1562,14 +1886,35 @@ pub async fn edit_message(
     Json(b): Json<NewMessage>,
 ) -> ApiResult<Json<MessageOut>> {
     let c = channel_info(&s, &channel, &me).await?;
+    let is_enc = guild_is_encrypted(&s, &c.guild_id).await?;
     let content = b.content.trim();
-    if content.is_empty() || content.len() > 4000 {
-        return Err(ApiError::BadRequest("message must be 1-4000 characters"));
+    if is_enc {
+        if b.encryption_version != 1 {
+            return Err(ApiError::BadRequest("encrypted server requires PQ-E2EE envelope"));
+        }
+        if content.is_empty() || content.len() > 24_000 {
+            return Err(ApiError::BadRequest("invalid encrypted message payload"));
+        }
+    } else {
+        if content.is_empty() || content.len() > 4000 {
+            return Err(ApiError::BadRequest("message must be 1-4000 characters"));
+        }
+        let parsed = crate::parser::parse_mentions(content);
+        if parsed.mentions_everyone_or_here() {
+            let perms = crate::roles::effective_channel_permissions(&s, &c.guild_id, &channel, &me)
+                .await?
+                .unwrap_or(0);
+            if !crate::roles::has_perm(perms, crate::roles::PERM_MENTION_EVERYONE) {
+                return Err(ApiError::Forbidden("missing Mention Everyone permission"));
+            }
+        }
+        crate::server_pro::check_automod(&s, &c.guild_id, &me, content).await?;
     }
-    crate::server_pro::check_automod(&s, &c.guild_id, &me, content).await?;
     let row: Option<EditMsgRow> = sqlx::query_as(
         "SELECT m.author_id, m.created_at, m.attachment_id, m.reply_to_id, m.pinned_at,
-                t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count
+                t.id AS thread_id, COALESCE((SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id), 0) AS thread_count,
+                m.encryption_version, m.e2ee_epoch, m.sender_device_id,
+                m.webhook_id, m.masquerade_name, m.masquerade_avatar, m.masquerade_color
          FROM messages m LEFT JOIN threads t ON t.parent_message_id = m.id
          WHERE m.id = ? AND m.channel_id = ?",
     )
@@ -1582,21 +1927,44 @@ pub async fn edit_message(
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
     let edited_at = now();
-    sqlx::query("UPDATE messages SET content = ?, edited_at = ? WHERE id = ?")
+    let next_epoch = if is_enc { b.e2ee_epoch.or(r.e2ee_epoch) } else { r.e2ee_epoch };
+    let next_dev = if is_enc { b.sender_device_id.or(r.sender_device_id) } else { r.sender_device_id };
+    sqlx::query("UPDATE messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?")
         .bind(content)
         .bind(edited_at)
+        .bind(next_epoch)
+        .bind(&next_dev)
         .bind(&msg_id)
         .execute(&s.db)
         .await?;
-    let (author, author_avatar_updated_at): (String, Option<i64>) =
-        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+    let (raw_author, author_avatar_updated_at, author_is_bot): (String, Option<i64>, i64) =
+        sqlx::query_as("SELECT username, avatar_updated_at, is_bot FROM users WHERE id = ?")
             .bind(&me)
             .fetch_one(&s.db)
             .await?;
-    let attachment = match r.attachment_id {
-        Some(aid) => crate::uploads::load_attachment(&s, &aid).await?,
-        None => None,
+    let masquerade = if r.masquerade_name.is_some()
+        || r.masquerade_avatar.is_some()
+        || r.masquerade_color.is_some()
+    {
+        Some(crate::webhooks::MasqueradeOut {
+            name: r.masquerade_name.clone(),
+            avatar: r.masquerade_avatar,
+            color: r.masquerade_color,
+        })
+    } else {
+        None
     };
+    let author = r.masquerade_name.unwrap_or(raw_author);
+    let mut att_map =
+        crate::uploads::load_message_attachments_map(&s, "channel", std::slice::from_ref(&msg_id)).await?;
+    let mut attachments = att_map.remove(&msg_id).unwrap_or_default();
+    if attachments.is_empty()
+        && let Some(aid) = r.attachment_id
+        && let Some(att) = crate::uploads::load_attachment(&s, &aid).await?
+    {
+        attachments.push(att);
+    }
+    let attachment = attachments.first().cloned();
     let reply_to = match r.reply_to_id {
         Some(rid) => load_channel_reply(&s, &channel, &rid).await.ok(),
         None => None,
@@ -1609,6 +1977,9 @@ pub async fn edit_message(
         author_id: r.author_id,
         author,
         author_avatar_updated_at,
+        author_is_bot: author_is_bot != 0,
+        webhook_id: r.webhook_id,
+        masquerade,
         content: content.to_string(),
         created_at: r.created_at,
         edited_at: Some(edited_at),
@@ -1616,10 +1987,14 @@ pub async fn edit_message(
         thread_id: r.thread_id,
         thread_count: r.thread_count,
         attachment,
+        attachments,
         reply_to,
         reactions,
+        encryption_version: r.encryption_version,
+        e2ee_epoch: next_epoch,
+        sender_device_id: next_dev,
     };
-    broadcast_guild(&s, &c.guild_id, "message.updated", &msg).await;
+    crate::roles::broadcast_channel_viewers(&s, &c.guild_id, &msg.channel_id, "message.updated", &msg).await;
     Ok(Json(msg))
 }
 
@@ -1640,13 +2015,11 @@ pub async fn delete_message(
         crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_MANAGE_MESSAGES, "you can only delete your own messages").await?;
     }
     sqlx::query("DELETE FROM messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
-    if let Some(aid) = att_id {
-        crate::uploads::cleanup_attachment(&s, &aid).await;
-    }
+    crate::uploads::cleanup_message_attachments(&s, "channel", &msg_id, att_id.as_deref()).await;
     if author_id != me {
         crate::roles::log_audit(&s, &c.guild_id, &me, "message.deleted", Some(&author_id), &format!("#{}", c.name)).await;
     }
-    broadcast_guild(&s, &c.guild_id, "message.deleted", &json!({ "id": msg_id, "channel_id": channel })).await;
+    crate::roles::broadcast_channel_viewers(&s, &c.guild_id, &channel, "message.deleted", &json!({ "id": msg_id, "channel_id": channel })).await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1975,14 +2348,25 @@ pub async fn friend_remove(
 #[derive(Deserialize)]
 pub struct WsQuery {
     token: Option<String>,
+    format: Option<String>,
+    ready: Option<String>,
 }
 
 pub async fn ws(State(s): State<AppState>, Query(q): Query<WsQuery>, upgrade: WebSocketUpgrade) -> Result<Response, ApiError> {
     let preauth = match q.token {
-        Some(t) => Some(verify_token(&s.config.jwt_secret, &t).ok_or(ApiError::Unauthorized)?),
+        Some(t) => Some(
+            crate::auth::resolve_auth_credential(&s.db, &s.config.jwt_secret, &t)
+                .await
+                .ok_or(ApiError::Unauthorized)?,
+        ),
         None => None,
     };
-    Ok(upgrade.on_upgrade(move |socket| handle_socket(s, preauth, socket)))
+    let wire_fmt = match q.format.as_deref().map(str::trim) {
+        Some(f) if f.eq_ignore_ascii_case("msgpack") => crate::hub::WireFormat::MsgPack,
+        _ => crate::hub::WireFormat::Json,
+    };
+    let ready_flags = q.ready.unwrap_or_default();
+    Ok(upgrade.on_upgrade(move |socket| handle_socket(s, preauth, wire_fmt, ready_flags, socket)))
 }
 
 static SOCKET_IDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1995,11 +2379,6 @@ struct ClientMsg {
 }
 
 pub(crate) async fn broadcast_voice_state(s: &AppState, guild_id: &str, v: &crate::hub::VoiceState, joined: bool) {
-    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-        .bind(guild_id)
-        .fetch_all(&s.db)
-        .await
-        .unwrap_or_default();
     let payload = json!({
         "user_id": v.user_id,
         "username": v.username,
@@ -2012,8 +2391,10 @@ pub(crate) async fn broadcast_voice_state(s: &AppState, guild_id: &str, v: &crat
         "priority": v.priority,
         "joined": joined
     });
-    for (uid,) in members {
-        s.hub.send(&uid, "voice.state", &payload).await;
+    crate::roles::broadcast_channel_viewers(s, guild_id, &v.channel_id, "voice.state", &payload).await;
+    // Always notify the participant themselves even if their permission was just revoked.
+    if !joined {
+        s.hub.send(&v.user_id, "voice.state", &payload).await;
     }
 }
 
@@ -2056,6 +2437,15 @@ pub(crate) async fn broadcast_presence_status(s: &AppState, user_id: &str) {
 
 pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, text: &str) {
     let Ok(msg) = serde_json::from_str::<ClientMsg>(text) else { return };
+    handle_client_parsed_msg(s, user, socket_id, msg).await;
+}
+
+async fn handle_client_msgpack(s: &AppState, user: &str, socket_id: u64, bytes: &[u8]) {
+    let Ok(msg) = rmp_serde::from_slice::<ClientMsg>(bytes) else { return };
+    handle_client_parsed_msg(s, user, socket_id, msg).await;
+}
+
+async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg: ClientMsg) {
     match msg.t.as_str() {
         "voice.join" => {
             let Some(channel) = msg.d.get("channel_id").and_then(Value::as_str) else { return };
@@ -2068,7 +2458,7 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
                 &c.guild_id,
                 &c.id,
                 user,
-                crate::roles::PERM_VOICE_CONNECT,
+                crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_VOICE_CONNECT,
                 "missing Connect permission",
             )
             .await
@@ -2136,7 +2526,20 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
         "typing.channel" => {
             let Some(channel) = msg.d.get("channel_id").and_then(Value::as_str) else { return };
             let Ok(c) = channel_info(s, channel, user).await else { return };
-            if c.kind != "text" {
+            if c.kind != "text" && c.kind != "voice" {
+                return;
+            }
+            if crate::roles::require_channel_perm(
+                s,
+                &c.guild_id,
+                channel,
+                user,
+                crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_SEND_MESSAGES,
+                "missing permission",
+            )
+            .await
+            .is_err()
+            {
                 return;
             }
             let Ok((username,)) = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
@@ -2153,7 +2556,14 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
                 .unwrap_or_default();
             let payload = json!({ "scope": "channel", "channel_id": channel, "user_id": user, "username": username });
             for (uid,) in members {
-                if uid != user {
+                if uid != user
+                    && s.hub.is_connected(&uid).await
+                    && crate::roles::effective_channel_permissions(s, &c.guild_id, channel, &uid)
+                        .await
+                        .ok()
+                        .flatten()
+                        .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
+                {
                     s.hub.send(&uid, "typing", &payload).await;
                 }
             }
@@ -2176,6 +2586,25 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
             s.hub
                 .send(peer, "typing", json!({ "scope": "dm", "peer_id": user, "user_id": user, "username": username }))
                 .await;
+        }
+        "typing.group" => {
+            let Some(group_id) = msg.d.get("group_id").and_then(Value::as_str) else { return };
+            if !crate::groups::is_group_member(s, group_id, user).await.unwrap_or(false) {
+                return;
+            }
+            let Ok((username,)) = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
+                .bind(user)
+                .fetch_one(&s.db)
+                .await
+            else {
+                return;
+            };
+            let payload = json!({ "scope": "group", "group_id": group_id, "user_id": user, "username": username });
+            for uid in crate::groups::group_member_ids(s, group_id).await.unwrap_or_default() {
+                if uid != user && s.hub.is_connected(&uid).await {
+                    s.hub.send(&uid, "typing", &payload).await;
+                }
+            }
         }
         "activity.update" => {
             let game_id = msg.d.get("game_id").and_then(Value::as_str).map(str::trim).filter(|g| !g.is_empty());
@@ -2210,22 +2639,70 @@ pub(crate) async fn handle_client_msg(s: &AppState, user: &str, socket_id: u64, 
 
 async fn authenticate_socket(s: &AppState, socket: &mut WebSocket) -> Option<String> {
     let frame = tokio::time::timeout(Duration::from_secs(5), socket.recv()).await.ok()??;
-    let Ok(Message::Text(text)) = frame else { return None };
-    let msg: ClientMsg = serde_json::from_str(text.as_str()).ok()?;
+    let msg: ClientMsg = match frame {
+        Ok(Message::Text(text)) => serde_json::from_str(text.as_str()).ok()?,
+        Ok(Message::Binary(bin)) => rmp_serde::from_slice(&bin).ok()?,
+        _ => return None,
+    };
     if msg.t != "auth" {
         return None;
     }
     let token = msg.d.get("token").and_then(Value::as_str)?;
-    verify_token(&s.config.jwt_secret, token)
+    crate::auth::resolve_auth_credential(&s.db, &s.config.jwt_secret, token).await
 }
 
-async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSocket) {
+async fn build_ready_payload(
+    s: &AppState,
+    user: &str,
+    wire_fmt: crate::hub::WireFormat,
+    ready_flags: &str,
+) -> Value {
+    let flags: std::collections::HashSet<String> = ready_flags
+        .split(',')
+        .map(|f| f.trim().to_ascii_lowercase())
+        .filter(|f| !f.is_empty())
+        .collect();
+    let want_all = flags.contains("all");
+    let mut d = json!({
+        "user_id": user,
+        "format": match wire_fmt {
+            crate::hub::WireFormat::Json => "json",
+            crate::hub::WireFormat::MsgPack => "msgpack",
+        }
+    });
+    if (want_all || flags.contains("guilds"))
+        && let Ok(guilds) = load_user_guilds(s, user).await
+        && let Some(obj) = d.as_object_mut()
+    {
+        obj.insert("guilds".to_string(), json!(guilds));
+    }
+    if (want_all || flags.contains("unreads"))
+        && let Ok(unreads) = crate::unreads::compute_unreads_snapshot(s, user).await
+        && let Some(obj) = d.as_object_mut()
+    {
+        obj.insert("unreads".to_string(), json!(unreads));
+    }
+    json!({ "t": "ready", "d": d })
+}
+
+async fn handle_socket(
+    s: AppState,
+    preauth: Option<String>,
+    wire_fmt: crate::hub::WireFormat,
+    ready_flags: String,
+    mut socket: WebSocket,
+) {
     let user = match preauth {
         Some(u) => u,
         None => match authenticate_socket(&s, &mut socket).await {
             Some(u) => u,
             None => {
-                let _ = socket.send(Message::Close(Some(CloseFrame { code: 4001, reason: "unauthorized".into() }))).await;
+                let _ = socket
+                    .send(Message::Close(Some(CloseFrame {
+                        code: 4001,
+                        reason: "unauthorized".into(),
+                    })))
+                    .await;
                 return;
             }
         },
@@ -2239,9 +2716,40 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
     {
         s.hub.set_presence_pref(&user, &pref).await;
     }
-    let (mut rx, went_online) = s.hub.register_with_status(&user).await;
-    let ready = json!({ "t": "ready", "d": { "user_id": user } }).to_string();
-    if socket.send(Message::Text(ready.into())).await.is_err() {
+
+    enum BoundRx {
+        Json(tokio::sync::mpsc::Receiver<String>),
+        MsgPack(tokio::sync::mpsc::Receiver<Vec<u8>>),
+    }
+    impl BoundRx {
+        async fn recv_frame(&mut self) -> Option<Message> {
+            match self {
+                Self::Json(rx) => rx.recv().await.map(|t| Message::Text(t.into())),
+                Self::MsgPack(rx) => rx.recv().await.map(|b| Message::Binary(b.into())),
+            }
+        }
+    }
+
+    let (mut rx, went_online) = match wire_fmt {
+        crate::hub::WireFormat::Json => {
+            let (r, w) = s.hub.register_with_status(&user).await;
+            (BoundRx::Json(r), w)
+        }
+        crate::hub::WireFormat::MsgPack => {
+            let (r, w) = s.hub.register_msgpack_with_status(&user).await;
+            (BoundRx::MsgPack(r), w)
+        }
+    };
+
+    let ready_val = build_ready_payload(&s, &user, wire_fmt, &ready_flags).await;
+    let ready_frame = match wire_fmt {
+        crate::hub::WireFormat::Json => Message::Text(ready_val.to_string().into()),
+        crate::hub::WireFormat::MsgPack => match rmp_serde::to_vec_named(&ready_val) {
+            Ok(bytes) => Message::Binary(bytes.into()),
+            Err(_) => Message::Text(ready_val.to_string().into()),
+        },
+    };
+    if socket.send(ready_frame).await.is_err() {
         drop(rx);
         s.hub.prune(&user).await;
         return;
@@ -2257,8 +2765,8 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
 
     loop {
         tokio::select! {
-            out = rx.recv() => match out {
-                Some(text) => if socket.send(Message::Text(text.into())).await.is_err() { break },
+            out = rx.recv_frame() => match out {
+                Some(frame) => if socket.send(frame).await.is_err() { break },
                 None => break,
             },
             _ = ping.tick() => {
@@ -2275,6 +2783,10 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
                     awaiting_pong = false;
                     handle_client_msg(&s, &user, socket_id, t.as_str()).await;
                 }
+                Some(Ok(Message::Binary(bin))) => {
+                    awaiting_pong = false;
+                    handle_client_msgpack(&s, &user, socket_id, &bin).await;
+                }
                 Some(Ok(Message::Pong(_))) => {
                     awaiting_pong = false;
                 }
@@ -2283,7 +2795,6 @@ async fn handle_socket(s: AppState, preauth: Option<String>, mut socket: WebSock
                     let _ = socket.send(Message::Pong(p)).await;
                 }
                 Some(Ok(Message::Close(_))) | None | Some(Err(_)) => break,
-                _ => {}
             },
         }
     }

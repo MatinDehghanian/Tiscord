@@ -16,6 +16,10 @@ pub struct Config {
     /// When true, a fresh deployment with zero guilds automatically seeds the default
     /// `Squad` Primary Hub Server (with bundled icon/banner, roles, categories, channels & guides).
     pub seed_default_guild: bool,
+    /// Optional node identity metadata for Sovereign Multi-Node deployments (e.g. "Iran Node", "Tehran", "IR").
+    pub node_name: Option<String>,
+    pub node_region: Option<String>,
+    pub node_country: Option<String>,
 }
 
 fn ws_to_http(url: &str) -> String {
@@ -36,6 +40,12 @@ impl Config {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| ws_to_http(&livekit_url));
+        let opt = |k: &str| {
+            env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         Self {
             bind: get("TISCORD_BIND", "0.0.0.0:8080"),
             database_url: get("DATABASE_URL", "sqlite://tiscord.db?mode=rwc"),
@@ -52,6 +62,9 @@ impl Config {
             seed_default_guild: env::var("TISCORD_SEED_DEFAULT_GUILD")
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
                 .unwrap_or(true),
+            node_name: opt("TISCORD_NODE_NAME"),
+            node_region: opt("TISCORD_NODE_REGION"),
+            node_country: opt("TISCORD_NODE_COUNTRY"),
         }
     }
 }

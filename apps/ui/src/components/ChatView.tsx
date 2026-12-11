@@ -1,38 +1,52 @@
 import {
+  AlertTriangle,
+  Bookmark,
   Check,
   Clock,
   Copy,
   CornerUpLeft,
   Download,
   ExternalLink,
+  Eye,
+  EyeOff,
   FileArchive,
   FileText,
   Film,
   Globe,
   Hash,
+  Lock,
   MessageSquare,
   MessageSquareText,
   Music,
   Paperclip,
   Pencil,
   Pin,
+  Plus,
   Reply,
   Search,
   SendHorizontal,
+  Shield,
+  ShieldAlert,
+  ShieldCheck,
   Smile,
   SmilePlus,
   Trash2,
+  Unlock,
   User as UserIcon,
   X,
 } from "lucide-react";
 import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { thumbHashToDataURL } from "thumbhash";
 
 import {
   api,
   type Attachment,
   type Channel,
+  type DmGroup,
   type DmMessage,
   fetchAttachmentBlob,
+  type GroupMessage,
+  fetchAttachmentPreviewBlob,
   fetchLinkPreview,
   fetchLinkPreviewImage,
   type GuildEmoji,
@@ -45,9 +59,17 @@ import {
   uploadFile,
   type User,
 } from "../lib/api";
+import {
+  type DecryptedAttachmentMeta,
+  dmGroupIdFor,
+  e2eeManager,
+  useE2ee,
+} from "../lib/crypto/e2eeManager";
 import { on, send as sendWs } from "../lib/events";
 import { extractUrls, hostnameOf, normalizeLinksInText } from "../lib/links";
 import { mentionsUser, RichMessage } from "../lib/markdown";
+import { nodeManager } from "../lib/nodes";
+import { isDesktop } from "../lib/session";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
@@ -63,6 +85,10 @@ interface TimelineMsg {
   authorId: string;
   author: string;
   authorAvatarUpdatedAt?: number | null;
+  authorIsBot?: boolean;
+  webhookId?: string | null;
+  masqueradeAvatar?: string | null;
+  masqueradeColor?: string | null;
   content: string;
   createdAt: number;
   editedAt?: number | null;
@@ -70,8 +96,13 @@ interface TimelineMsg {
   threadId?: string | null;
   threadCount?: number;
   attachment?: Attachment | null;
+  attachments?: Attachment[];
+  encryptedAttachment?: DecryptedAttachmentMeta | null;
+  encryptedAttachments?: DecryptedAttachmentMeta[];
   replyTo?: ReplyRef | null;
   reactions: Reaction[];
+  encrypted?: boolean;
+  decryptError?: string | null;
 }
 
 interface ReactionEvent {
@@ -83,9 +114,11 @@ interface ReactionEvent {
 }
 
 interface PendingFile {
+  id: string;
   file: File;
   previewUrl: string;
   kind: "image" | "video" | "audio" | "file";
+  spoiler: boolean;
 }
 
 export interface MentionCandidate {
@@ -95,6 +128,69 @@ export interface MentionCandidate {
 }
 
 const blobCache = new Map<string, string>();
+const thumbHashUrlCache = new Map<string, string>();
+const MAX_ATTACHMENTS = 10;
+
+function ProxiedExternalAvatar({
+  url,
+  name,
+  size = 38,
+}: {
+  url: string;
+  name: string;
+  size?: number;
+}) {
+  const key = `masq:${url}`;
+  const [src, setSrc] = useState<string | null>(() => blobCache.get(key) ?? null);
+
+  useEffect(() => {
+    const cached = blobCache.get(key);
+    if (cached) {
+      setSrc(cached);
+      return;
+    }
+    let live = true;
+    fetchLinkPreviewImage(url)
+      .then((blob) => {
+        const objUrl = URL.createObjectURL(blob);
+        blobCache.set(key, objUrl);
+        if (live) setSrc(objUrl);
+      })
+      .catch(() => {});
+    return () => {
+      live = false;
+    };
+  }, [key, url]);
+
+  if (!src) {
+    return <Avatar name={name} size={size} />;
+  }
+  return (
+    <img
+      src={src}
+      alt={name}
+      className="avatar-img"
+      style={{ width: size, height: size, borderRadius: "50%", objectFit: "cover" }}
+    />
+  );
+}
+
+function getThumbHashDataUrl(b64?: string | null): string | null {
+  if (!b64) return null;
+  const hit = thumbHashUrlCache.get(b64);
+  if (hit) return hit;
+  try {
+    const norm = b64.replace(/-/g, "+").replace(/_/g, "/");
+    const bin = atob(norm);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const url = thumbHashToDataURL(bytes);
+    thumbHashUrlCache.set(b64, url);
+    return url;
+  } catch {
+    return null;
+  }
+}
 const previewCache = new Map<string, LinkPreview | null>();
 const previewInflight = new Map<string, Promise<LinkPreview | null>>();
 const previewImgCache = new Map<string, string>();
@@ -226,55 +322,128 @@ function applyReactionEvent(list: Reaction[], ev: ReactionEvent, selfId: string)
 
 function AttachmentView({
   att,
+  encryptedMeta,
+  inGrid = false,
   onZoomImage,
 }: {
   att: Attachment;
+  encryptedMeta?: DecryptedAttachmentMeta | null;
+  inGrid?: boolean;
   onZoomImage: (src: string, filename: string) => void;
 }) {
-  const kind = classifyMime(att.mime);
+  const effectiveName = encryptedMeta?.filename || att.filename;
+  const effectiveMime = encryptedMeta?.mime || att.mime;
+  const effectiveSize = encryptedMeta?.size ?? att.size;
+  const width = encryptedMeta?.width ?? att.width ?? null;
+  const height = encryptedMeta?.height ?? att.height ?? null;
+  const thumbUrl = useMemo(
+    () => getThumbHashDataUrl(encryptedMeta?.thumbhash_b64 ?? att.thumbhash_b64),
+    [att.thumbhash_b64, encryptedMeta?.thumbhash_b64],
+  );
+  const isSpoiler = Boolean(encryptedMeta?.spoiler ?? att.spoiler);
+  const [revealed, setRevealed] = useState(() => !isSpoiler);
+
+  const kind = classifyMime(effectiveMime);
   const needsBlob = kind !== "file";
-  const [url, setUrl] = useState<string | null>(() => (needsBlob ? blobCache.get(att.id) ?? null : null));
+  const usePreviewEndpoint = kind === "image" && !encryptedMeta && Boolean(att.has_preview);
+  const fullCacheKey = encryptedMeta ? `enc:${att.id}` : att.id;
+  const displayCacheKey = usePreviewEndpoint ? `prev:${att.id}` : fullCacheKey;
+  const [url, setUrl] = useState<string | null>(() =>
+    needsBlob ? blobCache.get(displayCacheKey) ?? blobCache.get(fullCacheKey) ?? null : null,
+  );
+
+  const resolveFullBlob = useCallback(async () => {
+    const raw = await fetchAttachmentBlob(att.id);
+    if (encryptedMeta) {
+      return e2eeManager.decryptAttachmentBlob(raw, encryptedMeta);
+    }
+    return raw;
+  }, [att.id, encryptedMeta]);
 
   useEffect(() => {
     if (!needsBlob || url) return;
     let live = true;
-    fetchAttachmentBlob(att.id)
+    const loader = usePreviewEndpoint ? () => fetchAttachmentPreviewBlob(att.id) : resolveFullBlob;
+    loader()
       .then((blob) => {
         const obj = URL.createObjectURL(blob);
-        blobCache.set(att.id, obj);
+        blobCache.set(displayCacheKey, obj);
         if (live) setUrl(obj);
       })
       .catch(() => {});
-    return () => { live = false; };
-  }, [att.id, needsBlob, url]);
+    return () => {
+      live = false;
+    };
+  }, [att.id, displayCacheKey, needsBlob, resolveFullBlob, url, usePreviewEndpoint]);
 
   async function download() {
     try {
-      let href = blobCache.get(att.id);
+      let href = blobCache.get(fullCacheKey);
       if (!href) {
-        const blob = await fetchAttachmentBlob(att.id);
+        const blob = await resolveFullBlob();
         href = URL.createObjectURL(blob);
-        blobCache.set(att.id, href);
+        blobCache.set(fullCacheKey, href);
       }
       const a = document.createElement("a");
       a.href = href;
-      a.download = att.filename;
+      a.download = effectiveName;
       a.click();
     } catch {
-      toast("Failed to download file", "error");
+      toast("Failed to download or decrypt file", "error");
     }
   }
 
+  async function handleImageClick() {
+    if (!revealed) {
+      setRevealed(true);
+      return;
+    }
+    if (!url) return;
+    if (usePreviewEndpoint && !blobCache.has(fullCacheKey)) {
+      onZoomImage(url, effectiveName);
+      resolveFullBlob()
+        .then((blob) => {
+          const fullObj = URL.createObjectURL(blob);
+          blobCache.set(fullCacheKey, fullObj);
+          onZoomImage(fullObj, effectiveName);
+        })
+        .catch(() => {});
+      return;
+    }
+    onZoomImage(blobCache.get(fullCacheKey) ?? url, effectiveName);
+  }
+
   if (kind === "image") {
+    const ratioStyle =
+      !inGrid && width && height && width > 0 && height > 0
+        ? { aspectRatio: `${width} / ${height}`, width: `min(${Math.min(width, 420)}px, 100%)` }
+        : undefined;
     return (
-      <div className="att-img-wrap">
-        {url ? (
-          <button type="button" className="att-img-btn" title={`View ${att.filename}`} onClick={() => onZoomImage(url, att.filename)}>
-            <img className="att-img" src={url} alt={att.filename} loading="lazy" />
-          </button>
-        ) : (
-          <div className="att-loading">Loading {att.filename}…</div>
-        )}
+      <div className={"att-img-wrap" + (inGrid ? " in-grid" : "")}>
+        <button
+          type="button"
+          className={"att-img-btn" + (!revealed ? " spoiler-hidden" : "")}
+          style={{
+            ...ratioStyle,
+            ...(thumbUrl && !url ? { backgroundImage: `url(${thumbUrl})`, backgroundSize: "cover" } : {}),
+          }}
+          title={!revealed ? "Reveal spoiler" : `View ${effectiveName}`}
+          onClick={() => void handleImageClick()}
+        >
+          {url ? (
+            <img className="att-img" src={url} alt={effectiveName} loading="lazy" />
+          ) : thumbUrl ? (
+            <img className="att-img att-thumbhash" src={thumbUrl} alt="" aria-hidden="true" />
+          ) : (
+            <div className="att-loading">Loading {effectiveName}…</div>
+          )}
+          {!revealed && (
+            <span className="att-spoiler-badge">
+              <Eye size={13} strokeWidth={2} />
+              <span>SPOILER</span>
+            </span>
+          )}
+        </button>
       </div>
     );
   }
@@ -282,10 +451,16 @@ function AttachmentView({
   if (kind === "video") {
     return (
       <div className="att-img-wrap">
-        {url ? (
+        {!revealed ? (
+          <button type="button" className="att-video-spoiler" onClick={() => setRevealed(true)}>
+            <Film size={20} strokeWidth={1.8} />
+            <span>SPOILER · {effectiveName}</span>
+            <small>Click to reveal video</small>
+          </button>
+        ) : url ? (
           <video className="att-video" src={url} controls preload="metadata" />
         ) : (
-          <div className="att-loading">Loading {att.filename}…</div>
+          <div className="att-loading">Loading {effectiveName}…</div>
         )}
       </div>
     );
@@ -296,8 +471,8 @@ function AttachmentView({
       <div className="att-audio-card">
         <div className="att-audio-head">
           <Music size={15} strokeWidth={1.8} />
-          <b>{att.filename}</b>
-          <small>{formatBytes(att.size)}</small>
+          <b>{effectiveName}</b>
+          <small>{formatBytes(effectiveSize)}</small>
         </div>
         {url ? <audio className="att-audio" src={url} controls preload="metadata" /> : <div className="att-loading">Loading…</div>}
       </div>
@@ -306,19 +481,75 @@ function AttachmentView({
 
   return (
     <div className="att-file">
-      {fileIconFor(att.filename, att.mime)}
+      {fileIconFor(effectiveName, effectiveMime)}
       <div className="att-meta">
-        <b>{att.filename}</b>
-        <small>{formatBytes(att.size)}</small>
+        <b>{isSpoiler && !revealed ? "Spoiler Attachment" : effectiveName}</b>
+        <small>
+          {formatBytes(effectiveSize)}
+          {encryptedMeta ? " · PQ-E2EE" : ""}
+          {isSpoiler ? " · Spoiler" : ""}
+        </small>
       </div>
-      <Button size="sm" variant="ghost" icon={<Download size={15} strokeWidth={1.8} />} aria-label={`Download ${att.filename}`} onClick={() => void download()} />
+      {isSpoiler && !revealed ? (
+        <Button size="sm" variant="secondary" icon={<Eye size={14} />} onClick={() => setRevealed(true)}>
+          Reveal
+        </Button>
+      ) : (
+        <Button size="sm" variant="ghost" icon={<Download size={15} strokeWidth={1.8} />} aria-label={`Download ${effectiveName}`} onClick={() => void download()} />
+      )}
+    </div>
+  );
+}
+
+function MessageAttachments({
+  attachments,
+  encryptedAttachments,
+  onZoomImage,
+}: {
+  attachments: Attachment[];
+  encryptedAttachments?: DecryptedAttachmentMeta[];
+  onZoomImage: (src: string, filename: string) => void;
+}) {
+  if (attachments.length === 0) return null;
+  const metaById = new Map<string, DecryptedAttachmentMeta>();
+  for (const em of encryptedAttachments ?? []) {
+    if (em?.id) metaById.set(em.id, em);
+  }
+  const resolved = attachments.map((att, idx) => {
+    const meta = metaById.get(att.id) ?? encryptedAttachments?.[idx] ?? null;
+    const effectiveMime = meta?.mime || att.mime;
+    return { att, meta, isImage: classifyMime(effectiveMime) === "image" };
+  });
+  const images = resolved.filter((x) => x.isImage);
+  const others = resolved.filter((x) => !x.isImage);
+
+  return (
+    <div className="att-stack">
+      {images.length === 1 && (
+        <AttachmentView
+          key={images[0].att.id}
+          att={images[0].att}
+          encryptedMeta={images[0].meta}
+          onZoomImage={onZoomImage}
+        />
+      )}
+      {images.length > 1 && (
+        <div className={`att-gallery count-${Math.min(images.length, 4)}`}>
+          {images.map(({ att, meta }) => (
+            <AttachmentView key={att.id} att={att} encryptedMeta={meta} inGrid onZoomImage={onZoomImage} />
+          ))}
+        </div>
+      )}
+      {others.map(({ att, meta }) => (
+        <AttachmentView key={att.id} att={att} encryptedMeta={meta} onZoomImage={onZoomImage} />
+      ))}
     </div>
   );
 }
 
 interface TimelineProps {
   threadKey: string;
-  uploadScope: "channel" | "dm";
+  uploadScope: "channel" | "dm" | "saved" | "group";
   uploadScopeId: string;
   placeholder: string;
   emptyTitle: string;
@@ -333,6 +564,9 @@ interface TimelineProps {
   guildStickers?: GuildSticker[];
   slowmodeSecs?: number;
   pinsChannelId?: string;
+  pinsGuildId?: string;
+  pinsNodeId?: string;
+  pinsEncrypted?: boolean;
   pinsOpen?: boolean;
   onClosePins?: () => void;
   searchOpen: boolean;
@@ -340,9 +574,21 @@ interface TimelineProps {
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   onPin?: (id: string, pin: boolean) => Promise<unknown>;
   onOpenThread?: (msgId: string) => void;
+  topBanner?: ReactNode;
+  encryptUploads?: boolean;
+  disableLinkPreviews?: boolean;
+  localSearchOnly?: boolean;
+  sendBlockedReason?: string | null;
+  reloadKey?: number;
   loadPage: (before?: number) => Promise<TimelineMsg[]>;
+  loadNearby?: (messageId: string) => Promise<TimelineMsg[]>;
   onSearch: (query: string) => Promise<TimelineMsg[]>;
-  onSend: (content: string, attachmentId?: string, replyToId?: string) => Promise<unknown>;
+  onSend: (
+    content: string,
+    attachmentIds?: string[],
+    replyToId?: string,
+    encryptedAttachments?: DecryptedAttachmentMeta[],
+  ) => Promise<unknown>;
   onEdit: (id: string, content: string) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
   onReact: (id: string, emoji: string) => Promise<unknown>;
@@ -375,6 +621,9 @@ function MessageTimeline({
   guildStickers,
   slowmodeSecs,
   pinsChannelId,
+  pinsGuildId,
+  pinsNodeId,
+  pinsEncrypted,
   pinsOpen,
   onClosePins,
   searchOpen,
@@ -382,7 +631,14 @@ function MessageTimeline({
   onOpenProfile,
   onPin,
   onOpenThread,
+  topBanner,
+  encryptUploads,
+  disableLinkPreviews,
+  localSearchOnly,
+  sendBlockedReason,
+  reloadKey,
   loadPage,
+  loadNearby,
   onSearch,
   onSend,
   onEdit,
@@ -393,7 +649,7 @@ function MessageTimeline({
 }: TimelineProps) {
   const [messages, setMessages] = useState<TimelineMsg[]>([]);
   const [draft, setDraft] = useState("");
-  const [pending, setPending] = useState<PendingFile | null>(null);
+  const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const [replyingTo, setReplyingTo] = useState<TimelineMsg | null>(null);
   const [pickerMsgId, setPickerMsgId] = useState<string | null>(null);
   const [composerEmojiOpen, setComposerEmojiOpen] = useState(false);
@@ -407,6 +663,8 @@ function MessageTimeline({
   const [editDraft, setEditDraft] = useState("");
   const [typers, setTypers] = useState<Record<string, number>>({});
   const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(null);
+  const [detachedSlice, setDetachedSlice] = useState(false);
+  const detachedRef = useRef(false);
 
   // Search state
   const [searchTerm, setSearchTerm] = useState("");
@@ -426,10 +684,24 @@ function MessageTimeline({
   const preserveScroll = useRef<number | null>(null);
 
   const clearPending = useCallback((revoke = true) => {
-    setPending((prev) => {
-      if (prev && revoke) URL.revokeObjectURL(prev.previewUrl);
-      return null;
+    setPendingFiles((prev) => {
+      if (revoke) {
+        for (const p of prev) URL.revokeObjectURL(p.previewUrl);
+      }
+      return [];
     });
+  }, []);
+
+  const removePendingFile = useCallback((id: string) => {
+    setPendingFiles((prev) => {
+      const target = prev.find((p) => p.id === id);
+      if (target) URL.revokeObjectURL(target.previewUrl);
+      return prev.filter((p) => p.id !== id);
+    });
+  }, []);
+
+  const togglePendingSpoiler = useCallback((id: string) => {
+    setPendingFiles((prev) => prev.map((p) => (p.id === id ? { ...p, spoiler: !p.spoiler } : p)));
   }, []);
 
   useEffect(() => {
@@ -444,6 +716,8 @@ function MessageTimeline({
     setTypers({});
     setSearchTerm("");
     setSearchResults(null);
+    setDetachedSlice(false);
+    detachedRef.current = false;
     stick.current = true;
 
     loadPage()
@@ -465,7 +739,9 @@ function MessageTimeline({
 
     const off = subscribe({
       onAdd: (m) => {
-        setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+        if (!detachedRef.current) {
+          setMessages((prev) => (prev.some((x) => x.id === m.id) ? prev : [...prev, m]));
+        }
         setTypers((prev) => {
           if (!(m.author in prev)) return prev;
           const next = { ...prev };
@@ -491,7 +767,7 @@ function MessageTimeline({
       live = false;
       off();
     };
-  }, [threadKey]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [threadKey, reloadKey]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Ctrl+F / Cmd+F opens in-thread search; Escape closes picker or search.
   useEffect(() => {
@@ -538,12 +814,28 @@ function MessageTimeline({
     setSearching(true);
     let live = true;
     const t = window.setTimeout(() => {
+      if (localSearchOnly) {
+        const lower = q.toLowerCase();
+        const hits = messages.filter(
+          (m) =>
+            m.content.toLowerCase().includes(lower) ||
+            m.author.toLowerCase().includes(lower) ||
+            (m.encryptedAttachments?.some((a) => a.filename.toLowerCase().includes(lower)) ??
+              m.encryptedAttachment?.filename.toLowerCase().includes(lower) ??
+              false),
+        );
+        if (live) {
+          setSearchResults(hits);
+          setSearching(false);
+        }
+        return;
+      }
       onSearch(q)
         .then((res) => { if (live) { setSearchResults(res); setSearching(false); } })
         .catch(() => { if (live) setSearching(false); });
     }, 220);
     return () => { live = false; window.clearTimeout(t); };
-  }, [onSearch, searchOpen, searchTerm]);
+  }, [localSearchOnly, messages, onSearch, searchOpen, searchTerm]);
 
   useEffect(() => {
     if (Object.keys(typers).length === 0) return;
@@ -599,16 +891,59 @@ function MessageTimeline({
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
 
-  const jumpToMessage = useCallback((id: string) => {
-    const el = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      setFlashId(id);
-      window.setTimeout(() => setFlashId((cur) => (cur === id ? null : cur)), 1600);
-    } else {
-      toast("Message is outside the currently loaded page — load older messages to view it");
+  const returnToLatest = useCallback(async () => {
+    setLoading(true);
+    try {
+      const page = await loadPage();
+      detachedRef.current = false;
+      setDetachedSlice(false);
+      stick.current = true;
+      setMessages(page);
+      setHasMore(page.length >= 50);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setLoading(false);
     }
-  }, []);
+  }, [loadPage]);
+
+  const jumpToMessage = useCallback(
+    (id: string) => {
+      const el = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
+      if (el) {
+        el.scrollIntoView({ behavior: "smooth", block: "center" });
+        setFlashId(id);
+        window.setTimeout(() => setFlashId((cur) => (cur === id ? null : cur)), 1600);
+        return;
+      }
+      if (!loadNearby) {
+        toast("Message is outside the currently loaded page — load older messages to view it");
+        return;
+      }
+      void loadNearby(id)
+        .then((slice) => {
+          if (!slice.some((x) => x.id === id)) {
+            toast("Referenced message could not be found", "error");
+            return;
+          }
+          stick.current = false;
+          detachedRef.current = true;
+          setDetachedSlice(true);
+          setHasMore(true);
+          setMessages(slice);
+          window.setTimeout(() => {
+            const target = scrollRef.current?.querySelector(`[data-msg-id="${CSS.escape(id)}"]`);
+            target?.scrollIntoView({ behavior: "smooth", block: "center" });
+            setFlashId(id);
+            window.setTimeout(() => setFlashId((cur) => (cur === id ? null : cur)), 1600);
+          }, 45);
+        })
+        .catch(() => {
+          toast("Referenced message is no longer available", "error");
+        });
+    },
+    [loadNearby],
+  );
 
   // Active @mention query at end of composer text.
   const activeMention = useMemo(() => {
@@ -632,39 +967,79 @@ function MessageTimeline({
     composerRef.current?.focus();
   }
 
-  function handleFile(file: File | undefined | null) {
-    if (!file) return;
-    if (file.size > 10 * 1024 * 1024) {
-      toast("File exceeds the 10 MB limit", "error");
-      return;
+  function handleFiles(input: FileList | File[] | undefined | null) {
+    if (!input) return;
+    const list = Array.from(input);
+    if (list.length === 0) return;
+
+    const valid: File[] = [];
+    for (const file of list) {
+      if (file.size > 50 * 1024 * 1024) {
+        toast(`"${file.name}" exceeds the 50 MB upload cap`, "error");
+        continue;
+      }
+      valid.push(file);
     }
-    const previewUrl = URL.createObjectURL(file);
-    setPending((prev) => {
-      if (prev) URL.revokeObjectURL(prev.previewUrl);
-      return { file, previewUrl, kind: classifyMime(file.type) };
+    if (valid.length === 0) return;
+
+    setPendingFiles((prev) => {
+      const slots = MAX_ATTACHMENTS - prev.length;
+      if (slots <= 0) {
+        toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, "error");
+        return prev;
+      }
+      if (valid.length > slots) {
+        toast(`Attached the first ${slots} file(s) (max ${MAX_ATTACHMENTS} per message)`);
+      }
+      const added: PendingFile[] = valid.slice(0, slots).map((file) => ({
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
+        file,
+        previewUrl: URL.createObjectURL(file),
+        kind: classifyMime(file.type),
+        spoiler: false,
+      }));
+      return [...prev, ...added];
     });
     if (fileRef.current) fileRef.current.value = "";
     composerRef.current?.focus();
   }
 
   async function submit() {
+    if (sendBlockedReason) {
+      toast(sendBlockedReason, "error");
+      return;
+    }
     const content = normalizeLinksInText(draft.trim());
-    const staged = pending;
+    const staged = pendingFiles;
     const replyId = replyingTo?.id;
-    if ((!content && !staged) || sending) return;
+    if ((!content && staged.length === 0) || sending) return;
     setSending(true);
     try {
-      let attachmentId: string | undefined;
-      if (staged) {
-        const uploaded = await uploadFile(uploadScope, uploadScopeId, staged.file);
-        attachmentId = uploaded.id;
-        blobCache.set(uploaded.id, staged.previewUrl);
+      const attachmentIds: string[] = [];
+      const encryptedMetas: DecryptedAttachmentMeta[] = [];
+      for (const item of staged) {
+        if (encryptUploads) {
+          const enc = await e2eeManager.encryptFileForUpload(item.file, item.spoiler);
+          const uploaded = await uploadFile(uploadScope, uploadScopeId, enc.encryptedFile, item.spoiler);
+          attachmentIds.push(uploaded.id);
+          encryptedMetas.push({ id: uploaded.id, ...enc.meta });
+          blobCache.set(`enc:${uploaded.id}`, item.previewUrl);
+        } else {
+          const uploaded = await uploadFile(uploadScope, uploadScopeId, item.file, item.spoiler);
+          attachmentIds.push(uploaded.id);
+          blobCache.set(uploaded.id, item.previewUrl);
+        }
       }
       setDraft("");
       clearPending(false);
       setReplyingTo(null);
       if (composerRef.current) composerRef.current.style.height = "";
-      await onSend(content, attachmentId, replyId);
+      await onSend(
+        content,
+        attachmentIds.length > 0 ? attachmentIds : undefined,
+        replyId,
+        encryptedMetas.length > 0 ? encryptedMetas : undefined,
+      );
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -714,13 +1089,17 @@ function MessageTimeline({
       onDrop={(e) => {
         e.preventDefault();
         setDragging(false);
-        void handleFile(e.dataTransfer.files?.[0]);
+        handleFiles(e.dataTransfer.files);
       }}
     >
+      {topBanner}
       {pinsChannelId && pinsOpen && onClosePins && (
         <PinsDrawer
           open={pinsOpen}
           channelId={pinsChannelId}
+          guildId={pinsGuildId}
+          nodeId={pinsNodeId}
+          isEncrypted={pinsEncrypted}
           selfName={selfName}
           canManagePins={canModerate}
           guildEmojis={guildEmojis}
@@ -803,8 +1182,14 @@ function MessageTimeline({
           const newDay = day !== lastDay;
           lastDay = day;
           const grouped =
-            !newDay && !m.replyTo && prev && prev.authorId === m.authorId && m.createdAt - prev.createdAt < 300;
-          const mine = m.authorId === selfId;
+            !newDay &&
+            !m.replyTo &&
+            prev &&
+            prev.authorId === m.authorId &&
+            prev.author === m.author &&
+            prev.webhookId === m.webhookId &&
+            m.createdAt - prev.createdAt < 300;
+          const mine = m.authorId === selfId && !m.webhookId;
           const canDelete = mine || canModerate;
           const isEditing = editingId === m.id;
           const isMentioned = !mine && mentionsUser(m.content, selfName);
@@ -906,11 +1291,16 @@ function MessageTimeline({
                     className="avatar-btn"
                     aria-label={`View ${m.author}'s profile`}
                     onClick={(e) => {
+                      if (m.webhookId) return;
                       const r = e.currentTarget.getBoundingClientRect();
                       onOpenProfile(m.authorId, m.author, { x: r.right + 8, y: r.top });
                     }}
                   >
-                    <Avatar name={m.author} userId={m.authorId} avatarUpdatedAt={avVer} size={38} />
+                    {m.masqueradeAvatar ? (
+                      <ProxiedExternalAvatar url={m.masqueradeAvatar} name={m.author} size={38} />
+                    ) : (
+                      <Avatar name={m.author} userId={m.authorId} avatarUpdatedAt={avVer} size={38} />
+                    )}
                   </button>
                 )}
                 <div className="body">
@@ -929,15 +1319,27 @@ function MessageTimeline({
                     <div className="meta">
                       <button
                         type="button"
-                        className={"author-btn" + (m.author === selfName ? " me" : "")}
+                        className={"author-btn" + (m.author === selfName && !m.webhookId && !m.authorIsBot ? " me" : "")}
+                        style={m.masqueradeColor ? { color: m.masqueradeColor } : undefined}
                         onClick={(e) => {
+                          if (m.webhookId) return;
                           const r = e.currentTarget.getBoundingClientRect();
                           onOpenProfile(m.authorId, m.author, { x: r.left, y: r.bottom + 6 });
                         }}
                       >
                         {m.author}
                       </button>
+                      {m.webhookId ? (
+                        <span className="bot-tag webhook" title="Incoming Channel Webhook">WEBHOOK</span>
+                      ) : m.authorIsBot ? (
+                        <span className="bot-tag" title="Verified Bot Account">BOT</span>
+                      ) : null}
                       <time>{timeOf(m.createdAt)}</time>
+                      {m.encrypted && (
+                        <span className="pinned-tag" title="Post-Quantum End-to-End Encrypted (X-Wing ML-KEM-768)">
+                          <Lock size={10} strokeWidth={2.2} style={{ color: "#23a55a" }} />
+                        </span>
+                      )}
                       {m.editedAt && <span className="edited">(edited)</span>}
                       {m.pinnedAt && (
                         <span className="pinned-tag" title="Pinned message">
@@ -968,27 +1370,39 @@ function MessageTimeline({
                     </div>
                   ) : (
                     <>
-                      {m.content && (
+                      {m.decryptError ? (
+                        <div className="e2ee-locked-msg">
+                          <Lock size={13} strokeWidth={2} />
+                          <span>{m.decryptError}</span>
+                        </div>
+                      ) : m.content ? (
                         <RichMessage
                           content={m.content}
                           selfName={selfName}
                           edited={grouped && !!m.editedAt}
                           guildEmojis={guildEmojis}
                         />
-                      )}
-                      {m.content && extractUrls(m.content).length > 0 && (
+                      ) : null}
+                      {!disableLinkPreviews && !m.encrypted && !m.decryptError && m.content && extractUrls(m.content).length > 0 && (
                         <div className="link-previews">
                           {extractUrls(m.content).map((u) => (
                             <LinkPreviewCard key={u} url={u} />
                           ))}
                         </div>
                       )}
-                      {m.attachment && (
-                        <AttachmentView
-                          att={m.attachment}
+                      {!m.decryptError && (m.attachments?.length || m.attachment) ? (
+                        <MessageAttachments
+                          attachments={m.attachments && m.attachments.length > 0 ? m.attachments : m.attachment ? [m.attachment] : []}
+                          encryptedAttachments={
+                            m.encryptedAttachments && m.encryptedAttachments.length > 0
+                              ? m.encryptedAttachments
+                              : m.encryptedAttachment
+                                ? [m.encryptedAttachment]
+                                : undefined
+                          }
                           onZoomImage={(src, filename) => setLightbox({ src, filename })}
                         />
-                      )}
+                      ) : null}
                       {m.reactions.length > 0 && (
                         <div className="reactions-row">
                           {m.reactions.map((r) => (
@@ -1112,52 +1526,92 @@ function MessageTimeline({
         <div ref={bottom} />
       </div>
 
+      {detachedSlice && (
+        <div className="detached-history-bar">
+          <span>Viewing older message history</span>
+          <Button size="sm" variant="primary" onClick={() => void returnToLatest()}>
+            Jump to Present
+          </Button>
+        </div>
+      )}
+
       {typingList.length > 0 && (
         <div className="typing-bar" aria-live="polite">
           {typingList.length === 1 ? `${typingList[0]} is typing…` : `${typingList.slice(0, 3).join(", ")} are typing…`}
         </div>
       )}
 
-      {pending && (
+      {pendingFiles.length > 0 && (
         <div className="att-preview-tray">
-          <div className={"att-preview-card" + (sending ? " busy" : "")}>
+          {pendingFiles.map((item) => (
+            <div key={item.id} className={"att-preview-card" + (sending ? " busy" : "")}>
+              <div className="att-preview-controls">
+                <button
+                  type="button"
+                  className={"att-preview-action" + (item.spoiler ? " active" : "")}
+                  aria-label={item.spoiler ? "Remove spoiler tag" : "Mark as spoiler"}
+                  title={item.spoiler ? "Spoiler enabled (click to disable)" : "Mark as Spoiler"}
+                  disabled={sending}
+                  onClick={() => togglePendingSpoiler(item.id)}
+                >
+                  {item.spoiler ? <EyeOff size={13} strokeWidth={2.2} /> : <Eye size={13} strokeWidth={2} />}
+                </button>
+                <button
+                  type="button"
+                  className="att-preview-remove"
+                  aria-label="Remove attachment"
+                  title="Remove attachment"
+                  disabled={sending}
+                  onClick={() => removePendingFile(item.id)}
+                >
+                  <X size={14} strokeWidth={2.2} />
+                </button>
+              </div>
+
+              {item.kind === "image" ? (
+                <div className={"att-preview-media" + (item.spoiler ? " spoiler" : "")}>
+                  <img src={item.previewUrl} alt={item.file.name} />
+                  {item.spoiler && <span className="att-spoiler-pill">SPOILER</span>}
+                  {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
+                </div>
+              ) : item.kind === "video" ? (
+                <div className={"att-preview-media" + (item.spoiler ? " spoiler" : "")}>
+                  <video src={item.previewUrl} muted preload="metadata" />
+                  {item.spoiler && <span className="att-spoiler-pill">SPOILER</span>}
+                  {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
+                </div>
+              ) : item.kind === "audio" ? (
+                <div className="att-preview-audio">
+                  <Music size={20} strokeWidth={1.8} />
+                  <audio src={item.previewUrl} controls preload="metadata" />
+                </div>
+              ) : (
+                <div className="att-preview-icon">
+                  {fileIconFor(item.file.name, item.file.type)}
+                </div>
+              )}
+
+              <div className="att-preview-caption">
+                <b title={item.file.name}>{item.file.name}</b>
+                <small>
+                  {sending ? "Uploading…" : formatBytes(item.file.size)}
+                  {item.spoiler ? " · Spoiler" : ""}
+                </small>
+              </div>
+            </div>
+          ))}
+          {pendingFiles.length < MAX_ATTACHMENTS && !sending && (
             <button
               type="button"
-              className="att-preview-remove"
-              aria-label="Remove attachment"
-              title="Remove attachment"
-              disabled={sending}
-              onClick={() => clearPending(true)}
+              className="att-preview-add"
+              title={`Add another file (${pendingFiles.length}/${MAX_ATTACHMENTS})`}
+              onClick={() => fileRef.current?.click()}
             >
-              <X size={14} strokeWidth={2.2} />
+              <Plus size={20} strokeWidth={2} />
+              <span>Add file</span>
+              <small>{pendingFiles.length}/{MAX_ATTACHMENTS}</small>
             </button>
-
-            {pending.kind === "image" ? (
-              <div className="att-preview-media">
-                <img src={pending.previewUrl} alt={pending.file.name} />
-                {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
-              </div>
-            ) : pending.kind === "video" ? (
-              <div className="att-preview-media">
-                <video src={pending.previewUrl} muted preload="metadata" />
-                {sending && <div className="att-preview-busy"><Spinner size={20} /></div>}
-              </div>
-            ) : pending.kind === "audio" ? (
-              <div className="att-preview-audio">
-                <Music size={20} strokeWidth={1.8} />
-                <audio src={pending.previewUrl} controls preload="metadata" />
-              </div>
-            ) : (
-              <div className="att-preview-icon">
-                {fileIconFor(pending.file.name, pending.file.type)}
-              </div>
-            )}
-
-            <div className="att-preview-caption">
-              <b title={pending.file.name}>{pending.file.name}</b>
-              <small>{sending ? "Uploading…" : formatBytes(pending.file.size)}</small>
-            </div>
-          </div>
+          )}
         </div>
       )}
 
@@ -1220,14 +1674,14 @@ function MessageTimeline({
         )}
 
         <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-          <input ref={fileRef} type="file" hidden onChange={(e) => handleFile(e.target.files?.[0])} />
+          <input ref={fileRef} type="file" multiple hidden onChange={(e) => handleFiles(e.target.files)} />
           <Button
             size="sm"
             variant="ghost"
             disabled={sending}
             icon={<Paperclip size={17} strokeWidth={1.8} />}
-            aria-label="Attach file"
-            title="Attach file or paste image (max 10 MB)"
+            aria-label="Attach files"
+            title="Attach up to 10 files or paste images"
             onClick={() => fileRef.current?.click()}
           />
           <textarea
@@ -1240,10 +1694,13 @@ function MessageTimeline({
             maxLength={4000}
             onChange={(e) => onDraftChange(e.target.value)}
             onPaste={(e) => {
-              const file = [...e.clipboardData.items].find((i) => i.kind === "file")?.getAsFile();
-              if (file) {
+              const pasted = [...e.clipboardData.items]
+                .filter((i) => i.kind === "file")
+                .map((i) => i.getAsFile())
+                .filter((f): f is File => Boolean(f));
+              if (pasted.length > 0) {
                 e.preventDefault();
-                handleFile(file);
+                handleFiles(pasted);
               }
             }}
             onKeyDown={(e) => {
@@ -1285,7 +1742,7 @@ function MessageTimeline({
             loading={sending}
             icon={<SendHorizontal size={16} strokeWidth={1.8} />}
             aria-label="Send message"
-            disabled={!draft.trim() && !pending}
+            disabled={!draft.trim() && pendingFiles.length === 0}
           />
         </form>
         {slowmodeSecs && slowmodeSecs > 0 ? (
@@ -1327,37 +1784,128 @@ function MessageTimeline({
   );
 }
 
-const fromChannelMsg = (m: Message): TimelineMsg => ({
-  id: m.id,
-  authorId: m.author_id,
-  author: m.author,
-  authorAvatarUpdatedAt: m.author_avatar_updated_at,
-  content: m.content,
-  createdAt: m.created_at,
-  editedAt: m.edited_at,
-  pinnedAt: m.pinned_at,
-  threadId: m.thread_id,
-  threadCount: m.thread_count ?? 0,
-  attachment: m.attachment,
-  replyTo: m.reply_to,
-  reactions: m.reactions ?? [],
-});
+const fromChannelMsg = (m: Message): TimelineMsg => {
+  const atts = m.attachments && m.attachments.length > 0 ? m.attachments : m.attachment ? [m.attachment] : [];
+  return {
+    id: m.id,
+    authorId: m.author_id,
+    author: m.masquerade?.name || m.author,
+    authorAvatarUpdatedAt: m.author_avatar_updated_at,
+    authorIsBot: Boolean(m.author_is_bot),
+    webhookId: m.webhook_id ?? null,
+    masqueradeAvatar: m.masquerade?.avatar ?? null,
+    masqueradeColor: m.masquerade?.color ?? null,
+    content: m.content,
+    createdAt: m.created_at,
+    editedAt: m.edited_at,
+    pinnedAt: m.pinned_at,
+    threadId: m.thread_id,
+    threadCount: m.thread_count ?? 0,
+    attachment: atts[0] ?? m.attachment ?? null,
+    attachments: atts,
+    replyTo: m.reply_to,
+    reactions: m.reactions ?? [],
+  };
+};
 
-const fromDmMsg = (m: DmMessage): TimelineMsg => ({
-  id: m.id,
-  authorId: m.sender_id,
-  author: m.sender,
-  authorAvatarUpdatedAt: m.sender_avatar_updated_at,
-  content: m.content,
-  createdAt: m.created_at,
-  editedAt: m.edited_at,
-  attachment: m.attachment,
-  replyTo: m.reply_to,
-  reactions: m.reactions ?? [],
-});
+const fromDmMsg = (m: DmMessage): TimelineMsg => {
+  const atts = m.attachments && m.attachments.length > 0 ? m.attachments : m.attachment ? [m.attachment] : [];
+  return {
+    id: m.id,
+    authorId: m.sender_id,
+    author: m.sender,
+    authorAvatarUpdatedAt: m.sender_avatar_updated_at,
+    content: m.content,
+    createdAt: m.created_at,
+    editedAt: m.edited_at,
+    attachment: atts[0] ?? m.attachment ?? null,
+    attachments: atts,
+    replyTo: m.reply_to,
+    reactions: m.reactions ?? [],
+  };
+};
+
+async function decodeChannelMsg(
+  m: Message,
+  nodeId: string | null,
+  guildId: string | undefined,
+  isEncryptedGuild: boolean,
+): Promise<TimelineMsg> {
+  const base = fromChannelMsg(m);
+  const enc = (m.encryption_version ?? 0) > 0 || isEncryptedGuild;
+  if (!enc || !nodeId) return base;
+  if ((m.encryption_version ?? 0) === 0) {
+    return { ...base, encrypted: false };
+  }
+  const res = await e2eeManager.decryptMessageContent(nodeId, m.channel_id, m.id, m.content, "text", guildId);
+  const resolvedReply = m.reply_to
+    ? {
+        ...m.reply_to,
+        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+      }
+    : null;
+  if (!res.ok) {
+    return {
+      ...base,
+      content: "",
+      replyTo: resolvedReply,
+      encrypted: true,
+      decryptError: res.reason,
+    };
+  }
+  const encAtts =
+    res.payload.attachments && res.payload.attachments.length > 0
+      ? res.payload.attachments
+      : res.payload.attachment
+        ? [res.payload.attachment]
+        : [];
+  return {
+    ...base,
+    content: res.payload.text,
+    encryptedAttachment: encAtts[0] ?? null,
+    encryptedAttachments: encAtts,
+    replyTo: resolvedReply,
+    encrypted: true,
+    decryptError: null,
+  };
+}
+
+async function decodeDmMsg(m: DmMessage, nodeId: string | null, groupId: string): Promise<TimelineMsg> {
+  const base = fromDmMsg(m);
+  if ((m.encryption_version ?? 0) === 0 || !nodeId) return base;
+  const res = await e2eeManager.decryptMessageContent(nodeId, groupId, m.id, m.content, "dm");
+  const resolvedReply = m.reply_to
+    ? {
+        ...m.reply_to,
+        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+      }
+    : null;
+  if (!res.ok) {
+    return { ...base, content: "", replyTo: resolvedReply, encrypted: true, decryptError: res.reason };
+  }
+  const encAtts =
+    res.payload.attachments && res.payload.attachments.length > 0
+      ? res.payload.attachments
+      : res.payload.attachment
+        ? [res.payload.attachment]
+        : [];
+  return {
+    ...base,
+    content: res.payload.text,
+    encryptedAttachment: encAtts[0] ?? null,
+    encryptedAttachments: encAtts,
+    replyTo: resolvedReply,
+    encrypted: true,
+    decryptError: null,
+  };
+}
 
 export function ChatView({
   channel,
+  guildId,
+  nodeId,
+  isEncrypted,
+  onOpenSecurity,
   selfId,
   selfName,
   canModerate,
@@ -1373,6 +1921,10 @@ export function ChatView({
   onOpenProfile,
 }: {
   channel: Channel;
+  guildId?: string;
+  nodeId?: string;
+  isEncrypted?: boolean;
+  onOpenSecurity?: () => void;
   selfId: string;
   selfName: string;
   canModerate: boolean;
@@ -1387,15 +1939,88 @@ export function ChatView({
   onSetSearchOpen: (open: boolean) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
 }) {
+  const e2ee = useE2ee();
+  const effectiveNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? "";
+  const enc = Boolean(isEncrypted);
+  const downgradeAlert = enc || guildId ? e2eeManager.getDowngradeAlert(effectiveNodeId, guildId ?? channel.guild_id) : null;
+  const groupState = enc && effectiveNodeId ? e2eeManager.getGroupState(effectiveNodeId, channel.id) : null;
+  const [e2eeReload, setE2eeReload] = useState(0);
+
+  useEffect(() => {
+    if (!enc || !effectiveNodeId) return;
+    let live = true;
+    void e2eeManager
+      .syncGroup(effectiveNodeId, channel.id, "text", guildId ?? channel.guild_id)
+      .then(() => {
+        if (live) setE2eeReload((n) => n + 1);
+      })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [enc, effectiveNodeId, channel.id, channel.guild_id, guildId]);
+
+  useEffect(() => {
+    if (!enc) return;
+    setE2eeReload((n) => n + 1);
+  }, [enc, groupState?.currentEpoch, e2ee.version]);
+
+  const sendBlockedReason = downgradeAlert
+    ? downgradeAlert
+    : enc && groupState?.pendingAdmission
+      ? "Your device is waiting for admin key approval before sending messages in this encrypted server."
+      : null;
+
+  const topBanner = downgradeAlert ? (
+    <div className="e2ee-banner danger">
+      <ShieldAlert size={15} strokeWidth={2} />
+      <span>{downgradeAlert}</span>
+      {onOpenSecurity && (
+        <div className="e2ee-banner-actions">
+          <Button size="sm" variant="danger" onClick={onOpenSecurity}>Inspect Security</Button>
+        </div>
+      )}
+    </div>
+  ) : enc ? (
+    <div className={"e2ee-banner" + (groupState?.pendingAdmission ? " warn" : "")}>
+      {groupState?.pendingAdmission ? (
+        <AlertTriangle size={15} strokeWidth={2} />
+      ) : (
+        <ShieldCheck size={15} strokeWidth={2} style={{ color: "#23a55a" }} />
+      )}
+      <span>
+        {groupState?.pendingAdmission ? (
+          <>
+            <strong>Pending Key Admission:</strong> Waiting for a server admin to approve your device key (SSH-attack protection).
+          </>
+        ) : (
+          <>
+            <strong>Post-Quantum E2EE</strong> · X-Wing (ML-KEM-768 + X25519) · Epoch #{groupState?.currentEpoch || 1}
+            {!isDesktop && " · Tip: use Desktop App for active-SSH defense"}
+          </>
+        )}
+      </span>
+      {onOpenSecurity && (
+        <div className="e2ee-banner-actions">
+          <Button size="sm" variant="ghost" icon={<Shield size={13} />} onClick={onOpenSecurity}>
+            Verify &amp; Keys
+          </Button>
+        </div>
+      )}
+    </div>
+  ) : null;
+
   return (
     <MessageTimeline
-      threadKey={`ch:${channel.id}`}
+      threadKey={`ch:${effectiveNodeId}:${channel.id}`}
       uploadScope="channel"
       uploadScopeId={channel.id}
-      placeholder={`Message #${channel.name}`}
-      emptyTitle={`Welcome to #${channel.name}`}
-      emptySubtitle="This is the start of the channel. Say hi, use **markdown**, drag a file, or paste a screenshot."
-      emptyIcon={<Hash size={36} strokeWidth={1.5} />}
+      placeholder={enc ? `Encrypted message #${channel.name} (X-Wing PQ-E2EE)` : `Message #${channel.name}`}
+      emptyTitle={enc ? `Encrypted #${channel.name}` : `Welcome to #${channel.name}`}
+      emptySubtitle={
+        enc
+          ? "Messages, attachments, and voice are end-to-end encrypted with X-Wing (ML-KEM-768 + X25519) + AES-256-GCM. Link previews & server search are disabled for privacy."
+          : "This is the start of the channel. Say hi, use **markdown**, drag a file, or paste a screenshot."
+      }
+      emptyIcon={enc ? <Lock size={36} strokeWidth={1.5} /> : <Hash size={36} strokeWidth={1.5} />}
       selfId={selfId}
       selfName={selfName}
       canModerate={canModerate}
@@ -1405,11 +2030,20 @@ export function ChatView({
       guildStickers={guildStickers}
       slowmodeSecs={channel.slowmode_secs}
       pinsChannelId={channel.id}
+      pinsGuildId={guildId ?? channel.guild_id}
+      pinsNodeId={effectiveNodeId}
+      pinsEncrypted={enc}
       pinsOpen={pinsOpen}
       onClosePins={onClosePins}
       searchOpen={searchOpen}
       onSetSearchOpen={onSetSearchOpen}
       onOpenProfile={onOpenProfile}
+      topBanner={topBanner}
+      encryptUploads={enc}
+      disableLinkPreviews={enc}
+      localSearchOnly={enc}
+      sendBlockedReason={sendBlockedReason}
+      reloadKey={enc ? e2eeReload : 0}
       onPin={(id, pin) => api(`/channels/${channel.id}/pins/${id}`, pin ? "PUT" : "DELETE")}
       onOpenThread={
         onOpenThread
@@ -1422,21 +2056,86 @@ export function ChatView({
       }
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
-        return (await api<Message[]>(`/channels/${channel.id}/messages${q}`)).map(fromChannelMsg);
+        const rows = await api<Message[]>(`/channels/${channel.id}/messages${q}`);
+        return Promise.all(rows.map((m) => decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc)));
       }}
-      onSearch={async (query) =>
-        (await api<Message[]>(`/channels/${channel.id}/messages?q=${encodeURIComponent(query)}&limit=25`)).map(fromChannelMsg)
-      }
-      onSend={(content, attachment_id, reply_to_id) =>
-        api(`/channels/${channel.id}/messages`, "POST", { content, attachment_id, reply_to_id })
-      }
-      onEdit={(id, content) => api(`/channels/${channel.id}/messages/${id}`, "PATCH", { content })}
+      loadNearby={async (msgId) => {
+        const rows = await api<Message[]>(`/channels/${channel.id}/messages?nearby=${encodeURIComponent(msgId)}&limit=50`);
+        return Promise.all(rows.map((m) => decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc)));
+      }}
+      onSearch={async (query) => {
+        const rows = await api<Message[]>(`/channels/${channel.id}/messages?q=${encodeURIComponent(query)}&limit=25`);
+        return Promise.all(rows.map((m) => decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc)));
+      }}
+      onSend={async (content, attachment_ids, reply_to_id, encryptedAttachments) => {
+        if (enc) {
+          const wrapped = await e2eeManager.encryptPayloadForGroup(
+            effectiveNodeId,
+            channel.id,
+            "text",
+            {
+              v: 1,
+              text: content,
+              attachment: encryptedAttachments?.[0] ?? null,
+              attachments: encryptedAttachments,
+            },
+            guildId ?? channel.guild_id,
+          );
+          return api(`/channels/${channel.id}/messages`, "POST", {
+            content: wrapped.content,
+            attachment_id: attachment_ids?.[0],
+            attachment_ids,
+            reply_to_id,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/channels/${channel.id}/messages`, "POST", {
+          content,
+          attachment_id: attachment_ids?.[0],
+          attachment_ids,
+          reply_to_id,
+        });
+      }}
+      onEdit={async (id, content) => {
+        if (enc) {
+          const prev = e2eeManager.getCachedDecrypted(effectiveNodeId, id);
+          const wrapped = await e2eeManager.encryptPayloadForGroup(
+            effectiveNodeId,
+            channel.id,
+            "text",
+            {
+              v: 1,
+              text: content,
+              attachment: prev?.attachment ?? null,
+              attachments: prev?.attachments,
+            },
+            guildId ?? channel.guild_id,
+          );
+          return api(`/channels/${channel.id}/messages/${id}`, "PATCH", {
+            content: wrapped.content,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/channels/${channel.id}/messages/${id}`, "PATCH", { content });
+      }}
       onDelete={(id) => api(`/channels/${channel.id}/messages/${id}`, "DELETE")}
       onReact={(id, emoji) => api(`/channels/${channel.id}/messages/${id}/reactions`, "PUT", { emoji })}
       onTyping={() => sendWs("typing.channel", { channel_id: channel.id })}
       subscribe={({ onAdd, onUpdate, onDelete, onReaction, onPinChange, onThreadChange, onTyping }) => {
-        const u1 = on("message", (m: Message) => { if (m.channel_id === channel.id) onAdd(fromChannelMsg(m)); });
-        const u2 = on("message.updated", (m: Message) => { if (m.channel_id === channel.id) onUpdate(fromChannelMsg(m)); });
+        const u1 = on("message", (m: Message) => {
+          if (m.channel_id === channel.id) {
+            void decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc).then(onAdd);
+          }
+        });
+        const u2 = on("message.updated", (m: Message) => {
+          if (m.channel_id === channel.id) {
+            void decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc).then(onUpdate);
+          }
+        });
         const u3 = on("message.deleted", (d: { id: string; channel_id: string }) => { if (d.channel_id === channel.id) onDelete(d.id); });
         const u4 = on("message.reaction", (d: { channel_id: string; message_id: string; emoji: string; user_id: string; added: boolean; count: number }) => {
           if (d.channel_id === channel.id) {
@@ -1469,6 +2168,7 @@ export function DmView({
   searchOpen,
   onSetSearchOpen,
   onOpenProfile,
+  onOpenSecurity,
 }: {
   peer: User;
   selfId: string;
@@ -1477,20 +2177,114 @@ export function DmView({
   searchOpen: boolean;
   onSetSearchOpen: (open: boolean) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+  onOpenSecurity?: () => void;
 }) {
+  const e2ee = useE2ee();
+  const nodeId = nodeManager.getActiveNodeId() ?? "";
+  const isSaved = peer.id === selfId;
+  const groupId = isSaved ? `saved:${selfId}` : dmGroupIdFor(selfId, peer.id);
+  const prefKey = `tiscord.dm_e2ee.${nodeId}.${groupId}`;
+  const [dmEncrypted, setDmEncrypted] = useState<boolean>(() => localStorage.getItem(prefKey) === "1");
+  const [dmReload, setDmReload] = useState(0);
+  const groupState = nodeId ? e2eeManager.getGroupState(nodeId, groupId) : null;
+
+  useEffect(() => {
+    setDmEncrypted(localStorage.getItem(prefKey) === "1");
+  }, [prefKey]);
+
+  useEffect(() => {
+    if (!dmEncrypted || !nodeId) return;
+    let live = true;
+    void e2eeManager
+      .syncGroup(nodeId, groupId, "dm")
+      .then(() => { if (live) setDmReload((n) => n + 1); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [dmEncrypted, nodeId, groupId]);
+
+  useEffect(() => {
+    if (groupState?.currentEpoch) setDmReload((n) => n + 1);
+  }, [groupState?.currentEpoch, e2ee.version]);
+
+  function toggleDmE2ee() {
+    const next = !dmEncrypted;
+    setDmEncrypted(next);
+    localStorage.setItem(prefKey, next ? "1" : "0");
+    if (next && nodeId) {
+      void e2eeManager
+        .syncGroup(nodeId, groupId, "dm")
+        .then(() => toast(isSaved ? "Post-Quantum E2EE enabled for Saved Messages" : "Post-Quantum E2EE enabled for this DM"))
+        .catch((e) => toast(e instanceof Error ? e.message : "Could not initialize encryption", "error"));
+    }
+  }
+
+  const dmBanner = (
+    <div className={"e2ee-banner" + (dmEncrypted ? "" : " warn")}>
+      {dmEncrypted ? (
+        <Lock size={14} strokeWidth={2.2} style={{ color: "#23a55a" }} />
+      ) : (
+        <Unlock size={14} strokeWidth={2} />
+      )}
+      <span>
+        {dmEncrypted ? (
+          <>
+            <strong>{isSaved ? "PQ-E2EE Saved Vault Active" : "PQ-E2EE DM Active"}</strong> · X-Wing (ML-KEM-768 + X25519)
+            {groupState?.currentEpoch ? ` · Epoch #${groupState.currentEpoch}` : ""}
+          </>
+        ) : isSaved ? (
+          "Personal scratchpad — enable PQ-E2EE to encrypt your notes & files across your own devices."
+        ) : (
+          "Standard DM — enable PQ-E2EE so even this node cannot read messages."
+        )}
+      </span>
+      <div className="e2ee-banner-actions">
+        {dmEncrypted && onOpenSecurity && (
+          <Button size="sm" variant="ghost" icon={<Shield size={13} />} onClick={onOpenSecurity}>
+            Keys
+          </Button>
+        )}
+        <Button size="sm" variant={dmEncrypted ? "ghost" : "secondary"} onClick={toggleDmE2ee}>
+          {dmEncrypted ? "Disable E2EE" : "Enable PQ-E2EE"}
+        </Button>
+      </div>
+    </div>
+  );
+
   const mentionUsers = useMemo(
-    () => [{ id: peer.id, username: peer.username, avatar_updated_at: peer.avatar_updated_at }],
-    [peer.avatar_updated_at, peer.id, peer.username],
+    () => (isSaved ? [] : [{ id: peer.id, username: peer.username, avatar_updated_at: peer.avatar_updated_at }]),
+    [isSaved, peer.avatar_updated_at, peer.id, peer.username],
   );
   return (
     <MessageTimeline
-      threadKey={`dm:${peer.id}`}
-      uploadScope="dm"
+      threadKey={`dm:${nodeId}:${peer.id}`}
+      uploadScope={isSaved ? "saved" : "dm"}
       uploadScopeId={peer.id}
-      placeholder={`Message @${peer.username}`}
-      emptyTitle={`Chat with ${peer.username}`}
-      emptySubtitle="This is the start of your private conversation."
-      emptyIcon={<MessageSquare size={36} strokeWidth={1.5} />}
+      placeholder={
+        isSaved
+          ? dmEncrypted
+            ? "Write an encrypted note to Saved Messages (X-Wing PQ-E2EE)…"
+            : "Write a note, code snippet, $math$, link, or drop files to Saved Messages…"
+          : dmEncrypted
+            ? `Encrypted DM to @${peer.username} (X-Wing PQ-E2EE)`
+            : `Message @${peer.username}`
+      }
+      emptyTitle={isSaved ? "Saved Messages" : `Chat with ${peer.username}`}
+      emptySubtitle={
+        isSaved
+          ? "Your personal cloud scratchpad for notes, code blocks, LaTeX math, links, and up to 10 attachments per message."
+          : dmEncrypted
+            ? "Post-Quantum End-to-End Encryption is enabled for this conversation."
+            : "This is the start of your private conversation."
+      }
+      emptyIcon={
+        isSaved ? (
+          <Bookmark size={36} strokeWidth={1.5} />
+        ) : dmEncrypted ? (
+          <Lock size={36} strokeWidth={1.5} />
+        ) : (
+          <MessageSquare size={36} strokeWidth={1.5} />
+        )
+      }
       selfId={selfId}
       selfName={selfName}
       canModerate={false}
@@ -1499,24 +2293,78 @@ export function DmView({
       searchOpen={searchOpen}
       onSetSearchOpen={onSetSearchOpen}
       onOpenProfile={onOpenProfile}
+      topBanner={dmBanner}
+      encryptUploads={dmEncrypted}
+      disableLinkPreviews={dmEncrypted}
+      localSearchOnly={dmEncrypted}
+      reloadKey={dmReload}
       loadPage={async (before) => {
         const q = before ? `?before=${before}&limit=50` : "?limit=50";
-        return (await api<DmMessage[]>(`/dms/${peer.id}/messages${q}`)).map(fromDmMsg);
+        const rows = await api<DmMessage[]>(`/dms/${peer.id}/messages${q}`);
+        return Promise.all(rows.map((m) => decodeDmMsg(m, nodeId, groupId)));
       }}
-      onSearch={async (query) =>
-        (await api<DmMessage[]>(`/dms/${peer.id}/messages?q=${encodeURIComponent(query)}&limit=25`)).map(fromDmMsg)
-      }
-      onSend={(content, attachment_id, reply_to_id) =>
-        api(`/dms/${peer.id}/messages`, "POST", { content, attachment_id, reply_to_id })
-      }
-      onEdit={(id, content) => api(`/dms/${peer.id}/messages/${id}`, "PATCH", { content })}
+      loadNearby={async (msgId) => {
+        const rows = await api<DmMessage[]>(`/dms/${peer.id}/messages?nearby=${encodeURIComponent(msgId)}&limit=50`);
+        return Promise.all(rows.map((m) => decodeDmMsg(m, nodeId, groupId)));
+      }}
+      onSearch={async (query) => {
+        const rows = await api<DmMessage[]>(`/dms/${peer.id}/messages?q=${encodeURIComponent(query)}&limit=25`);
+        return Promise.all(rows.map((m) => decodeDmMsg(m, nodeId, groupId)));
+      }}
+      onSend={async (content, attachment_ids, reply_to_id, encryptedAttachments) => {
+        if (dmEncrypted) {
+          const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, groupId, "dm", {
+            v: 1,
+            text: content,
+            attachment: encryptedAttachments?.[0] ?? null,
+            attachments: encryptedAttachments,
+          });
+          return api(`/dms/${peer.id}/messages`, "POST", {
+            content: wrapped.content,
+            attachment_id: attachment_ids?.[0],
+            attachment_ids,
+            reply_to_id,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/dms/${peer.id}/messages`, "POST", {
+          content,
+          attachment_id: attachment_ids?.[0],
+          attachment_ids,
+          reply_to_id,
+        });
+      }}
+      onEdit={async (id, content) => {
+        if (dmEncrypted) {
+          const prev = e2eeManager.getCachedDecrypted(nodeId, id);
+          const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, groupId, "dm", {
+            v: 1,
+            text: content,
+            attachment: prev?.attachment ?? null,
+            attachments: prev?.attachments,
+          });
+          return api(`/dms/${peer.id}/messages/${id}`, "PATCH", {
+            content: wrapped.content,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/dms/${peer.id}/messages/${id}`, "PATCH", { content });
+      }}
       onDelete={(id) => api(`/dms/${peer.id}/messages/${id}`, "DELETE")}
       onReact={(id, emoji) => api(`/dms/${peer.id}/messages/${id}/reactions`, "PUT", { emoji })}
       onTyping={() => sendWs("typing.dm", { peer_id: peer.id })}
       subscribe={({ onAdd, onUpdate, onDelete, onReaction, onTyping }) => {
         const belongs = (s: string, r: string) => (s === peer.id && r === selfId) || (s === selfId && r === peer.id);
-        const u1 = on("dm.message", (m: DmMessage) => { if (belongs(m.sender_id, m.recipient_id)) onAdd(fromDmMsg(m)); });
-        const u2 = on("dm.updated", (m: DmMessage) => { if (belongs(m.sender_id, m.recipient_id)) onUpdate(fromDmMsg(m)); });
+        const u1 = on("dm.message", (m: DmMessage) => {
+          if (belongs(m.sender_id, m.recipient_id)) void decodeDmMsg(m, nodeId, groupId).then(onAdd);
+        });
+        const u2 = on("dm.updated", (m: DmMessage) => {
+          if (belongs(m.sender_id, m.recipient_id)) void decodeDmMsg(m, nodeId, groupId).then(onUpdate);
+        });
         const u3 = on("dm.deleted", (d: { id: string; sender_id: string; recipient_id: string }) => {
           if (belongs(d.sender_id, d.recipient_id)) onDelete(d.id);
         });
@@ -1527,6 +2375,232 @@ export function DmView({
         });
         const u5 = on("typing", (d: { scope: string; peer_id?: string; username: string }) => {
           if (d.scope === "dm" && d.peer_id === peer.id) onTyping(d.username);
+        });
+        return () => { u1(); u2(); u3(); u4(); u5(); };
+      }}
+    />
+  );
+}
+
+const fromGroupMsg = (m: GroupMessage): TimelineMsg => {
+  const atts = m.attachments && m.attachments.length > 0 ? m.attachments : m.attachment ? [m.attachment] : [];
+  return {
+    id: m.id,
+    authorId: m.author_id,
+    author: m.author,
+    authorAvatarUpdatedAt: m.author_avatar_updated_at,
+    content: m.system_event ? `*${m.content}*` : m.content,
+    createdAt: m.created_at,
+    editedAt: m.edited_at,
+    attachment: atts[0] ?? m.attachment ?? null,
+    attachments: atts,
+    replyTo: m.reply_to,
+    reactions: m.reactions ?? [],
+  };
+};
+
+async function decodeGroupMsg(
+  m: GroupMessage,
+  nodeId: string | null,
+  e2eeGroupId: string,
+  isEncryptedGroup: boolean,
+): Promise<TimelineMsg> {
+  const base = fromGroupMsg(m);
+  const enc = (m.encryption_version ?? 0) > 0 || (isEncryptedGroup && !m.system_event);
+  if (!enc || !nodeId || (m.encryption_version ?? 0) === 0) return base;
+  const res = await e2eeManager.decryptMessageContent(nodeId, e2eeGroupId, m.id, m.content, "dm");
+  const resolvedReply = m.reply_to
+    ? {
+        ...m.reply_to,
+        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+      }
+    : null;
+  if (!res.ok) {
+    return { ...base, content: "", replyTo: resolvedReply, encrypted: true, decryptError: res.reason };
+  }
+  const encAtts =
+    res.payload.attachments && res.payload.attachments.length > 0
+      ? res.payload.attachments
+      : res.payload.attachment
+        ? [res.payload.attachment]
+        : [];
+  return {
+    ...base,
+    content: res.payload.text,
+    encryptedAttachment: encAtts[0] ?? null,
+    encryptedAttachments: encAtts,
+    replyTo: resolvedReply,
+    encrypted: true,
+    decryptError: null,
+  };
+}
+
+export function GroupDmView({
+  group,
+  selfId,
+  selfName,
+  avatarVersions,
+  searchOpen,
+  onSetSearchOpen,
+  onOpenProfile,
+  onOpenSecurity,
+}: {
+  group: DmGroup;
+  selfId: string;
+  selfName: string;
+  avatarVersions: Record<string, number | null>;
+  searchOpen: boolean;
+  onSetSearchOpen: (open: boolean) => void;
+  onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
+  onOpenSecurity?: () => void;
+}) {
+  const e2ee = useE2ee();
+  const nodeId = nodeManager.getActiveNodeId() ?? "";
+  const enc = Boolean(group.is_encrypted);
+  const e2eeGroupId = `gdm:${group.id}`;
+  const groupState = enc && nodeId ? e2eeManager.getGroupState(nodeId, e2eeGroupId) : null;
+  const [gdmReload, setGdmReload] = useState(0);
+
+  useEffect(() => {
+    if (!enc || !nodeId) return;
+    let live = true;
+    void e2eeManager
+      .syncGroup(nodeId, e2eeGroupId, "dm")
+      .then(() => { if (live) setGdmReload((n) => n + 1); })
+      .catch(() => {});
+    return () => { live = false; };
+  }, [enc, nodeId, e2eeGroupId, group.members.length]);
+
+  useEffect(() => {
+    if (enc && groupState?.currentEpoch) setGdmReload((n) => n + 1);
+  }, [enc, groupState?.currentEpoch, e2ee.version]);
+
+  const topBanner = enc ? (
+    <div className="e2ee-banner">
+      <ShieldCheck size={15} strokeWidth={2} style={{ color: "#23a55a" }} />
+      <span>
+        <strong>PQ-E2EE Group DM</strong> · X-Wing (ML-KEM-768 + X25519) · Epoch #{groupState?.currentEpoch || 1}
+      </span>
+      {onOpenSecurity && (
+        <div className="e2ee-banner-actions">
+          <Button size="sm" variant="ghost" icon={<Shield size={13} />} onClick={onOpenSecurity}>
+            Keys
+          </Button>
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const mentionUsers = useMemo(
+    () =>
+      group.members
+        .filter((m) => m.id !== selfId)
+        .map((m) => ({ id: m.id, username: m.username, avatar_updated_at: m.avatar_updated_at })),
+    [group.members, selfId],
+  );
+
+  return (
+    <MessageTimeline
+      threadKey={`gdm:${nodeId}:${group.id}`}
+      uploadScope="group"
+      uploadScopeId={group.id}
+      placeholder={enc ? `Encrypted message to ${group.name} (X-Wing PQ-E2EE)` : `Message ${group.name}`}
+      emptyTitle={group.name}
+      emptySubtitle={
+        enc
+          ? "Post-Quantum End-to-End Encrypted Group DM with your friends."
+          : `Group conversation with ${group.members.map((m) => m.username).join(", ")}.`
+      }
+      emptyIcon={enc ? <Lock size={36} strokeWidth={1.5} /> : <MessageSquare size={36} strokeWidth={1.5} />}
+      selfId={selfId}
+      selfName={selfName}
+      canModerate={group.owner_id === selfId}
+      mentionUsers={mentionUsers}
+      avatarVersions={avatarVersions}
+      searchOpen={searchOpen}
+      onSetSearchOpen={onSetSearchOpen}
+      onOpenProfile={onOpenProfile}
+      topBanner={topBanner}
+      encryptUploads={enc}
+      disableLinkPreviews={enc}
+      localSearchOnly={enc}
+      reloadKey={enc ? gdmReload : 0}
+      loadPage={async (before) => {
+        const q = before ? `?before=${before}&limit=50` : "?limit=50";
+        const rows = await api<GroupMessage[]>(`/groups/${group.id}/messages${q}`);
+        return Promise.all(rows.map((m) => decodeGroupMsg(m, nodeId, e2eeGroupId, enc)));
+      }}
+      loadNearby={async (msgId) => {
+        const rows = await api<GroupMessage[]>(`/groups/${group.id}/messages?nearby=${encodeURIComponent(msgId)}&limit=50`);
+        return Promise.all(rows.map((m) => decodeGroupMsg(m, nodeId, e2eeGroupId, enc)));
+      }}
+      onSearch={async (query) => {
+        const rows = await api<GroupMessage[]>(`/groups/${group.id}/messages?q=${encodeURIComponent(query)}&limit=25`);
+        return Promise.all(rows.map((m) => decodeGroupMsg(m, nodeId, e2eeGroupId, enc)));
+      }}
+      onSend={async (content, attachment_ids, reply_to_id, encryptedAttachments) => {
+        if (enc) {
+          const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, e2eeGroupId, "dm", {
+            v: 1,
+            text: content,
+            attachment: encryptedAttachments?.[0] ?? null,
+            attachments: encryptedAttachments,
+          });
+          return api(`/groups/${group.id}/messages`, "POST", {
+            content: wrapped.content,
+            attachment_id: attachment_ids?.[0],
+            attachment_ids,
+            reply_to_id,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/groups/${group.id}/messages`, "POST", {
+          content,
+          attachment_id: attachment_ids?.[0],
+          attachment_ids,
+          reply_to_id,
+        });
+      }}
+      onEdit={async (id, content) => {
+        if (enc) {
+          const prev = e2eeManager.getCachedDecrypted(nodeId, id);
+          const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, e2eeGroupId, "dm", {
+            v: 1,
+            text: content,
+            attachment: prev?.attachment ?? null,
+            attachments: prev?.attachments,
+          });
+          return api(`/groups/${group.id}/messages/${id}`, "PATCH", {
+            content: wrapped.content,
+            encryption_version: wrapped.encryption_version,
+            e2ee_epoch: wrapped.e2ee_epoch,
+            sender_device_id: wrapped.sender_device_id,
+          });
+        }
+        return api(`/groups/${group.id}/messages/${id}`, "PATCH", { content });
+      }}
+      onDelete={(id) => api(`/groups/${group.id}/messages/${id}`, "DELETE")}
+      onReact={(id, emoji) => api(`/groups/${group.id}/messages/${id}/reactions`, "PUT", { emoji })}
+      onTyping={() => sendWs("typing.group", { group_id: group.id })}
+      subscribe={({ onAdd, onUpdate, onDelete, onReaction, onTyping }) => {
+        const u1 = on("group.message", (m: GroupMessage) => {
+          if (m.group_id === group.id) void decodeGroupMsg(m, nodeId, e2eeGroupId, enc).then(onAdd);
+        });
+        const u2 = on("group.updated_message", (m: GroupMessage) => {
+          if (m.group_id === group.id) void decodeGroupMsg(m, nodeId, e2eeGroupId, enc).then(onUpdate);
+        });
+        const u3 = on("group.deleted_message", (d: { id: string; group_id: string }) => {
+          if (d.group_id === group.id) onDelete(d.id);
+        });
+        const u4 = on("group.reaction", (d: { group_id: string; message_id: string; emoji: string; user_id: string; added: boolean; count: number }) => {
+          if (d.group_id === group.id) {
+            onReaction({ messageId: d.message_id, emoji: d.emoji, userId: d.user_id, added: d.added, count: d.count });
+          }
+        });
+        const u5 = on("typing", (d: { scope: string; group_id?: string; username: string }) => {
+          if (d.scope === "group" && d.group_id === group.id) onTyping(d.username);
         });
         return () => { u1(); u2(); u3(); u4(); u5(); };
       }}

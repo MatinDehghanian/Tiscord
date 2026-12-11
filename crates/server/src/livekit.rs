@@ -54,3 +54,17 @@ pub async fn mute_participant_audio(config: &Config, room: &str, identity: &str,
         }
     }
 }
+
+/// Best-effort server-side mute of a specific published track (used by `voice_ingress` to block abusive >4K video streams).
+pub async fn mute_published_track(
+    config: &Config,
+    room: &str,
+    identity: &str,
+    track_sid: &str,
+    muted: bool,
+) {
+    let Some(client) = client_for(config) else { return };
+    let _ = client
+        .mute_published_track(room, identity, track_sid, muted)
+        .await;
+}

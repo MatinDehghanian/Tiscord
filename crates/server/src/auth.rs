@@ -15,6 +15,7 @@ use axum::{
 };
 use jsonwebtoken::{DecodingKey, EncodingKey, Header, Validation, decode, encode};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::{AppState, error::ApiError};
 
@@ -57,6 +58,52 @@ pub fn issue_token(secret: &str, user_id: &str) -> Result<String, ApiError> {
 pub fn verify_token(secret: &str, token: &str) -> Option<String> {
     let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
     decode::<Claims>(token, &key, &Validation::default()).ok().map(|d| d.claims.sub)
+}
+
+/// SHA-256 hex digest for Bot tokens (`Authorization: Bot tbot_...`) and Webhook execution tokens.
+pub fn hash_bot_token(raw: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(raw.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+pub async fn verify_bot_token(db: &sqlx::SqlitePool, raw_token: &str) -> Option<String> {
+    let trimmed = raw_token.trim();
+    if !trimmed.starts_with("tbot_") || trimmed.len() > 200 {
+        return None;
+    }
+    let token_hash = hash_bot_token(trimmed);
+    sqlx::query_scalar::<_, String>("SELECT id FROM users WHERE is_bot = 1 AND bot_token_hash = ?")
+        .bind(&token_hash)
+        .fetch_optional(db)
+        .await
+        .ok()
+        .flatten()
+}
+
+/// Resolves either a human JWT (`Bearer <jwt>` or raw `<jwt>`) or a Bot token (`Bot tbot_...` or raw `tbot_...`).
+pub async fn resolve_auth_credential(
+    db: &sqlx::SqlitePool,
+    jwt_secret: &str,
+    raw: &str,
+) -> Option<String> {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")) {
+        return verify_token(jwt_secret, rest.trim());
+    }
+    if let Some(rest) = t.strip_prefix("Bot ").or_else(|| t.strip_prefix("bot ")) {
+        return verify_bot_token(db, rest.trim()).await;
+    }
+    if t.starts_with("tbot_") {
+        return verify_bot_token(db, t).await;
+    }
+    verify_token(jwt_secret, t)
 }
 
 /// Per-key fixed-window rate limiter for authentication endpoints.
@@ -120,7 +167,7 @@ impl FromRequestParts<AppState> for ClientIp {
     }
 }
 
-/// Authenticated user extracted from `Authorization: Bearer <jwt>`.
+/// Authenticated user or bot extracted from `Authorization: Bearer <jwt>` or `Authorization: Bot <token>`.
 pub struct AuthUser(pub String);
 
 impl FromRequestParts<AppState> for AuthUser {
@@ -131,8 +178,18 @@ impl FromRequestParts<AppState> for AuthUser {
             .headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.strip_prefix("Bearer "))
+            .map(str::trim)
             .ok_or(ApiError::Unauthorized)?;
-        verify_token(&state.config.jwt_secret, header).map(AuthUser).ok_or(ApiError::Unauthorized)
+        if !header.starts_with("Bearer ")
+            && !header.starts_with("bearer ")
+            && !header.starts_with("Bot ")
+            && !header.starts_with("bot ")
+        {
+            return Err(ApiError::Unauthorized);
+        }
+        resolve_auth_credential(&state.db, &state.config.jwt_secret, header)
+            .await
+            .map(AuthUser)
+            .ok_or(ApiError::Unauthorized)
     }
 }

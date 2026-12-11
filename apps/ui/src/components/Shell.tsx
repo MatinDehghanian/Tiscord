@@ -2,12 +2,16 @@ import {
   ArrowRightLeft,
   Ban,
   BellRing,
+  Bookmark,
+  Check,
+  CheckCheck,
   ChevronDown,
   ChevronRight,
   Clock,
   Copy,
   Crown,
   FolderPlus,
+  Globe,
   Hash,
   HeadphoneOff,
   Headphones,
@@ -38,6 +42,7 @@ import {
   Trash2,
   User as UserIcon,
   UserMinus,
+  UserPlus,
   Users,
   Video,
   VideoOff,
@@ -48,13 +53,20 @@ import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore
 
 import { useActivity } from "../lib/activity";
 import {
+  ackChannel,
+  ackDm,
+  ackGroup,
+  ackGuild,
   api,
   type Channel,
   type ChannelCategory,
+  type DmGroup,
   type DmMessage,
+  fetchUnreads,
   type FriendsResponse,
   type GameActivity,
   gameIconUrl,
+  type GroupMessage,
   type Guild,
   guildBannerUrl,
   type GuildEmoji,
@@ -64,6 +76,7 @@ import {
   type InstancePolicyResponse,
   type Member,
   type Message,
+  nodeApi,
   type PresenceStatus,
   type ServerTemplate,
   type SoundboardClip,
@@ -73,8 +86,10 @@ import {
   type VoiceMember,
 } from "../lib/api";
 import { callEngine } from "../lib/call";
-import { connectionStatus, on, onStatus } from "../lib/events";
+import { e2eeManager } from "../lib/crypto/e2eeManager";
+import { connectionStatus, on, onAnyNode, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
+import { formatCrossNodeInvite, nodeManager, parseInviteInput, useNodes } from "../lib/nodes";
 import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { getSettings, updateSettings } from "../lib/settings";
@@ -85,10 +100,12 @@ import { Avatar } from "./Avatar";
 import { CallLayer } from "./CallLayer";
 import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
 import { ThreadPanel } from "./ChatPanels";
-import { ChatView, DmView } from "./ChatView";
+import { ChatView, DmView, GroupDmView } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
+import { E2eeSecurityModal } from "./E2eeSecurityModal";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
+import { NodeManagerModal } from "./NodeManagerModal";
 import { RemoteLayer } from "./RemoteLayer";
 import { MemberRolesModal } from "./RolesModal";
 import { ServerSettingsModal, type ServerSettingsTab } from "./ServerSettingsModal";
@@ -103,7 +120,7 @@ import {
   WhisperModal,
 } from "./VoiceExtras";
 import { type VoiceModPayload, VoiceView } from "./VoiceView";
-import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select } from "./ui";
+import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select, Switch } from "./ui";
 
 const EMPTY_FRIENDS: FriendsResponse = { friends: [], incoming: [], outgoing: [], blocked: [] };
 
@@ -169,8 +186,11 @@ export function Shell({
   const [sounds, setSounds] = useState<SoundboardClip[]>([]);
   const [textId, setTextId] = useState<string | null>(null);
   const [dmPeer, setDmPeer] = useState<User | null>(null);
-  const [homeTab, setHomeTab] = useState<"friends" | "dm">("friends");
+  const [dmGroups, setDmGroups] = useState<DmGroup[]>([]);
+  const [activeGroupId, setActiveGroupId] = useState<string | null>(null);
+  const [homeTab, setHomeTab] = useState<"friends" | "dm" | "group">("friends");
   const [guildView, setGuildView] = useState<"chat" | "voice">("chat");
+  const [voiceChatOpen, setVoiceChatOpen] = useState(false);
   const [showMembers, setShowMembers] = useState(true);
   const [searchOpen, setSearchOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
@@ -181,9 +201,22 @@ export function Shell({
   const [friends, setFriends] = useState<FriendsResponse>(EMPTY_FRIENDS);
   const [instancePolicy, setInstancePolicy] = useState<InstancePolicyResponse | null>(null);
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
+  const [mentionChannels, setMentionChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
+  const [unreadGroups, setUnreadGroups] = useState<Record<string, number>>({});
 
-  const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings">(null);
+  const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings" | "nodes" | "security" | "createGroup" | "addGroupMember">(null);
+  const { nodes, activeNodeId } = useNodes();
+  const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? null;
+
+  // Ensure local PQ-E2EE identity exists and device X-Wing keys are registered on every authenticated node.
+  useEffect(() => {
+    void e2eeManager.ensureIdentity().then(() => {
+      for (const n of nodeManager.getSnapshot().nodes) {
+        if (n.token && n.user) void e2eeManager.ensureDeviceRegistered(n.id, n.user.id).catch(() => {});
+      }
+    });
+  }, [nodes.length, activeNodeId]);
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
@@ -206,7 +239,7 @@ export function Shell({
   const guild = guilds.find((g) => g.id === guildId) ?? null;
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
-  const textChannel = textChannels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
+  const textChannel = channels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
   const myMember = members.find((m) => m.id === user.id);
   const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
   const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
@@ -245,13 +278,55 @@ export function Shell({
   const canActOn = (m: Member) => !!guild && (m.id === user.id || myRank === Number.MAX_SAFE_INTEGER || memberRank(m) < myRank);
 
   const loadGuilds = useCallback(async () => {
-    const gs = await api<Guild[]>("/guilds");
-    setGuilds(gs);
-    if (gs.length === 0) {
+    const allNodes = nodeManager.getSnapshot().nodes.filter((n) => Boolean(n.token));
+    if (allNodes.length === 0) {
+      const gs = await api<Guild[]>("/guilds");
+      setGuilds(gs);
+      if (gs.length === 0) {
+        setGuildId(null);
+        setSection("home");
+      } else {
+        setGuildId((cur) => (gs.some((g) => g.id === cur) ? cur : gs[0].id));
+      }
+      return;
+    }
+
+    const perNode = await Promise.all(
+      allNodes.map(async (n) => {
+        try {
+          const gs = await nodeApi<Guild[]>(n.id, "/guilds");
+          nodeManager.setCachedGuilds(n.id, gs);
+          e2eeManager.observeGuilds(n.id, gs);
+          return gs.map((g) => ({ ...g, _nodeId: n.id }));
+        } catch {
+          // Keep cached guilds visible (dimmed) when this node is offline during a blackout!
+          return n.cachedGuilds.map((g) => ({ ...g, _nodeId: n.id }));
+        }
+      }),
+    );
+
+    const combined = perNode.flat();
+    setGuilds(combined);
+    if (combined.length === 0) {
       setGuildId(null);
       setSection("home");
     } else {
-      setGuildId((cur) => (gs.some((g) => g.id === cur) ? cur : gs[0].id));
+      const curNodeId = nodeManager.getActiveNodeId();
+      setGuildId((cur) => {
+        if (cur && combined.some((g) => g.id === cur)) {
+          const found = combined.find((g) => g.id === cur)!;
+          const foundNode = nodeManager.getNode(found._nodeId);
+          if (foundNode && foundNode.status !== "offline") return cur;
+        }
+        const preferred =
+          combined.find((g) => g._nodeId === curNodeId && nodeManager.getNode(g._nodeId)?.status !== "offline") ??
+          combined.find((g) => nodeManager.getNode(g._nodeId)?.status !== "offline") ??
+          combined[0];
+        if (preferred?._nodeId && preferred._nodeId !== curNodeId) {
+          nodeManager.setActiveNode(preferred._nodeId);
+        }
+        return preferred?.id ?? null;
+      });
     }
   }, []);
 
@@ -259,8 +334,37 @@ export function Shell({
     api<FriendsResponse>("/friends").then(setFriends).catch(() => {});
   }, []);
 
+  const loadGroups = useCallback(() => {
+    api<DmGroup[]>("/groups").then(setDmGroups).catch(() => {});
+  }, []);
+
   const loadInstancePolicy = useCallback(() => {
     api<InstancePolicyResponse>("/instance/policy").then(setInstancePolicy).catch(() => {});
+  }, []);
+
+  const loadUnreads = useCallback(() => {
+    fetchUnreads()
+      .then((snap) => {
+        const chU: Record<string, number> = {};
+        const chM: Record<string, number> = {};
+        for (const [cid, ent] of Object.entries(snap.channels ?? {})) {
+          if (ent.unread > 0) chU[cid] = ent.unread;
+          if (ent.mentions > 0) chM[cid] = ent.mentions;
+        }
+        const dmU: Record<string, number> = {};
+        for (const [pid, ent] of Object.entries(snap.dms ?? {})) {
+          if (ent.unread > 0) dmU[pid] = ent.unread;
+        }
+        const grpU: Record<string, number> = {};
+        for (const [gid, ent] of Object.entries(snap.groups ?? {})) {
+          if (ent.unread > 0) grpU[gid] = ent.unread;
+        }
+        setUnreadChannels(chU);
+        setMentionChannels(chM);
+        setUnreadDms(dmU);
+        setUnreadGroups(grpU);
+      })
+      .catch(() => {});
   }, []);
 
   const loadChannels = useCallback(async (id: string) => {
@@ -287,8 +391,10 @@ export function Shell({
   useEffect(() => {
     loadGuilds().catch((e) => toast(e.message, "error"));
     loadFriends();
+    loadGroups();
     loadInstancePolicy();
-  }, [loadGuilds, loadFriends, loadInstancePolicy]);
+    loadUnreads();
+  }, [loadGuilds, loadFriends, loadGroups, loadInstancePolicy, loadUnreads]);
 
   useEffect(() => {
     setDndMode(user.presence_status === "dnd");
@@ -322,15 +428,129 @@ export function Shell({
     }
   }, [guildId, guilds.length, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // Reload node-scoped Home data (friends, group DMs & instance policy) when user switches active node.
+  useEffect(() => {
+    loadFriends();
+    loadGroups();
+    loadInstancePolicy();
+    loadUnreads();
+  }, [activeNodeId, loadFriends, loadGroups, loadInstancePolicy, loadUnreads]);
+
   useEffect(
     () =>
-      on("open", () => {
-        loadFriends();
-        loadInstancePolicy();
+      onAnyNode("open", (_d, openedNodeId) => {
         void loadGuilds().catch(() => {});
-        if (guildId) loadChannels(guildId).catch(() => {});
+        if (openedNodeId === nodeManager.getActiveNodeId()) {
+          loadFriends();
+          loadGroups();
+          loadInstancePolicy();
+          loadUnreads();
+          if (guildId) loadChannels(guildId).catch(() => {});
+        }
       }),
-    [guildId, loadFriends, loadInstancePolicy, loadGuilds, loadChannels],
+    [guildId, loadFriends, loadGroups, loadInstancePolicy, loadGuilds, loadChannels, loadUnreads],
+  );
+
+  useEffect(
+    () =>
+      on(
+        "unread.ack",
+        (d: { scope: "channel" | "dm" | "guild" | "group"; target_id?: string; guild_id?: string; channel_ids?: string[] }) => {
+          if (d.scope === "channel" && d.target_id) {
+            const cid = d.target_id;
+            setUnreadChannels((prev) => {
+              if (!prev[cid]) return prev;
+              const next = { ...prev };
+              delete next[cid];
+              return next;
+            });
+            setMentionChannels((prev) => {
+              if (!prev[cid]) return prev;
+              const next = { ...prev };
+              delete next[cid];
+              return next;
+            });
+          } else if (d.scope === "dm" && d.target_id) {
+            const pid = d.target_id;
+            setUnreadDms((prev) => {
+              if (!prev[pid]) return prev;
+              const next = { ...prev };
+              delete next[pid];
+              return next;
+            });
+          } else if (d.scope === "group" && d.target_id) {
+            const gid = d.target_id;
+            setUnreadGroups((prev) => {
+              if (!prev[gid]) return prev;
+              const next = { ...prev };
+              delete next[gid];
+              return next;
+            });
+          } else if (d.scope === "guild" && Array.isArray(d.channel_ids)) {
+            const ids = new Set(d.channel_ids);
+            setUnreadChannels((prev) => {
+              const next = { ...prev };
+              for (const cid of ids) delete next[cid];
+              return next;
+            });
+            setMentionChannels((prev) => {
+              const next = { ...prev };
+              for (const cid of ids) delete next[cid];
+              return next;
+            });
+          }
+        },
+      ),
+    [],
+  );
+
+  useEffect(
+    () =>
+      on("group.created", (g: DmGroup) => {
+        setDmGroups((prev) => (prev.some((x) => x.id === g.id) ? prev.map((x) => (x.id === g.id ? g : x)) : [g, ...prev]));
+      }),
+    [],
+  );
+  useEffect(
+    () =>
+      on("group.updated", (g: DmGroup) => {
+        setDmGroups((prev) => prev.map((x) => (x.id === g.id ? g : x)));
+      }),
+    [],
+  );
+  useEffect(
+    () =>
+      on("group.deleted", (d: { id: string; kicked?: boolean }) => {
+        setDmGroups((prev) => prev.filter((x) => x.id !== d.id));
+        if (activeGroupId === d.id) {
+          setActiveGroupId(null);
+          if (homeTab === "group") setHomeTab("friends");
+        }
+        if (d.kicked) toast("You were removed from a group DM", "error");
+      }),
+    [activeGroupId, homeTab],
+  );
+  useEffect(
+    () =>
+      on("group.message", (m: GroupMessage) => {
+        setDmGroups((prev) =>
+          prev.map((g) => (g.id === m.group_id ? { ...g, last_message_at: Math.max(g.last_message_at, m.created_at) } : g)),
+        );
+        if (m.author_id === user.id) return;
+        const viewing = section === "home" && homeTab === "group" && activeGroupId === m.group_id;
+        if (viewing) {
+          void ackGroup(m.group_id, m.id).catch(() => {});
+          return;
+        }
+        setUnreadGroups((prev) => ({ ...prev, [m.group_id]: (prev[m.group_id] ?? 0) + 1 }));
+        if (!v.deafened) playMessageSound();
+        const isEnc = (m.encryption_version ?? 0) === 1;
+        notifyDesktop(
+          `Group message from ${m.author}`,
+          isEnc ? "🔒 Post-Quantum Encrypted Message" : m.content || "Sent an attachment",
+        );
+      }),
+    [activeGroupId, homeTab, section, user.id, v.deafened],
   );
 
   useEffect(
@@ -626,37 +846,92 @@ export function Shell({
     () =>
       on("message", (m: Message) => {
         if (m.author_id === user.id) return;
-        const mentioned = mentionsUser(m.content, user.username);
-        const viewing = section === "guild" && guildView === "chat" && textChannel?.id === m.channel_id;
-        if (!viewing) {
+        const isEnc = (m.encryption_version ?? 0) === 1;
+        const mentioned = !isEnc && mentionsUser(m.content, user.username);
+        const viewing =
+          section === "guild" &&
+          ((guildView === "chat" && textChannel?.id === m.channel_id) ||
+            (guildView === "voice" && voiceChatOpen && v.channel?.id === m.channel_id));
+        if (viewing) {
+          void ackChannel(m.channel_id, m.id).catch(() => {});
+        } else {
           setUnreadChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
+          if (mentioned) {
+            setMentionChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
+          }
         }
         if (mentioned) {
           if (!v.deafened) playMessageSound();
           notifyDesktop(`${m.author} mentioned you`, m.content || "Sent an attachment");
         } else if (!viewing && (document.hidden || !document.hasFocus())) {
           if (!v.deafened) playMessageSound();
+          if (isEnc) {
+            notifyDesktop(`Encrypted message from ${m.author}`, "🔒 Post-Quantum Encrypted Message");
+          }
         }
       }),
-    [guildView, section, textChannel?.id, user.id, user.username, v.deafened],
+    [guildView, section, textChannel?.id, user.id, user.username, v.channel?.id, v.deafened, voiceChatOpen],
   );
 
   useEffect(
     () =>
       on("dm.message", (m: DmMessage) => {
         if (m.sender_id === user.id) return;
+        const isEnc = (m.encryption_version ?? 0) === 1;
         const viewing = section === "home" && homeTab === "dm" && dmPeer?.id === m.sender_id;
         if (!v.deafened && (!viewing || document.hidden || !document.hasFocus())) {
           playMessageSound();
         }
-        notifyDesktop(`Message from ${m.sender}`, m.content || "Sent an attachment", () => {
-          openDm({ id: m.sender_id, username: m.sender });
-        });
-        if (viewing) return;
+        notifyDesktop(
+          `Message from ${m.sender}`,
+          isEnc ? "🔒 Post-Quantum Encrypted Message" : m.content || "Sent an attachment",
+          () => {
+            openDm({ id: m.sender_id, username: m.sender });
+          },
+        );
+        if (viewing) {
+          void ackDm(m.sender_id, m.id).catch(() => {});
+          return;
+        }
         setUnreadDms((prev) => ({ ...prev, [m.sender_id]: (prev[m.sender_id] ?? 0) + 1 }));
-        toast(`New message from ${m.sender}`);
+        toast(isEnc ? `New encrypted message from ${m.sender}` : `New message from ${m.sender}`);
       }),
     [dmPeer?.id, homeTab, section, user.id, v.deafened],
+  );
+
+  useEffect(() => {
+    const activeCid =
+      section === "guild"
+        ? guildView === "chat"
+          ? textChannel?.id
+          : voiceChatOpen
+            ? v.channel?.id
+            : null
+        : null;
+    if (!activeCid) return;
+    if (unreadChannels[activeCid] || mentionChannels[activeCid]) {
+      setUnreadChannels((prev) => {
+        if (!prev[activeCid]) return prev;
+        const next = { ...prev };
+        delete next[activeCid];
+        return next;
+      });
+      setMentionChannels((prev) => {
+        if (!prev[activeCid]) return prev;
+        const next = { ...prev };
+        delete next[activeCid];
+        return next;
+      });
+      void ackChannel(activeCid).catch(() => {});
+    }
+  }, [guildView, mentionChannels, section, textChannel?.id, unreadChannels, v.channel?.id, voiceChatOpen]);
+
+  useEffect(
+    () =>
+      on("voice.track_rejected", (d: { reason?: string }) => {
+        toast(d.reason || "Video stream exceeds maximum resolution", "error");
+      }),
+    [],
   );
 
   useEffect(() => {
@@ -741,7 +1016,19 @@ export function Shell({
     return m;
   }, [presence]);
 
-  function selectGuild(id: string) {
+  function selectGuild(id: string, explicitNodeId?: string) {
+    const target = guilds.find((g) => g.id === id);
+    const targetNodeId = explicitNodeId ?? target?._nodeId;
+    if (targetNodeId) {
+      const targetNode = nodeManager.getNode(targetNodeId);
+      if (targetNode && targetNode.status === "offline") {
+        toast(`Node "${nodeManager.nodeDisplayName(targetNode)}" is currently offline — your other nodes remain active`, "error");
+        return;
+      }
+      if (targetNode && targetNode.id !== nodeManager.getActiveNodeId()) {
+        nodeManager.setActiveNode(targetNode.id);
+      }
+    }
     setGuildId(id);
     setSection("guild");
     setGuildView("chat");
@@ -765,6 +1052,13 @@ export function Shell({
       delete next[c.id];
       return next;
     });
+    setMentionChannels((prev) => {
+      if (!prev[c.id]) return prev;
+      const next = { ...prev };
+      delete next[c.id];
+      return next;
+    });
+    void ackChannel(c.id).catch(() => {});
   }
 
   function openVoice(c: Channel, password?: string) {
@@ -776,7 +1070,7 @@ export function Shell({
     setGuildView("voice");
     setSearchOpen(false);
     setMobileNav(false);
-    void voice.join(c, password);
+    void voice.join(c, password, guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined, Boolean(guild?.is_encrypted));
   }
 
   function openDm(peer: User) {
@@ -791,6 +1085,24 @@ export function Shell({
       delete next[peer.id];
       return next;
     });
+    if (peer.id !== user.id) {
+      void ackDm(peer.id).catch(() => {});
+    }
+  }
+
+  function openGroup(grp: DmGroup) {
+    setActiveGroupId(grp.id);
+    setSection("home");
+    setHomeTab("group");
+    setSearchOpen(false);
+    setMobileNav(false);
+    setUnreadGroups((prev) => {
+      if (!prev[grp.id]) return prev;
+      const next = { ...prev };
+      delete next[grp.id];
+      return next;
+    });
+    void ackGroup(grp.id).catch(() => {});
   }
 
   function openCreateChannel(kind: "text" | "voice", categoryId = "") {
@@ -800,7 +1112,9 @@ export function Shell({
   }
 
   const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
-  const homeBadge = totalUnreadDms + friends.incoming.length;
+  const totalUnreadGroups = Object.values(unreadGroups).reduce((a, b) => a + b, 0);
+  const homeBadge = totalUnreadDms + totalUnreadGroups + friends.incoming.length;
+  const activeGroup = dmGroups.find((g) => g.id === activeGroupId) ?? null;
 
   const sortedFriends = useMemo(
     () => [...friends.friends].sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username)),
@@ -839,7 +1153,17 @@ export function Shell({
 
   const serverMenuItems = useMemo<MenuItem[]>(() => {
     if (!guild) return [];
-    const items: MenuItem[] = [];
+    const items: MenuItem[] = [
+      {
+        label: "Mark Server as Read",
+        icon: <CheckCheck size={14} strokeWidth={1.8} />,
+        onSelect: () => {
+          void ackGuild(guild.id)
+            .then(() => toast(`Marked "${guild.name}" as read`))
+            .catch((e) => toast((e as Error).message, "error"));
+        },
+      },
+    ];
     if (guild.invite_code) {
       items.push({
         label: `Copy invite (${guild.invite_code})`,
@@ -1222,6 +1546,7 @@ export function Shell({
               {topRole?.icon && <span className="role-ico-inline">{topRole.icon}</span>}
               {m.username}
             </b>
+            {m.is_bot && <span className="bot-tag">BOT</span>}
             {m.role !== "member" && (
               <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
             )}
@@ -1451,6 +1776,17 @@ export function Shell({
           openContextMenu(e, [
             { kind: "header", label: `#${c.name}` },
             { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
+            ...(unread > 0 || (mentionChannels[c.id] ?? 0) > 0
+              ? [
+                  {
+                    label: "Mark as Read",
+                    icon: <CheckCheck size={14} strokeWidth={1.8} />,
+                    onSelect: () => {
+                      void ackChannel(c.id).catch(() => {});
+                    },
+                  },
+                ]
+              : []),
             {
               label: "Copy Channel Name",
               icon: <Copy size={14} strokeWidth={1.8} />,
@@ -1501,7 +1837,13 @@ export function Shell({
         <button type="button" className="chan-btn" onClick={() => openText(c)}>
           <Hash size={16} strokeWidth={1.8} />
           <span className="nav-label">{c.name}</span>
-          {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+          {(mentionChannels[c.id] ?? 0) > 0 ? (
+            <span className="badge" title={`${mentionChannels[c.id]} mention(s)`}>
+              @{mentionChannels[c.id] > 99 ? "99+" : mentionChannels[c.id]}
+            </span>
+          ) : unread > 0 ? (
+            <span className="badge">{unread > 99 ? "99+" : unread}</span>
+          ) : null}
         </button>
         {canManageChannels && guild && (
           <div className="chan-acts">
@@ -1543,8 +1885,21 @@ export function Shell({
     const inside = byChannel.get(c.id) ?? [];
     const here = v.channel?.id === c.id && v.status !== "idle";
     const isAfk = guild?.afk_channel_id === c.id;
+    const unread = unreadChannels[c.id] ?? 0;
+    const mentions = mentionChannels[c.id] ?? 0;
+    const chatSel = guildView === "chat" && textChannel?.id === c.id;
     const isDraggingThis = dragging?.kind === "channel" && dragging.id === c.id;
     const hint = dropHint?.targetType === "channel" && dropHint.targetId === c.id ? dropHint.position : null;
+    const openVoiceTextChat = () => {
+      if (here) {
+        setGuildView("voice");
+        setVoiceChatOpen(true);
+      } else {
+        setTextId(c.id);
+        setGuildView("chat");
+      }
+      setMobileNav(false);
+    };
     return (
       <div key={c.id}>
         <div
@@ -1603,7 +1958,8 @@ export function Shell({
           onDragEnd={clearDrag}
           className={
             "chan-row" +
-            (here && guildView === "voice" ? " sel" : "") +
+            ((here && guildView === "voice") || chatSel ? " sel" : "") +
+            (unread > 0 ? " unread" : "") +
             (canManageChannels ? " draggable" : "") +
             (isDraggingThis ? " dragging" : "") +
             (hint ? ` drop-${hint}` : "")
@@ -1616,6 +1972,32 @@ export function Shell({
                 icon: <Volume2 size={14} strokeWidth={1.8} />,
                 onSelect: () => (here ? setGuildView("voice") : openVoice(c)),
               },
+              {
+                label: "Open Voice Text Chat",
+                icon: <MessageSquare size={14} strokeWidth={1.8} />,
+                onSelect: openVoiceTextChat,
+              },
+              ...(unread > 0 || mentions > 0
+                ? [
+                    {
+                      label: "Mark as Read",
+                      icon: <CheckCheck size={14} strokeWidth={1.8} />,
+                      onSelect: () => {
+                        setUnreadChannels((prev) => {
+                          const next = { ...prev };
+                          delete next[c.id];
+                          return next;
+                        });
+                        setMentionChannels((prev) => {
+                          const next = { ...prev };
+                          delete next[c.id];
+                          return next;
+                        });
+                        void ackChannel(c.id).catch(() => {});
+                      },
+                    },
+                  ]
+                : []),
               ...(canManageChannels && guild
                 ? [
                     "separator" as const,
@@ -1669,39 +2051,54 @@ export function Shell({
             {c.user_limit && c.user_limit > 0 ? (
               <span className="chan-limit-tag">{inside.length}/{c.user_limit}</span>
             ) : null}
+            {mentions > 0 ? (
+              <span className="badge">{mentions > 99 ? "99+" : mentions}</span>
+            ) : unread > 0 ? (
+              <span className="unread-dot" aria-label={`${unread} unread`} />
+            ) : null}
           </button>
-          {canManageChannels && guild && (
-            <div className="chan-acts">
-              <button
-                type="button"
-                title="Voice settings & permissions"
-                aria-label={`Settings for ${c.name}`}
-                onClick={() => setEditingChannel(c)}
-              >
-                <SlidersHorizontal size={13} strokeWidth={1.8} />
-              </button>
-              <button
-                type="button"
-                className="danger"
-                title="Delete channel"
-                aria-label={`Delete ${c.name}`}
-                onClick={() =>
-                  setConfirm({
-                    title: `Delete ${c.name}?`,
-                    description: "This voice channel will be permanently removed.",
-                    confirmLabel: "Delete channel",
-                    destructive: true,
-                    run: async () => {
-                      await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
-                      toast("Channel deleted");
-                    },
-                  })
-                }
-              >
-                <Trash2 size={13} strokeWidth={1.8} />
-              </button>
-            </div>
-          )}
+          <div className="chan-acts">
+            <button
+              type="button"
+              title="Open voice text chat"
+              aria-label={`Open text chat for ${c.name}`}
+              onClick={openVoiceTextChat}
+            >
+              <MessageSquare size={13} strokeWidth={1.8} />
+            </button>
+            {canManageChannels && guild && (
+              <>
+                <button
+                  type="button"
+                  title="Voice settings & permissions"
+                  aria-label={`Settings for ${c.name}`}
+                  onClick={() => setEditingChannel(c)}
+                >
+                  <SlidersHorizontal size={13} strokeWidth={1.8} />
+                </button>
+                <button
+                  type="button"
+                  className="danger"
+                  title="Delete channel"
+                  aria-label={`Delete ${c.name}`}
+                  onClick={() =>
+                    setConfirm({
+                      title: `Delete ${c.name}?`,
+                      description: "This voice channel will be permanently removed.",
+                      confirmLabel: "Delete channel",
+                      destructive: true,
+                      run: async () => {
+                        await api(`/guilds/${guild.id}/channels/${c.id}`, "DELETE");
+                        toast("Channel deleted");
+                      },
+                    })
+                  }
+                >
+                  <Trash2 size={13} strokeWidth={1.8} />
+                </button>
+              </>
+            )}
+          </div>
         </div>
         {inside.map((p) => {
           const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
@@ -1868,12 +2265,20 @@ export function Shell({
 
         <div className="rail-guilds">
           {orderedGuilds.map((g) => {
-            const gIcon = guildIconUrl(g.id, g.icon_updated_at);
+            const gNode = g._nodeId ? nodes.find((n) => n.id === g._nodeId) : activeNode;
+            const gOffline = gNode?.status === "offline";
+            const gIcon = guildIconUrl(g.id, g.icon_updated_at, g._nodeId);
             const isDraggingGuild = dragging?.kind === "guild" && dragging.id === g.id;
             const gHint = dropHint?.targetType === "guild" && dropHint.targetId === g.id ? dropHint.position : null;
+            const showNodeTag = nodes.length > 1 || Boolean(gNode?.countryCode);
+            const nodeTag = gNode?.countryCode || (gNode ? nodeManager.nodeDisplayName(gNode).slice(0, 2).toUpperCase() : "");
+            const copyableInvite =
+              g.invite_code && gNode && nodes.length > 1
+                ? formatCrossNodeInvite(g.invite_code, gNode.url)
+                : g.invite_code;
             return (
               <div
-                key={g.id}
+                key={`${g._nodeId ?? "default"}:${g.id}`}
                 draggable
                 onDragStart={(e) => startDrag(e, { kind: "guild", id: g.id })}
                 onDragOver={(e) => {
@@ -1904,35 +2309,46 @@ export function Shell({
                   "rail-item" +
                   (section === "guild" && guildId === g.id ? " active" : "") +
                   (isDraggingGuild ? " dragging" : "") +
+                  (gOffline ? " node-offline" : "") +
                   (gHint ? ` drop-${gHint}` : "")
                 }
               >
                 <button
                   type="button"
                   className={"rail-btn" + (gIcon ? " has-icon" : "")}
-                  title={g.name}
+                  title={
+                    g.name +
+                    (g.is_encrypted ? " · PQ-E2EE" : "") +
+                    (gNode ? ` (${nodeManager.nodeDisplayName(gNode)}${gOffline ? " · Offline" : ""})` : "")
+                  }
                   aria-label={g.name}
-                  onClick={() => selectGuild(g.id)}
+                  onClick={() => selectGuild(g.id, g._nodeId)}
                   onContextMenu={(e) => {
-                    const isOwner = g.owner_id === user.id;
+                    const nodeUserId = gNode?.user?.id ?? user.id;
+                    const isOwner = g.owner_id === nodeUserId;
                     openContextMenu(e, [
-                      { kind: "header", label: g.is_primary ? `${g.name} (Main Hub)` : g.name },
-                      ...(g.invite_code
+                      {
+                        kind: "header",
+                        label:
+                          (g.is_primary ? `${g.name} (Main Hub)` : g.name) +
+                          (gNode && nodes.length > 1 ? ` · ${nodeManager.nodeDisplayName(gNode)}` : ""),
+                      },
+                      ...(copyableInvite
                         ? [
                             {
-                              label: `Copy Invite (${g.invite_code})`,
+                              label: `Copy Invite (${copyableInvite})`,
                               icon: <Copy size={14} strokeWidth={1.8} />,
-                              onSelect: () => { void navigator.clipboard?.writeText(g.invite_code); toast("Invite code copied"); },
+                              onSelect: () => { void navigator.clipboard?.writeText(copyableInvite); toast("Invite code copied"); },
                             },
                           ]
                         : []),
-                      ...(isOwner
+                      ...(isOwner && !gOffline
                         ? [
                             {
                               label: "Server Settings",
                               icon: <Settings size={14} strokeWidth={1.8} />,
                               onSelect: () => {
-                                selectGuild(g.id);
+                                selectGuild(g.id, g._nodeId);
                                 setServerSettingsTab("overview");
                               },
                             },
@@ -1940,7 +2356,7 @@ export function Shell({
                               label: "Roles & Permissions",
                               icon: <Shield size={14} strokeWidth={1.8} />,
                               onSelect: () => {
-                                selectGuild(g.id);
+                                selectGuild(g.id, g._nodeId);
                                 setServerSettingsTab("roles");
                               },
                             },
@@ -1948,7 +2364,7 @@ export function Shell({
                               label: "Security & Limits",
                               icon: <Lock size={14} strokeWidth={1.8} />,
                               onSelect: () => {
-                                selectGuild(g.id);
+                                selectGuild(g.id, g._nodeId);
                                 setServerSettingsTab("security");
                               },
                             },
@@ -1967,8 +2383,9 @@ export function Shell({
                                 confirmLabel: "Delete server",
                                 destructive: true,
                                 run: async () => {
-                                  await api(`/guilds/${g.id}`, "DELETE");
+                                  await (g._nodeId ? nodeApi(g._nodeId, `/guilds/${g.id}`, "DELETE") : api(`/guilds/${g.id}`, "DELETE"));
                                   toast("Server deleted");
+                                  void loadGuilds();
                                 },
                               }),
                           }
@@ -1983,8 +2400,9 @@ export function Shell({
                                 confirmLabel: "Leave server",
                                 destructive: true,
                                 run: async () => {
-                                  await api(`/guilds/${g.id}/leave`, "POST");
+                                  await (g._nodeId ? nodeApi(g._nodeId, `/guilds/${g.id}/leave`, "POST") : api(`/guilds/${g.id}/leave`, "POST"));
                                   toast(`Left ${g.name}`);
+                                  void loadGuilds();
                                 },
                               }),
                           },
@@ -1995,6 +2413,14 @@ export function Shell({
                     <img className="rail-icon" src={gIcon} alt={g.name} />
                   ) : (
                     g.name.slice(0, 2).toUpperCase()
+                  )}
+                  {g.is_encrypted && (
+                    <span className="rail-e2ee-pill" title="Post-Quantum End-to-End Encrypted">
+                      <Lock size={9} strokeWidth={2.5} />
+                    </span>
+                  )}
+                  {showNodeTag && nodeTag && (
+                    <span className={"rail-node-pill" + (gOffline ? " off" : "")}>{nodeTag}</span>
                   )}
                 </button>
               </div>
@@ -2015,6 +2441,24 @@ export function Shell({
             </button>
           </div>
         </div>
+
+        <div className="rail-foot">
+          <div className="rail-sep" />
+          <div className="rail-item">
+            <button
+              type="button"
+              className={"rail-btn nodes-btn" + (nodes.some((n) => n.status === "offline") ? " has-offline" : "")}
+              title={`Network Nodes (${nodes.filter((n) => n.status === "online").length}/${nodes.length} online)`}
+              aria-label="Manage Network Nodes"
+              onClick={() => setDialog("nodes")}
+            >
+              <Globe size={19} strokeWidth={1.9} />
+              <span className={"rail-nodes-count" + (nodes.some((n) => n.status === "offline") ? " warn" : "")}>
+                {nodes.length}
+              </span>
+            </button>
+          </div>
+        </div>
       </nav>
 
       {/* 2. Context Sidebar (Home DMs or Server Channels) */}
@@ -2024,7 +2468,42 @@ export function Shell({
           <>
             <div className="side-head">
               <span className="side-title">Home</span>
+              {activeNode && (
+                <button
+                  type="button"
+                  className="node-head-chip"
+                  title="Switch or manage network nodes"
+                  onClick={() => setDialog("nodes")}
+                >
+                  <span className={`node-dot ${activeNode.status}`} />
+                  <span>{activeNode.countryCode || nodeManager.nodeDisplayName(activeNode)}</span>
+                </button>
+              )}
             </div>
+            {nodes.filter((n) => Boolean(n.token)).length > 1 && (
+              <div className="home-node-tabs" role="tablist" aria-label="Switch node">
+                {nodes
+                  .filter((n) => Boolean(n.token))
+                  .map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      className={"home-node-tab" + (n.id === activeNodeId ? " active" : "") + (n.status === "offline" ? " off" : "")}
+                      onClick={() => {
+                        if (n.status === "offline") {
+                          toast(`Node "${nodeManager.nodeDisplayName(n)}" is offline`, "error");
+                          return;
+                        }
+                        nodeManager.setActiveNode(n.id);
+                        setDmPeer(null);
+                      }}
+                    >
+                      <span className={`node-dot ${n.status}`} />
+                      <span>{n.countryCode ? `${n.countryCode} · ` : ""}{nodeManager.nodeDisplayName(n)}</span>
+                    </button>
+                  ))}
+              </div>
+            )}
             <div className="side-scroll">
               <button
                 type="button"
@@ -2035,6 +2514,106 @@ export function Shell({
                 <span className="nav-label">Friends</span>
                 {friends.incoming.length > 0 && <span className="badge">{friends.incoming.length}</span>}
               </button>
+
+              <button
+                type="button"
+                className={"nav-row" + (section === "home" && homeTab === "dm" && dmPeer?.id === user.id ? " sel" : "")}
+                onClick={() => openDm({ id: user.id, username: user.username, avatar_updated_at: user.avatar_updated_at })}
+              >
+                <Bookmark size={17} strokeWidth={1.8} />
+                <span className="nav-label">Saved Messages</span>
+              </button>
+
+              <div className="sec-head">
+                <span>Group DMs</span>
+                <button
+                  type="button"
+                  className="sec-add"
+                  title="New Group DM"
+                  aria-label="New Group DM"
+                  onClick={() => setDialog("createGroup")}
+                >
+                  <Plus size={14} strokeWidth={2} />
+                </button>
+              </div>
+              {dmGroups.map((grp) => {
+                const unread = unreadGroups[grp.id] ?? 0;
+                const active = section === "home" && homeTab === "group" && activeGroupId === grp.id;
+                return (
+                  <button
+                    type="button"
+                    key={grp.id}
+                    className={"dm-row" + (active ? " sel" : "") + (unread > 0 ? " unread" : "")}
+                    onClick={() => openGroup(grp)}
+                    onContextMenu={(e) =>
+                      openContextMenu(e, [
+                        { kind: "header", label: grp.name },
+                        ...(unread > 0
+                          ? [
+                              {
+                                label: "Mark as Read",
+                                icon: <CheckCheck size={14} strokeWidth={1.8} />,
+                                onSelect: () => {
+                                  setUnreadGroups((prev) => {
+                                    const next = { ...prev };
+                                    delete next[grp.id];
+                                    return next;
+                                  });
+                                  void ackGroup(grp.id).catch(() => {});
+                                },
+                              },
+                            ]
+                          : []),
+                        {
+                          label: "Rename Group",
+                          icon: <Pencil size={14} strokeWidth={1.8} />,
+                          onSelect: () =>
+                            setRename({
+                              title: "Rename Group DM",
+                              initial: grp.name,
+                              save: async (name) => {
+                                const updated = await api<DmGroup>(`/groups/${grp.id}`, "PATCH", { name });
+                                setDmGroups((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                                toast("Group renamed");
+                              },
+                            }),
+                        },
+                        "separator",
+                        {
+                          label: "Leave Group",
+                          icon: <LogOut size={14} strokeWidth={1.8} />,
+                          destructive: true,
+                          onSelect: () =>
+                            setConfirm({
+                              title: `Leave "${grp.name}"?`,
+                              description: "You can be re-added later by a friend in the group.",
+                              confirmLabel: "Leave group",
+                              destructive: true,
+                              run: async () => {
+                                await api(`/groups/${grp.id}/members/${user.id}`, "DELETE");
+                                setDmGroups((prev) => prev.filter((x) => x.id !== grp.id));
+                                if (activeGroupId === grp.id) {
+                                  setActiveGroupId(null);
+                                  setHomeTab("friends");
+                                }
+                                toast(`Left ${grp.name}`);
+                              },
+                            }),
+                        },
+                      ])
+                    }
+                  >
+                    <span className="gdm-avatar-chip">{grp.name.slice(0, 2).toUpperCase()}</span>
+                    <div className="dm-meta">
+                      <span className="nav-label">{grp.name}</span>
+                      <small className="dm-sub">
+                        {grp.members.length} members{grp.is_encrypted ? " · PQ-E2EE" : ""}
+                      </small>
+                    </div>
+                    {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
+                  </button>
+                );
+              })}
 
               <div className="sec-head">
                 <span>Direct Messages</span>
@@ -2411,10 +2990,15 @@ export function Shell({
                     : v.serverMuted
                       ? "Server Muted"
                       : v.status === "connected"
-                        ? "Voice Connected"
+                        ? v.e2eeActive
+                          ? "Voice Connected (PQ-E2EE)"
+                          : "Voice Connected"
                         : "Connecting…"}
                 </b>
-                <small>{v.channel.name}</small>
+                <small>
+                  {v.channel.name}
+                  {v.e2eeActive && v.e2eeEpoch ? ` · Epoch #${v.e2eeEpoch}` : ""}
+                </small>
               </div>
             </button>
             <div className="dock-btns">
@@ -2576,32 +3160,129 @@ export function Shell({
       {/* 3. Main Workspace */}
       <main className="main">
         {section === "home" ? (
-          homeTab === "dm" && dmPeer ? (
+          homeTab === "group" && activeGroup ? (
             <>
               <header className="view-head">
                 <div className="head-title">
                   <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
                     <MenuIcon size={18} strokeWidth={1.8} />
                   </button>
-                  <button
-                    type="button"
-                    className="head-profile-btn"
-                    onClick={(e) => {
-                      const r = e.currentTarget.getBoundingClientRect();
-                      openProfileFor(dmPeer.id, dmPeer.username, { x: r.left, y: r.bottom + 8 });
-                    }}
-                  >
-                    <Avatar name={dmPeer.username} userId={dmPeer.id} avatarUpdatedAt={activeDmFriend?.avatar_updated_at ?? dmPeer.avatar_updated_at} size={26} online={activeDmFriend?.online} />
-                    <h2>{dmPeer.username}</h2>
-                  </button>
-                  <span className="head-meta" dir="auto">
-                    {activeDmFriend?.activity
-                      ? `Playing ${activeDmFriend.activity.name}`
-                      : activeDmFriend?.status_text || (activeDmFriend?.online ? "Online" : "Offline")}
+                  <span className="gdm-avatar-chip" style={{ width: 24, height: 24, fontSize: 10.5 }}>
+                    {activeGroup.name.slice(0, 2).toUpperCase()}
+                  </span>
+                  <h2>{activeGroup.name}</h2>
+                  <span className="head-meta">
+                    {activeGroup.members.length} members · {activeGroup.members.map((m) => m.username).join(", ")}
                   </span>
                 </div>
                 <div className="head-actions">
-                  {activeDmFriend?.online && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<UserPlus size={15} strokeWidth={1.8} />}
+                    title="Add friend to group"
+                    aria-label="Add friend to group"
+                    onClick={() => setDialog("addGroupMember")}
+                  >
+                    Add
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<Pencil size={15} strokeWidth={1.8} />}
+                    title="Rename group"
+                    aria-label="Rename group"
+                    onClick={() =>
+                      setRename({
+                        title: "Rename Group DM",
+                        initial: activeGroup.name,
+                        save: async (name) => {
+                          const updated = await api<DmGroup>(`/groups/${activeGroup.id}`, "PATCH", { name });
+                          setDmGroups((prev) => prev.map((x) => (x.id === updated.id ? updated : x)));
+                          toast("Group renamed");
+                        },
+                      })
+                    }
+                  />
+                  <Button
+                    size="sm"
+                    variant={searchOpen ? "secondary" : "ghost"}
+                    icon={<Search size={15} strokeWidth={1.8} />}
+                    title="Search messages (Ctrl+F)"
+                    aria-label="Search messages"
+                    onClick={() => setSearchOpen((o) => !o)}
+                  />
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<LogOut size={15} strokeWidth={1.8} />}
+                    title="Leave group"
+                    aria-label="Leave group"
+                    onClick={() =>
+                      setConfirm({
+                        title: `Leave "${activeGroup.name}"?`,
+                        description: "You can be re-added later by a friend in the group.",
+                        confirmLabel: "Leave group",
+                        destructive: true,
+                        run: async () => {
+                          await api(`/groups/${activeGroup.id}/members/${user.id}`, "DELETE");
+                          setDmGroups((prev) => prev.filter((x) => x.id !== activeGroup.id));
+                          setActiveGroupId(null);
+                          setHomeTab("friends");
+                          toast(`Left ${activeGroup.name}`);
+                        },
+                      })
+                    }
+                  />
+                </div>
+              </header>
+              <GroupDmView
+                group={activeGroup}
+                selfId={user.id}
+                selfName={user.username}
+                avatarVersions={avatarVersions}
+                searchOpen={searchOpen}
+                onSetSearchOpen={setSearchOpen}
+                onOpenProfile={openProfileFor}
+                onOpenSecurity={() => setDialog("security")}
+              />
+            </>
+          ) : homeTab === "dm" && dmPeer ? (
+            <>
+              <header className="view-head">
+                <div className="head-title">
+                  <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
+                    <MenuIcon size={18} strokeWidth={1.8} />
+                  </button>
+                  {dmPeer.id === user.id ? (
+                    <>
+                      <Bookmark size={18} strokeWidth={1.9} />
+                      <h2>Saved Messages</h2>
+                      <span className="head-meta">Personal notes, code, LaTeX math &amp; files</span>
+                    </>
+                  ) : (
+                    <>
+                      <button
+                        type="button"
+                        className="head-profile-btn"
+                        onClick={(e) => {
+                          const r = e.currentTarget.getBoundingClientRect();
+                          openProfileFor(dmPeer.id, dmPeer.username, { x: r.left, y: r.bottom + 8 });
+                        }}
+                      >
+                        <Avatar name={dmPeer.username} userId={dmPeer.id} avatarUpdatedAt={activeDmFriend?.avatar_updated_at ?? dmPeer.avatar_updated_at} size={26} online={activeDmFriend?.online} />
+                        <h2>{dmPeer.username}</h2>
+                      </button>
+                      <span className="head-meta" dir="auto">
+                        {activeDmFriend?.activity
+                          ? `Playing ${activeDmFriend.activity.name}`
+                          : activeDmFriend?.status_text || (activeDmFriend?.online ? "Online" : "Offline")}
+                      </span>
+                    </>
+                  )}
+                </div>
+                <div className="head-actions">
+                  {dmPeer.id !== user.id && activeDmFriend?.online && (
                     <>
                       <Button
                         size="sm"
@@ -2629,7 +3310,7 @@ export function Shell({
                     aria-label="Search messages"
                     onClick={() => setSearchOpen((o) => !o)}
                   />
-                  {activeDmFriend && activeDmFriend.close && activeDmFriend.close_back && activeDmFriend.online && (
+                  {dmPeer.id !== user.id && activeDmFriend && activeDmFriend.close && activeDmFriend.close_back && activeDmFriend.online && (
                     <Button
                       size="sm"
                       variant="primary"
@@ -2649,6 +3330,7 @@ export function Shell({
                 searchOpen={searchOpen}
                 onSetSearchOpen={setSearchOpen}
                 onOpenProfile={openProfileFor}
+                onOpenSecurity={() => setDialog("security")}
               />
             </>
           ) : (
@@ -2661,17 +3343,62 @@ export function Shell({
             />
           )
         ) : guildView === "voice" && v.channel ? (
-          <VoiceView
-            voiceChannels={voiceChannels}
-            presence={presence}
-            members={members}
-            myPerms={myPerms}
-            onModerate={moderateVoice}
-            onOpenProfile={openProfileFor}
-            onOpenSoundboard={() => setSoundboardOpen(true)}
-            onOpenWhisper={() => setWhisperOpen(true)}
-            onOpenStreamPicker={() => setStreamPickerOpen(true)}
-          />
+          <div className="voice-split">
+            <VoiceView
+              voiceChannels={voiceChannels}
+              presence={presence}
+              members={members}
+              myPerms={myPerms}
+              chatOpen={voiceChatOpen}
+              chatUnread={(mentionChannels[v.channel.id] ?? 0) || (unreadChannels[v.channel.id] ?? 0)}
+              onToggleChat={() => setVoiceChatOpen((o) => !o)}
+              onModerate={moderateVoice}
+              onOpenProfile={openProfileFor}
+              onOpenSoundboard={() => setSoundboardOpen(true)}
+              onOpenWhisper={() => setWhisperOpen(true)}
+              onOpenStreamPicker={() => setStreamPickerOpen(true)}
+            />
+            {voiceChatOpen && (
+              <aside className="voice-chat-pane" aria-label="Voice channel text chat">
+                <header className="voice-chat-head">
+                  <div className="voice-chat-title">
+                    <MessageSquare size={15} strokeWidth={1.9} />
+                    <b>{v.channel.name}</b>
+                    <span>Text-in-Voice</span>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    title="Close Voice Chat"
+                    aria-label="Close Voice Chat"
+                    onClick={() => setVoiceChatOpen(false)}
+                  >
+                    ✕
+                  </Button>
+                </header>
+                <ChatView
+                  channel={v.channel}
+                  guildId={guild?.id}
+                  nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
+                  isEncrypted={Boolean(guild?.is_encrypted)}
+                  onOpenSecurity={() => setDialog("security")}
+                  selfId={user.id}
+                  selfName={user.username}
+                  canModerate={canManageMessages}
+                  mentionUsers={members}
+                  avatarVersions={avatarVersions}
+                  guildEmojis={emojis}
+                  guildStickers={stickers}
+                  pinsOpen={false}
+                  onClosePins={() => {}}
+                  onOpenThread={setActiveThread}
+                  searchOpen={false}
+                  onSetSearchOpen={() => {}}
+                  onOpenProfile={openProfileFor}
+                />
+              </aside>
+            )}
+          </div>
         ) : textChannel ? (
           <>
             <header className="view-head">
@@ -2679,8 +3406,14 @@ export function Shell({
                 <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={() => setMobileNav(true)}>
                   <MenuIcon size={18} strokeWidth={1.8} />
                 </button>
-                <Hash size={18} strokeWidth={1.8} />
+                {textChannel.kind === "voice" ? <Volume2 size={18} strokeWidth={1.8} /> : <Hash size={18} strokeWidth={1.8} />}
                 <h2>{textChannel.name}</h2>
+                {textChannel.kind === "voice" && (
+                  <span className="slowmode-pill" title="Text chat attached to this voice channel">
+                    <MessageSquare size={12} strokeWidth={2} />
+                    <span>Voice Chat</span>
+                  </span>
+                )}
                 {textChannel.slowmode_secs && textChannel.slowmode_secs > 0 ? (
                   <span className="slowmode-pill" title="Channel slowmode is active">
                     <Clock size={12} strokeWidth={2} />
@@ -2696,6 +3429,32 @@ export function Shell({
                 ) : null}
               </div>
               <div className="head-actions">
+                {textChannel.kind === "voice" && (
+                  <Button
+                    size="sm"
+                    variant={v.channel?.id === textChannel.id && v.status !== "idle" ? "secondary" : "primary"}
+                    icon={<Volume2 size={14} strokeWidth={1.8} />}
+                    onClick={() =>
+                      v.channel?.id === textChannel.id && v.status !== "idle"
+                        ? setGuildView("voice")
+                        : openVoice(textChannel)
+                    }
+                  >
+                    {v.channel?.id === textChannel.id && v.status !== "idle" ? "Open Voice Room" : "Join Voice"}
+                  </Button>
+                )}
+                {guild?.is_encrypted && (
+                  <Button
+                    size="sm"
+                    variant="ghost"
+                    icon={<Lock size={15} strokeWidth={2} style={{ color: "#23a55a" }} />}
+                    title="Post-Quantum E2EE Security, Safety Numbers & Device Approvals"
+                    aria-label="PQ-E2EE Security"
+                    onClick={() => setDialog("security")}
+                  >
+                    PQ-E2EE
+                  </Button>
+                )}
                 <Button
                   size="sm"
                   variant={pinsOpen ? "secondary" : "ghost"}
@@ -2725,6 +3484,10 @@ export function Shell({
             <div className="guild-split">
               <ChatView
                 channel={textChannel}
+                guildId={guild?.id}
+                nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
+                isEncrypted={Boolean(guild?.is_encrypted)}
+                onOpenSecurity={() => setDialog("security")}
                 selfId={user.id}
                 selfName={user.username}
                 canModerate={canManageMessages}
@@ -2742,6 +3505,8 @@ export function Shell({
               {activeThread ? (
                 <ThreadPanel
                   thread={activeThread}
+                  nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
+                  isEncrypted={Boolean(guild?.is_encrypted)}
                   selfName={user.username}
                   avatarVersions={avatarVersions}
                   guildEmojis={emojis}
@@ -2785,12 +3550,40 @@ export function Shell({
       <GuildDialog
         open={dialog === "guild"}
         quota={instancePolicy?.quota ?? null}
+        onOpenNodes={() => setDialog("nodes")}
         onClose={() => setDialog(null)}
-        onDone={(g) => {
+        onDone={(g, targetNodeId) => {
           setDialog(null);
+          if (targetNodeId && targetNodeId !== nodeManager.getActiveNodeId()) {
+            nodeManager.setActiveNode(targetNodeId);
+          }
           loadInstancePolicy();
-          void loadGuilds().then(() => selectGuild(g.id));
+          void loadGuilds().then(() => selectGuild(g.id, targetNodeId));
         }}
+      />
+      <NodeManagerModal
+        open={dialog === "nodes"}
+        onClose={() => setDialog(null)}
+        hasKeyIdentity
+        onKeyAuthNode={async (nid, preferredUsername) => {
+          await e2eeManager.authenticateNodeWithKey(nid, preferredUsername);
+        }}
+        onNodesChanged={() => {
+          void loadGuilds();
+          loadFriends();
+          loadInstancePolicy();
+        }}
+      />
+      <E2eeSecurityModal
+        open={dialog === "security"}
+        onClose={() => setDialog(null)}
+        nodeId={guild?._nodeId ?? activeNodeId ?? ""}
+        guild={guild}
+        channel={textChannel}
+        allTextChannelIds={channels.map((c) => c.id)}
+        canManage={Boolean(canManageServer || guild?.owner_id === user.id)}
+        selfUserId={user.id}
+        voiceEpochCode={v.e2eeActive ? v.e2eeCode : null}
       />
       <ChannelDialog
         open={dialog === "channel"}
@@ -2840,6 +3633,10 @@ export function Shell({
             destructive: true,
             run: async () => {
               await api(`/guilds/${guild.id}/members/${m.id}`, "DELETE");
+              if (guild.is_encrypted) {
+                const nid = guild._nodeId ?? activeNodeId;
+                if (nid) void e2eeManager.rotateGuildPcs(nid, guild.id, channels.map((c) => c.id)).catch(() => {});
+              }
               toast(`Kicked ${m.username}`);
             },
           });
@@ -2857,7 +3654,13 @@ export function Shell({
         guild={guild}
         onDone={() => {
           setBanTarget(null);
-          if (guild) void loadChannels(guild.id);
+          if (guild) {
+            if (guild.is_encrypted) {
+              const nid = guild._nodeId ?? activeNodeId;
+              if (nid) void e2eeManager.rotateGuildPcs(nid, guild.id, textChannels.map((c) => c.id)).catch(() => {});
+            }
+            void loadChannels(guild.id);
+          }
         }}
         onClose={() => setBanTarget(null)}
       />
@@ -2980,9 +3783,195 @@ export function Shell({
         onUpdateStatus={updateCustomStatus}
         onOpenSettings={() => setDialog("settings")}
       />
+      <CreateGroupDmModal
+        open={dialog === "createGroup"}
+        friends={sortedFriends}
+        onClose={() => setDialog(null)}
+        onCreated={(grp) => {
+          setDialog(null);
+          setDmGroups((prev) => (prev.some((x) => x.id === grp.id) ? prev : [grp, ...prev]));
+          openGroup(grp);
+        }}
+      />
+      <AddGroupMemberModal
+        open={dialog === "addGroupMember"}
+        group={activeGroup}
+        friends={sortedFriends}
+        onClose={() => setDialog(null)}
+        onUpdated={(grp) => {
+          setDialog(null);
+          setDmGroups((prev) => prev.map((x) => (x.id === grp.id ? grp : x)));
+        }}
+      />
       <CallLayer />
       <RemoteLayer />
     </div>
+  );
+}
+
+function CreateGroupDmModal({
+  open,
+  friends,
+  onClose,
+  onCreated,
+}: {
+  open: boolean;
+  friends: FriendsResponse["friends"];
+  onClose: () => void;
+  onCreated: (g: DmGroup) => void;
+}) {
+  const [name, setName] = useState("");
+  const [picked, setPicked] = useState<Set<string>>(new Set());
+  const [encrypted, setEncrypted] = useState(false);
+  const [busy, setBusy] = useState(false);
+
+  useEffect(() => {
+    if (open) {
+      setName("");
+      setPicked(new Set());
+      setEncrypted(false);
+    }
+  }, [open]);
+
+  async function submit() {
+    if (picked.size === 0 || busy) return;
+    setBusy(true);
+    try {
+      const grp = await api<DmGroup>("/groups", "POST", {
+        name: name.trim() || undefined,
+        member_ids: [...picked],
+        is_encrypted: encrypted,
+      });
+      toast(`Created group "${grp.name}"`);
+      onCreated(grp);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <Modal open={open} onClose={onClose} title="New Group DM" size="sm">
+      <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
+        <div className="field">
+          <label htmlFor="gdm-name-in">Group Name (optional)</label>
+          <Input
+            id="gdm-name-in"
+            placeholder="Defaults to member names…"
+            maxLength={64}
+            value={name}
+            onValueChange={setName}
+            autoFocus
+          />
+        </div>
+        <div className="field">
+          <label>Select Friends ({picked.size} selected)</label>
+          {friends.length === 0 ? (
+            <p className="set-hint">Add friends first to create a group DM.</p>
+          ) : (
+            <div className="gdm-friend-pick">
+              {friends.map((f) => {
+                const on = picked.has(f.id);
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    className={"assign-role-row" + (on ? " active" : "")}
+                    onClick={() =>
+                      setPicked((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(f.id)) next.delete(f.id);
+                        else if (next.size < 24) next.add(f.id);
+                        return next;
+                      })
+                    }
+                  >
+                    <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={24} online={f.online} />
+                    <span className="nav-label">{f.username}</span>
+                    <span className={"role-check" + (on ? " on" : "")}>
+                      {on && <Check size={12} strokeWidth={2.6} />}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
+        </div>
+        <div className="set-toggle">
+          <div>
+            <div className="set-title">Post-Quantum End-to-End Encryption</div>
+            <div className="set-hint">Encrypt group messages &amp; files with X-Wing (ML-KEM-768 + X25519).</div>
+          </div>
+          <Switch aria-label="Post-Quantum E2EE" checked={encrypted} onCheckedChange={setEncrypted} />
+        </div>
+        <div className="ui-dialog-actions">
+          <Button variant="ghost" onClick={onClose}>Cancel</Button>
+          <Button type="submit" variant="primary" loading={busy} disabled={picked.size === 0}>
+            Create Group ({picked.size + 1})
+          </Button>
+        </div>
+      </form>
+    </Modal>
+  );
+}
+
+function AddGroupMemberModal({
+  open,
+  group,
+  friends,
+  onClose,
+  onUpdated,
+}: {
+  open: boolean;
+  group: DmGroup | null;
+  friends: FriendsResponse["friends"];
+  onClose: () => void;
+  onUpdated: (g: DmGroup) => void;
+}) {
+  const [busyId, setBusyId] = useState<string | null>(null);
+  const existingIds = new Set((group?.members ?? []).map((m) => m.id));
+  const candidates = friends.filter((f) => !existingIds.has(f.id));
+
+  async function add(friendId: string) {
+    if (!group || busyId) return;
+    setBusyId(friendId);
+    try {
+      const updated = await api<DmGroup>(`/groups/${group.id}/members`, "POST", { user_id: friendId });
+      toast("Friend added to group");
+      onUpdated(updated);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  return (
+    <Modal open={open && !!group} onClose={onClose} title={group ? `Add Friend to ${group.name}` : "Add Friend"} size="sm">
+      <div className="modal-stack">
+        {candidates.length === 0 ? (
+          <p className="set-hint">All of your friends are already in this group.</p>
+        ) : (
+          <div className="gdm-friend-pick">
+            {candidates.map((f) => (
+              <div key={f.id} className="assign-role-row" style={{ justifyContent: "space-between" }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                  <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={24} online={f.online} />
+                  <span>{f.username}</span>
+                </div>
+                <Button size="sm" variant="primary" loading={busyId === f.id} onClick={() => void add(f.id)}>
+                  Add
+                </Button>
+              </div>
+            ))}
+          </div>
+        )}
+        <div className="ui-dialog-actions">
+          <Button variant="ghost" onClick={onClose}>Close</Button>
+        </div>
+      </div>
+    </Modal>
   );
 }
 
@@ -3093,16 +4082,25 @@ function BanMemberModal({
 function GuildDialog({
   open,
   quota,
+  onOpenNodes,
   onClose,
   onDone,
 }: {
   open: boolean;
   quota: UserServerQuota | null;
+  onOpenNodes: () => void;
   onClose: () => void;
-  onDone: (g: Guild) => void;
+  onDone: (g: Guild, nodeId?: string) => void;
 }) {
+  const { nodes, activeNodeId } = useNodes();
+  const authedNodes = useMemo(() => nodes.filter((n) => Boolean(n.token)), [nodes]);
+  const [targetNodeId, setTargetNodeId] = useState<string>(activeNodeId ?? "");
+  const [targetQuota, setTargetQuota] = useState<UserServerQuota | null>(quota);
+
   const [tab, setTab] = useState("create");
   const [name, setName] = useState("");
+  const [encrypted, setEncrypted] = useState(false);
+  const [admissionMode, setAdmissionMode] = useState<"admin_approve" | "signed_ticket">("admin_approve");
   const [code, setCode] = useState("");
   const [tplCode, setTplCode] = useState("");
   const [tplPreview, setTplPreview] = useState<ServerTemplate | null>(null);
@@ -3110,24 +4108,95 @@ function GuildDialog({
   const [loadingTpl, setLoadingTpl] = useState(false);
   const [busy, setBusy] = useState(false);
 
-  const canCreate = quota ? quota.can_create_servers : true;
-  const hubName = quota?.primary_guild_name || "the main server";
+  const effectiveNodeId =
+    targetNodeId && authedNodes.some((n) => n.id === targetNodeId)
+      ? targetNodeId
+      : (activeNodeId && authedNodes.some((n) => n.id === activeNodeId) ? activeNodeId : authedNodes[0]?.id ?? "");
+  const effectiveNode = authedNodes.find((n) => n.id === effectiveNodeId) ?? null;
+  const activeQuota = effectiveNodeId === activeNodeId ? (targetQuota ?? quota) : targetQuota;
+  const canCreate = activeQuota ? activeQuota.can_create_servers : true;
+  const hubName = activeQuota?.primary_guild_name || "the main server";
+  const supportsPqE2ee = effectiveNode ? effectiveNode.capabilities.includes("pq-e2ee-v1") : true;
+
+  useEffect(() => {
+    if (!open) return;
+    const defId = activeNodeId || authedNodes[0]?.id || "";
+    setTargetNodeId(defId);
+    setTargetQuota(quota);
+    setEncrypted(false);
+    setAdmissionMode("admin_approve");
+  }, [open, activeNodeId, authedNodes, quota]);
+
+  useEffect(() => {
+    if (!open || !effectiveNodeId) return;
+    let live = true;
+    nodeApi<InstancePolicyResponse>(effectiveNodeId, "/instance/policy")
+      .then((res) => {
+        if (live) setTargetQuota(res.quota);
+      })
+      .catch(() => {
+        if (live) setTargetQuota(null);
+      });
+    return () => { live = false; };
+  }, [open, effectiveNodeId]);
 
   useEffect(() => {
     if (open) {
-      setTab(quota && !quota.can_create_servers ? "join" : "create");
+      setTab(activeQuota && !activeQuota.can_create_servers ? "join" : "create");
     }
-  }, [open, quota]);
+  }, [open, activeQuota]);
 
-  async function run(p: Promise<Guild>) {
+  async function run(p: Promise<Guild>, nid?: string) {
     setBusy(true);
     try {
-      onDone(await p);
+      const g = await p;
+      onDone(g, nid ?? (effectiveNodeId || undefined));
       setName("");
       setCode("");
+      setEncrypted(false);
       setTplCode("");
       setTplPreview(null);
       setTplServerName("");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function joinWithCode() {
+    const parsed = parseInviteInput(code);
+    if (!parsed.code) return;
+    setBusy(true);
+    try {
+      let joinNodeId = effectiveNodeId;
+      if (parsed.nodeUrl) {
+        const existing = nodeManager.findNodeByUrl(parsed.nodeUrl);
+        if (existing) {
+          if (!existing.token) {
+            toast(`Please sign in to node "${nodeManager.nodeDisplayName(existing)}" first`, "error");
+            onOpenNodes();
+            return;
+          }
+          joinNodeId = existing.id;
+        } else {
+          const added = await nodeManager.addNode(parsed.nodeUrl, { activate: false });
+          toast(`Added node "${nodeManager.nodeDisplayName(added)}" — sign in to complete joining "${parsed.code}"`);
+          onOpenNodes();
+          return;
+        }
+      }
+      const g = await (joinNodeId
+        ? nodeApi<Guild>(joinNodeId, "/guilds/join", "POST", { code: parsed.code })
+        : api<Guild>("/guilds/join", "POST", { code: parsed.code }));
+      // Preserve optional out-of-band E2EE invite ticket in sessionStorage so E2EE handshake can present proof.
+      if (parsed.ticket) {
+        try {
+          sessionStorage.setItem(`tiscord.e2ee_ticket.${g.id}`, parsed.ticket);
+        } catch { /* ignore */ }
+      }
+      onDone(g, joinNodeId || undefined);
+      setCode("");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -3140,7 +4209,9 @@ function GuildDialog({
     setLoadingTpl(true);
     setTplPreview(null);
     try {
-      const t = await api<ServerTemplate>(`/templates/${encodeURIComponent(tplCode.trim())}`);
+      const t = await (effectiveNodeId
+        ? nodeApi<ServerTemplate>(effectiveNodeId, `/templates/${encodeURIComponent(tplCode.trim())}`)
+        : api<ServerTemplate>(`/templates/${encodeURIComponent(tplCode.trim())}`));
       setTplPreview(t);
       if (!tplServerName.trim()) setTplServerName(t.name);
     } catch (e) {
@@ -3150,28 +4221,50 @@ function GuildDialog({
     }
   }
 
-  const quotaBanner = quota ? (
-    quota.max_owned_servers < 0 ? (
+  const nodeSelector = authedNodes.length > 0 && (
+    <div className="field">
+      <div className="field-head-row">
+        <label>Host Node (Country / Region)</label>
+        <button type="button" className="link-btn" onClick={onOpenNodes}>
+          + Manage Nodes
+        </button>
+      </div>
+      <Select
+        aria-label="Host Node"
+        value={effectiveNodeId}
+        onValueChange={setTargetNodeId}
+        items={authedNodes.map((n) => ({
+          value: n.id,
+          label: `${n.countryCode ? `[${n.countryCode}] ` : ""}${nodeManager.nodeDisplayName(n)}${
+            n.latencyMs !== null ? ` · ${n.latencyMs}ms` : n.status === "offline" ? " · Offline" : ""
+          }`,
+        }))}
+      />
+    </div>
+  );
+
+  const quotaBanner = activeQuota ? (
+    activeQuota.max_owned_servers < 0 ? (
       <div className="quota-banner">
         <Crown size={14} strokeWidth={2} />
         <span>
-          {quota.is_instance_admin ? "Main Server Admin" : `Role in ${hubName}`} · Unlimited servers ({quota.owned_servers_count} owned)
+          {activeQuota.is_instance_admin ? "Main Server Admin" : `Role in ${hubName}`} · Unlimited servers ({activeQuota.owned_servers_count} owned)
         </span>
       </div>
-    ) : quota.can_create_servers ? (
+    ) : activeQuota.can_create_servers ? (
       <div className="quota-banner">
         <Shield size={14} strokeWidth={2} />
         <span>
-          Server Quota: <b>{quota.owned_servers_count} / {quota.max_owned_servers}</b> owned (via {hubName})
+          Server Quota: <b>{activeQuota.owned_servers_count} / {activeQuota.max_owned_servers}</b> owned (via {hubName})
         </span>
       </div>
     ) : (
       <div className="quota-banner blocked">
         <Lock size={14} strokeWidth={2} />
         <span>
-          {quota.max_owned_servers === 0
+          {activeQuota.max_owned_servers === 0
             ? `Creating servers is restricted by roles in ${hubName}. You can still join servers using an invite code.`
-            : `Server creation limit reached (${quota.owned_servers_count}/${quota.max_owned_servers}). Ask an admin in ${hubName} for a higher role.`}
+            : `Server creation limit reached (${activeQuota.owned_servers_count}/${activeQuota.max_owned_servers}). Ask an admin in ${hubName} for a higher role.`}
         </span>
       </div>
     )
@@ -3196,23 +4289,88 @@ function GuildDialog({
             className="modal-stack"
             onSubmit={(e) => {
               e.preventDefault();
-              if (canCreate && name.trim()) void run(api<Guild>("/guilds", "POST", { name: name.trim() }));
+              if (canCreate && name.trim()) {
+                const body = {
+                  name: name.trim(),
+                  is_encrypted: encrypted,
+                  e2ee_admission_mode: encrypted ? admissionMode : undefined,
+                };
+                void run(
+                  effectiveNodeId
+                    ? nodeApi<Guild>(effectiveNodeId, "/guilds", "POST", body)
+                    : api<Guild>("/guilds", "POST", body),
+                  effectiveNodeId || undefined,
+                );
+              }
             }}
           >
+            {nodeSelector}
             {quotaBanner}
             <div className="field">
               <label htmlFor="gname">Server name</label>
-              <Input id="gname" placeholder="e.g. Squad, Gaming, Study" value={name} onValueChange={setName} disabled={!canCreate} autoFocus />
+              <Input id="gname" placeholder="e.g. Squad IR, EU Gaming, Private" value={name} onValueChange={setName} disabled={!canCreate} autoFocus />
             </div>
-            <Button type="submit" variant="primary" loading={busy} disabled={!canCreate || !name.trim()} block>
-              {canCreate ? "Create Server" : "Creation Restricted"}
+
+            <label className={"e2ee-toggle-card" + (encrypted ? " on" : "") + (!supportsPqE2ee ? " disabled" : "")}>
+              <input
+                type="checkbox"
+                checked={encrypted}
+                disabled={!canCreate || !supportsPqE2ee}
+                onChange={(e) => setEncrypted(e.target.checked)}
+              />
+              <div className="e2ee-toggle-body">
+                <div className="e2ee-toggle-title">
+                  <Lock size={14} strokeWidth={2.2} />
+                  <strong>Post-Quantum End-to-End Encryption (PQ-E2EE)</strong>
+                </div>
+                <small>
+                  Encrypts messages, files &amp; voice on members' devices using X-Wing (ML-KEM-768 + X25519) &amp;
+                  AES-256-GCM. Unreadable even with root SSH access to the server. Permanent once enabled.
+                </small>
+              </div>
+            </label>
+
+            {encrypted && (
+              <div className="field">
+                <label>New Member Key Admission (SSH Attack Defense)</label>
+                <Select
+                  aria-label="Key admission policy"
+                  value={admissionMode}
+                  onValueChange={(v) => setAdmissionMode(v as "admin_approve" | "signed_ticket")}
+                  items={[
+                    { value: "admin_approve", label: "Admin Approval Required (Maximum Security)" },
+                    { value: "signed_ticket", label: "Out-of-Band Signed Invite Ticket (#ticket)" },
+                  ]}
+                />
+              </div>
+            )}
+
+            <Button type="submit" variant="primary" loading={busy} disabled={!canCreate || !name.trim() || effectiveNode?.status === "offline"} block>
+              {effectiveNode?.status === "offline"
+                ? "Selected Node Offline"
+                : canCreate
+                  ? encrypted
+                    ? "Create Encrypted Server"
+                    : "Create Server"
+                  : "Creation Restricted"}
             </Button>
           </form>
         ) : tab === "join" ? (
-          <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void run(api<Guild>("/guilds/join", "POST", { code: code.trim() })); }}>
+          <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void joinWithCode(); }}>
+            {nodeSelector}
             <div className="field">
-              <label htmlFor="gcode">Invite code</label>
-              <Input id="gcode" placeholder="e.g. a1b2c3d4" value={code} onValueChange={setCode} autoFocus />
+              <label htmlFor="gcode">Invite code or cross-node link</label>
+              <Input
+                id="gcode"
+                placeholder="a1b2c3d4 or a1b2c3d4@de.example.com"
+                value={code}
+                onValueChange={setCode}
+                autoFocus
+              />
+              <small className="set-hint">
+                Paste a plain code for the selected node, or a cross-node invite like <code>code@host</code> to join a
+                server in another region automatically.
+              </small>
             </div>
             <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()} block>Join Server</Button>
           </form>
@@ -3223,13 +4381,23 @@ function GuildDialog({
               e.preventDefault();
               if (tplPreview && tplServerName.trim()) {
                 if (canCreate) {
-                  void run(api<Guild>(`/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", { name: tplServerName.trim() }));
+                  void run(
+                    effectiveNodeId
+                      ? nodeApi<Guild>(effectiveNodeId, `/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", {
+                          name: tplServerName.trim(),
+                        })
+                      : api<Guild>(`/templates/${encodeURIComponent(tplPreview.code)}/apply`, "POST", {
+                          name: tplServerName.trim(),
+                        }),
+                    effectiveNodeId || undefined,
+                  );
                 }
               } else {
                 void previewTemplate();
               }
             }}
           >
+            {nodeSelector}
             {quotaBanner}
             <div className="field">
               <label htmlFor="tpl-code-in">Template code</label>

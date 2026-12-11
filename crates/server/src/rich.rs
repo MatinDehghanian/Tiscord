@@ -22,14 +22,14 @@ use crate::{
 
 pub const MAX_AVATAR_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ReplyRef {
     pub id: String,
     pub author: String,
     pub content: String,
 }
 
-#[derive(Serialize, Clone, Debug)]
+#[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct ReactionOut {
     pub emoji: String,
     pub count: usize,
@@ -217,14 +217,7 @@ pub async fn toggle_channel_reaction(
         "added": added,
         "count": count,
     });
-    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-        .bind(&guild_id)
-        .fetch_all(&s.db)
-        .await
-        .unwrap_or_default();
-    for (uid,) in members {
-        s.hub.send(&uid, "message.reaction", &payload).await;
-    }
+    crate::roles::broadcast_channel_viewers(&s, &guild_id, &channel, "message.reaction", &payload).await;
     Ok(Json(payload))
 }
 

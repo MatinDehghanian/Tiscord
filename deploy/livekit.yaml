@@ -1,5 +1,23 @@
 # LiveKit SFU config (https://docs.livekit.io/home/self-hosting/deployment/).
 # Replace the key/secret and set the same values in deploy/.env for tiscord-server.
+#
+# Post-Quantum E2EE Voice Note:
+#   In Encrypted Servers, clients encrypt every WebRTC audio/video/screen frame end-to-end
+#   with AES-256-GCM (SFrame, keys derived from X-Wing ML-KEM-768+X25519 epoch secrets).
+#   LiveKit acts strictly as a blind packet forwarder — even with root SSH access on this
+#   host, media frames cannot be decrypted.
+#
+# Restricted Networks / Iran CGNAT & UDP Throttling Resilience:
+#   If UDP is throttled or blocked on your network, enable LiveKit's built-in TURN/TLS
+#   server on port 443/5349 (using the certificate issued by Caddy or your CA):
+#
+#   turn:
+#     enabled: true
+#     domain: turn.example.com
+#     tls_port: 5349
+#     udp_port: 3478
+#     cert_file: /certs/turn.crt
+#     key_file: /certs/turn.key
 port: 7880
 rtc:
   tcp_port: 7881
@@ -8,3 +26,8 @@ rtc:
   use_external_ip: true
 keys:
   devkey: devsecretdevsecretdevsecretdevsecret
+# Voice-Ingress webhook pushing authoritative room/participant/track lifecycle events to tiscord-server:
+webhook:
+  api_key: devkey
+  urls:
+    - http://tiscord:8080/api/livekit/webhook

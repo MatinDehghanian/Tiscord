@@ -1,6 +1,8 @@
 import {
   ArrowRightLeft,
   HeadphoneOff,
+  Lock,
+  MessageSquare,
   MicOff,
   Monitor,
   MonitorOff,
@@ -230,6 +232,9 @@ export function VoiceView({
   presence,
   members,
   myPerms,
+  chatOpen,
+  chatUnread = 0,
+  onToggleChat,
   onModerate,
   onOpenProfile,
   onOpenSoundboard,
@@ -240,6 +245,9 @@ export function VoiceView({
   presence: VoiceMember[];
   members: Member[];
   myPerms: number;
+  chatOpen?: boolean;
+  chatUnread?: number;
+  onToggleChat?: () => void;
   onModerate: (userId: string, body: VoiceModPayload) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   onOpenSoundboard: () => void;
@@ -267,6 +275,16 @@ export function VoiceView({
           </span>
         </div>
         <div className="head-actions">
+          {v.e2eeActive && (
+            <div
+              className="node-tag pq"
+              style={{ padding: "5px 10px", fontSize: 12 }}
+              title={v.e2eeCode ? `Voice SFrame 256-bit Epoch #${v.e2eeEpoch} · Code: ${v.e2eeCode}` : "Post-Quantum E2EE Voice"}
+            >
+              <Lock size={13} strokeWidth={2.2} />
+              <span>PQ-E2EE Voice{v.e2eeEpoch ? ` #${v.e2eeEpoch}` : ""}</span>
+            </div>
+          )}
           {(v.serverMuted || v.serverDeafened || !v.canSpeak) && (
             <div className="v-enforced-pill">
               <ShieldAlert size={14} strokeWidth={2} />
@@ -305,6 +323,18 @@ export function VoiceView({
           >
             {v.sharing ? "Stop Stream" : "Stream"}
           </Button>
+          {onToggleChat && (
+            <Button
+              size="sm"
+              variant={chatOpen ? "primary" : "ghost"}
+              icon={<MessageSquare size={14} strokeWidth={1.8} />}
+              title={chatOpen ? "Hide Voice Text Chat" : "Open Voice Text Chat"}
+              aria-label={chatOpen ? "Hide Voice Text Chat" : "Open Voice Text Chat"}
+              onClick={onToggleChat}
+            >
+              Chat{!chatOpen && chatUnread > 0 ? ` (${chatUnread > 99 ? "99+" : chatUnread})` : ""}
+            </Button>
+          )}
         </div>
       </header>
 

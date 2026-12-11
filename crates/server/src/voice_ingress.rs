@@ -1,0 +1,227 @@
+//! LiveKit `voice-ingress` Webhook Receiver (`POST /api/livekit/webhook`).
+//! - Cryptographically verifies LiveKit `Authorization` JWT + body SHA-256 digest using
+//!   `livekit_api::webhooks::WebhookReceiver` (`TokenVerifier`).
+//! - Authoritatively reconciles `Hub` guild voice presence on `participant_joined`,
+//!   `participant_left`, `participant_connection_aborted`, and `room_finished` (eliminating
+//!   "ghost" voice members when a client crashes or loses network abruptly).
+//! - Finalizes 1-on-1 DM calls (`call-<id>`) on `participant_left` / `room_finished` and records
+//!   call duration / missed-call summary messages.
+//! - Enforces anti-DoS video track resolution bounds (`<= 3840x2160` 4K UHD) on `track_published`.
+
+use axum::{
+    Json,
+    extract::State,
+    http::HeaderMap,
+};
+use livekit_api::{access_token::TokenVerifier, webhooks::WebhookReceiver};
+use serde_json::{Value, json};
+
+use crate::{
+    AppState,
+    error::{ApiError, ApiResult},
+};
+
+pub const MAX_VIDEO_WIDTH: u32 = 3840;
+pub const MAX_VIDEO_HEIGHT: u32 = 2160;
+
+fn extract_webhook_jwt(headers: &HeaderMap) -> ApiResult<&str> {
+    let raw = headers
+        .get("authorization")
+        .ok_or(ApiError::Unauthorized)?
+        .to_str()
+        .map_err(|_| ApiError::Unauthorized)?
+        .trim();
+    if raw.is_empty() {
+        return Err(ApiError::Unauthorized);
+    }
+    if let Some(rest) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
+        let t = rest.trim();
+        if t.is_empty() {
+            return Err(ApiError::Unauthorized);
+        }
+        Ok(t)
+    } else {
+        Ok(raw)
+    }
+}
+
+pub async fn handle_livekit_webhook(
+    State(s): State<AppState>,
+    headers: HeaderMap,
+    body: String,
+) -> ApiResult<Json<Value>> {
+    let auth_jwt = extract_webhook_jwt(&headers)?;
+    let verifier =
+        TokenVerifier::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret);
+    let receiver = WebhookReceiver::new(verifier);
+    let event = receiver
+        .receive(&body, auth_jwt)
+        .map_err(|_| ApiError::Unauthorized)?;
+
+    let room_name = event
+        .room
+        .as_ref()
+        .map(|r| r.name.as_str())
+        .unwrap_or_default();
+
+    match event.event.as_str() {
+        "participant_joined" => {
+            if let (Some(channel_id), Some(p)) =
+                (room_name.strip_prefix("voice-"), event.participant.as_ref())
+            {
+                let uid = p.identity.trim();
+                if !uid.is_empty() {
+                    reconcile_voice_join(&s, room_name, channel_id, uid).await;
+                }
+            }
+        }
+        "participant_left" | "participant_connection_aborted" => {
+            if let (Some(channel_id), Some(p)) =
+                (room_name.strip_prefix("voice-"), event.participant.as_ref())
+            {
+                let uid = p.identity.trim();
+                if !uid.is_empty()
+                    && let Some(old) = s.hub.voice_leave_channel(uid, channel_id).await
+                {
+                    crate::api::broadcast_voice_state(&s, &old.guild_id, &old, false).await;
+                }
+            } else if let Some(call_id) = room_name.strip_prefix("call-") {
+                let _ = crate::calls::finish_call_by_id(&s, call_id).await;
+            }
+        }
+        "room_finished" => {
+            if let Some(channel_id) = room_name.strip_prefix("voice-") {
+                for old in s.hub.voice_leave_all_in_channel(channel_id).await {
+                    crate::api::broadcast_voice_state(&s, &old.guild_id, &old, false).await;
+                }
+            } else if let Some(call_id) = room_name.strip_prefix("call-") {
+                let _ = crate::calls::finish_call_by_id(&s, call_id).await;
+            }
+        }
+        "track_published" => {
+            // TrackType::Video == 1 in LiveKit protobuf.
+            if let (Some(p), Some(track)) = (event.participant.as_ref(), event.track.as_ref())
+                && track.r#type == 1
+                && (track.width > MAX_VIDEO_WIDTH || track.height > MAX_VIDEO_HEIGHT)
+            {
+                let uid = p.identity.trim();
+                tracing::warn!(
+                    "voice-ingress: muting oversized video track {} ({}x{}) from {} in {}",
+                    track.sid,
+                    track.width,
+                    track.height,
+                    uid,
+                    room_name
+                );
+                crate::livekit::mute_published_track(
+                    &s.config,
+                    room_name,
+                    uid,
+                    &track.sid,
+                    true,
+                )
+                .await;
+                if !uid.is_empty() {
+                    s.hub
+                        .send(
+                            uid,
+                            "voice.track_rejected",
+                            json!({
+                                "room": room_name,
+                                "track_sid": track.sid,
+                                "width": track.width,
+                                "height": track.height,
+                                "max_width": MAX_VIDEO_WIDTH,
+                                "max_height": MAX_VIDEO_HEIGHT,
+                                "reason": "Video resolution exceeds 4K UHD (3840x2160) maximum",
+                            }),
+                        )
+                        .await;
+                }
+                return Ok(Json(json!({
+                    "ok": true,
+                    "event": event.event,
+                    "track_rejected": true,
+                })));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(Json(json!({ "ok": true, "event": event.event })))
+}
+
+async fn reconcile_voice_join(s: &AppState, room_name: &str, channel_id: &str, user_id: &str) {
+    let ch: Option<(String, String)> =
+        sqlx::query_as("SELECT guild_id, kind FROM channels WHERE id = ?")
+            .bind(channel_id)
+            .fetch_optional(&s.db)
+            .await
+            .ok()
+            .flatten();
+    let Some((guild_id, kind)) = ch else {
+        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        return;
+    };
+    if kind != "voice" {
+        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        return;
+    }
+    let perms = crate::roles::effective_channel_permissions(s, &guild_id, channel_id, user_id)
+        .await
+        .ok()
+        .flatten();
+    let Some(perms) = perms else {
+        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        return;
+    };
+    let required = crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_VOICE_CONNECT;
+    if (perms & required) != required {
+        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        return;
+    }
+
+    // If the user is already recorded in this voice channel via WebSocket, keep existing self mute/deafen flags.
+    if s.hub
+        .voice_get(user_id)
+        .await
+        .is_some_and(|v| v.channel_id == channel_id)
+    {
+        return;
+    }
+
+    let Ok((username,)) = sqlx::query_as::<_, (String,)>("SELECT username FROM users WHERE id = ?")
+        .bind(user_id)
+        .fetch_one(&s.db)
+        .await
+    else {
+        return;
+    };
+    let (server_muted, server_deafened): (i64, i64) = sqlx::query_as(
+        "SELECT server_muted, server_deafened FROM guild_members WHERE guild_id = ? AND user_id = ?",
+    )
+    .bind(&guild_id)
+    .bind(user_id)
+    .fetch_one(&s.db)
+    .await
+    .unwrap_or((0, 0));
+
+    if let Some(old) = s.hub.voice_leave(user_id, None).await {
+        crate::api::broadcast_voice_state(s, &old.guild_id, &old, false).await;
+    }
+
+    let v = crate::hub::VoiceState {
+        user_id: user_id.to_string(),
+        username,
+        guild_id: guild_id.clone(),
+        channel_id: channel_id.to_string(),
+        self_muted: false,
+        self_deafened: false,
+        server_muted: server_muted != 0,
+        server_deafened: server_deafened != 0,
+        priority: crate::roles::has_perm(perms, crate::roles::PERM_PRIORITY_SPEAKER),
+        socket: 0,
+    };
+    s.hub.voice_join(v.clone()).await;
+    crate::api::broadcast_voice_state(s, &guild_id, &v, true).await;
+}

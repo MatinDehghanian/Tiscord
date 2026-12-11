@@ -274,6 +274,7 @@ pub async fn set_override(
         .await?;
     let (role_name,) = role.ok_or(ApiError::NotFound)?;
 
+    let before_vis = crate::roles::snapshot_connected_visibility(&s, &guild, None).await;
     let allow = b.allow_perms & PERM_ALL;
     let deny = (b.deny_perms & PERM_ALL) & !allow;
     if allow == 0 && deny == 0 {
@@ -295,6 +296,7 @@ pub async fn set_override(
         .execute(&s.db)
         .await?;
     }
+    crate::roles::apply_visibility_diffs(&s, &guild, before_vis).await;
 
     log_audit(
         &s,
@@ -320,6 +322,7 @@ pub async fn delete_override(
     if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
         return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
     }
+    let before_vis = crate::roles::snapshot_connected_visibility(&s, &guild, None).await;
     sqlx::query(
         "DELETE FROM channel_overrides
          WHERE channel_id = ? AND role_id = ?
@@ -331,6 +334,7 @@ pub async fn delete_override(
     .bind(&guild)
     .execute(&s.db)
     .await?;
+    crate::roles::apply_visibility_diffs(&s, &guild, before_vis).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
     Ok(Json(json!({ "deleted": true })))
 }

@@ -1,7 +1,9 @@
-import { Globe, Lock, User as UserIcon } from "lucide-react";
+import { Globe, KeyRound, Lock, User as UserIcon } from "lucide-react";
 import { useState } from "react";
 
 import { api, type AuthResult } from "../lib/api";
+import { e2eeManager } from "../lib/crypto/e2eeManager";
+import { nodeManager } from "../lib/nodes";
 import { getServer, normalizeServer, setServer } from "../lib/session";
 import { TiscordLogo } from "./TiscordLogo";
 import { Button, Input, Segmented, Spinner } from "./ui";
@@ -29,10 +31,10 @@ export function ConnectScreen({ onDone }: { onDone: () => void }) {
     setBusy(true);
     setError("");
     try {
-      const res = await fetch(norm + "/api/me");
-      const ok = res.status === 401 || res.ok;
-      if (!ok) throw new Error();
+      await nodeManager.probeUrl(norm);
       setServer(norm);
+      const active = nodeManager.getActiveNode();
+      if (active) await nodeManager.refreshNodeInfo(active.id);
       onDone();
     } catch {
       setError("Couldn't reach a Tiscord server at that address");
@@ -82,6 +84,7 @@ export function AuthScreen({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [keyBusy, setKeyBusy] = useState(false);
   const [error, setError] = useState("");
 
   async function submit() {
@@ -89,11 +92,27 @@ export function AuthScreen({
     setBusy(true);
     setError("");
     try {
-      onAuthed(await api<AuthResult>(`/auth/${mode}`, "POST", { username: username.trim(), password }));
+      const r = await api<AuthResult>(`/auth/${mode}`, "POST", { username: username.trim(), password });
+      onAuthed(r);
     } catch (e) {
       setError(e instanceof Error ? e.message : "Something went wrong");
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function submitKeyAuth() {
+    const activeId = nodeManager.getActiveNodeId();
+    if (!activeId || keyBusy) return;
+    setKeyBusy(true);
+    setError("");
+    try {
+      const r = await e2eeManager.authenticateNodeWithKey(activeId, username.trim() || undefined);
+      onAuthed(r);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Cryptographic key login failed");
+    } finally {
+      setKeyBusy(false);
     }
   }
 
@@ -141,6 +160,17 @@ export function AuthScreen({
           {error && <p className="err-msg" role="alert">{error}</p>}
           <Button type="submit" variant="primary" size="lg" loading={busy} block>
             {mode === "login" ? "Log in" : "Create account"}
+          </Button>
+          <Button
+            type="button"
+            variant="secondary"
+            size="lg"
+            loading={keyBusy}
+            icon={<KeyRound size={15} strokeWidth={1.9} />}
+            onClick={() => void submitKeyAuth()}
+            block
+          >
+            Continue with Unified Cryptographic Key
           </Button>
         </form>
         {canChangeServer && (

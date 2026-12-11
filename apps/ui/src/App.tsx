@@ -5,13 +5,14 @@ import { ContextMenuHost } from "./components/ContextMenu";
 import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
 import { activityTracker } from "./lib/activity";
-import { ApiError, api, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
+import { ApiError, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
 import { callEngine } from "./lib/call";
 import * as events from "./lib/events";
+import { nodeManager, useNodes } from "./lib/nodes";
 import { remote } from "./lib/remote";
 import { useSettings } from "./lib/settings";
 import { voice } from "./lib/voice";
-import { getToken, isDesktop, needsServer, setToken } from "./lib/session";
+import { isDesktop, needsServer } from "./lib/session";
 
 type Phase = "boot" | "connect" | "auth" | "offline" | "app";
 
@@ -19,45 +20,110 @@ export default function App() {
   const [phase, setPhase] = useState<Phase>(needsServer() ? "connect" : "boot");
   const [user, setUser] = useState<User | null>(null);
   const { theme } = useSettings();
+  const { nodes, activeNodeId } = useNodes();
 
   useEffect(() => {
     document.documentElement.dataset.theme = theme;
   }, [theme]);
 
-  const enter = useCallback((r: AuthResult) => {
-    setToken(r.token);
+  // Keep top-level user synced whenever user switches active node in Multi-Node mode.
+  useEffect(() => {
+    if (phase !== "app") return;
+    const active = nodeManager.getActiveNode();
+    if (active?.user && active.user.id !== user?.id) {
+      setUser(active.user);
+    }
+  }, [activeNodeId, nodes, phase, user?.id]);
+
+  const enter = useCallback((r: AuthResult, targetNodeId?: string) => {
+    const nid = targetNodeId ?? nodeManager.getActiveNodeId();
+    if (nid) {
+      nodeManager.setActiveNode(nid);
+      nodeManager.setNodeAuth(nid, r.token, r.user);
+      nodeManager.startHealthLoop();
+    } else {
+      events.connect(r.token);
+    }
     setUser(r.user);
-    events.connect(r.token);
     void activityTracker.start();
     setPhase("app");
   }, []);
 
   const logout = useCallback(() => {
+    const active = nodeManager.getActiveNode();
+    if (active) {
+      nodeManager.setNodeAuth(active.id, null, null);
+    }
+    // If another authenticated node is still connected, seamlessly switch to it instead of kicking user out!
+    const other = nodeManager.getSnapshot().nodes.find((n) => n.id !== active?.id && n.token && n.user);
+    if (other && other.user) {
+      nodeManager.setActiveNode(other.id);
+      setUser(other.user);
+      setPhase("app");
+      return;
+    }
     activityTracker.stop();
     void callEngine.end();
     void voice.leave();
     void remote.end();
     events.disconnect();
-    setToken(null);
     localStorage.removeItem("tiscord.guild");
     setUser(null);
     setPhase("auth");
   }, []);
 
-  // Silent sign-in: a saved session goes straight into the app (and is refreshed so it never expires while you use it).
+  // Multi-node silent sign-in: refreshes ALL saved nodes in parallel so an offline foreign node
+  // never blocks an online domestic node during a blackout!
   const boot = useCallback(async () => {
-    if (!getToken()) return setPhase("auth");
+    const snap = nodeManager.getSnapshot();
+    const authedNodes = snap.nodes.filter((n) => Boolean(n.token));
+    if (authedNodes.length === 0) {
+      if (snap.nodes.length > 0) void nodeManager.refreshNodeInfo(snap.nodes[0].id);
+      return setPhase("auth");
+    }
     setPhase("boot");
     try {
-      enter(await api<AuthResult>("/auth/refresh", "POST"));
+      await nodeManager.bootAllAuthenticatedNodes();
+      const after = nodeManager.getSnapshot();
+      const active = nodeManager.getActiveNode();
+      // Prefer active node if online/authenticated; otherwise fail over to ANY healthy online node!
+      const healthy =
+        (active && active.token && active.user && active.status !== "offline" ? active : null) ??
+        after.nodes.find((n) => n.token && n.user && (n.status === "online" || n.status === "connecting")) ??
+        after.nodes.find((n) => n.token && n.user);
+
+      if (healthy && healthy.user) {
+        nodeManager.setActiveNode(healthy.id);
+        setUser(healthy.user);
+        void activityTracker.start();
+        setPhase("app");
+        return;
+      }
+
+      const anyOffline = after.nodes.some((n) => n.status === "offline");
+      setPhase(anyOffline ? "offline" : "auth");
     } catch (e) {
       if (e instanceof ApiError && e.status === 0) setPhase("offline");
-      else { setToken(null); setPhase("auth"); }
+      else setPhase("auth");
     }
-  }, [enter]);
+  }, []);
 
-  useEffect(() => { setUnauthorizedHandler(logout); }, [logout]);
-  useEffect(() => { if (phase === "boot") void boot(); }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => {
+    setUnauthorizedHandler(() => {
+      const active = nodeManager.getActiveNode();
+      const other = nodeManager.getSnapshot().nodes.find((n) => n.id !== active?.id && n.token && n.user);
+      if (other && other.user) {
+        nodeManager.setActiveNode(other.id);
+        setUser(other.user);
+      } else {
+        logout();
+      }
+    });
+  }, [logout]);
+
+  useEffect(() => {
+    if (phase === "boot") void boot();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
     <div className="app-root">
@@ -68,7 +134,11 @@ export default function App() {
       {phase === "app" && user && (
         <Shell
           user={user}
-          onUserUpdate={(patch) => setUser((u) => (u ? { ...u, ...patch } : u))}
+          onUserUpdate={(patch) => {
+            setUser((u) => (u ? { ...u, ...patch } : u));
+            const aid = nodeManager.getActiveNodeId();
+            if (aid) nodeManager.updateNodeUser(aid, patch);
+          }}
           onLogout={logout}
           onChangeServer={() => { logout(); setPhase("connect"); }}
         />

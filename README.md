@@ -9,7 +9,7 @@
     <img src="https://img.shields.io/badge/Frontend-React%2019%20%2F%20Vite-61dafb?style=flat-square&logo=react" alt="React 19" />
     <img src="https://img.shields.io/badge/Desktop-Tauri%202-24C8DB?style=flat-square&logo=tauri" alt="Tauri 2" />
     <img src="https://img.shields.io/badge/Voice%20%26%20Video-LiveKit%20SFU-5865F2?style=flat-square" alt="LiveKit SFU" />
-    <img src="https://img.shields.io/badge/License-MIT-23a55a?style=flat-square" alt="MIT License" />
+    <img src="https://img.shields.io/badge/License-AGPL--3.0-23a55a?style=flat-square" alt="AGPL-3.0 License" />
   </p>
   <p>
     <a href="#screenshots">Screenshots</a> &bull;
@@ -52,7 +52,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
     <td width="50%" align="center">
       <img src="docs/screenshots/server-roles-quota.png" alt="Roles & Server Creation Quotas" />
       <br />
-      <strong>24-Bit RBAC, Drag-Sort Roles &amp; Creation Quotas</strong>
+      <strong>52-Bit RBAC, Drag-Sort Roles &amp; Creation Quotas</strong>
       <br />
       <sub>Hoisted role icons, drag-and-drop hierarchy &amp; Primary Hub per-role server quotas</sub>
     </td>
@@ -70,25 +70,41 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 ## Key Features
 
+### Post-Quantum End-to-End Encrypted Servers (iMessage PQ3 / Discord DAVE Grade)
+- **One-Click Encrypted Servers**: check **Enable Post-Quantum E2EE** when creating a server to permanently enable zero-knowledge encryption (immutable — cannot be downgraded)
+- **Hybrid Post-Quantum Cryptography (`X-Wing`)**: combines NIST FIPS 203 **ML-KEM-768** + **X25519** + **SHA3-256** (`crates/crypto` natively on Desktop / Server + byte-for-byte compatible `@noble/post-quantum` on Web) with **AES-256-GCM** and **Ed25519** signed epoch commits
+- **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with EXIF scrubbing, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
+- **Root-SSH Threat Defenses**: zero-trust member key admission (**Admin Approval** default or out-of-band signed tickets), continuous PQ3 rekeying every 50 messages, immediate Post-Compromise Security (PCS) rotation on kick/ban/revoke, client-side anti-downgrade pinning, 30-digit Epoch Verification Codes & Safety Numbers, disabled server link previews & server search (100% local client search), and OS Keychain key storage on Desktop
+
+### Sovereign Multi-Node Architecture (Zero-SPOF Regional Resilience)
+- **Connect Multiple Independent Nodes in One App**: link completely autonomous Tiscord nodes across countries (e.g., an **Iran** edge node for intranet/blackout resilience + a **Germany** node for European gaming / VPN routes)
+- **Zero Single Point of Failure**: every node runs its own SQLite + LiveKit stack with **parallel independent WebSockets** and **multi-endpoint fallback URLs** — if one country or node goes offline, your other nodes and servers stay 100% live
+- **Unified Cryptographic Identity**: sign in across any number of nodes with one local **Ed25519 Master Identity** via domain-bound challenge-response (`POST /api/auth/key/challenge` + `verify`), backed by an optional zero-knowledge Argon2id + AES-256-GCM Recovery Vault
+- **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, node selector when creating servers, live RTT latency probes, and cross-node invite codes (`CODE@host`)
+
 ### Voice & TeamSpeak-Grade Audio
 - Ultra-low-latency voice, video, and screen sharing powered by **LiveKit SFU**
 - On-device **RNNoise** neural noise suppression, **Push-to-Talk**, and custom audio input/output selection
 - **Per-user volume (0–200% boost)** and **Local Mute** (mute someone just for yourself)
 - **Server Mute / Server Deafen**, **Disconnect**, **Priority Speaker**, **Whisper Lists**, **Poke**, **Soundboard**, **Password-Protected Voice Channels**, and automatic **AFK Channel** movement
 - **Drag & Drop Voice Moderation**: moderators with `Move Members` can drag any voice participant directly onto another voice channel
+- **LiveKit Voice-Ingress & Text-in-Voice**: cryptographic LiveKit webhook synchronization (`POST /api/livekit/webhook`) eliminating ghost voice states, >4K video DoS protection, call duration summaries, and built-in **Text-in-Voice** chat drawers right beside live streams
 
-### Private Self-Hosted Governance & 24-Bit RBAC
+### Private Self-Hosted Governance, 52-Bit RBAC, Bots & Webhooks
 - **Embedded Default Hub Server (`Squad`)**: first registered user (or optional `TISCORD_ADMIN_USER`/`TISCORD_ADMIN_PASS` on boot) becomes Instance Owner with a complete ready-to-use server (`Start Here`, `Community`, `Voice & Gaming`, pinned guides, default roles)
 - **Role-Based Server Creation Quotas**: configure `max_owned_servers` per role inside your Primary Hub Server (`0` = blocked, `1..10`, or `Unlimited`) so only trusted roles (e.g. `VIP`, `Moderator`, `Founder`) can create additional servers
 - **Platform Governance (`Security & Limits`)**: open/closed registrations, auto-join new users to the main server, emergency **Pause All Invites** lockdown, **Chat Verification Levels** (account age / membership duration), global anti-abuse limits (channels, categories, roles, members, max upload MB), and password-verified **Ownership Transfer**
-- **24-Bit Granular Permissions & Per-Channel Overrides** with strict anti-privilege-escalation and role hierarchy enforcement
+- **52-Bit Granular Permissions, Dynamic Visibility Diffing & Per-Channel Overrides** with real-time channel reveal/revocation, strict anti-privilege-escalation, and role hierarchy enforcement
+- **Webhooks, Bot Accounts & Masquerade**: Discord & GitHub-compatible incoming channel webhooks, first-class `Authorization: Bot <token>` REST + Gateway accounts, and `PERM_MASQUERADE` custom per-message display name/color/SSRF-proxied avatar for Matrix/Telegram bridges (strictly isolated from PQ-E2EE servers to preserve zero-knowledge)
 
-### Discord-Grade Community & UX
-- **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** (full English + Persian/RTL support)
+### Discord-Grade Community, Media Pipeline & Realtime UX
+- **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** + **KaTeX** (full English, Persian/RTL & offline LaTeX math with zero external CDNs)
+- **Elixir-Style Hardened Gateway**: bounded per-socket queues with priority shedding, binary **MessagePack** WebSocket framing (`/ws?format=msgpack`), Write-Coalescing **Acker** cross-device unread/mention sync, and `Idempotency-Key` retry deduplication
+- **Autumn-Grade Media Engine**: up to **10 attachments per message** with per-file **Spoiler** toggles, magic-byte MIME verification, 40MP anti-bomb guard, automatic **EXIF/GPS stripping**, **SHA-256 CAS deduplication**, `1280px` **WebP** previews, instant **ThumbHash** placeholders, `HTTP Range (206)` video/audio streaming, and background orphan reaping
 - **Drag & Drop Sorting** for servers in the rail, categories, channels (within & across categories), voice participants, and role hierarchy
-- **Rich Chat**: Markdown, replies, emoji reactions, pins, threads, full-text search (`Ctrl+F`), slowmode, AutoMod (word filter, link blocking, mention cap, auto-timeout), instant attachment preview & image lightbox, and **SSRF-safe Website Link Previews** (with automatic `https://` normalization for bare domains)
+- **Rich Chat**: Markdown, **offline KaTeX math** (`$...$` & `$$...$$`), **multi-language code syntax highlighting**, DFA mention parser, replies, emoji reactions, pins, threads, `(created_at, rowid)`-exact `nearby` history jump, full-text search (`Ctrl+F`), slowmode, AutoMod, and **SSRF-safe Website Link Previews**
 - **Server Pro Tools**: Custom Server Icon & Banner with cropper, User Profile Banner/Bio/Status bubble, Custom Emojis & Stickers, Managed Invites (expiry & max uses), Bans with reasons + message purge, Audit Log, and Server Templates
-- **Friends, Calls & Game Activity**: 1-on-1 DMs, Voice/Video calls, server-backed **Game Activity Detection**, and **Ask to Remote Desktop** for mutual Close Friends
+- **Friends, Group DMs, Saved Messages, Calls & Remote Desktop**: 1-on-1 DMs, **Group DMs** (up to 25 friends + group LiveKit rooms), **Saved Messages** personal vault, Voice/Video calls, server-backed **Game Activity Detection**, and **Ask to Remote Desktop** for mutual Close Friends
 
 ---
 
@@ -96,15 +112,14 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 | Concern | Component | License |
 |---|---|---|
-| Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + `livekit-client` / Rust SDK | Apache-2.0 |
+| Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + `livekit-client` (256-bit SFrame E2EE) | Apache-2.0 |
+| Post-Quantum E2EE core | `crates/crypto` (`x-wing` ML-KEM-768+X25519, `ed25519-dalek`, `aes-gcm`) & `@noble/post-quantum` | MIT / Apache-2.0 |
 | API + realtime WebSockets | `axum`, `tokio`, `sqlx` (SQLite WAL) | MIT / Apache-2.0 |
-| Authentication & security | `argon2` (Argon2id), JWT, per-IP & per-user rate limiters | MIT / Apache-2.0 |
-| Frontend UI | React 19 + Vite + Lucide icons + bundled Inter & Vazirmatn | MIT |
+| Authentication & key storage | Ed25519 Key Auth, `argon2` (Argon2id), JWT, `keyring` OS Keychain (Desktop) | MIT / Apache-2.0 |
+| Frontend UI | React 19 + Vite + Lucide icons + bundled Inter & Vazirmatn (zero external CDNs) | MIT |
 | Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (on-device WASM) | MIT / BSD-3 |
 | Desktop app | Tauri 2 (`apps/desktop`) wrapping `apps/ui` | MIT / Apache-2.0 |
 | Remote input injection | `enigo` | MIT |
-
-*(RustDesk was evaluated and intentionally not embedded due to AGPL-3.0.)*
 
 ---
 
@@ -144,6 +159,9 @@ docker compose --profile tls up -d --build
 | `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
 | `TISCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
 | `TISCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
+| `TISCORD_NODE_NAME` | `Tiscord Node` | Display label for this node in Multi-Node clients (editable in Security & Limits) |
+| `TISCORD_NODE_REGION` | *(optional)* | Human-readable node location (e.g. `Tehran`, `Frankfurt`) |
+| `TISCORD_NODE_COUNTRY` | *(optional)* | 2-letter ISO country code badge shown in the server rail (e.g. `IR`, `DE`) |
 | `TISCORD_SEED_DEFAULT_GUILD` | `true` | Auto-seed the default **Squad** Main Hub Server on fresh installs |
 | `TISCORD_ADMIN_USER` | *(optional)* | Unattended first-boot owner username (requires `TISCORD_ADMIN_PASS`) |
 | `TISCORD_ADMIN_PASS` | *(optional)* | Unattended first-boot owner password (8–128 chars) |
@@ -195,15 +213,12 @@ Enter your server URL on the login screen. On macOS, grant Screen Recording and 
 ## Testing & Verification
 
 ```sh
-# Backend & remote policy tests + strict Clippy
-cargo test -p tiscord-server -p tiscord-remote
-cargo clippy -p tiscord-server -p tiscord-remote --all-targets -- -D warnings
+# Backend, PQ-E2EE crypto core, remote policy & desktop tests + strict Clippy
+cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
+cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
 
 # Frontend typecheck & production build
 cd apps/ui && npm run build
-
-# Desktop crate tests
-cargo test -p tiscord-desktop
 ```
 
 ---
@@ -215,4 +230,4 @@ cargo test -p tiscord-desktop
 
 ## License
 
-Licensed under the [MIT License](LICENSE).
+Licensed under the [GNU Affero General Public License v3.0 or later (AGPL-3.0-or-later)](LICENSE).

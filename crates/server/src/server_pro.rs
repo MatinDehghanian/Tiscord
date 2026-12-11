@@ -371,10 +371,12 @@ pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content:
     }
 
     if violation.is_none() && cfg.max_mentions > 0 {
-        let count = content
-            .split_whitespace()
-            .filter(|w| w.starts_with('@') && w.len() >= 3)
-            .count() as i64;
+        let parsed = crate::parser::parse_mentions(content);
+        let count = (parsed.usernames.len()
+            + parsed.user_ids.len()
+            + parsed.role_ids.len()
+            + usize::from(parsed.everyone)
+            + usize::from(parsed.here)) as i64;
         if count > cfg.max_mentions {
             violation = Some(format!("too many mentions ({count} > {})", cfg.max_mentions));
         }

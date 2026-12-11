@@ -20,8 +20,9 @@ use crate::{
     roles::{
         PERM_CREATE_THREADS, PERM_MANAGE_EXPRESSIONS, PERM_MANAGE_MESSAGES, PERM_MANAGE_SERVER,
         PERM_MENTION_EVERYONE, PERM_POKE_MEMBERS, PERM_SEND_MESSAGES, PERM_USE_SOUNDBOARD,
-        PERM_VIEW_CHANNEL, PERM_VOICE_SPEAK, broadcast_guild_event, check_not_timed_out,
-        effective_permissions, has_perm, log_audit, require_channel_perm, require_perm,
+        PERM_VIEW_CHANNEL, PERM_VOICE_SPEAK, broadcast_channel_viewers, broadcast_guild_event,
+        check_not_timed_out, effective_permissions, has_perm, log_audit, require_channel_perm,
+        require_perm,
     },
 };
 
@@ -50,6 +51,9 @@ pub struct PinnedMessageOut {
     pub created_at: i64,
     pub pinned_at: i64,
     pub pinned_by: Option<String>,
+    pub encryption_version: i64,
+    pub e2ee_epoch: Option<i64>,
+    pub sender_device_id: Option<String>,
 }
 
 pub async fn list_pins(
@@ -62,14 +66,15 @@ pub async fn list_pins(
         .fetch_optional(&s.db)
         .await?;
     let (guild_id, kind) = ch.ok_or(ApiError::NotFound)?;
-    if kind != "text" {
-        return Err(ApiError::BadRequest("not a text channel"));
+    if kind != "text" && kind != "voice" {
+        return Err(ApiError::BadRequest("not a text or voice channel"));
     }
     require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_VIEW_CHANNEL, "cannot view this channel").await?;
 
     let rows: Vec<PinnedMessageOut> = sqlx::query_as(
         "SELECT m.id, m.channel_id, m.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                m.content, m.created_at, m.pinned_at, pu.username AS pinned_by
+                m.content, m.created_at, m.pinned_at, pu.username AS pinned_by,
+                m.encryption_version, m.e2ee_epoch, m.sender_device_id
          FROM messages m
          JOIN users u ON u.id = m.author_id
          LEFT JOIN users pu ON pu.id = m.pinned_by
@@ -134,7 +139,7 @@ async fn set_pin(s: &AppState, me: &str, channel_id: &str, msg_id: &str, pin: bo
         "pinned_at": ts,
         "pinned_by": by,
     });
-    broadcast_guild_event(s, &guild_id, "message.pinned", &payload).await;
+    broadcast_channel_viewers(s, &guild_id, channel_id, "message.pinned", &payload).await;
     Ok(Json(payload))
 }
 
@@ -182,7 +187,7 @@ impl From<ThreadRow> for ThreadOut {
     }
 }
 
-#[derive(Serialize, Clone, sqlx::FromRow)]
+#[derive(Serialize, Deserialize, Clone, sqlx::FromRow)]
 pub struct ThreadMessageOut {
     pub id: String,
     pub thread_id: String,
@@ -191,6 +196,9 @@ pub struct ThreadMessageOut {
     pub author_avatar_updated_at: Option<i64>,
     pub content: String,
     pub created_at: i64,
+    pub encryption_version: i64,
+    pub e2ee_epoch: Option<i64>,
+    pub sender_device_id: Option<String>,
 }
 
 pub async fn list_threads(
@@ -235,8 +243,8 @@ pub async fn open_or_create_thread(
         .fetch_optional(&s.db)
         .await?;
     let (guild_id, kind) = ch.ok_or(ApiError::NotFound)?;
-    if kind != "text" {
-        return Err(ApiError::BadRequest("not a text channel"));
+    if kind != "text" && kind != "voice" {
+        return Err(ApiError::BadRequest("not a text or voice channel"));
     }
     require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_VIEW_CHANNEL, "cannot view this channel").await?;
 
@@ -265,12 +273,13 @@ pub async fn open_or_create_thread(
     .await?;
     check_not_timed_out(&s, &guild_id, &me).await?;
 
-    let msg: Option<(String,)> = sqlx::query_as("SELECT content FROM messages WHERE id = ? AND channel_id = ?")
-        .bind(&msg_id)
-        .bind(&channel_id)
-        .fetch_optional(&s.db)
-        .await?;
-    let (parent_content,) = msg.ok_or(ApiError::NotFound)?;
+    let msg: Option<(String, i64)> =
+        sqlx::query_as("SELECT content, encryption_version FROM messages WHERE id = ? AND channel_id = ?")
+            .bind(&msg_id)
+            .bind(&channel_id)
+            .fetch_optional(&s.db)
+            .await?;
+    let (parent_content, parent_enc) = msg.ok_or(ApiError::NotFound)?;
 
     let custom_name = parsed_body
         .name
@@ -278,6 +287,7 @@ pub async fn open_or_create_thread(
         .filter(|n| !n.is_empty());
     let name: String = match custom_name {
         Some(n) => n.chars().take(64).collect(),
+        None if parent_enc > 0 => "Encrypted Thread".to_string(),
         None => {
             let trimmed = parent_content.trim();
             if trimmed.is_empty() {
@@ -315,7 +325,7 @@ pub async fn open_or_create_thread(
         archived: false,
         message_count: 0,
     };
-    broadcast_guild_event(&s, &guild_id, "thread.created", &out).await;
+    broadcast_channel_viewers(&s, &guild_id, &out.channel_id, "thread.created", &out).await;
     Ok(Json(out))
 }
 
@@ -333,7 +343,7 @@ pub async fn list_thread_messages(
 
     let rows: Vec<ThreadMessageOut> = sqlx::query_as(
         "SELECT tm.id, tm.thread_id, tm.author_id, u.username AS author, u.avatar_updated_at AS author_avatar_updated_at,
-                tm.content, tm.created_at
+                tm.content, tm.created_at, tm.encryption_version, tm.e2ee_epoch, tm.sender_device_id
          FROM thread_messages tm
          JOIN users u ON u.id = tm.author_id
          WHERE tm.thread_id = ?
@@ -348,47 +358,105 @@ pub async fn list_thread_messages(
 #[derive(Deserialize)]
 pub struct ThreadMsgBody {
     content: String,
+    #[serde(default)]
+    encryption_version: i64,
+    #[serde(default)]
+    e2ee_epoch: Option<i64>,
+    #[serde(default)]
+    sender_device_id: Option<String>,
 }
 
 pub async fn post_thread_message(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
+    headers: HeaderMap,
     Path(thread_id): Path<String>,
     Json(b): Json<ThreadMsgBody>,
 ) -> ApiResult<Json<ThreadMessageOut>> {
+    let scope_key = format!("thread_msg:{thread_id}");
+    let idemp_key = match s.idempotency.begin(&me, &scope_key, &headers).await? {
+        crate::unreads::IdempCheck::Cached(v) => {
+            let cached: ThreadMessageOut =
+                serde_json::from_value(v).map_err(|e| ApiError::Internal(e.to_string()))?;
+            return Ok(Json(cached));
+        }
+        crate::unreads::IdempCheck::Proceed(k) => Some(k),
+        crate::unreads::IdempCheck::NoKey => None,
+    };
+    let res = post_thread_message_inner(&s, &me, thread_id, b).await;
+    if let Some(ref k) = idemp_key {
+        match &res {
+            Ok(msg) => s.idempotency.complete(&me, &scope_key, k, msg).await,
+            Err(_) => s.idempotency.abort(&me, &scope_key, k).await,
+        }
+    }
+    Ok(Json(res?))
+}
+
+async fn post_thread_message_inner(
+    s: &AppState,
+    me: &str,
+    thread_id: String,
+    b: ThreadMsgBody,
+) -> ApiResult<ThreadMessageOut> {
     let t: Option<(String, String, String)> =
         sqlx::query_as("SELECT guild_id, channel_id, parent_message_id FROM threads WHERE id = ?")
             .bind(&thread_id)
             .fetch_optional(&s.db)
             .await?;
     let (guild_id, channel_id, parent_message_id) = t.ok_or(ApiError::NotFound)?;
-    s.action_limiter.check_message(&me)?;
-    let perms = require_channel_perm(&s, &guild_id, &channel_id, &me, PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
-    check_not_timed_out(&s, &guild_id, &me).await?;
-    crate::governance::check_verification_level(&s, &guild_id, &me, perms).await?;
+    s.action_limiter.check_message(me)?;
+    let perms = require_channel_perm(s, &guild_id, &channel_id, me, PERM_SEND_MESSAGES, "missing Send Messages permission").await?;
+    check_not_timed_out(s, &guild_id, me).await?;
+    crate::governance::check_verification_level(s, &guild_id, me, perms).await?;
+
+    let is_enc: bool = sqlx::query_scalar::<_, i64>("SELECT is_encrypted FROM guilds WHERE id = ?")
+        .bind(&guild_id)
+        .fetch_optional(&s.db)
+        .await?
+        .is_some_and(|v| v != 0);
 
     let content = b.content.trim();
-    if content.is_empty() || content.len() > 4000 {
-        return Err(ApiError::BadRequest("message must be 1-4000 characters"));
+    if is_enc {
+        if b.encryption_version != 1 {
+            return Err(ApiError::BadRequest("encrypted server requires PQ-E2EE thread envelope"));
+        }
+        if content.is_empty() || content.len() > 24_000 {
+            return Err(ApiError::BadRequest("invalid encrypted thread message size"));
+        }
+    } else {
+        if content.is_empty() || content.len() > 4000 {
+            return Err(ApiError::BadRequest("message must be 1-4000 characters"));
+        }
+        let parsed = crate::parser::parse_mentions(content);
+        if parsed.mentions_everyone_or_here() && !has_perm(perms, PERM_MENTION_EVERYONE) {
+            return Err(ApiError::Forbidden("missing Mention Everyone permission"));
+        }
+        crate::server_pro::check_automod(s, &guild_id, me, content).await?;
     }
-    if (content.contains("@everyone") || content.contains("@here")) && !has_perm(perms, PERM_MENTION_EVERYONE) {
-        return Err(ApiError::Forbidden("missing Mention Everyone permission"));
-    }
-    crate::server_pro::check_automod(&s, &guild_id, &me, content).await?;
     let id = new_id();
     let ts = now();
-    sqlx::query("INSERT INTO thread_messages (id, thread_id, author_id, content, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&id)
-        .bind(&thread_id)
-        .bind(&me)
-        .bind(content)
-        .bind(ts)
-        .execute(&s.db)
-        .await?;
+    let enc_ver = if is_enc { 1 } else { b.encryption_version.clamp(0, 1) };
+    let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
+    let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
+    sqlx::query(
+        "INSERT INTO thread_messages (id, thread_id, author_id, content, created_at, encryption_version, e2ee_epoch, sender_device_id)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+    )
+    .bind(&id)
+    .bind(&thread_id)
+    .bind(me)
+    .bind(content)
+    .bind(ts)
+    .bind(enc_ver)
+    .bind(e2ee_epoch)
+    .bind(&sender_device_id)
+    .execute(&s.db)
+    .await?;
 
     let (author, avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
-            .bind(&me)
+            .bind(me)
             .fetch_one(&s.db)
             .await?;
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM thread_messages WHERE thread_id = ?")
@@ -399,15 +467,19 @@ pub async fn post_thread_message(
     let out = ThreadMessageOut {
         id,
         thread_id: thread_id.clone(),
-        author_id: me,
+        author_id: me.to_string(),
         author,
         author_avatar_updated_at: avatar_updated_at,
         content: content.to_string(),
         created_at: ts,
+        encryption_version: enc_ver,
+        e2ee_epoch,
+        sender_device_id,
     };
-    broadcast_guild_event(
-        &s,
+    broadcast_channel_viewers(
+        s,
         &guild_id,
+        &channel_id,
         "thread.message",
         &json!({
             "guild_id": guild_id,
@@ -418,7 +490,7 @@ pub async fn post_thread_message(
         }),
     )
     .await;
-    Ok(Json(out))
+    Ok(out)
 }
 
 // ---------- Custom Server Emojis ----------

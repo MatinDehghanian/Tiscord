@@ -1,22 +1,31 @@
 mod api;
 mod auth;
+mod bots;
 mod calls;
 mod community;
 mod config;
 mod dm;
+mod e2ee;
 mod error;
 mod games;
 mod governance;
+mod groups;
 mod guild_extras;
 mod hub;
+mod key_auth;
 mod livekit;
+mod node_info;
+mod parser;
 mod remote;
 mod rich;
 mod roles;
 mod seed;
 mod server_pro;
 mod unfurl;
+mod unreads;
 mod uploads;
+mod voice_ingress;
+mod webhooks;
 
 use std::{
     net::SocketAddr,
@@ -41,6 +50,9 @@ pub struct AppState {
     pub auth_limiter: auth::AuthRateLimiter,
     pub action_limiter: governance::ActionRateLimiter,
     pub unfurl_cache: unfurl::UnfurlCache,
+    pub challenges: key_auth::ChallengeStore,
+    pub acker: unreads::AckerBuffer,
+    pub idempotency: unreads::IdempotencyStore,
 }
 
 pub fn now() -> i64 {
@@ -58,9 +70,24 @@ pub fn router(state: AppState) -> Router {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
     Router::new()
+        .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/refresh", post(api::refresh))
+        .route("/api/auth/key/challenge", post(key_auth::issue_challenge))
+        .route("/api/auth/key/verify", post(key_auth::verify_key_auth))
+        .route("/api/auth/key/link", post(key_auth::link_identity))
+        .route("/api/me/vault", get(key_auth::get_key_vault).put(key_auth::put_key_vault))
+        .route("/api/e2ee/devices", get(e2ee::list_my_devices).post(e2ee::register_device))
+        .route("/api/e2ee/devices/{did}", delete(e2ee::revoke_device))
+        .route("/api/e2ee/users/{uid}/devices", get(e2ee::get_user_devices))
+        .route("/api/e2ee/key-packages", post(e2ee::upload_key_packages))
+        .route("/api/e2ee/key-packages/claim", post(e2ee::claim_key_package))
+        .route("/api/e2ee/groups/{gid}/commit", post(e2ee::commit_epoch))
+        .route("/api/e2ee/groups/{gid}/state", get(e2ee::get_group_state))
+        .route("/api/guilds/{id}/e2ee/devices", get(e2ee::guild_e2ee_devices))
+        .route("/api/guilds/{id}/e2ee/admission", post(e2ee::request_admission))
+        .route("/api/guilds/{id}/e2ee/admissions/{did}", post(e2ee::decide_admission))
         .route("/api/me", get(api::me).patch(rich::update_profile))
         .route(
             "/api/me/avatar",
@@ -164,6 +191,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/channels/{id}/pins", get(community::list_pins))
         .route("/api/channels/{id}/pins/{mid}", put(community::pin_message).delete(community::unpin_message))
         .route("/api/channels/{id}/threads", get(community::list_threads))
+        .route("/api/channels/{id}/webhooks", get(webhooks::list_channel_webhooks).post(webhooks::create_channel_webhook))
+        .route("/api/webhooks/{id}", patch(webhooks::update_webhook).delete(webhooks::delete_webhook))
+        .route("/api/webhooks/{id}/{token}", post(webhooks::execute_webhook))
+        .route("/api/bots", get(bots::list_my_bots).post(bots::create_bot))
+        .route("/api/bots/{id}", delete(bots::delete_bot))
+        .route("/api/bots/{id}/regenerate-token", post(bots::regenerate_bot_token))
+        .route("/api/bots/{id}/invite", post(bots::invite_bot_to_guild))
         .route("/api/threads/{tid}/messages", get(community::list_thread_messages).post(community::post_thread_message))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/poke/{uid}", post(community::poke_user))
@@ -175,12 +209,27 @@ pub fn router(state: AppState) -> Router {
         .route("/api/dms", get(dm::list_conversations))
         .route("/api/dms/{id}/messages", get(dm::list_dm_messages).post(dm::post_dm_message))
         .route("/api/dms/{id}/messages/{mid}", patch(dm::edit_dm_message).delete(dm::delete_dm_message))
+        .route("/api/saved-messages", get(dm::list_saved_messages).post(dm::post_saved_message))
+        .route("/api/groups", get(groups::list_groups).post(groups::create_group))
+        .route("/api/groups/{id}", get(groups::get_group).patch(groups::update_group))
+        .route("/api/groups/{id}/members", post(groups::add_group_member))
+        .route("/api/groups/{id}/members/{uid}", delete(groups::remove_group_member))
+        .route("/api/groups/{id}/messages", get(groups::list_group_messages).post(groups::post_group_message))
+        .route("/api/groups/{id}/messages/{mid}", patch(groups::edit_group_message).delete(groups::delete_group_message))
+        .route("/api/groups/{id}/messages/{mid}/reactions", put(groups::toggle_group_reaction))
+        .route("/api/groups/{id}/ack", post(groups::ack_group))
+        .route("/api/groups/{id}/call-token", post(groups::group_call_token))
+        .route("/api/unreads", get(unreads::get_unreads))
+        .route("/api/channels/{id}/ack", post(unreads::ack_channel))
+        .route("/api/dms/{id}/ack", post(unreads::ack_dm))
+        .route("/api/guilds/{id}/ack", post(unreads::ack_guild))
         .route("/api/dms/{id}/messages/{mid}/reactions", put(rich::toggle_dm_reaction))
         .route(
             "/api/uploads",
             post(uploads::upload).layer(DefaultBodyLimit::max(uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024)),
         )
         .route("/api/uploads/{id}", get(uploads::download))
+        .route("/api/uploads/{id}/preview", get(uploads::download_preview))
         .route("/api/link-preview", get(unfurl::preview))
         .route("/api/link-preview/image", get(unfurl::preview_image))
         .route("/api/games", get(games::list_games))
@@ -189,6 +238,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/calls/{id}/respond", post(calls::respond_call))
         .route("/api/calls/{id}/token", post(calls::call_token))
         .route("/api/calls/{id}/end", post(calls::end_call))
+        .route("/api/livekit/webhook", post(voice_ingress::handle_livekit_webhook))
         .route("/api/remote/request", post(remote::request))
         .route("/api/remote/{id}/respond", post(remote::respond))
         .route("/api/remote/{id}/token", post(remote::token))
@@ -226,6 +276,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tracing::warn!("TISCORD_JWT_SECRET is not set; using an insecure development secret");
     }
     let db = connect(&config.database_url).await?;
+    node_info::init_node_info(&db, &config).await?;
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
     let state = AppState {
@@ -235,8 +286,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         auth_limiter: auth::AuthRateLimiter::default(),
         action_limiter: governance::ActionRateLimiter::default(),
         unfurl_cache: unfurl::UnfurlCache::default(),
+        challenges: key_auth::ChallengeStore::default(),
+        acker: unreads::AckerBuffer::default(),
+        idempotency: unreads::IdempotencyStore::default(),
     };
     seed::bootstrap_default_instance(&state).await;
+    uploads::spawn_orphan_reaper(state.clone());
+    unreads::spawn_acker_flusher(state.clone());
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
     Ok(())
 }
@@ -263,6 +319,7 @@ mod tests {
         config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
         config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
+        node_info::init_node_info(&db, &config).await.unwrap();
         AppState {
             db,
             config,
@@ -270,6 +327,9 @@ mod tests {
             auth_limiter: auth::AuthRateLimiter::default(),
             action_limiter: governance::ActionRateLimiter::default(),
             unfurl_cache: unfurl::UnfurlCache::default(),
+            challenges: key_auth::ChallengeStore::default(),
+            acker: unreads::AckerBuffer::default(),
+            idempotency: unreads::IdempotencyStore::default(),
         }
     }
 
@@ -1558,5 +1618,1877 @@ mod tests {
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
         assert_eq!(custom_after, flipped);
+    }
+
+    #[tokio::test]
+    async fn node_info_discovery_and_admin_update() {
+        let state = test_state().await;
+        let app = router(state);
+
+        // Public discovery requires no auth and exposes capabilities + persistent node_id.
+        let (st, info1) = call(&app, "GET", "/api/node/info", None, Value::Null).await;
+        assert_eq!(st, StatusCode::OK, "{info1}");
+        let node_id = info1["node_id"].as_str().unwrap().to_string();
+        assert!(!node_id.is_empty());
+        let caps: Vec<&str> = info1["capabilities"].as_array().unwrap().iter().filter_map(|v| v.as_str()).collect();
+        assert!(caps.contains(&"multi-node-v1"));
+        assert!(caps.contains(&"key-auth-v1"));
+        assert!(caps.contains(&"pq-e2ee-v1"));
+        assert!(caps.contains(&"voice-sframe-256"));
+
+        // First registered user becomes instance owner; second user is regular member.
+        let (t_admin, _) = register(&app, "node_admin").await;
+        let (t_user, _) = register(&app, "node_member").await;
+
+        let (st, _) = call(
+            &app,
+            "PATCH",
+            "/api/node/info",
+            Some(&t_user),
+            json!({ "name": "Hijacked", "region": "Mars", "country_code": "XX" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        let (st, updated) = call(
+            &app,
+            "PATCH",
+            "/api/node/info",
+            Some(&t_admin),
+            json!({ "name": "Tehran Private Node", "region": "Tehran, IR", "country_code": "ir" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{updated}");
+        assert_eq!(updated["node_id"], node_id);
+        assert_eq!(updated["name"], "Tehran Private Node");
+        assert_eq!(updated["region"], "Tehran, IR");
+        assert_eq!(updated["country_code"], "IR");
+    }
+
+    #[tokio::test]
+    async fn unified_key_auth_challenge_verify_link_and_vault() {
+        use tiscord_crypto::{
+            auth_challenge_message, decrypt_recovery_vault, ed25519_sign, encrypt_recovery_vault,
+            generate_identity_keypair,
+        };
+
+        let state = test_state().await;
+        let app = router(state);
+        let kp = generate_identity_keypair().unwrap();
+
+        // 1. Challenge -> wrong host signature fails (anti-phishing domain binding)
+        let (st, ch1) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{ch1}");
+        let wrong_msg = auth_challenge_message(
+            ch1["node_id"].as_str().unwrap(),
+            "evil.attacker.com",
+            ch1["nonce"].as_str().unwrap(),
+            ch1["expires_at"].as_i64().unwrap(),
+        );
+        let wrong_sig = ed25519_sign(&kp.secret_b64, wrong_msg.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch1["nonce"],
+                "signature": wrong_sig,
+                "preferred_username": "matin_key"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 2. Fresh challenge -> valid signature creates account and logs in
+        let (st, ch2) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let msg2 = auth_challenge_message(
+            ch2["node_id"].as_str().unwrap(),
+            ch2["host"].as_str().unwrap(),
+            ch2["nonce"].as_str().unwrap(),
+            ch2["expires_at"].as_i64().unwrap(),
+        );
+        let sig2 = ed25519_sign(&kp.secret_b64, msg2.as_bytes()).unwrap();
+        let (st, auth1) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch2["nonce"],
+                "signature": sig2,
+                "preferred_username": "matin_key"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{auth1}");
+        assert_eq!(auth1["created"], true);
+        assert_eq!(auth1["user"]["username"], "matin_key");
+        assert_eq!(auth1["user"]["identity_pubkey"], kp.public_b64);
+        let uid1 = auth1["user"]["id"].as_str().unwrap().to_string();
+        let tok1 = auth1["token"].as_str().unwrap().to_string();
+
+        // Replaying the consumed nonce is rejected.
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch2["nonce"],
+                "signature": sig2,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+        // 3. Close registrations -> brand-new key is blocked (403), existing key still logs in!
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/instance/policy",
+            Some(&tok1),
+            json!({ "registration_mode": "closed" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let kp_new = generate_identity_keypair().unwrap();
+        let (_, ch_new) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_new.public_b64, "host": "iran.tiscord.local" }),
+        )
+        .await;
+        let msg_new = auth_challenge_message(
+            ch_new["node_id"].as_str().unwrap(),
+            ch_new["host"].as_str().unwrap(),
+            ch_new["nonce"].as_str().unwrap(),
+            ch_new["expires_at"].as_i64().unwrap(),
+        );
+        let sig_new = ed25519_sign(&kp_new.secret_b64, msg_new.as_bytes()).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp_new.public_b64,
+                "nonce": ch_new["nonce"],
+                "signature": sig_new,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Existing identity still logs in cleanly when registrations are closed.
+        let (_, ch3) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+        )
+        .await;
+        let msg3 = auth_challenge_message(
+            ch3["node_id"].as_str().unwrap(),
+            ch3["host"].as_str().unwrap(),
+            ch3["nonce"].as_str().unwrap(),
+            ch3["expires_at"].as_i64().unwrap(),
+        );
+        let sig3 = ed25519_sign(&kp.secret_b64, msg3.as_bytes()).unwrap();
+        let (st, auth2) = call(
+            &app,
+            "POST",
+            "/api/auth/key/verify",
+            None,
+            json!({
+                "identity_pubkey": kp.public_b64,
+                "nonce": ch3["nonce"],
+                "signature": sig3,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(auth2["created"], false);
+        assert_eq!(auth2["user"]["id"], uid1);
+
+        // 4. Re-open registrations -> link a Master Identity to a legacy password user.
+        assert_eq!(
+            call(&app, "PUT", "/api/instance/policy", Some(&tok1), json!({ "registration_mode": "open" }))
+                .await
+                .0,
+            StatusCode::OK
+        );
+        let (pw_tok, pw_uid) = register(&app, "legacy_pw_user").await;
+        let kp_link = generate_identity_keypair().unwrap();
+        let (_, ch_l) = call(
+            &app,
+            "POST",
+            "/api/auth/key/challenge",
+            None,
+            json!({ "identity_pubkey": kp_link.public_b64, "host": "iran.tiscord.local" }),
+        )
+        .await;
+        let msg_l = auth_challenge_message(
+            ch_l["node_id"].as_str().unwrap(),
+            ch_l["host"].as_str().unwrap(),
+            ch_l["nonce"].as_str().unwrap(),
+            ch_l["expires_at"].as_i64().unwrap(),
+        );
+        let sig_l = ed25519_sign(&kp_link.secret_b64, msg_l.as_bytes()).unwrap();
+        let (st, linked) = call(
+            &app,
+            "POST",
+            "/api/auth/key/link",
+            Some(&pw_tok),
+            json!({
+                "identity_pubkey": kp_link.public_b64,
+                "nonce": ch_l["nonce"],
+                "signature": sig_l,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{linked}");
+        assert_eq!(linked["linked"], true);
+
+        // 5. Zero-Knowledge Argon2id + AES-256-GCM Recovery Vault roundtrip.
+        let secret_payload = format!(r#"{{"uid":"{pw_uid}","sk":"{}"}}"#, kp_link.secret_b64);
+        let vault = encrypt_recovery_vault("recovery-passphrase-2026", secret_payload.as_bytes()).unwrap();
+        let kdf_params = serde_json::to_string(&vault).unwrap();
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/me/vault",
+            Some(&pw_tok),
+            json!({ "kdf_params": kdf_params, "encrypted_vault": vault.ciphertext_b64 }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let (st, got) = call(&app, "GET", "/api/me/vault", Some(&pw_tok), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(got["exists"], true);
+        let restored: tiscord_crypto::EncryptedVault =
+            serde_json::from_str(got["kdf_params"].as_str().unwrap()).unwrap();
+        let plain = decrypt_recovery_vault("recovery-passphrase-2026", &restored).unwrap();
+        assert_eq!(String::from_utf8(plain).unwrap(), secret_payload);
+    }
+
+    #[tokio::test]
+    async fn pq_e2ee_server_full_lifecycle_and_ssh_defenses() {
+        use tiscord_crypto::{
+            CIPHERSUITE_ID, auth_challenge_message, commit_header_message, decrypt_group_message,
+            derive_epoch_secret, derive_epoch_verification_code, device_binding_message,
+            ed25519_sign, ed25519_verify, encrypt_group_message, generate_identity_keypair,
+            generate_xwing_keypair, key_package_message, random_bytes, unwrap_epoch_secret,
+            wrap_epoch_secret,
+        };
+
+        let state = test_state().await;
+        let app = router(state);
+
+        // Helper: key-auth login + return (token, user_id, master_kp)
+        async fn key_login(app: &Router, uname: &str) -> (String, String, tiscord_crypto::IdentityKeypair) {
+            let kp = generate_identity_keypair().unwrap();
+            let (_, ch) = call(
+                app,
+                "POST",
+                "/api/auth/key/challenge",
+                None,
+                json!({ "identity_pubkey": kp.public_b64, "host": "ir.example" }),
+            )
+            .await;
+            let msg = auth_challenge_message(
+                ch["node_id"].as_str().unwrap(),
+                ch["host"].as_str().unwrap(),
+                ch["nonce"].as_str().unwrap(),
+                ch["expires_at"].as_i64().unwrap(),
+            );
+            let sig = ed25519_sign(&kp.secret_b64, msg.as_bytes()).unwrap();
+            let (st, res) = call(
+                app,
+                "POST",
+                "/api/auth/key/verify",
+                None,
+                json!({
+                    "identity_pubkey": kp.public_b64,
+                    "nonce": ch["nonce"],
+                    "signature": sig,
+                    "preferred_username": uname,
+                }),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK, "{res}");
+            (
+                res["token"].as_str().unwrap().to_string(),
+                res["user"]["id"].as_str().unwrap().to_string(),
+                kp,
+            )
+        }
+
+        let (ta, ida, master_a) = key_login(&app, "pq_alice").await;
+        let (tb, idb, master_b) = key_login(&app, "pq_bob").await;
+
+        let dev_a_sign = generate_identity_keypair().unwrap();
+        let dev_a_xw = generate_xwing_keypair().unwrap();
+        let dev_b_sign = generate_identity_keypair().unwrap();
+        let dev_b_xw = generate_xwing_keypair().unwrap();
+
+        // Forged device binding signature must be rejected (403).
+        let bad_sig = ed25519_sign(&master_b.secret_b64, b"wrong-payload").unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            "/api/e2ee/devices",
+            Some(&ta),
+            json!({
+                "device_id": "dev-a1",
+                "label": "Alice Desktop",
+                "sign_pubkey": dev_a_sign.public_b64,
+                "xwing_pubkey": dev_a_xw.public_b64,
+                "identity_sig": bad_sig,
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Register valid devices for Alice and Bob.
+        let bind_a = device_binding_message(&ida, "dev-a1", &dev_a_sign.public_b64, &dev_a_xw.public_b64);
+        let sig_a = ed25519_sign(&master_a.secret_b64, bind_a.as_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&ta),
+                json!({
+                    "device_id": "dev-a1",
+                    "label": "Alice Desktop",
+                    "sign_pubkey": dev_a_sign.public_b64,
+                    "xwing_pubkey": dev_a_xw.public_b64,
+                    "identity_sig": sig_a,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        let bind_b = device_binding_message(&idb, "dev-b1", &dev_b_sign.public_b64, &dev_b_xw.public_b64);
+        let sig_b = ed25519_sign(&master_b.secret_b64, bind_b.as_bytes()).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&tb),
+                json!({
+                    "device_id": "dev-b1",
+                    "label": "Bob Laptop",
+                    "sign_pubkey": dev_b_sign.public_b64,
+                    "xwing_pubkey": dev_b_xw.public_b64,
+                    "identity_sig": sig_b,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Upload & claim one-time signed X-Wing KeyPackage for Bob.
+        let otk = generate_xwing_keypair().unwrap();
+        let kp_msg = key_package_message("kp-1", "dev-b1", CIPHERSUITE_ID, &otk.public_b64);
+        let kp_sig = ed25519_sign(&dev_b_sign.secret_b64, kp_msg.as_bytes()).unwrap();
+        let (st, up_kp) = call(
+            &app,
+            "POST",
+            "/api/e2ee/key-packages",
+            Some(&tb),
+            json!({
+                "device_id": "dev-b1",
+                "packages": [{ "id": "kp-1", "xwing_pubkey": otk.public_b64, "signature": kp_sig }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{up_kp}");
+        assert_eq!(up_kp["uploaded"], 1);
+        let (st, c1) = call(&app, "POST", "/api/e2ee/key-packages/claim", Some(&ta), json!({"device_id": "dev-b1"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(c1["one_time"], true);
+        assert_eq!(c1["xwing_pubkey"], otk.public_b64);
+        let (st, c2) = call(&app, "POST", "/api/e2ee/key-packages/claim", Some(&ta), json!({"device_id": "dev-b1"})).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(c2["one_time"], false);
+        assert_eq!(c2["xwing_pubkey"], dev_b_xw.public_b64);
+
+        // Alice creates an encrypted guild (permanent PQ-E2EE, admin_approve mode).
+        let (st, g) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&ta),
+            json!({ "name": "Iran Secret Ops", "is_encrypted": true, "e2ee_admission_mode": "admin_approve" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{g}");
+        assert_eq!(g["is_encrypted"], true);
+        assert_eq!(g["e2ee_suite"], CIPHERSUITE_ID);
+        assert_eq!(g["e2ee_admission_mode"], "admin_approve");
+        let gid = g["id"].as_str().unwrap().to_string();
+        let invite = g["invite_code"].as_str().unwrap().to_string();
+
+        // Attempting to downgrade is_encrypted via PATCH is ignored / impossible.
+        let (st, g_patched) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}"),
+            Some(&ta),
+            json!({ "name": "Iran Secret Ops v2", "is_encrypted": false }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(g_patched["is_encrypted"], true);
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let general = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // SSH / Plaintext Defense 1: plaintext message in encrypted guild is REJECTED (400).
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({ "content": "leaked plaintext" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // SSH / Plaintext Defense 2: server-side LIKE search (?q=) is DISABLED (400).
+        let (st, _) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{general}/messages?q=secret"),
+            Some(&ta),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // SSH / Plaintext Defense 3: attachment upload scrubs filename/mime to blob.enc / octet-stream.
+        let boundary = "----pqtest";
+        let up_body = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\nchannel\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{general}\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"passport_secret.pdf\"\r\nContent-Type: application/pdf\r\n\r\nCIPHERTEXT_BYTES\r\n\
+             --{boundary}--\r\n"
+        );
+        let up_req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {ta}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(up_body))
+            .unwrap();
+        let up_res = app.clone().oneshot(up_req).await.unwrap();
+        assert_eq!(up_res.status(), StatusCode::OK);
+        let up_json: Value = serde_json::from_slice(&up_res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        assert_eq!(up_json["filename"], "blob.enc");
+        assert_eq!(up_json["mime"], "application/octet-stream");
+
+        // Alice commits Epoch 1 (only Alice's device).
+        let ent1 = random_bytes::<32>().unwrap();
+        let r1_json = json!([{"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64}]).to_string();
+        let r1_hash = "roster-hash-1";
+        let e1_secret = derive_epoch_secret(None, &ent1, &general, 1, r1_hash, "").unwrap();
+        let (w1_a_ct, w1_a_wrap) = wrap_epoch_secret(&general, 1, "dev-a1", &dev_a_xw.public_b64, &e1_secret).unwrap();
+        let hdr1 = commit_header_message(&general, 1, "", r1_hash, "wh-1", &ida, "dev-a1");
+        let csig1 = ed25519_sign(&dev_a_sign.secret_b64, hdr1.as_bytes()).unwrap();
+
+        // Forged commit signature rejected (403).
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/e2ee/groups/{general}/commit"),
+            Some(&ta),
+            json!({
+                "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
+                "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": "wh-1",
+                "committer_device_id": "dev-a1", "signature": bad_sig,
+                "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+
+        // Valid Epoch 1 commit succeeds, duplicate Epoch 1 fails with 409 Conflict.
+        let commit1_body = json!({
+            "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
+            "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": "wh-1",
+            "committer_device_id": "dev-a1", "signature": csig1,
+            "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
+        });
+        assert_eq!(
+            call(&app, "POST", &format!("/api/e2ee/groups/{general}/commit"), Some(&ta), commit1_body.clone()).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", &format!("/api/e2ee/groups/{general}/commit"), Some(&ta), commit1_body).await.0,
+            StatusCode::CONFLICT
+        );
+
+        // Alice sends an Epoch 1 encrypted message (Bob won't be able to read it -> Forward Secrecy).
+        let env1 = encrypt_group_message(&e1_secret, &general, 1, "dev-a1", 1, br#"{"v":1,"text":"epoch1-secret"}"#).unwrap();
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({
+                "content": serde_json::to_string(&env1).unwrap(),
+                "encryption_version": 1,
+                "e2ee_epoch": 1,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Bob joins guild & requests Zero-Trust key admission -> pending, cannot self-approve!
+        assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({ "code": invite })).await.0, StatusCode::OK);
+        let (st, adm_req) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/e2ee/admission"),
+            Some(&tb),
+            json!({ "device_id": "dev-b1" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{adm_req}");
+        assert_eq!(adm_req["status"], "pending");
+        assert_eq!(
+            call(&app, "POST", &format!("/api/guilds/{gid}/e2ee/admissions/dev-b1"), Some(&tb), json!({"approve": true}))
+                .await
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Alice approves Bob and commits Epoch 2 wrapping keys with X-Wing for both Alice & Bob!
+        let (st, adm_ok) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/e2ee/admissions/dev-b1"),
+            Some(&ta),
+            json!({ "approve": true }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{adm_ok}");
+        assert_eq!(adm_ok["status"], "admitted");
+
+        let ent2 = random_bytes::<32>().unwrap();
+        let r2_json = json!([
+            {"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64},
+            {"device_id":"dev-b1","user_id":idb,"sign_pubkey":dev_b_sign.public_b64}
+        ]).to_string();
+        let r2_hash = "roster-hash-2";
+        let e2_secret = derive_epoch_secret(Some(&e1_secret), &ent2, &general, 2, r2_hash, r1_hash).unwrap();
+        let (w2_a_ct, w2_a_wrap) = wrap_epoch_secret(&general, 2, "dev-a1", &dev_a_xw.public_b64, &e2_secret).unwrap();
+        let (w2_b_ct, w2_b_wrap) = wrap_epoch_secret(&general, 2, "dev-b1", &dev_b_xw.public_b64, &e2_secret).unwrap();
+        let hdr2 = commit_header_message(&general, 2, r1_hash, r2_hash, "wh-2", &ida, "dev-a1");
+        let csig2 = ed25519_sign(&dev_a_sign.secret_b64, hdr2.as_bytes()).unwrap();
+        let (st, c2_res) = call(
+            &app,
+            "POST",
+            &format!("/api/e2ee/groups/{general}/commit"),
+            Some(&ta),
+            json!({
+                "guild_id": gid, "scope": "text", "epoch": 2, "prev_epoch_hash": r1_hash,
+                "roster_json": r2_json, "roster_hash": r2_hash, "wraps_hash": "wh-2",
+                "committer_device_id": "dev-a1", "signature": csig2,
+                "wraps": [
+                    { "target_device_id": "dev-a1", "xwing_ct": w2_a_ct, "wrapped_secret": w2_a_wrap },
+                    { "target_device_id": "dev-b1", "xwing_ct": w2_b_ct, "wrapped_secret": w2_b_wrap }
+                ]
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{c2_res}");
+
+        // Alice sends Epoch 2 encrypted message, pins it, opens encrypted thread & replies.
+        let env2 = encrypt_group_message(&e2_secret, &general, 2, "dev-a1", 1, r#"{"v":1,"text":"سلام از سرور ایران!"}"#.as_bytes()).unwrap();
+        let (st, m2) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{general}/messages"),
+            Some(&ta),
+            json!({
+                "content": serde_json::to_string(&env2).unwrap(),
+                "encryption_version": 1,
+                "e2ee_epoch": 2,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{m2}");
+        let m2_id = m2["id"].as_str().unwrap().to_string();
+
+        assert_eq!(call(&app, "PUT", &format!("/api/channels/{general}/pins/{m2_id}"), Some(&ta), Value::Null).await.0, StatusCode::OK);
+        let (st, thread) = call(&app, "POST", &format!("/api/channels/{general}/messages/{m2_id}/thread"), Some(&ta), json!({})).await;
+        assert_eq!(st, StatusCode::OK, "{thread}");
+        assert_eq!(thread["name"], "Encrypted Thread");
+        let tid = thread["id"].as_str().unwrap().to_string();
+
+        // Plaintext thread reply in encrypted guild is REJECTED (400).
+        assert_eq!(
+            call(&app, "POST", &format!("/api/threads/{tid}/messages"), Some(&ta), json!({"content": "oops plain"})).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let env_t = encrypt_group_message(&e2_secret, &general, 2, "dev-a1", 2, br#"{"v":1,"text":"encrypted thread reply"}"#).unwrap();
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/threads/{tid}/messages"),
+                Some(&ta),
+                json!({
+                    "content": serde_json::to_string(&env_t).unwrap(),
+                    "encryption_version": 1,
+                    "e2ee_epoch": 2,
+                    "sender_device_id": "dev-a1",
+                }),
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Bob syncs group state: Epoch 1 has NO wrap for Bob (Forward Secrecy); Epoch 2 unwraps & decrypts!
+        let (st, gst) = call(
+            &app,
+            "GET",
+            &format!("/api/e2ee/groups/{general}/state?device_id=dev-b1&since_epoch=0"),
+            Some(&tb),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{gst}");
+        let commits = gst["commits"].as_array().unwrap();
+        assert_eq!(commits.len(), 2);
+        assert!(commits[0]["xwing_ct"].is_null(), "Bob must NOT receive Epoch 1 wrap");
+        let c2 = &commits[1];
+        let verify_hdr = commit_header_message(
+            &general,
+            c2["epoch"].as_u64().unwrap(),
+            c2["prev_epoch_hash"].as_str().unwrap(),
+            c2["roster_hash"].as_str().unwrap(),
+            c2["wraps_hash"].as_str().unwrap(),
+            c2["committer_user_id"].as_str().unwrap(),
+            c2["committer_device_id"].as_str().unwrap(),
+        );
+        ed25519_verify(&dev_a_sign.public_b64, verify_hdr.as_bytes(), c2["signature"].as_str().unwrap()).unwrap();
+
+        let bob_secret = unwrap_epoch_secret(
+            &general,
+            2,
+            "dev-b1",
+            &dev_b_xw.seed_b64,
+            c2["xwing_ct"].as_str().unwrap(),
+            c2["wrapped_secret"].as_str().unwrap(),
+        )
+        .unwrap();
+        assert_eq!(*bob_secret, *e2_secret);
+        assert_eq!(
+            derive_epoch_verification_code(&bob_secret, &general, 2, r2_hash).unwrap(),
+            derive_epoch_verification_code(&e2_secret, &general, 2, r2_hash).unwrap(),
+        );
+
+        // Bob decrypts channel message, pinned message, and thread reply!
+        let (_, hist) = call(&app, "GET", &format!("/api/channels/{general}/messages"), Some(&tb), Value::Null).await;
+        let wire_m2: tiscord_crypto::EncryptedEnvelope = serde_json::from_str(hist[1]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_m2).unwrap()).unwrap(),
+            r#"{"v":1,"text":"سلام از سرور ایران!"}"#
+        );
+
+        let (_, pins) = call(&app, "GET", &format!("/api/channels/{general}/pins"), Some(&tb), Value::Null).await;
+        assert_eq!(pins[0]["encryption_version"], 1);
+        let wire_pin: tiscord_crypto::EncryptedEnvelope = serde_json::from_str(pins[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_pin).unwrap()).unwrap(),
+            r#"{"v":1,"text":"سلام از سرور ایران!"}"#
+        );
+
+        let (_, tmsgs) = call(&app, "GET", &format!("/api/threads/{tid}/messages"), Some(&tb), Value::Null).await;
+        assert_eq!(tmsgs[0]["encryption_version"], 1);
+        let wire_tm: tiscord_crypto::EncryptedEnvelope = serde_json::from_str(tmsgs[0]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(
+            String::from_utf8(decrypt_group_message(&bob_secret, &general, &wire_tm).unwrap()).unwrap(),
+            r#"{"v":1,"text":"encrypted thread reply"}"#
+        );
+
+        // Optional PQ-E2EE 1-on-1 DM between friends!
+        assert_eq!(call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "pq_bob"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await.0, StatusCode::OK);
+        let dm_gid = if ida < idb { format!("dm:{ida}:{idb}") } else { format!("dm:{idb}:{ida}") };
+        let dm_secret = derive_epoch_secret(None, &random_bytes::<32>().unwrap(), &dm_gid, 1, "dm-r1", "").unwrap();
+        let dm_env = encrypt_group_message(&dm_secret, &dm_gid, 1, "dev-a1", 1, br#"{"v":1,"text":"private pq dm"}"#).unwrap();
+        let (st, dm_out) = call(
+            &app,
+            "POST",
+            &format!("/api/dms/{idb}/messages"),
+            Some(&ta),
+            json!({
+                "content": serde_json::to_string(&dm_env).unwrap(),
+                "encryption_version": 1,
+                "e2ee_epoch": 1,
+                "sender_device_id": "dev-a1",
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{dm_out}");
+        assert_eq!(dm_out["encryption_version"], 1);
+        // Server LIKE search excludes encrypted DMs (0 hits even when querying JSON token "XWING").
+        let (_, dm_hits) = call(&app, "GET", &format!("/api/dms/{idb}/messages?q=XWING"), Some(&ta), Value::Null).await;
+        assert_eq!(dm_hits.as_array().unwrap().len(), 0);
+
+        // Device revocation succeeds and blocks re-registering the revoked device_id.
+        assert_eq!(call(&app, "DELETE", "/api/e2ee/devices/dev-b1", Some(&tb), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/e2ee/devices",
+                Some(&tb),
+                json!({
+                    "device_id": "dev-b1",
+                    "label": "Bob Laptop",
+                    "sign_pubkey": dev_b_sign.public_b64,
+                    "xwing_pubkey": dev_b_xw.public_b64,
+                    "identity_sig": sig_b,
+                }),
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn upload_multipart_raw(
+        app: &Router,
+        token: &str,
+        scope: &str,
+        scope_id: &str,
+        filename: &str,
+        content_type: &str,
+        spoiler: bool,
+        file_bytes: &[u8],
+    ) -> (StatusCode, Value) {
+        let boundary = "----tiscordmediatest9988";
+        let mut body = Vec::new();
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"scope\"\r\n\r\n{scope}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"scope_id\"\r\n\r\n{scope_id}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"spoiler\"\r\n\r\n{spoiler}\r\n\
+                 --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{filename}\"\r\nContent-Type: {content_type}\r\n\r\n"
+            )
+            .as_bytes(),
+        );
+        body.extend_from_slice(file_bytes);
+        body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+
+        let req = Request::builder()
+            .method("POST")
+            .uri("/api/uploads")
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", format!("multipart/form-data; boundary={boundary}"))
+            .body(Body::from(body))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
+    }
+
+    #[tokio::test]
+    async fn autumn_media_pipeline_dedup_exif_range_multi_attachment_and_reaper() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (ta, _) = register(&app, "media_alice").await;
+        let (tb, _) = register(&app, "media_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name": "MediaLab"})).await;
+        let gid = g["id"].as_str().unwrap();
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // 1. Decompression bomb (12000x12000 PNG IHDR = 144 MP > 40 MP cap) is rejected with 400.
+        let mut bomb_png = Vec::new();
+        bomb_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb_png.extend_from_slice(&13u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IHDR");
+        bomb_png.extend_from_slice(&12_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&12_000u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let (st_bomb, _) = upload_multipart_raw(&app, &ta, "channel", &text, "bomb.png", "image/png", false, &bomb_png).await;
+        assert_eq!(st_bomb, StatusCode::BAD_REQUEST);
+
+        // 2. JPEG with EXIF Orientation=6 (90° CW) on a 20x10 image -> rotated to 10x20, EXIF stripped, ThumbHash generated!
+        let raw_img = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(20, 10, image::Rgb([220, 80, 40])));
+        let mut raw_jpeg = Vec::new();
+        raw_img.write_to(&mut std::io::Cursor::new(&mut raw_jpeg), image::ImageFormat::Jpeg).unwrap();
+        let mut exif_payload = Vec::new();
+        exif_payload.extend_from_slice(b"Exif\0\0");
+        exif_payload.extend_from_slice(b"II*\0\x08\0\0\0"); // Little-endian TIFF header
+        exif_payload.extend_from_slice(&1u16.to_le_bytes()); // 1 IFD0 entry
+        exif_payload.extend_from_slice(&[0x12, 0x01, 0x03, 0x00, 0x01, 0x00, 0x00, 0x00, 0x06, 0x00, 0x00, 0x00]); // Orientation = 6
+        exif_payload.extend_from_slice(&0u32.to_le_bytes());
+        let app1_len = (exif_payload.len() + 2) as u16;
+        let mut jpeg_with_exif = Vec::new();
+        jpeg_with_exif.extend_from_slice(&raw_jpeg[..2]); // SOI 0xFF 0xD8
+        jpeg_with_exif.extend_from_slice(&[0xFF, 0xE1]);
+        jpeg_with_exif.extend_from_slice(&app1_len.to_be_bytes());
+        jpeg_with_exif.extend_from_slice(&exif_payload);
+        jpeg_with_exif.extend_from_slice(&raw_jpeg[2..]);
+
+        let (st_j1, up_j1) = upload_multipart_raw(&app, &ta, "channel", &text, "photo.jpg", "application/octet-stream", true, &jpeg_with_exif).await;
+        assert_eq!(st_j1, StatusCode::OK, "{up_j1}");
+        assert_eq!(up_j1["mime"], "image/jpeg"); // magic-byte detected despite octet-stream header!
+        assert_eq!(up_j1["width"], 10);
+        assert_eq!(up_j1["height"], 20);
+        assert_eq!(up_j1["spoiler"], true);
+        assert!(up_j1["thumbhash_b64"].as_str().unwrap().len() >= 20);
+        let j1_id = up_j1["id"].as_str().unwrap().to_string();
+
+        // 3. Second user uploading the identical file deduplicates in file_hashes (still 1 row in file_hashes!).
+        let (st_j2, up_j2) = upload_multipart_raw(&app, &tb, "channel", &text, "copy.jpg", "image/jpeg", false, &jpeg_with_exif).await;
+        assert_eq!(st_j2, StatusCode::OK);
+        let j2_id = up_j2["id"].as_str().unwrap().to_string();
+        let hash_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM file_hashes").fetch_one(&state.db).await.unwrap();
+        assert_eq!(hash_count, 1, "identical uploads must share one CAS entry");
+
+        // 4. Plain text file for deterministic HTTP Range (206 Partial Content & 416) + multi-attachment post.
+        let txt_bytes = b"0123456789ABCDEF";
+        let (st_t, up_t) = upload_multipart_raw(&app, &ta, "channel", &text, "notes.txt", "text/plain", false, txt_bytes).await;
+        assert_eq!(st_t, StatusCode::OK);
+        let t_id = up_t["id"].as_str().unwrap().to_string();
+
+        // Orphan upload that is NEVER attached to a message:
+        let (_, up_orphan) = upload_multipart_raw(&app, &ta, "channel", &text, "orphan.bin", "application/octet-stream", false, b"temporary-unattached-data").await;
+        let orphan_id = up_orphan["id"].as_str().unwrap().to_string();
+
+        // Post multi-attachment message with [j1_id, t_id] from Alice, and [j2_id] from Bob.
+        let (st_m1, m1) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&ta),
+            json!({ "content": "gallery", "attachment_ids": [j1_id, t_id] }),
+        )
+        .await;
+        assert_eq!(st_m1, StatusCode::OK, "{m1}");
+        assert_eq!(m1["attachments"].as_array().unwrap().len(), 2);
+        assert_eq!(m1["attachment"]["id"], j1_id);
+        let m1_id = m1["id"].as_str().unwrap().to_string();
+
+        let (st_m2, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&tb),
+            json!({ "content": "dedup copy", "attachment_ids": [j2_id] }),
+        )
+        .await;
+        assert_eq!(st_m2, StatusCode::OK);
+
+        // Verify downloaded JPEG has EXIF completely stripped!
+        let dl_j1 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{j1_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_j1.status(), StatusCode::OK);
+        let dl_j1_bytes = dl_j1.into_body().collect().await.unwrap().to_bytes();
+        assert!(
+            exif::Reader::new().read_from_container(&mut std::io::Cursor::new(&dl_j1_bytes)).is_err(),
+            "EXIF container must be stripped from stored JPEG"
+        );
+
+        // 5. Verify RFC 9110 Range requests (206 Partial Content: bounded, suffix, open, and 416 unsatisfiable).
+        let range_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=4-9")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(range_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(range_res.headers().get("content-range").unwrap(), "bytes 4-9/16");
+        let slice_bytes = range_res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(&slice_bytes[..], b"456789");
+
+        let suffix_res = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=-4")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(suffix_res.status(), StatusCode::PARTIAL_CONTENT);
+        assert_eq!(&suffix_res.into_body().collect().await.unwrap().to_bytes()[..], b"CDEF");
+
+        let bad_range = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{t_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .header("range", "bytes=50-60")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_range.status(), StatusCode::RANGE_NOT_SATISFIABLE);
+
+        // 6. Deleting Alice's message deletes j1_id & t_id, but keeps shared CAS file alive for Bob's j2_id!
+        assert_eq!(call(&app, "DELETE", &format!("/api/channels/{text}/messages/{m1_id}"), Some(&ta), Value::Null).await.0, StatusCode::OK);
+        let dl_j2 = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{j2_id}"))
+                    .header("authorization", format!("Bearer {tb}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_j2.status(), StatusCode::OK, "deduplicated CAS file must survive while Bob's attachment still references it");
+
+        // 7. Orphan reaper deletes unattached orphan_id without touching Bob's attached j2_id!
+        let reaped = uploads::reap_orphan_uploads_older_than(&state, -10).await;
+        assert_eq!(reaped, 1);
+        let dl_orphan = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri(format!("/api/uploads/{orphan_id}"))
+                    .header("authorization", format!("Bearer {ta}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dl_orphan.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn gateway_backpressure_private_channel_visibility_msgpack_and_nearby() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+
+        // 1. Bounded Hub backpressure: droppable events shed cleanly; critical overflow evicts stalled sink.
+        let mut slow_rx = hub.register_with_capacity("slow_user", 2).await;
+        hub.send("slow_user", "message", json!({"n": 1})).await;
+        hub.send("slow_user", "message", json!({"n": 2})).await;
+        // Buffer (cap=2) is now full. Ephemeral "typing" must be dropped WITHOUT evicting the socket:
+        hub.send("slow_user", "typing", json!({"scope": "channel"})).await;
+        assert!(hub.is_connected("slow_user").await);
+        // Critical "message" #3 overflows stalled socket -> evicts sink cleanly:
+        hub.send("slow_user", "message", json!({"n": 3})).await;
+        assert!(!hub.is_connected("slow_user").await);
+        // Buffered #1 and #2 were still delivered before channel closed:
+        assert!(slow_rx.recv().await.is_some());
+        assert!(slow_rx.recv().await.is_some());
+        assert!(slow_rx.recv().await.is_none());
+
+        // 2. Private channel event isolation + Dynamic Channel Visibility Diffing + MsgPack fanout!
+        let (t_owner, id_owner) = register(&app, "gw_owner").await;
+        let (t_bob, id_bob) = register(&app, "gw_bob").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "Fortress"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+
+        let (_, roles_list) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&t_owner), Value::Null).await;
+        let everyone_rid = roles_list
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["is_default"] == true)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let (_, secret_ch) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&t_owner),
+            json!({"name": "ops-vault", "kind": "text"}),
+        )
+        .await;
+        let secret_cid = secret_ch["id"].as_str().unwrap().to_string();
+
+        // Register JSON socket for Bob and binary MsgPack socket for Owner!
+        let mut bob_ws = hub.register(&id_bob).await;
+        let (mut owner_mp_ws, _) = hub.register_msgpack_with_status(&id_owner).await;
+
+        // Deny VIEW_CHANNEL (1 << 14 = 16384) to @everyone on #ops-vault -> Bob immediately gets `guild.channel_deleted`!
+        let (st_ov, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_cid}/overrides/{everyone_rid}"),
+            Some(&t_owner),
+            json!({ "allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL }),
+        )
+        .await;
+        assert_eq!(st_ov, StatusCode::OK);
+
+        let mut saw_deleted = false;
+        while let Ok(raw) = bob_ws.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "guild.channel_deleted" && v["d"]["id"] == secret_cid {
+                saw_deleted = true;
+            }
+        }
+        assert!(saw_deleted, "Bob must receive live guild.channel_deleted when VIEW_CHANNEL is revoked");
+
+        // Owner posts, pins, and reacts inside #ops-vault -> Owner receives binary MsgPack frames, Bob receives NOTHING!
+        let (st_pm, secret_msg) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{secret_cid}/messages"),
+            Some(&t_owner),
+            json!({"content": "classified launch code"}),
+        )
+        .await;
+        assert_eq!(st_pm, StatusCode::OK);
+        let secret_mid = secret_msg["id"].as_str().unwrap().to_string();
+        call(&app, "PUT", &format!("/api/channels/{secret_cid}/pins/{secret_mid}"), Some(&t_owner), Value::Null).await;
+        call(&app, "PUT", &format!("/api/channels/{secret_cid}/messages/{secret_mid}/reactions"), Some(&t_owner), json!({"emoji": "🔥"})).await;
+        api::handle_client_msg(&state, &id_owner, 99, &json!({"t": "typing.channel", "d": {"channel_id": secret_cid}}).to_string()).await;
+
+        assert!(bob_ws.try_recv().is_err(), "Unauthorized member must receive zero WebSocket events from private channel");
+
+        // Verify Owner's MsgPack socket received valid binary MessagePack events!
+        let mut saw_mp_msg = false;
+        while let Ok(bin) = owner_mp_ws.try_recv() {
+            let decoded: Value = rmp_serde::from_slice(&bin).unwrap();
+            if decoded["t"] == "message" && decoded["d"]["id"] == secret_mid {
+                saw_mp_msg = true;
+            }
+        }
+        assert!(saw_mp_msg, "MsgPack WebSocket sink must receive binary MessagePack message event");
+
+        // Create an "Ops" role, grant it VIEW_CHANNEL override on #ops-vault, and assign it to Bob -> Bob immediately gets `guild.channel_created`!
+        let (_, ops_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&t_owner),
+            json!({"name": "Ops", "color": "#5865f2", "permissions": 0}),
+        )
+        .await;
+        let ops_rid = ops_role["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/channels/{secret_cid}/overrides/{ops_rid}"),
+            Some(&t_owner),
+            json!({ "allow_perms": roles::PERM_VIEW_CHANNEL, "deny_perms": 0 }),
+        )
+        .await;
+        while bob_ws.try_recv().is_ok() {}
+
+        let (st_assign, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/members/{id_bob}/roles"),
+            Some(&t_owner),
+            json!({ "role_ids": [ops_rid] }),
+        )
+        .await;
+        assert_eq!(st_assign, StatusCode::OK);
+
+        let mut saw_created = false;
+        while let Ok(raw) = bob_ws.try_recv() {
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            if v["t"] == "guild.channel_created" && v["d"]["id"] == secret_cid {
+                saw_created = true;
+            }
+        }
+        assert!(saw_created, "Bob must receive live guild.channel_created when granted access via role assignment");
+
+        // 3. `nearby` query slices exact messages around target even when posted in the same Unix second!
+        let mut posted_ids = Vec::new();
+        for idx in 0..9 {
+            let (_, m) = call(
+                &app,
+                "POST",
+                &format!("/api/channels/{secret_cid}/messages"),
+                Some(&t_owner),
+                json!({ "content": format!("item-{idx}") }),
+            )
+            .await;
+            posted_ids.push(m["id"].as_str().unwrap().to_string());
+        }
+        let anchor_id = &posted_ids[4]; // item-4
+        let (st_near, near_slice) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{secret_cid}/messages?nearby={anchor_id}&limit=5"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_near, StatusCode::OK);
+        let contents: Vec<&str> = near_slice
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert_eq!(contents, vec!["item-2", "item-3", "item-4", "item-5", "item-6"]);
+    }
+
+    #[tokio::test]
+    async fn unreads_acker_idempotency_and_dfa_mentions() {
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let app = router(state.clone());
+
+        let (t_owner, _id_owner) = register(&app, "unr_owner").await;
+        let (t_bob, id_bob) = register(&app, "unr_bob").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "SyncHub"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_owner), Value::Null).await;
+        let text = chans.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // 1. DFA mention parser: Bob lacks PERM_MENTION_EVERYONE, so real `@everyone` is 403,
+        //    BUT `@everyone` inside inline code, fenced codeblocks, or `\@everyone` is ALLOWED!
+        let (st_real, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&t_bob),
+            json!({"content": "wake up @everyone!"}),
+        )
+        .await;
+        assert_eq!(st_real, StatusCode::FORBIDDEN);
+
+        let (st_code, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{text}/messages"),
+            Some(&t_bob),
+            json!({"content": "Use `@everyone` or ```\n@here\n``` or \\@everyone safely!"}),
+        )
+        .await;
+        assert_eq!(st_code, StatusCode::OK, "codeblock and escaped @everyone must not trigger 403");
+
+        // 2. Idempotency-Key deduplication: two POSTs with the same Idempotency-Key create only ONE message!
+        let send_with_idemp = |key: &str, txt: &str| {
+            let app = app.clone();
+            let token = t_owner.clone();
+            let uri = format!("/api/channels/{text}/messages");
+            let body = json!({"content": txt}).to_string();
+            let key = key.to_string();
+            async move {
+                let req = Request::builder()
+                    .method("POST")
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bearer {token}"))
+                    .header("idempotency-key", key)
+                    .body(Body::from(body))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap())
+            }
+        };
+
+        let (st1, m_first) = send_with_idemp("retry-uuid-001", "Ping @unr_bob once!").await;
+        let (st2, m_retry) = send_with_idemp("retry-uuid-001", "Ping @unr_bob once!").await;
+        assert_eq!(st1, StatusCode::OK);
+        assert_eq!(st2, StatusCode::OK);
+        assert_eq!(m_first["id"], m_retry["id"], "Idempotent retry must return identical message ID");
+
+        let (_, hist) = call(&app, "GET", &format!("/api/channels/{text}/messages"), Some(&t_bob), Value::Null).await;
+        // Only 2 messages total: Bob's codeblock test + Owner's single deduplicated message!
+        assert_eq!(hist.as_array().unwrap().len(), 2);
+
+        // 3. Cross-device Unreads & Mention tracking + Write-Coalescing Acker!
+        let (st_unr, unr1) = call(&app, "GET", "/api/unreads", Some(&t_bob), Value::Null).await;
+        assert_eq!(st_unr, StatusCode::OK);
+        assert_eq!(unr1["channels"][&text]["mentions"], 1);
+        assert!(unr1["channels"][&text]["unread"].as_i64().unwrap_or(0) >= 1);
+
+        // Two simultaneous devices of Bob listen on WebSocket; acking on device 1 broadcasts `unread.ack` to device 2!
+        let mut bob_dev2 = hub.register(&id_bob).await;
+        let (st_ack, _) = call(&app, "POST", &format!("/api/guilds/{gid}/ack"), Some(&t_bob), json!({})).await;
+        assert_eq!(st_ack, StatusCode::OK);
+
+        let ack_evt: Value = serde_json::from_str(&bob_dev2.recv().await.unwrap()).unwrap();
+        assert_eq!(ack_evt["t"], "unread.ack");
+        assert_eq!(ack_evt["d"]["scope"], "guild");
+
+        let (_, unr2) = call(&app, "GET", "/api/unreads", Some(&t_bob), Value::Null).await;
+        assert!(unr2["channels"].get(&text).is_none(), "acked channel must disappear from unreads snapshot");
+    }
+
+    #[tokio::test]
+    async fn livekit_voice_ingress_webhook_and_text_in_voice() {
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let state = test_state().await;
+        let hub = state.hub.clone();
+        let lk_key = state.config.livekit_api_key.clone();
+        let lk_secret = state.config.livekit_api_secret.clone();
+        let app = router(state.clone());
+
+        let (t_alice, id_alice) = register(&app, "vi_alice").await;
+        let (t_bob, id_bob) = register(&app, "vi_bob").await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_alice), json!({"name": "VoiceIngressGuild"})).await;
+        let gid = g["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
+
+        let (_, chans) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&t_alice), Value::Null).await;
+        let voice_id = chans
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "voice")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        // 1. Text-in-Voice: members can post, list, pin, and open threads directly in a `voice` channel!
+        let (st_msg, v_msg) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{voice_id}/messages"),
+            Some(&t_alice),
+            json!({"content": "Dropping stream link in voice chat for @vi_bob!"}),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK, "Text-in-Voice message failed: {v_msg}");
+        let v_mid = v_msg["id"].as_str().unwrap().to_string();
+
+        let (st_list, v_hist) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{voice_id}/messages"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_list, StatusCode::OK);
+        assert_eq!(v_hist.as_array().unwrap().len(), 1);
+
+        let (st_pin, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/channels/{voice_id}/pins/{v_mid}"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_pin, StatusCode::OK);
+        let (st_pins, pins) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{voice_id}/pins"),
+            Some(&t_bob),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_pins, StatusCode::OK);
+        assert_eq!(pins.as_array().unwrap().len(), 1);
+
+        let (st_thr, thr) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{voice_id}/messages/{v_mid}/thread"),
+            Some(&t_bob),
+            json!({"name": "Stream Notes"}),
+        )
+        .await;
+        assert_eq!(st_thr, StatusCode::OK, "Text-in-Voice thread failed: {thr}");
+
+        // Helper to sign and send a real LiveKit Webhook payload.
+        let post_lk_webhook = |payload: Value, valid_sig: bool| {
+            let app = app.clone();
+            let key = lk_key.clone();
+            let secret = lk_secret.clone();
+            async move {
+                let body_str = payload.to_string();
+                let mut hasher = Sha256::new();
+                hasher.update(if valid_sig { body_str.as_bytes() } else { b"tampered" });
+                let b64_hash = base64::engine::general_purpose::STANDARD.encode(hasher.finalize());
+                let jwt = livekit_api::access_token::AccessToken::with_api_key(&key, &secret)
+                    .with_sha256(&b64_hash)
+                    .to_jwt()
+                    .unwrap();
+                let req = Request::builder()
+                    .method("POST")
+                    .uri("/api/livekit/webhook")
+                    .header("content-type", "application/webhook+json")
+                    .header("authorization", jwt)
+                    .body(Body::from(body_str))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+
+        // 2. Forged / tampered signature must be rejected with 401 Unauthorized.
+        let (st_bad, _) = post_lk_webhook(
+            json!({
+                "event": "participant_joined",
+                "id": "evt-bad",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            false,
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::UNAUTHORIZED);
+
+        // 3. Authoritative `participant_joined` & `participant_left` syncs `Hub` voice state!
+        let mut ws_alice = hub.register(&id_alice).await;
+        let mut ws_bob = hub.register(&id_bob).await;
+
+        let (st_join, _) = post_lk_webhook(
+            json!({
+                "event": "participant_joined",
+                "id": "evt-join-1",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_join, StatusCode::OK);
+        let join_evt: Value = serde_json::from_str(&ws_alice.recv().await.unwrap()).unwrap();
+        assert_eq!(join_evt["t"], "voice.state");
+        assert_eq!(join_evt["d"]["user_id"], id_bob);
+        assert_eq!(join_evt["d"]["joined"], true);
+
+        // 4. Oversized >4K video track (`track_published` 7680x4320 8K) is flagged & notifies publisher!
+        let _ = ws_bob.try_recv(); // drain Bob's own voice.state
+        let (st_trk, trk_res) = post_lk_webhook(
+            json!({
+                "event": "track_published",
+                "id": "evt-trk-8k",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob },
+                "track": { "sid": "TR_8K", "type": 1, "width": 7680, "height": 4320 }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_trk, StatusCode::OK);
+        assert_eq!(trk_res["track_rejected"], true);
+        let rej_evt: Value = serde_json::from_str(&ws_bob.recv().await.unwrap()).unwrap();
+        assert_eq!(rej_evt["t"], "voice.track_rejected");
+
+        // Crash / disconnect in SFU fires `participant_left` -> removes ghost voice state!
+        let (st_left, _) = post_lk_webhook(
+            json!({
+                "event": "participant_left",
+                "id": "evt-left-1",
+                "room": { "sid": "RM_1", "name": format!("voice-{voice_id}") },
+                "participant": { "sid": "PA_1", "identity": id_bob }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_left, StatusCode::OK);
+        let left_evt: Value = serde_json::from_str(&ws_alice.recv().await.unwrap()).unwrap();
+        assert_eq!(left_evt["t"], "voice.state");
+        assert_eq!(left_evt["d"]["user_id"], id_bob);
+        assert_eq!(left_evt["d"]["joined"], false);
+
+        // 5. 1-on-1 DM Call finalized via LiveKit `room_finished` webhook + Call Duration summary DM!
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "vi_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_bob), Value::Null).await;
+        let (st_c, dm_call) = call(
+            &app,
+            "POST",
+            "/api/calls",
+            Some(&t_alice),
+            json!({"peer_id": id_bob, "video": false}),
+        )
+        .await;
+        assert_eq!(st_c, StatusCode::OK);
+        let call_id = dm_call["id"].as_str().unwrap().to_string();
+        call(
+            &app,
+            "POST",
+            &format!("/api/calls/{call_id}/respond"),
+            Some(&t_bob),
+            json!({"accept": true}),
+        )
+        .await;
+
+        let (st_fin, _) = post_lk_webhook(
+            json!({
+                "event": "room_finished",
+                "id": "evt-call-fin",
+                "room": { "sid": "RM_CALL", "name": format!("call-{call_id}") }
+            }),
+            true,
+        )
+        .await;
+        assert_eq!(st_fin, StatusCode::OK);
+
+        let (_, dm_hist) = call(
+            &app,
+            "GET",
+            &format!("/api/dms/{id_bob}/messages"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        let dm_arr = dm_hist.as_array().unwrap();
+        assert!(
+            dm_arr.iter().any(|m| m["content"].as_str().unwrap_or("").contains("Voice call ended")),
+            "expected call summary DM after room_finished webhook, got {dm_arr:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn saved_messages_and_group_dms_lifecycle() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        let (t_alice, id_alice) = register(&app, "gdm_alice").await;
+        let (t_bob, id_bob) = register(&app, "gdm_bob").await;
+        let (t_carol, id_carol) = register(&app, "gdm_carol").await;
+        let (t_stranger, id_stranger) = register(&app, "gdm_stranger").await;
+
+        // 1. Saved Messages: Alice can post, edit, react, and list her own Saved Messages!
+        let (st_sav, sav_msg) = call(
+            &app,
+            "POST",
+            "/api/saved-messages",
+            Some(&t_alice),
+            json!({"content": "Euler formula: $$e^{i\\pi} + 1 = 0$$ and ```rust\nfn main() {}\n```"}),
+        )
+        .await;
+        assert_eq!(st_sav, StatusCode::OK, "Saved message post failed: {sav_msg}");
+        let sav_mid = sav_msg["id"].as_str().unwrap().to_string();
+
+        let (st_sav_rx, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/dms/{id_alice}/messages/{sav_mid}/reactions"),
+            Some(&t_alice),
+            json!({"emoji": "🔖"}),
+        )
+        .await;
+        assert_eq!(st_sav_rx, StatusCode::OK);
+
+        let (st_sav_list, sav_hist) = call(&app, "GET", "/api/saved-messages", Some(&t_alice), Value::Null).await;
+        assert_eq!(st_sav_list, StatusCode::OK);
+        assert_eq!(sav_hist.as_array().unwrap().len(), 1);
+        assert_eq!(sav_hist[0]["reactions"][0]["emoji"], "🔖");
+
+        // 2. Group DMs: Non-friends cannot be added to a Group DM.
+        let (st_no_friend, _) = call(
+            &app,
+            "POST",
+            "/api/groups",
+            Some(&t_alice),
+            json!({"name": "Hackers", "member_ids": [id_stranger]}),
+        )
+        .await;
+        assert_eq!(st_no_friend, StatusCode::FORBIDDEN);
+        let _ = t_stranger;
+
+        // Alice becomes friends with Bob & Carol.
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "gdm_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_bob), Value::Null).await;
+        call(&app, "POST", "/api/friends", Some(&t_alice), json!({"username": "gdm_carol"})).await;
+        call(&app, "POST", &format!("/api/friends/{id_alice}/accept"), Some(&t_carol), Value::Null).await;
+
+        let (st_grp, grp) = call(
+            &app,
+            "POST",
+            "/api/groups",
+            Some(&t_alice),
+            json!({"name": "Math & Rust Squad", "member_ids": [id_bob]}),
+        )
+        .await;
+        assert_eq!(st_grp, StatusCode::OK, "Group create failed: {grp}");
+        let grp_id = grp["id"].as_str().unwrap().to_string();
+        assert_eq!(grp["members"].as_array().unwrap().len(), 2);
+
+        // Add Carol dynamically -> system event message + 3 members!
+        let (st_add, grp2) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/members"),
+            Some(&t_alice),
+            json!({"user_id": id_carol}),
+        )
+        .await;
+        assert_eq!(st_add, StatusCode::OK);
+        assert_eq!(grp2["members"].as_array().unwrap().len(), 3);
+
+        // Post, react, edit, check cross-device unreads, ack, and issue LiveKit group call token!
+        let (st_gm, gm) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/messages"),
+            Some(&t_bob),
+            json!({"content": "Check out $\\nabla \\cdot \\mathbf{E} = \\frac{\\rho}{\\varepsilon_0}$"}),
+        )
+        .await;
+        assert_eq!(st_gm, StatusCode::OK);
+        let gmid = gm["id"].as_str().unwrap().to_string();
+
+        let (_, carol_unr) = call(&app, "GET", "/api/unreads", Some(&t_carol), Value::Null).await;
+        assert!(carol_unr["groups"][&grp_id]["unread"].as_i64().unwrap_or(0) >= 1);
+
+        let (st_ack, _) = call(&app, "POST", &format!("/api/groups/{grp_id}/ack"), Some(&t_carol), json!({})).await;
+        assert_eq!(st_ack, StatusCode::OK);
+        let (_, carol_unr2) = call(&app, "GET", "/api/unreads", Some(&t_carol), Value::Null).await;
+        assert!(carol_unr2["groups"].get(&grp_id).is_none());
+
+        let (st_rx, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/groups/{grp_id}/messages/{gmid}/reactions"),
+            Some(&t_carol),
+            json!({"emoji": "🔥"}),
+        )
+        .await;
+        assert_eq!(st_rx, StatusCode::OK);
+
+        let (st_tok, call_tok) = call(
+            &app,
+            "POST",
+            &format!("/api/groups/{grp_id}/call-token"),
+            Some(&t_carol),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_tok, StatusCode::OK);
+        assert_eq!(call_tok["room"], format!("group-{grp_id}"));
+
+        // Owner leaves -> ownership transfers automatically to remaining member!
+        let (st_leave, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/groups/{grp_id}/members/{id_alice}"),
+            Some(&t_alice),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_leave, StatusCode::OK);
+        let (_, grp_after) = call(&app, "GET", &format!("/api/groups/{grp_id}"), Some(&t_bob), Value::Null).await;
+        assert_ne!(grp_after["owner_id"], id_alice);
+        assert_eq!(grp_after["members"].as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn permissions_52bit_webhooks_discord_compat_bots_and_masquerade() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        let (t_owner, _id_owner) = register(&app, "p6_owner").await;
+        let (t_member, _id_member) = register(&app, "p6_member").await;
+
+        // 1. Standard server + Encrypted PQ-E2EE server (to prove Zero-Knowledge isolation!).
+        let (_, g_std) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "OpenHub"})).await;
+        let gid_std = g_std["id"].as_str().unwrap().to_string();
+        call(&app, "POST", "/api/guilds/join", Some(&t_member), json!({"code": g_std["invite_code"]})).await;
+        let (_, chans_std) = call(&app, "GET", &format!("/api/guilds/{gid_std}/channels"), Some(&t_owner), Value::Null).await;
+        let ch_std = chans_std.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        let (_, g_enc) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "ZeroKnowledgeHub", "is_encrypted": true})).await;
+        let gid_enc = g_enc["id"].as_str().unwrap().to_string();
+        let (_, chans_enc) = call(&app, "GET", &format!("/api/guilds/{gid_enc}/channels"), Some(&t_owner), Value::Null).await;
+        let ch_enc = chans_enc.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap().to_string();
+
+        // Zero-Knowledge guarantee: Webhooks MUST be rejected on PQ-E2EE guilds!
+        let (st_wh_enc, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_enc}/webhooks"),
+            Some(&t_owner),
+            json!({"name": "ForbiddenHook"}),
+        )
+        .await;
+        assert_eq!(st_wh_enc, StatusCode::BAD_REQUEST);
+
+        // 2. 52-bit permission bitfield (`1 << 24` MANAGE_WEBHOOKS, `1 << 25` MASQUERADE, plus high bit `1 << 45`)!
+        let high_52bit_mask: i64 = roles::PERM_SEND_MESSAGES | roles::PERM_MASQUERADE | (1i64 << 45);
+        let (st_role, bridge_role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid_std}/roles"),
+            Some(&t_owner),
+            json!({"name": "Matrix Bridge", "color": "#0088cc", "permissions": high_52bit_mask}),
+        )
+        .await;
+        assert_eq!(st_role, StatusCode::OK, "52-bit role creation failed: {bridge_role}");
+        assert_eq!(bridge_role["permissions"].as_i64().unwrap(), high_52bit_mask);
+        let bridge_role_id = bridge_role["id"].as_str().unwrap().to_string();
+
+        // 3. Channel Webhooks: unauthenticated execution with Discord `embeds` AND GitHub `X-GitHub-Event`!
+        let (st_wh_forbid, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_std}/webhooks"),
+            Some(&t_member),
+            json!({"name": "NoPermHook"}),
+        )
+        .await;
+        assert_eq!(st_wh_forbid, StatusCode::FORBIDDEN);
+
+        let (st_wh, wh) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{ch_std}/webhooks"),
+            Some(&t_owner),
+            json!({"name": "CI Pipeline", "avatar_url": "https://example.com/ci.png"}),
+        )
+        .await;
+        assert_eq!(st_wh, StatusCode::OK, "Webhook create failed: {wh}");
+        let wh_id = wh["id"].as_str().unwrap().to_string();
+        let wh_tok = wh["token"].as_str().unwrap().to_string();
+
+        // Wrong webhook secret -> 401
+        let (st_wh_bad, _) = call(
+            &app,
+            "POST",
+            &format!("/api/webhooks/{wh_id}/wrong_secret"),
+            None,
+            json!({"content": "spoof"}),
+        )
+        .await;
+        assert_eq!(st_wh_bad, StatusCode::UNAUTHORIZED);
+
+        // Discord-compatible `embeds` + `username` override!
+        let (st_wh_disc, wh_msg1) = call(
+            &app,
+            "POST",
+            &format!("/api/webhooks/{wh_id}/{wh_tok}"),
+            None,
+            json!({
+                "username": "Grafana Alert",
+                "embeds": [{
+                    "title": "CPU Normal",
+                    "url": "https://grafana.example.com/d/1",
+                    "description": "All sovereign nodes healthy",
+                    "fields": [{"name": "Region", "value": "EU-Central"}]
+                }]
+            }),
+        )
+        .await;
+        assert_eq!(st_wh_disc, StatusCode::OK, "Discord-compat webhook failed: {wh_msg1}");
+        assert_eq!(wh_msg1["author"], "Grafana Alert");
+        assert_eq!(wh_msg1["webhook_id"], wh_id);
+        assert!(wh_msg1["content"].as_str().unwrap().contains("CPU Normal"));
+
+        // GitHub `X-GitHub-Event: push` payload!
+        let gh_req = Request::builder()
+            .method("POST")
+            .uri(format!("/api/webhooks/{wh_id}/{wh_tok}"))
+            .header("content-type", "application/json")
+            .header("x-github-event", "push")
+            .body(Body::from(
+                json!({
+                    "ref": "refs/heads/main",
+                    "repository": { "full_name": "tiscord/tiscord" },
+                    "sender": { "login": "matin", "avatar_url": "https://example.com/m.png" },
+                    "commits": [{ "id": "abcdef1234567", "message": "feat: add Stoat architecture upgrades", "url": "https://example.com/c/1" }]
+                })
+                .to_string(),
+            ))
+            .unwrap();
+        let gh_res = app.clone().oneshot(gh_req).await.unwrap();
+        assert_eq!(gh_res.status(), StatusCode::OK);
+
+        // 4. First-class Bot Account (`Authorization: Bot <token>`) + `PERM_MASQUERADE`!
+        let (st_bot, bot_created) = call(
+            &app,
+            "POST",
+            "/api/bots",
+            Some(&t_owner),
+            json!({"username": "tg_bridge_bot", "bio": "Telegram Bridge"}),
+        )
+        .await;
+        assert_eq!(st_bot, StatusCode::OK, "Bot create failed: {bot_created}");
+        let bot_id = bot_created["bot"]["id"].as_str().unwrap().to_string();
+        let bot_token = bot_created["token"].as_str().unwrap().to_string();
+
+        // Inviting bot to encrypted server is blocked (Zero-Knowledge invariant).
+        let (st_inv_enc, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&t_owner),
+            json!({"guild_id": gid_enc}),
+        )
+        .await;
+        assert_eq!(st_inv_enc, StatusCode::BAD_REQUEST);
+
+        // Invite bot to standard server.
+        let (st_inv, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&t_owner),
+            json!({"guild_id": gid_std}),
+        )
+        .await;
+        assert_eq!(st_inv, StatusCode::OK);
+
+        let call_as_bot = |tok: &str, method: &str, uri: &str, body: Value| {
+            let app = app.clone();
+            let tok = tok.to_string();
+            let method = method.to_string();
+            let uri = uri.to_string();
+            async move {
+                let req = Request::builder()
+                    .method(method.as_str())
+                    .uri(uri)
+                    .header("content-type", "application/json")
+                    .header("authorization", format!("Bot {tok}"))
+                    .body(Body::from(body.to_string()))
+                    .unwrap();
+                let res = app.oneshot(req).await.unwrap();
+                let st = res.status();
+                let b = res.into_body().collect().await.unwrap().to_bytes();
+                (st, serde_json::from_slice::<Value>(&b).unwrap_or(Value::Null))
+            }
+        };
+
+        // Bot posts normal message -> 200 OK (`author_is_bot == true`).
+        let (st_bmsg, bmsg) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({"content": "Hello from Bot SDK!"}),
+        )
+        .await;
+        assert_eq!(st_bmsg, StatusCode::OK, "Bot post failed: {bmsg}");
+        assert_eq!(bmsg["author_is_bot"], true);
+
+        // Without `PERM_MASQUERADE`, masquerade attempt is 403 Forbidden!
+        let (st_masq_denied, _) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({
+                "content": "Spoof attempt",
+                "masquerade": { "name": "Alice (Telegram)", "color": "#0088cc" }
+            }),
+        )
+        .await;
+        assert_eq!(st_masq_denied, StatusCode::FORBIDDEN);
+
+        // Assign `Matrix Bridge` role (with `PERM_MASQUERADE = 1 << 25`) to bot -> Masquerade succeeds!
+        let (st_assign, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid_std}/members/{bot_id}/roles"),
+            Some(&t_owner),
+            json!({"role_ids": [bridge_role_id]}),
+        )
+        .await;
+        assert_eq!(st_assign, StatusCode::OK);
+
+        let (st_masq_ok, masq_msg) = call_as_bot(
+            &bot_token,
+            "POST",
+            &format!("/api/channels/{ch_std}/messages"),
+            json!({
+                "content": "Bridged message from Matrix!",
+                "masquerade": {
+                    "name": "Alice (Matrix)",
+                    "avatar": "https://example.com/alice.png",
+                    "colour": "#0088cc"
+                }
+            }),
+        )
+        .await;
+        assert_eq!(st_masq_ok, StatusCode::OK, "Masquerade post failed: {masq_msg}");
+        assert_eq!(masq_msg["author"], "Alice (Matrix)");
+        assert_eq!(masq_msg["masquerade"]["color"], "#0088cc");
+
+        // Token rotation invalidates previous bot token immediately!
+        let (st_rot, rot) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/regenerate-token"),
+            Some(&t_owner),
+            json!({}),
+        )
+        .await;
+        assert_eq!(st_rot, StatusCode::OK);
+        let new_bot_token = rot["token"].as_str().unwrap();
+        let (st_old_tok, _) = call_as_bot(&bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(st_old_tok, StatusCode::UNAUTHORIZED);
+        let (st_new_tok, me_bot) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(st_new_tok, StatusCode::OK);
+        assert_eq!(me_bot["id"], bot_id);
     }
 }
