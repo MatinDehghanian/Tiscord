@@ -75,7 +75,7 @@ confirm() {
 
 have() { command -v "$1" >/dev/null 2>&1; }
 rand_hex() { openssl rand -hex "$1"; }
-rand_pass() { openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20; }
+rand_pass() { local s; s="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9')"; printf '%s' "${s:0:20}"; }
 
 # ------------------------------------------------------------------- preflight
 preflight() {
@@ -245,10 +245,10 @@ public_ip() {
     ip="$(curl -4 -fsS --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]')" || true
     [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s' "$ip"; return 0; }
   done
-  hostname -I 2>/dev/null | awk '{print $1}'
+  (hostname -I 2>/dev/null || true) | awk '{print $1}'
 }
 
-resolve_ip() { getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1 {print $1}'; }
+resolve_ip() { (getent ahostsv4 "$1" 2>/dev/null || true) | awk 'NR==1 {print $1}'; }
 
 env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
 
@@ -406,7 +406,7 @@ open_firewall() {
   step "Opening firewall ports"
   local tcp=(7881) udp="50000:50100"
   if [ "$TISCORD_MODE" = tls ]; then tcp+=(80 443); else tcp+=(8080 7880); fi
-  if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+  if have ufw && [[ "$(ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
     local p; for p in "${tcp[@]}"; do ufw allow "$p/tcp" >/dev/null; done
     ufw allow "$udp/udp" >/dev/null
     ok "ufw: allowed tcp ${tcp[*]} and udp 50000-50100"
