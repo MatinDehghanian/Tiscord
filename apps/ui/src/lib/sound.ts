@@ -1,5 +1,6 @@
 // Zero-asset synthesized notification, Poke, voice UI, and Soundboard sounds (Web Audio API) + desktop alerts.
 import { soundUrl } from "./api";
+import { tauri } from "./session";
 import { getSettings } from "./settings";
 
 let ctx: AudioContext | null = null;
@@ -53,6 +54,12 @@ export function playPokeSound() {
   tone(783.99, 0, 0.09, 0.1, "triangle");
   tone(1046.5, 0.1, 0.09, 0.1, "triangle");
   tone(1318.5, 0.2, 0.18, 0.11, "triangle");
+}
+
+export function playStreamSound() {
+  if (dndActive || !getSettings().soundsEnabled) return;
+  tone(659, 0, 0.11, 0.06);
+  tone(988, 0.09, 0.16, 0.06);
 }
 
 export function playVoiceJoinSound() {
@@ -159,6 +166,13 @@ export function stopRingtone() {
 }
 
 export async function requestNotificationPermission(): Promise<boolean> {
+  const bridge = tauri();
+  if (bridge) {
+    try {
+      return await bridge.core.invoke<boolean>("plugin:notification|is_permission_granted") ||
+        await bridge.core.invoke<string>("plugin:notification|request_permission") === "granted";
+    } catch { return false; }
+  }
   if (typeof Notification === "undefined") return false;
   if (Notification.permission === "granted") return true;
   if (Notification.permission === "denied") return false;
@@ -170,17 +184,21 @@ export async function requestNotificationPermission(): Promise<boolean> {
 }
 
 export function notifyDesktop(title: string, body: string, onClick?: () => void) {
-  if (dndActive || !getSettings().desktopNotifications) return;
-  if (typeof Notification === "undefined" || Notification.permission !== "granted") return;
-  if (!document.hidden && document.hasFocus()) return;
-  try {
-    const n = new Notification(title, { body: body.slice(0, 140), silent: true });
-    n.onclick = () => {
-      window.focus();
-      onClick?.();
-      n.close();
-    };
-  } catch {
-    /* ignore */
+  if (dndActive || !getSettings().desktopNotifications || (!document.hidden && document.hasFocus())) return;
+  void showNotification(title, body, onClick).catch(() => {});
+}
+
+export async function showNotification(title: string, body: string, onClick?: () => void) {
+  const options = { title: title.slice(0, 100), body: body.slice(0, 140), silent: true };
+  const bridge = tauri();
+  if (bridge) return bridge.core.invoke<void>("plugin:notification|notify", { options });
+  if (typeof Notification === "undefined" || Notification.permission !== "granted") {
+    throw new Error("Allow notifications in your browser settings first");
   }
+  const n = new Notification(options.title, options);
+  n.onclick = () => {
+    window.focus();
+    onClick?.();
+    n.close();
+  };
 }

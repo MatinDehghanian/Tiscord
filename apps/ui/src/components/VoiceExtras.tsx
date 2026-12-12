@@ -29,7 +29,7 @@ import { type StreamShareOptions, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
 import { Button, Input, Modal, Segmented, Switch } from "./ui";
 
-// ---------- 1. Stream Quality Picker (720p/1080p/Source, 15/30/60 FPS, System Audio) ----------
+// ---------- 1. Stream Quality Picker (720p/1080p/Source, 5/15/30/60 FPS, System Audio) ----------
 
 const STREAM_PREF_KEY = "tiscord.stream.prefs";
 
@@ -40,7 +40,7 @@ function loadStreamPref(): StreamShareOptions {
       const p = JSON.parse(raw) as Partial<StreamShareOptions>;
       return {
         resolution: p.resolution === "720p" || p.resolution === "source" ? p.resolution : "1080p",
-        fps: p.fps === 15 || p.fps === 60 ? p.fps : 30,
+        fps: p.fps === 5 || p.fps === 15 || p.fps === 60 ? p.fps : 30,
         audio: p.audio !== false,
       };
     }
@@ -60,6 +60,8 @@ export function StreamPickerModal({
   onStart: (opts: StreamShareOptions) => void;
 }) {
   const [opts, setOpts] = useState<StreamShareOptions>(loadStreamPref);
+
+  useEffect(() => { if (open) setOpts(loadStreamPref()); }, [open]);
 
   function go() {
     try {
@@ -96,9 +98,10 @@ export function StreamPickerModal({
             value={String(opts.fps)}
             onValueChange={(v) => setOpts((o) => ({ ...o, fps: Number(v) as StreamShareOptions["fps"] }))}
             items={[
+              { value: "5", label: "5 FPS" },
               { value: "15", label: "15 FPS" },
               { value: "30", label: "30 FPS" },
-              { value: "60", label: "60 FPS (Smooth)" },
+              { value: "60", label: "60 FPS" },
             ]}
           />
         </div>

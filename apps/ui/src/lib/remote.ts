@@ -3,22 +3,24 @@
 import { Room, RoomEvent, Track } from "livekit-client";
 import { useSyncExternalStore } from "react";
 
-import { api, type RemoteToken } from "./api";
-import { on } from "./events";
+import { api, nodeApi, type RemoteToken } from "./api";
+import { onAnyNode } from "./events";
+import { nodeManager } from "./nodes";
 import { tauri } from "./session";
 
-export interface Incoming { id: string; from: string; from_id: string }
+export interface Incoming { id: string; from: string; from_id: string; nodeId?: string }
 export interface Active {
   id: string;
   role: "host" | "controller";
   mode: "view" | "control";
   peerName: string;
   peerId: string;
+  nodeId?: string;
   video?: Track;
 }
 export interface RemoteSnapshot {
   incoming: Incoming | null;
-  outgoing: { id: string; name: string } | null;
+  outgoing: { id: string; name: string; nodeId?: string } | null;
   active: Active | null;
   notice: string | null;
 }
@@ -30,19 +32,20 @@ class RemoteEngine {
   private room: Room | null = null;
 
   constructor() {
-    on("remote.request", (d: Incoming) => {
+    onAnyNode("remote.request", (d: Incoming, nodeId: string) => {
+      const inc: Incoming = { ...d, nodeId };
       if (!this.snap.incoming) {
-        this.set({ incoming: d });
-      } else if (this.snap.incoming.id !== d.id && !this.incomingQueue.some((q) => q.id === d.id)) {
-        this.incomingQueue.push(d);
+        this.set({ incoming: inc });
+      } else if (this.snap.incoming.id !== inc.id && !this.incomingQueue.some((q) => q.id === inc.id)) {
+        this.incomingQueue.push(inc);
       }
     });
-    on("remote.accepted", (d: { id: string; mode: "view" | "control" }) => {
+    onAnyNode("remote.accepted", (d: { id: string; mode: "view" | "control" }, nodeId: string) => {
       const out = this.snap.outgoing;
-      if (out?.id === d.id) void this.start(d.id, "controller", out.name, "");
+      if (out?.id === d.id) void this.start(d.id, "controller", out.name, "", out.nodeId ?? nodeId);
     });
-    on("remote.denied", () => this.set({ outgoing: null, notice: "Your remote request was declined" }));
-    on("remote.ended", (d: { id: string }) => {
+    onAnyNode("remote.denied", () => this.set({ outgoing: null, notice: "Your remote request was declined" }));
+    onAnyNode("remote.ended", (d: { id: string }) => {
       this.incomingQueue = this.incomingQueue.filter((q) => q.id !== d.id);
       if (this.snap.incoming?.id === d.id) {
         this.set({ incoming: this.incomingQueue.shift() ?? null });
@@ -51,6 +54,10 @@ class RemoteEngine {
     });
     // Panic hotkey from the desktop shell
     void tauri()?.event.listen("remote-revoked", () => void this.end());
+  }
+
+  private remoteApi<T = unknown>(nodeId: string | undefined, path: string, method = "GET", body?: unknown): Promise<T> {
+    return nodeId ? nodeApi<T>(nodeId, path, method, body) : api<T>(path, method, body);
   }
 
   subscribe = (l: () => void) => (this.listeners.add(l), () => this.listeners.delete(l));
@@ -63,19 +70,25 @@ class RemoteEngine {
     this.set({ notice: null });
   }
 
-  async request(hostId: string, name: string) {
+  async request(hostId: string, name: string, nodeId?: string) {
+    const targetNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
     try {
-      const r = await api<{ id: string }>("/remote/request", "POST", { host_id: hostId });
-      this.set({ outgoing: { id: r.id, name }, notice: null });
+      const r = await this.remoteApi<{ id: string }>(targetNodeId, "/remote/request", "POST", { host_id: hostId });
+      this.set({ outgoing: { id: r.id, name, nodeId: targetNodeId }, notice: null });
     } catch (e) {
       this.set({ notice: e instanceof Error ? e.message : "Request failed" });
     }
   }
+  async dismissNode(nodeId: string) {
+    this.incomingQueue = this.incomingQueue.filter((inc) => inc.nodeId !== nodeId);
+    if (this.snap.incoming?.nodeId === nodeId) await this.respond(false);
+  }
+
   async cancelOutgoing() {
     const o = this.snap.outgoing;
     if (!o) return;
     this.set({ outgoing: null });
-    await api(`/remote/${o.id}/end`, "POST").catch(() => {});
+    await this.remoteApi(o.nodeId, `/remote/${o.id}/end`, "POST").catch(() => {});
   }
 
   /** Host answers a request. Control needs a second, native confirmation in the desktop app. */
@@ -90,8 +103,8 @@ class RemoteEngine {
         if (!ok) accept = false;
         else granted = true;
       }
-      await api(`/remote/${inc.id}/respond`, "POST", accept ? { accept: true, mode } : { accept: false });
-      if (accept) await this.start(inc.id, "host", inc.from, inc.from_id);
+      await this.remoteApi(inc.nodeId, `/remote/${inc.id}/respond`, "POST", accept ? { accept: true, mode } : { accept: false });
+      if (accept) await this.start(inc.id, "host", inc.from, inc.from_id, inc.nodeId);
     } catch (e) {
       // Never leave the native input gate armed if the server call failed.
       if (granted) void tauri()?.core.invoke("remote_revoke");
@@ -99,12 +112,12 @@ class RemoteEngine {
     }
   }
 
-  private async start(id: string, role: "host" | "controller", peerName: string, peerId: string) {
+  private async start(id: string, role: "host" | "controller", peerName: string, peerId: string, nodeId?: string) {
     try {
-      const t = await api<RemoteToken>(`/remote/${id}/token`, "POST");
+      const t = await this.remoteApi<RemoteToken>(nodeId, `/remote/${id}/token`, "POST");
       const room = new Room();
       this.room = room;
-      const active: Active = { id, role, mode: t.mode, peerName, peerId };
+      const active: Active = { id, role, mode: t.mode, peerName, peerId, nodeId };
       this.set({ outgoing: null, active });
       if (role === "host" && t.mode === "control") {
         room.on(RoomEvent.DataReceived, (payload, participant, _k, topic) => {
@@ -158,7 +171,7 @@ class RemoteEngine {
       }
     } catch (e) {
       // Notify server/peer if startup failed (e.g. host cancelled screen picker) so peer doesn't hang.
-      await api(`/remote/${id}/end`, "POST").catch(() => {});
+      await this.remoteApi(nodeId, `/remote/${id}/end`, "POST").catch(() => {});
       await this.teardown(e instanceof Error ? e.message : "Could not start the remote session");
     }
   }
@@ -171,8 +184,9 @@ class RemoteEngine {
 
   async end() {
     const a = this.snap.active;
-    if (a) await api(`/remote/${a.id}/end`, "POST").catch(() => {});
+    const notify = a ? this.remoteApi(a.nodeId, `/remote/${a.id}/end`, "POST").catch(() => {}) : undefined;
     await this.teardown();
+    await notify;
   }
 
   private async teardown(notice?: string) {

@@ -1,5 +1,7 @@
+import katex from "katex";
+import "katex/dist/katex.min.css";
 import { Check, Copy } from "lucide-react";
-import { Fragment, type ReactNode, useState } from "react";
+import { Fragment, type ReactNode, useMemo, useState } from "react";
 
 import { emojiUrl, type GuildEmoji, stickerUrl } from "./api";
 import { findLinks } from "./links";
@@ -18,8 +20,142 @@ function Spoiler({ children }: { children: ReactNode }) {
   );
 }
 
+// ---------- Built-in Zero-Dependency Multi-Language Syntax Highlighter ----------
+
+const COMMON_KW = new Set([
+  "as", "async", "await", "break", "case", "catch", "class", "const", "continue", "crate",
+  "def", "default", "defer", "delete", "do", "dyn", "elif", "else", "enum", "export", "extends",
+  "extern", "false", "finally", "fn", "for", "from", "func", "function", "go", "if", "impl",
+  "implements", "import", "in", "interface", "is", "lambda", "let", "loop", "match", "mod",
+  "move", "mut", "namespace", "new", "nil", "none", "None", "not", "null", "of", "or", "package",
+  "pass", "priv", "private", "protected", "pub", "public", "raise", "readonly", "ref", "return",
+  "select", "self", "Self", "static", "struct", "super", "switch", "then", "throw", "trait",
+  "true", "True", "False", "try", "type", "typeof", "unsafe", "use", "var", "void", "where",
+  "while", "with", "yield",
+]);
+
+const SQL_KW = new Set([
+  "select", "from", "where", "insert", "into", "values", "update", "set", "delete", "create",
+  "table", "index", "alter", "drop", "join", "left", "right", "inner", "outer", "on", "as",
+  "and", "or", "not", "null", "is", "in", "exists", "group", "by", "order", "asc", "desc",
+  "limit", "offset", "having", "primary", "key", "foreign", "references", "unique", "default",
+  "check", "cascade", "conflict", "do", "nothing", "coalesce", "case", "when", "then", "else",
+  "end", "distinct", "union", "all", "begin", "commit", "rollback", "pragma",
+]);
+
+const BUILTIN_TYPES = new Set([
+  "bool", "boolean", "byte", "char", "f32", "f64", "float", "i8", "i16", "i32", "i64", "i128",
+  "int", "isize", "number", "object", "str", "string", "symbol", "u8", "u16", "u32", "u64",
+  "u128", "uint", "unknown", "usize", "never", "any", "bigint", "Option", "Result", "Some",
+  "Ok", "Err", "Vec", "String", "Box", "Arc", "Rc", "HashMap", "HashSet", "Promise", "Array",
+  "Map", "Set", "Record", "INTEGER", "TEXT", "REAL", "BLOB",
+]);
+
+const TOKEN_RE =
+  /(\/\/[^\n]*|\/\*[\s\S]*?\*\/|#[^\n]*|--[^\n]*)|("(?:\\.|[^"\\\n])*"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`)|\b(0x[0-9a-fA-F_]+|0b[01_]+|\d+(?:\.\d+)?(?:e[+-]?\d+)?[a-zA-Z0-9_]*)\b|\b([a-zA-Z_][a-zA-Z0-9_]*)(!)?/g;
+
+function highlightCode(code: string, rawLang: string): ReactNode {
+  const lang = rawLang.trim().toLowerCase();
+  if (lang === "text" || lang === "plain" || lang === "txt") return code;
+
+  const isSql = lang === "sql" || lang === "sqlite" || lang === "postgres";
+  const isHashComment =
+    lang === "py" ||
+    lang === "python" ||
+    lang === "sh" ||
+    lang === "bash" ||
+    lang === "zsh" ||
+    lang === "yaml" ||
+    lang === "yml" ||
+    lang === "toml" ||
+    lang === "ps1" ||
+    lang === "powershell" ||
+    lang === "dockerfile";
+
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let k = 0;
+
+  for (const m of code.matchAll(TOKEN_RE)) {
+    const idx = m.index ?? 0;
+    const full = m[0];
+    const [comment, str, num, ident, bang] = [m[1], m[2], m[3], m[4], m[5]];
+
+    if (comment) {
+      if (comment.startsWith("#") && !isHashComment && lang !== "") {
+        // In Rust/C/C++, `#` is an attribute/preprocessor directive rather than a plain comment.
+        if (idx > cursor) nodes.push(code.slice(cursor, idx));
+        nodes.push(
+          <span key={k++} className="tok-typ">
+            {full}
+          </span>,
+        );
+        cursor = idx + full.length;
+        continue;
+      }
+      if (comment.startsWith("--") && !isSql) {
+        continue;
+      }
+      if (idx > cursor) nodes.push(code.slice(cursor, idx));
+      nodes.push(
+        <span key={k++} className="tok-com">
+          {full}
+        </span>,
+      );
+      cursor = idx + full.length;
+    } else if (str) {
+      if (idx > cursor) nodes.push(code.slice(cursor, idx));
+      // JSON / YAML key detection when followed by `:`
+      const after = code.slice(idx + full.length);
+      const isKey = (lang === "json" || lang === "js" || lang === "ts") && /^\s*:/.test(after);
+      nodes.push(
+        <span key={k++} className={isKey ? "tok-fn" : "tok-str"}>
+          {full}
+        </span>,
+      );
+      cursor = idx + full.length;
+    } else if (num) {
+      if (idx > cursor) nodes.push(code.slice(cursor, idx));
+      nodes.push(
+        <span key={k++} className="tok-num">
+          {full}
+        </span>,
+      );
+      cursor = idx + full.length;
+    } else if (ident) {
+      const nextCh = code[idx + full.length];
+      let cls: string | null = null;
+      if (bang === "!") {
+        cls = "tok-fn";
+      } else if (isSql && SQL_KW.has(ident.toLowerCase())) {
+        cls = "tok-kw";
+      } else if (!isSql && COMMON_KW.has(ident)) {
+        cls = "tok-kw";
+      } else if (BUILTIN_TYPES.has(ident) || (/^[A-Z][a-zA-Z0-9_]*$/.test(ident) && ident.length > 1)) {
+        cls = "tok-typ";
+      } else if (nextCh === "(") {
+        cls = "tok-fn";
+      }
+      if (cls) {
+        if (idx > cursor) nodes.push(code.slice(cursor, idx));
+        nodes.push(
+          <span key={k++} className={cls}>
+            {full}
+          </span>,
+        );
+        cursor = idx + full.length;
+      }
+    }
+  }
+
+  if (nodes.length === 0) return code;
+  if (cursor < code.length) nodes.push(code.slice(cursor));
+  return nodes;
+}
+
 function CodeBlock({ lang, code }: { lang: string; code: string }) {
   const [copied, setCopied] = useState(false);
+  const highlighted = useMemo(() => highlightCode(code, lang), [code, lang]);
   function copy() {
     void navigator.clipboard?.writeText(code);
     setCopied(true);
@@ -35,19 +171,47 @@ function CodeBlock({ lang, code }: { lang: string; code: string }) {
         </button>
       </div>
       <pre>
-        <code>{code}</code>
+        <code>{highlighted}</code>
       </pre>
     </div>
   );
 }
 
+// ---------- Local KaTeX Math Rendering (Zero External CDN) ----------
+
+function MathFormula({ tex, display }: { tex: string; display: boolean }) {
+  const html = useMemo(() => {
+    try {
+      return katex.renderToString(tex, {
+        displayMode: display,
+        throwOnError: false,
+        trust: false,
+        strict: "ignore",
+        output: "htmlAndMathml",
+      });
+    } catch {
+      return null;
+    }
+  }, [tex, display]);
+
+  if (!html) {
+    return <code className="md-code">{display ? `$$${tex}$$` : `$${tex}$`}</code>;
+  }
+  if (display) {
+    return <div className="md-math-block" dir="ltr" dangerouslySetInnerHTML={{ __html: html }} />;
+  }
+  return <span className="md-math-inline" dir="ltr" dangerouslySetInnerHTML={{ __html: html }} />;
+}
+
 const MENTION_RE = /(^|[\s(،:«])@([a-zA-Z0-9_.-]{2,32})\b/g;
+const EXPLICIT_PILL_RE = /<(#|@&|@!?)([a-zA-Z0-9_-]{2,64})>/g;
 
 export function mentionsUser(text: string, username: string): boolean {
   if (!username) return false;
   const target = username.toLowerCase();
   for (const m of text.matchAll(MENTION_RE)) {
-    if (m[2].toLowerCase() === target) return true;
+    const u = m[2].toLowerCase();
+    if (u === target || u === "everyone" || u === "here") return true;
   }
   return false;
 }
@@ -80,6 +244,45 @@ function renderCustomEmojis(text: string, emojiMap: Map<string, GuildEmoji> | nu
   return out;
 }
 
+function renderExplicitPills(
+  text: string,
+  emojiMap: Map<string, GuildEmoji> | null,
+  keyPrefix: string,
+): ReactNode {
+  if (!text.includes("<")) return renderCustomEmojis(text, emojiMap, keyPrefix);
+  const out: ReactNode[] = [];
+  let cursor = 0;
+  let i = 0;
+  for (const m of text.matchAll(EXPLICIT_PILL_RE)) {
+    const idx = m.index ?? 0;
+    const kind = m[1];
+    const target = m[2];
+    if (idx > cursor) {
+      out.push(
+        <Fragment key={`${keyPrefix}-ep-${i}`}>
+          {renderCustomEmojis(text.slice(cursor, idx), emojiMap, `${keyPrefix}-ec-${i}`)}
+        </Fragment>,
+      );
+    }
+    const label = kind === "#" ? `#${target}` : `@${target}`;
+    out.push(
+      <span key={`${keyPrefix}-pill-${i++}`} className="md-mention">
+        {label}
+      </span>,
+    );
+    cursor = idx + m[0].length;
+  }
+  if (out.length === 0) return renderCustomEmojis(text, emojiMap, keyPrefix);
+  if (cursor < text.length) {
+    out.push(
+      <Fragment key={`${keyPrefix}-eptail`}>
+        {renderCustomEmojis(text.slice(cursor), emojiMap, `${keyPrefix}-ectail`)}
+      </Fragment>,
+    );
+  }
+  return out;
+}
+
 function renderMentions(
   text: string,
   selfName: string,
@@ -98,11 +301,12 @@ function renderMentions(
     if (mentionStart > cursor) {
       out.push(
         <Fragment key={`${keyPrefix}-t-${i}`}>
-          {renderCustomEmojis(text.slice(cursor, mentionStart), emojiMap, `${keyPrefix}-ct-${i}`)}
+          {renderExplicitPills(text.slice(cursor, mentionStart), emojiMap, `${keyPrefix}-ct-${i}`)}
         </Fragment>,
       );
     }
-    const isMe = user.toLowerCase() === selfLow;
+    const low = user.toLowerCase();
+    const isMe = low === selfLow || low === "everyone" || low === "here";
     out.push(
       <span key={`${keyPrefix}-m-${i++}`} className={"md-mention" + (isMe ? " me" : "")}>
         @{user}
@@ -110,11 +314,11 @@ function renderMentions(
     );
     cursor = mentionStart + 1 + user.length;
   }
-  if (out.length === 0) return renderCustomEmojis(text, emojiMap, keyPrefix);
+  if (out.length === 0) return renderExplicitPills(text, emojiMap, keyPrefix);
   if (cursor < text.length) {
     out.push(
       <Fragment key={`${keyPrefix}-tail`}>
-        {renderCustomEmojis(text.slice(cursor), emojiMap, `${keyPrefix}-ctail`)}
+        {renderExplicitPills(text.slice(cursor), emojiMap, `${keyPrefix}-ctail`)}
       </Fragment>,
     );
   }
@@ -205,7 +409,9 @@ function renderLinksAndFormat(
   return nodes;
 }
 
-const INLINE_CODE_RE = /`([^`\n]+)`/g;
+// Combined inline code (`...`) + inline KaTeX math ($...$, Pandoc no-edge-space rule so "$100 to $200" stays plain text).
+const INLINE_CODE_OR_MATH_RE =
+  /``([^`\n]+?)``|`([^`\n]+)`|(?<![\\a-zA-Z0-9$])\$(?!\s)([^\n$]+?)(?<!\s|\\)\$(?![0-9$])/g;
 
 function renderInline(
   text: string,
@@ -216,8 +422,13 @@ function renderInline(
   const nodes: ReactNode[] = [];
   let cursor = 0;
   let i = 0;
-  for (const m of text.matchAll(INLINE_CODE_RE)) {
+  for (const m of text.matchAll(INLINE_CODE_OR_MATH_RE)) {
     const idx = m.index ?? 0;
+    const codeSpan = m[1] ?? m[2];
+    const mathSpan = m[3];
+    if (mathSpan !== undefined && /^\d+(?:[.,]\d+)?$/.test(mathSpan)) {
+      continue;
+    }
     if (idx > cursor) {
       nodes.push(
         <Fragment key={`${keyPrefix}-pre-${i}`}>
@@ -225,11 +436,15 @@ function renderInline(
         </Fragment>,
       );
     }
-    nodes.push(
-      <code key={`${keyPrefix}-c-${i}`} className="md-code">
-        {m[1]}
-      </code>,
-    );
+    if (codeSpan !== undefined) {
+      nodes.push(
+        <code key={`${keyPrefix}-c-${i}`} className="md-code">
+          {codeSpan}
+        </code>,
+      );
+    } else if (mathSpan !== undefined) {
+      nodes.push(<MathFormula key={`${keyPrefix}-km-${i}`} tex={mathSpan} display={false} />);
+    }
     cursor = idx + m[0].length;
     i++;
   }
@@ -294,7 +509,8 @@ function renderTextBlocks(
   return blocks;
 }
 
-const FENCE_RE = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```/g;
+// Match either fenced codeblocks (```lang\n...\n```) OR block display math ($$...$$).
+const BLOCK_FENCE_OR_MATH_RE = /```([a-zA-Z0-9_+-]*)\r?\n([\s\S]*?)```|\$\$([\s\S]+?)\$\$/g;
 const STICKER_ONLY_RE = /^\[sticker:([a-zA-Z0-9-]{8,40}):([^\]]{1,40})\]$/;
 
 export function RichMessage({
@@ -327,13 +543,17 @@ export function RichMessage({
   let cursor = 0;
   let idx = 0;
 
-  for (const m of content.matchAll(FENCE_RE)) {
+  for (const m of content.matchAll(BLOCK_FENCE_OR_MATH_RE)) {
     const start = m.index ?? 0;
     const before = content.slice(cursor, start).replace(/\n$/, "");
     if (before.length > 0) {
       parts.push(...renderTextBlocks(before, selfName, emojiMap, `b-${idx}`));
     }
-    parts.push(<CodeBlock key={`cb-${idx}`} lang={m[1]} code={m[2].replace(/\n$/, "")} />);
+    if (m[3] !== undefined) {
+      parts.push(<MathFormula key={`mb-${idx}`} tex={m[3].trim()} display />);
+    } else {
+      parts.push(<CodeBlock key={`cb-${idx}`} lang={m[1]} code={m[2].replace(/\n$/, "")} />);
+    }
     cursor = start + m[0].length;
     if (content[cursor] === "\r") cursor++;
     if (content[cursor] === "\n") cursor++;

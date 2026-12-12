@@ -18,12 +18,17 @@ import { useEffect, useState } from "react";
 import { formatElapsed } from "../lib/activity";
 import { callEngine, useCall } from "../lib/call";
 import { toast } from "../lib/toast";
+import { LiveBadge } from "./LiveBadge";
+import { NetworkStatus } from "./NetworkStatus";
+import { StreamPickerModal } from "./VoiceExtras";
 import { Avatar } from "./Avatar";
 import { TrackView } from "./VoiceView";
 import { Button } from "./ui";
 
 export function CallLayer() {
   const c = useCall();
+  const [picker, setPicker] = useState(false);
+  useEffect(() => setPicker(false), [c.active?.id]);
   const [tick, setTick] = useState(0);
 
   useEffect(() => {
@@ -136,11 +141,14 @@ export function CallLayer() {
       {/* Active Call — Full Overlay */}
       {c.active && !c.active.minimized && (
         <div className="call-overlay" role="dialog" aria-label={`Call with ${c.active.peerName}`}>
+          <StreamPickerModal open={picker} onClose={() => setPicker(false)} onStart={opts => void callEngine.toggleShare(opts)} />
           <div className="call-card">
             <div className="call-top">
               <div className="call-top-title">
-                <span className="status-dot ok" />
+                <NetworkStatus nodeId={c.active.nodeId} room={callEngine.getRoom()} />
                 <b>{c.active.peerName}</b>
+                {c.active.remoteVideo && <Video size={14} aria-label="Camera on" />}
+                {c.active.remoteSharing && <LiveBadge name={c.active.peerName} watching={c.active.watching} onWatch={enabled => callEngine.watch(enabled)} />}
                 <span className="head-meta">{elapsed}</span>
               </div>
               <button
@@ -207,7 +215,7 @@ export function CallLayer() {
                 icon={c.active.sharing ? <MonitorOff size={17} strokeWidth={1.8} /> : <Monitor size={17} strokeWidth={1.8} />}
                 aria-label={c.active.sharing ? "Stop sharing screen" : "Share screen"}
                 title={c.active.sharing ? "Stop sharing screen" : "Share screen"}
-                onClick={() => void callEngine.toggleShare()}
+                onClick={() => c.active?.sharing ? void callEngine.toggleShare() : setPicker(true)}
               />
               <Button
                 variant="danger"

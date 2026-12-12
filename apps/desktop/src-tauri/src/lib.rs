@@ -1,7 +1,9 @@
 //! Tiscord desktop shell (Tauri 2). Hosts the shared web UI and owns the only code path that
 //! can inject mouse/keyboard input on this machine, behind a native consent dialog.
+mod crypto_store;
 mod games;
 mod ptt;
+mod updater;
 
 use std::sync::mpsc::{Sender, channel};
 
@@ -150,6 +152,51 @@ fn list_running_processes() -> Vec<String> {
     games::list_running_processes()
 }
 
+#[tauri::command]
+fn crypto_native_status() -> crypto_store::NativeCryptoStatus {
+    crypto_store::status()
+}
+
+#[tauri::command]
+fn crypto_keychain_get(key: String) -> Result<Option<String>, String> {
+    crypto_store::keychain_get(&key)
+}
+
+#[tauri::command]
+fn crypto_keychain_set(key: String, value: String) -> Result<(), String> {
+    crypto_store::keychain_set(&key, &value)
+}
+
+#[tauri::command]
+fn crypto_keychain_delete(key: String) -> Result<(), String> {
+    crypto_store::keychain_delete(&key)
+}
+
+#[tauri::command]
+fn crypto_generate_identity() -> Result<crypto_store::NativeIdentityOut, String> {
+    crypto_store::native_generate_identity()
+}
+
+#[tauri::command]
+fn crypto_generate_xwing() -> Result<crypto_store::NativeXWingOut, String> {
+    crypto_store::native_generate_xwing()
+}
+
+#[tauri::command]
+fn crypto_xwing_encapsulate(public_b64: String) -> Result<crypto_store::NativeEncapOut, String> {
+    crypto_store::native_xwing_encapsulate(&public_b64)
+}
+
+#[tauri::command]
+fn crypto_xwing_decapsulate(seed_b64: String, ciphertext_b64: String) -> Result<String, String> {
+    crypto_store::native_xwing_decapsulate(&seed_b64, &ciphertext_b64)
+}
+
+#[tauri::command]
+fn crypto_ed25519_sign(secret_b64: String, message: String) -> Result<String, String> {
+    crypto_store::native_ed25519_sign(&secret_b64, &message)
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -161,16 +208,33 @@ fn show_main_window(app: &AppHandle) {
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(spawn_agent())
         .manage(ptt::PttMonitor::default())
+        .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
             remote_grant,
             remote_revoke,
             remote_input,
             remote_set_display,
             ptt_set,
-            list_running_processes
+            list_running_processes,
+            crypto_native_status,
+            crypto_keychain_get,
+            crypto_keychain_set,
+            crypto_keychain_delete,
+            crypto_generate_identity,
+            crypto_generate_xwing,
+            crypto_xwing_encapsulate,
+            crypto_xwing_decapsulate,
+            crypto_ed25519_sign,
+            updater::updater_current_version,
+            updater::updater_check,
+            updater::updater_install
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.
@@ -193,14 +257,15 @@ pub fn run() {
                 }
             })?;
 
-            // System tray with quick voice controls and clean exit.
+            // System tray with quick voice controls, updater, and clean exit.
             let show_i = MenuItem::with_id(app, "show", "Show / Hide Tiscord", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let mute_i = MenuItem::with_id(app, "mute", "Toggle Mute", true, None::<&str>)?;
             let deafen_i = MenuItem::with_id(app, "deafen", "Toggle Deafen", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
+            let update_i = MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Tiscord", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_i, &sep1, &mute_i, &deafen_i, &sep2, &quit_i])?;
+            let tray_menu = Menu::with_items(app, &[&show_i, &sep1, &mute_i, &deafen_i, &sep2, &update_i, &quit_i])?;
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
@@ -221,6 +286,10 @@ pub fn run() {
                     }
                     "deafen" => {
                         let _ = app.emit("tray-toggle-deafen", ());
+                    }
+                    "check-updates" => {
+                        show_main_window(app);
+                        let _ = app.emit("tray-check-updates", ());
                     }
                     "quit" => {
                         let _ = app.state::<Agent>().tx.send(Cmd::Revoke);

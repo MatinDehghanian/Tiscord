@@ -1,12 +1,13 @@
-import { Bell, Camera, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, KeyRound, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, gameIconUrl, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
-import { getServer, isDesktop } from "../lib/session";
+import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { getServer, isDesktop, tauri } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
-import { playMessageSound, requestNotificationPermission } from "../lib/sound";
+import { playMessageSound, requestNotificationPermission, showNotification } from "../lib/sound";
 import { toast } from "../lib/toast";
+import { desktopUpdater, useUpdater } from "../lib/updater";
 import { keyLabel } from "../lib/util";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
@@ -131,8 +132,18 @@ export function SettingsModal({
 }) {
   const s = useSettings();
   const act = useActivity();
-  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote">("account");
+  const upd = useUpdater();
+  const [tab, setTab] = useState<"account" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
   const [binding, setBinding] = useState(false);
+
+  // Developer Bots state
+  const [bots, setBots] = useState<BotAccount[]>([]);
+  const [myGuilds, setMyGuilds] = useState<Guild[]>([]);
+  const [newBotName, setNewBotName] = useState("");
+  const [newBotBio, setNewBotBio] = useState("");
+  const [latestBotToken, setLatestBotToken] = useState<{ botName: string; token: string } | null>(null);
+  const [inviteGuildByBot, setInviteGuildByBot] = useState<Record<string, string>>({});
+  const [botBusy, setBotBusy] = useState(false);
   const [statusDraft, setStatusDraft] = useState(user.status_text ?? "");
   const [savingStatus, setSavingStatus] = useState(false);
   const [bioDraft, setBioDraft] = useState(user.bio ?? "");
@@ -140,9 +151,6 @@ export function SettingsModal({
   const [cropFile, setCropFile] = useState<File | null>(null);
   const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
   const [uploadingMedia, setUploadingMedia] = useState(false);
-  const [curPw, setCurPw] = useState("");
-  const [newPw, setNewPw] = useState("");
-  const [savingPw, setSavingPw] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
@@ -153,6 +161,76 @@ export function SettingsModal({
       setBioDraft(user.bio ?? "");
     }
   }, [open, user.bio, user.status_text]);
+
+  useEffect(() => {
+    if (!open || tab !== "bots") return;
+    api<BotAccount[]>("/bots").then(setBots).catch(() => setBots([]));
+    api<Guild[]>("/guilds")
+      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_encrypted)))
+      .catch(() => setMyGuilds([]));
+  }, [open, tab]);
+
+  async function createBotAccount() {
+    if (!newBotName.trim() || botBusy) return;
+    setBotBusy(true);
+    try {
+      const res = await api<{ bot: BotAccount; token: string }>("/bots", "POST", {
+        username: newBotName.trim(),
+        bio: newBotBio.trim() || undefined,
+      });
+      setBots((prev) => [res.bot, ...prev]);
+      setLatestBotToken({ botName: res.bot.username, token: res.token });
+      setNewBotName("");
+      setNewBotBio("");
+      toast(`Created bot @${res.bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function rotateBotToken(bot: BotAccount) {
+    if (botBusy) return;
+    setBotBusy(true);
+    try {
+      const res = await api<{ token: string }>(`/bots/${bot.id}/regenerate-token`, "POST", {});
+      setLatestBotToken({ botName: bot.username, token: res.token });
+      toast(`Regenerated token for @${bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function removeBot(bot: BotAccount) {
+    if (botBusy) return;
+    setBotBusy(true);
+    try {
+      await api(`/bots/${bot.id}`, "DELETE");
+      setBots((prev) => prev.filter((b) => b.id !== bot.id));
+      toast(`Deleted bot @${bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function addBotToGuild(bot: BotAccount) {
+    const gid = inviteGuildByBot[bot.id] ?? myGuilds[0]?.id;
+    if (!gid || botBusy) return;
+    setBotBusy(true);
+    try {
+      await api(`/bots/${bot.id}/invite`, "POST", { guild_id: gid });
+      toast(`Added @${bot.username} to server`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
 
   async function saveStatus(nextText: string) {
     setSavingStatus(true);
@@ -243,19 +321,6 @@ export function SettingsModal({
     }
   }
 
-  async function changePassword() {
-    setSavingPw(true);
-    try {
-      await api("/me/password", "POST", { current_password: curPw, new_password: newPw });
-      setCurPw("");
-      setNewPw("");
-      toast("Password updated");
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setSavingPw(false);
-    }
-  }
 
   useEffect(() => {
     if (!binding) return;
@@ -276,6 +341,12 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "account" ? " active" : "")} onClick={() => setTab("account")}>
             <UserIcon size={16} strokeWidth={1.8} /> My Account
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "password" ? " active" : "")} onClick={() => setTab("password")}>
+            <KeyRound size={16} strokeWidth={1.8} /> Password
+          </button>
+          {isDesktop && <button type="button" className={"set-nav-item" + (tab === "startup" ? " active" : "")} onClick={() => setTab("startup")}>
+            <Power size={16} strokeWidth={1.8} /> Startup
+          </button>}
           <button type="button" className={"set-nav-item" + (tab === "appearance" ? " active" : "")} onClick={() => setTab("appearance")}>
             <Palette size={16} strokeWidth={1.8} /> Appearance
           </button>
@@ -291,6 +362,14 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "remote" ? " active" : "")} onClick={() => setTab("remote")}>
             <Monitor size={16} strokeWidth={1.8} /> Remote Desktop
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "bots" ? " active" : "")} onClick={() => setTab("bots")}>
+            <Bot size={16} strokeWidth={1.8} /> Developer Bots
+          </button>
+          {isDesktop && (
+            <button type="button" className={"set-nav-item" + (tab === "updates" ? " active" : "")} onClick={() => setTab("updates")}>
+              <Download size={16} strokeWidth={1.8} /> Updates
+            </button>
+          )}
           <div className="set-nav-sep" />
           <button type="button" className="set-nav-item danger" onClick={onLogout}>
             <LogOut size={16} strokeWidth={1.8} /> Log out
@@ -426,21 +505,12 @@ export function SettingsModal({
                   </div>
                 </form>
               </SettingRow>
-
-              <SettingRow title="Change password" hint="Passwords must be at least 8 characters.">
-                <form className="pw-form" onSubmit={(e) => { e.preventDefault(); void changePassword(); }}>
-                  <Input type="password" aria-label="Current password" placeholder="Current password" value={curPw} onValueChange={setCurPw} autoComplete="current-password" />
-                  <Input type="password" aria-label="New password" placeholder="New password (8+ chars)" value={newPw} onValueChange={setNewPw} autoComplete="new-password" />
-                  <div>
-                    <Button type="submit" variant="primary" loading={savingPw} disabled={!curPw || newPw.length < 8}>
-                      Update password
-                    </Button>
-                  </div>
-                </form>
-              </SettingRow>
+              <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>
             </div>
           )}
 
+          {open && tab === "password" && <PasswordSettings key={user.id} />}
+          {open && isDesktop && tab === "startup" && <StartupSettings />}
           {tab === "appearance" && (
             <div className="set-section">
               <SettingRow title="Theme" hint="Choose a crisp dark or light interface.">
@@ -461,7 +531,7 @@ export function SettingsModal({
             <div className="set-section">
               <ToggleRow
                 title="UI & message sounds"
-                hint="Play subtle chimes for direct messages, @mentions, and joining or leaving voice."
+                hint="Play chimes for messages, mentions, voice connections and new screen shares."
                 checked={s.soundsEnabled}
                 onChange={(v) => updateSettings({ soundsEnabled: v })}
               />
@@ -472,7 +542,7 @@ export function SettingsModal({
               </div>
               <ToggleRow
                 title="Desktop notifications"
-                hint="Show OS notifications for DMs, @mentions, and friend requests when Tiscord is in the background."
+                hint="Show OS notifications for DMs, group messages, @mentions, calls and friend requests when Tiscord is in the background."
                 checked={s.desktopNotifications}
                 onChange={async (v) => {
                   if (!v) {
@@ -488,6 +558,12 @@ export function SettingsModal({
                   }
                 }}
               />
+              {s.desktopNotifications && <div>
+                <Button size="sm" variant="secondary" onClick={() => {
+                  void showNotification("Tiscord", "Desktop notifications are working.").catch(() =>
+                    toast("Could not send notification. Check system permissions.", "error"));
+                }}>Send test notification</Button>
+              </div>}
             </div>
           )}
 
@@ -607,6 +683,176 @@ export function SettingsModal({
               </ul>
             </div>
           )}
+
+          {tab === "bots" && (
+            <div className="set-section">
+              <div className="info-banner">
+                <Bot size={20} strokeWidth={1.8} />
+                <div>
+                  <b>Developer Bot Accounts</b>
+                  <p>
+                    Authenticate REST requests with <code>Authorization: Bot &lt;token&gt;</code> and connect to <code>/ws?format=json|msgpack</code>. Grant the <b>Masquerade</b> role permission to let bridges override display names &amp; avatars.
+                  </p>
+                </div>
+              </div>
+
+              {latestBotToken && (
+                <div className="info-banner" style={{ borderColor: "var(--accent)" }}>
+                  <ShieldCheck size={18} strokeWidth={2} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>One-time Bot Token for @{latestBotToken.botName}</b>
+                    <p style={{ wordBreak: "break-all", fontFamily: "monospace", fontSize: 12 }}>
+                      {latestBotToken.token}
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<Copy size={13} />}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(latestBotToken.token);
+                      toast("Bot token copied");
+                    }}
+                  >
+                    Copy
+                  </Button>
+                </div>
+              )}
+
+              <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void createBotAccount(); }}>
+                <div className="set-grid-2">
+                  <div className="field">
+                    <label htmlFor="bot-uname-in">Bot Username</label>
+                    <Input id="bot-uname-in" placeholder="e.g. bridge_bot" maxLength={32} value={newBotName} onValueChange={setNewBotName} />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="bot-bio-in">Description (optional)</label>
+                    <Input id="bot-bio-in" placeholder="Matrix/Telegram bridge or moderation bot" maxLength={160} value={newBotBio} onValueChange={setNewBotBio} />
+                  </div>
+                </div>
+                <div>
+                  <Button type="submit" size="sm" variant="primary" loading={botBusy} disabled={newBotName.trim().length < 2} icon={<Plus size={14} />}>
+                    Create Bot Account
+                  </Button>
+                </div>
+              </form>
+
+              <div className="modal-stack" style={{ marginTop: 8 }}>
+                {bots.length === 0 ? (
+                  <p className="side-empty">You haven't created any bots yet.</p>
+                ) : (
+                  bots.map((b) => (
+                    <div key={b.id} className="assign-role-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, cursor: "default" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <Avatar name={b.username} userId={b.id} avatarUpdatedAt={b.avatar_updated_at} size={28} />
+                          <div>
+                            <div className="set-title">
+                              @{b.username} <span className="bot-tag">BOT</span>
+                            </div>
+                            {b.bio && <div className="set-hint">{b.bio}</div>}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <Button size="sm" variant="secondary" disabled={botBusy} icon={<RefreshCw size={13} />} onClick={() => void rotateBotToken(b)}>
+                            Reset Token
+                          </Button>
+                          <Button size="sm" variant="ghost" disabled={botBusy} icon={<Trash2 size={13} />} onClick={() => void removeBot(b)} />
+                        </div>
+                      </div>
+                      {myGuilds.length > 0 && (
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <div style={{ flex: 1 }}>
+                            <Select
+                              aria-label={`Select server for ${b.username}`}
+                              value={inviteGuildByBot[b.id] ?? myGuilds[0].id}
+                              onValueChange={(v) => setInviteGuildByBot((prev) => ({ ...prev, [b.id]: v }))}
+                              items={myGuilds.map((g) => ({ value: g.id, label: g.name }))}
+                            />
+                          </div>
+                          <Button size="sm" variant="primary" disabled={botBusy} onClick={() => void addBotToGuild(b)}>
+                            Add to Server
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {tab === "updates" && isDesktop && (
+            <div className="set-section">
+              <SettingRow
+                title="Tiscord Desktop"
+                hint={
+                  upd.status === "available" && upd.available
+                    ? `Version v${upd.available.version} is ready to install.`
+                    : upd.status === "up-to-date"
+                      ? "You are running the latest version."
+                      : upd.status === "checking"
+                        ? "Checking GitHub Releases…"
+                        : upd.status === "downloading"
+                          ? "Downloading and verifying signature…"
+                          : "Signed updates are downloaded directly from GitHub Releases."
+                }
+                value={upd.currentVersion ? `v${upd.currentVersion}` : undefined}
+              >
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={upd.status === "checking" || upd.status === "downloading"}
+                    icon={<RefreshCw size={14} />}
+                    onClick={() => void desktopUpdater.check(true)}
+                  >
+                    {upd.status === "checking" ? "Checking…" : "Check for Updates"}
+                  </Button>
+                  {upd.status === "available" && upd.available && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<Download size={14} />}
+                      onClick={() => void desktopUpdater.install()}
+                    >
+                      Install v{upd.available.version} &amp; Restart
+                    </Button>
+                  )}
+                </div>
+              </SettingRow>
+
+              {upd.status === "downloading" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <Progress
+                    aria-label="Update download progress"
+                    value={upd.total && upd.total > 0 ? Math.min(100, Math.round((upd.downloaded / upd.total) * 100)) : 0}
+                    max={100}
+                  />
+                  <small className="set-hint">
+                    {upd.total && upd.total > 0
+                      ? `${Math.min(100, Math.round((upd.downloaded / upd.total) * 100))}% downloaded`
+                      : "Downloading…"}
+                  </small>
+                </div>
+              )}
+
+              {upd.error && <small className="err-msg">{upd.error}</small>}
+
+              <ToggleRow
+                title="Check for updates automatically"
+                hint="Checks in the background shortly after Tiscord starts."
+                checked={s.autoCheckUpdates}
+                onChange={(v) => updateSettings({ autoCheckUpdates: v })}
+              />
+              <ToggleRow
+                title="Include dev pre-releases"
+                hint="Receive preview builds (e.g. v0.2.0-dev.x) in addition to stable releases."
+                checked={s.updateIncludePrerelease}
+                onChange={(v) => updateSettings({ updateIncludePrerelease: v })}
+              />
+            </div>
+          )}
         </div>
       </div>
       <AvatarCropModal
@@ -621,4 +867,87 @@ export function SettingsModal({
       />
     </Modal>
   );
+}
+
+function StartupSettings() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function sync(value?: boolean) {
+    const bridge = tauri();
+    if (!bridge) return;
+    setBusy(true);
+    setError(false);
+    try {
+      if (value !== undefined) await bridge.core.invoke(value ? "plugin:autostart|enable" : "plugin:autostart|disable");
+      setEnabled(await bridge.core.invoke<boolean>("plugin:autostart|is_enabled"));
+    } catch {
+      setError(true);
+    } finally { setBusy(false); }
+  }
+
+  useEffect(() => { void sync(); }, []);
+  return <div className="set-section">
+    <div className="set-toggle">
+      <div>
+        <div className="set-title">Launch Tiscord at startup</div>
+        <div className="set-hint">Open Tiscord when you sign in to this computer.</div>
+      </div>
+      <Switch aria-label="Launch Tiscord at startup" checked={enabled ?? false} disabled={busy || enabled === null}
+        onCheckedChange={v => void sync(v)} />
+    </div>
+    {error && <p role="alert" className="err-msg">Could not access startup settings. <button className="link-btn" onClick={() => void sync()}>Retry</button></p>}
+  </div>;
+}
+
+function PasswordSettings() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [verify, setVerify] = useState("");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function save(generate: boolean) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (generate) {
+        const r = await api<{ code: string }>("/me/recovery-code", "POST", { current_password: verify });
+        setVerify("");
+        setCode(r.code);
+      } else {
+        await api("/me/password", "POST", { current_password: current, new_password: next });
+        setCurrent("");
+        setNext("");
+        setConfirm("");
+        toast("Password updated");
+      }
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally { setBusy(false); }
+  }
+
+  return <div className="set-section">
+    <SettingRow title="Change password" hint="Use at least 8 characters. This changes your password on this server.">
+      <form className="pw-form" onSubmit={e => { e.preventDefault(); void save(false); }}>
+        <Input type="password" aria-label="Current password" placeholder="Current password" value={current} onValueChange={setCurrent} autoComplete="current-password" />
+        <Input type="password" aria-label="New password" placeholder="New password" value={next} onValueChange={setNext} autoComplete="new-password" />
+        <Input type="password" aria-label="Confirm new password" placeholder="Confirm new password" value={confirm} onValueChange={setConfirm} autoComplete="new-password" />
+        {confirm && next !== confirm && <small className="err-msg">Passwords do not match</small>}
+        <Button type="submit" variant="primary" disabled={busy || !current || next.length < 8 || next !== confirm}>Update password</Button>
+      </form>
+    </SettingRow>
+    <SettingRow title="Password recovery" hint="Create a single-use code for Forgot password. It lasts one year and replaces your previous code. Key-only accounts use their encrypted backup instead.">
+      {code ? <div className="pw-form">
+        <p role="status">Save this code in a password manager. It is shown only once.</p>
+        <code style={{ userSelect: "all", overflowWrap: "anywhere" }}>{code}</code>
+        <Button variant="secondary" onClick={() => setCode("")}>I saved my code</Button>
+      </div> : <form className="pw-form" onSubmit={e => { e.preventDefault(); void save(true); }}>
+        <Input type="password" aria-label="Verify password for recovery" placeholder="Current password" value={verify} onValueChange={setVerify} autoComplete="current-password" />
+        <Button type="submit" variant="secondary" disabled={busy || !verify}>Generate recovery code</Button>
+      </form>}
+    </SettingRow>
+  </div>;
 }

@@ -40,8 +40,11 @@ pub const PERM_CREATE_THREADS: i64 = 1 << 20;
 pub const PERM_MENTION_EVERYONE: i64 = 1 << 21;
 pub const PERM_VIEW_AUDIT_LOG: i64 = 1 << 22;
 pub const PERM_MANAGE_EXPRESSIONS: i64 = 1 << 23;
+pub const PERM_MANAGE_WEBHOOKS: i64 = 1 << 24;
+pub const PERM_MASQUERADE: i64 = 1 << 25;
 
-pub const PERM_ALL: i64 = (1 << 24) - 1;
+/// 52-bit permission ceiling (fits IEEE-754 `Number.MAX_SAFE_INTEGER` in browsers & 64-bit SQLite `INTEGER`).
+pub const PERM_ALL: i64 = 0x000F_FFFF_FFFF_FFFF;
 pub const DEFAULT_EVERYONE_PERMS: i64 = PERM_SEND_MESSAGES
     | PERM_VOICE_CONNECT
     | PERM_VOICE_SPEAK
@@ -430,6 +433,141 @@ pub(crate) async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: 
     }
 }
 
+pub(crate) async fn broadcast_channel_viewers<T: Serialize>(
+    s: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+    kind: &str,
+    data: &T,
+) {
+    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
+        .bind(guild_id)
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default();
+    for (uid,) in members {
+        if !s.hub.is_connected(&uid).await {
+            continue;
+        }
+        if effective_channel_permissions(s, guild_id, channel_id, &uid)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
+        {
+            s.hub.send(&uid, kind, data).await;
+        }
+    }
+}
+
+pub(crate) type VisibilitySnapshot = HashMap<String, std::collections::HashSet<String>>;
+
+pub(crate) async fn snapshot_connected_visibility(
+    s: &AppState,
+    guild_id: &str,
+    only_user: Option<&str>,
+) -> VisibilitySnapshot {
+    let mut snap = VisibilitySnapshot::new();
+    let channel_ids: Vec<(String,)> = sqlx::query_as("SELECT id FROM channels WHERE guild_id = ?")
+        .bind(guild_id)
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default();
+    if channel_ids.is_empty() {
+        return snap;
+    }
+
+    let targets: Vec<String> = match only_user {
+        Some(uid) => {
+            if s.hub.is_connected(uid).await {
+                vec![uid.to_string()]
+            } else {
+                Vec::new()
+            }
+        }
+        None => {
+            let members: Vec<(String,)> =
+                sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
+                    .bind(guild_id)
+                    .fetch_all(&s.db)
+                    .await
+                    .unwrap_or_default();
+            let mut online = Vec::new();
+            for (uid,) in members {
+                if s.hub.is_connected(&uid).await {
+                    online.push(uid);
+                }
+            }
+            online
+        }
+    };
+
+    for uid in targets {
+        let mut vis = std::collections::HashSet::new();
+        for (cid,) in &channel_ids {
+            if effective_channel_permissions(s, guild_id, cid, &uid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
+            {
+                vis.insert(cid.clone());
+            }
+        }
+        snap.insert(uid, vis);
+    }
+    snap
+}
+
+pub(crate) async fn apply_visibility_diffs(
+    s: &AppState,
+    guild_id: &str,
+    before: VisibilitySnapshot,
+) {
+    if before.is_empty() {
+        return;
+    }
+    let Ok(channels) = crate::api::load_guild_channels(s, guild_id).await else {
+        return;
+    };
+    for (uid, old_set) in before {
+        if !s.hub.is_connected(&uid).await {
+            continue;
+        }
+        let mut new_set = std::collections::HashSet::new();
+        for ch in &channels {
+            let can_view = effective_channel_permissions(s, guild_id, &ch.id, &uid)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL));
+            if can_view {
+                new_set.insert(ch.id.clone());
+                if !old_set.contains(&ch.id) {
+                    s.hub.send(&uid, "guild.channel_created", ch).await;
+                }
+            }
+        }
+        for old_cid in old_set {
+            if !new_set.contains(&old_cid) {
+                s.hub
+                    .send(&uid, "guild.channel_deleted", json!({ "guild_id": guild_id, "id": old_cid }))
+                    .await;
+                if let Some(vs) = s.hub.voice_get(&uid).await
+                    && vs.guild_id == guild_id
+                    && vs.channel_id == old_cid
+                {
+                    if let Some(left) = s.hub.voice_leave(&uid, None).await {
+                        crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
+                    }
+                    crate::livekit::remove_participant(&s.config, &format!("voice-{old_cid}"), &uid).await;
+                    s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
+                }
+            }
+        }
+    }
+}
+
 // ---------- REST handlers: Roles ----------
 
 pub async fn list_roles(
@@ -663,6 +801,7 @@ pub async fn update_role(
         _ => existing.max_owned_servers,
     };
 
+    let before_vis = snapshot_connected_visibility(&s, &guild, None).await;
     sqlx::query(
         "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ?, max_owned_servers = ? WHERE id = ?",
     )
@@ -676,6 +815,7 @@ pub async fn update_role(
     .bind(&role_id)
     .execute(&s.db)
     .await?;
+    apply_visibility_diffs(&s, &guild, before_vis).await;
 
     let out = RoleOut {
         id: role_id,
@@ -815,7 +955,9 @@ pub async fn delete_role(
     if !is_admin && pos >= actor_rank {
         return Err(ApiError::Forbidden("cannot delete a role with equal or higher position than your own"));
     }
+    let before_vis = snapshot_connected_visibility(&s, &guild, None).await;
     sqlx::query("DELETE FROM guild_roles WHERE id = ?").bind(&role_id).execute(&s.db).await?;
+    apply_visibility_diffs(&s, &guild, before_vis).await;
     log_audit(&s, &guild, &me, "role.deleted", Some(&role_id), &rname).await;
     broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
     Ok(Json(json!({ "deleted": true })))
@@ -865,6 +1007,7 @@ pub async fn assign_member_roles(
         }
     }
 
+    let before_vis = snapshot_connected_visibility(&s, &guild, Some(&target)).await;
     let mut tx = s.db.begin().await?;
     sqlx::query("DELETE FROM member_roles WHERE guild_id = ? AND user_id = ?")
         .bind(&guild)
@@ -880,6 +1023,7 @@ pub async fn assign_member_roles(
             .await?;
     }
     tx.commit().await?;
+    apply_visibility_diffs(&s, &guild, before_vis).await;
 
     // Sync live priority speaker flag if target is currently in voice in this guild.
     if let Some(perms) = effective_permissions(&s, &guild, &target).await? {

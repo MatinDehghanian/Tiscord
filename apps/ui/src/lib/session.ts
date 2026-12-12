@@ -1,31 +1,40 @@
-// Where the client talks to, and who it is. Persisted so the app opens straight into your account.
-export const isDesktop = typeof window !== "undefined" && "__TAURI__" in window;
+// Session & active-node helpers backed by Sovereign Multi-Node NodeManager.
+import { isDesktop, nodeManager, normalizeNodeUrl } from "./nodes";
 
-const SERVER_KEY = "tiscord.server";
-const TOKEN_KEY = "tiscord.token";
+export { isDesktop };
 
-export function getServer(): string {
-  const s = localStorage.getItem(SERVER_KEY);
-  if (s) return s.replace(/\/+$/, "");
-  return isDesktop ? "" : location.origin; // web build is served by the server itself
+export function getServer(nodeId?: string | null): string {
+  const node = nodeId ? nodeManager.getNode(nodeId) : nodeManager.getActiveNode();
+  if (node?.activeUrl) return node.activeUrl.replace(/\/+$/, "");
+  if (node?.url) return node.url.replace(/\/+$/, "");
+  return isDesktop ? "" : location.origin;
 }
+
 export function setServer(url: string) {
-  localStorage.setItem(SERVER_KEY, normalizeServer(url));
+  nodeManager.setPrimaryServerUrl(url);
 }
-export function needsServer(): boolean {
-  return isDesktop && !localStorage.getItem(SERVER_KEY);
-}
-export function normalizeServer(raw: string): string {
-  let u = raw.trim();
-  if (!u) return "";
-  if (!/^https?:\/\//i.test(u)) u = (/^(localhost|127\.|192\.168\.|10\.)/.test(u) ? "http://" : "https://") + u;
-  return u.replace(/\/+$/, "");
-}
-export const getToken = () => localStorage.getItem(TOKEN_KEY);
-export const setToken = (t: string | null) => (t ? localStorage.setItem(TOKEN_KEY, t) : localStorage.removeItem(TOKEN_KEY));
 
-export function wsUrl(): string {
-  const u = new URL(getServer() || location.origin);
+export function needsServer(): boolean {
+  return isDesktop && nodeManager.getSnapshot().nodes.length === 0;
+}
+
+export function normalizeServer(raw: string): string {
+  return normalizeNodeUrl(raw);
+}
+
+export function getToken(nodeId?: string | null): string | null {
+  const node = nodeId ? nodeManager.getNode(nodeId) : nodeManager.getActiveNode();
+  return node?.token ?? null;
+}
+
+export function setToken(t: string | null, nodeId?: string | null) {
+  const target = nodeId ? nodeManager.getNode(nodeId) : nodeManager.getActiveNode();
+  if (!target) return;
+  nodeManager.setNodeAuth(target.id, t, t ? target.user : null);
+}
+
+export function wsUrl(nodeId?: string | null): string {
+  const u = new URL(getServer(nodeId) || location.origin);
   return `${u.protocol === "https:" ? "wss" : "ws"}://${u.host}/ws`;
 }
 
@@ -34,4 +43,5 @@ type TauriGlobal = {
   core: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> };
   event: { listen: (name: string, cb: (e: { payload: unknown }) => void) => Promise<() => void> };
 };
-export const tauri = (): TauriGlobal | null => (isDesktop ? (window as unknown as { __TAURI__: TauriGlobal }).__TAURI__ : null);
+export const tauri = (): TauriGlobal | null =>
+  isDesktop ? (window as unknown as { __TAURI__: TauriGlobal }).__TAURI__ : null;

@@ -2,7 +2,7 @@ import { Check, Plus, Shield, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import { api, type Guild, type GuildRole, type Member } from "../lib/api";
-import { PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
+import { clearPermBit, hasPermBit, PERMISSION_LIST, ROLE_COLORS, setPermBit } from "../lib/permissions";
 import { toast } from "../lib/toast";
 import { Button, Input, Modal, Switch } from "./ui";
 
@@ -95,7 +95,7 @@ export function RolesModal({
   }
 
   function togglePerm(bit: number, checked: boolean) {
-    setPerms((p) => (checked ? p | bit : p & ~bit));
+    setPerms((p) => (checked ? setPermBit(p, bit) : clearPermBit(p, bit)));
   }
 
   const dirty =
@@ -173,7 +173,7 @@ export function RolesModal({
                   <div key={grp} className="perm-group">
                     <div className="perm-group-title">{grp}</div>
                     {PERMISSION_LIST.filter((p) => p.group === grp).map((p) => {
-                      const on = (perms & p.bit) !== 0;
+                      const on = hasPermBit(perms, p.bit);
                       return (
                         <div className="set-toggle" key={p.bit}>
                           <div>

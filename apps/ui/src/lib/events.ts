@@ -1,68 +1,46 @@
-// One reconnecting WebSocket per login; components subscribe by event name.
-import { wsUrl } from "./session";
+// Reconnecting WebSocket facade backed by per-node independent WebSockets in NodeManager.
+import { nodeManager } from "./nodes";
 
 type Handler = (data: any) => void;
-const handlers = new Map<string, Set<Handler>>();
-let ws: WebSocket | null = null;
-let timer: number | undefined;
-let wantToken: string | null = null;
-let status: "idle" | "open" | "connecting" = "idle";
-const statusListeners = new Set<() => void>();
+type AnyNodeHandler = (data: any, nodeId: string) => void;
 
+/** Subscribe to events from the currently active node. */
 export function on(type: string, h: Handler): () => void {
-  if (!handlers.has(type)) handlers.set(type, new Set());
-  handlers.get(type)!.add(h);
-  return () => handlers.get(type)?.delete(h);
+  return nodeManager.onActive(type, h);
 }
-export const onStatus = (fn: () => void) => (statusListeners.add(fn), () => statusListeners.delete(fn));
-export const connectionStatus = () => status;
-const setStatus = (s: typeof status) => ((status = s), statusListeners.forEach((f) => f()));
 
-export function connect(token: string) {
-  wantToken = token;
-  open();
+/** Subscribe to events from ALL connected nodes (receives `(data, nodeId)`). */
+export function onAnyNode(type: string, h: AnyNodeHandler): () => void {
+  return nodeManager.onAny(type, h);
 }
-export function disconnect() {
-  wantToken = null;
-  window.clearTimeout(timer);
-  ws?.close();
-  ws = null;
-  setStatus("idle");
+
+export const onStatus = (fn: () => void) => nodeManager.subscribeStatus(fn);
+export const connectionStatus = () => nodeManager.activeConnectionStatus();
+
+export function connect(token: string, nodeId?: string) {
+  const target = nodeId ?? nodeManager.getActiveNodeId();
+  if (!target) return;
+  const existing = nodeManager.getNode(target);
+  if (existing && existing.token !== token) {
+    nodeManager.setNodeAuth(target, token, existing.user);
+  } else {
+    nodeManager.connectSocket(target);
+  }
 }
+
+export function disconnect(nodeId?: string) {
+  if (nodeId) nodeManager.disconnectSocket(nodeId);
+  else nodeManager.disconnectAll();
+}
+
 export function send(type: string, data?: unknown) {
-  if (ws?.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ t: type, d: data }));
+  nodeManager.sendTo(nodeManager.getActiveNodeId(), type, data);
 }
 
-function open() {
-  if (!wantToken) return;
-  setStatus("connecting");
-  const sock = new WebSocket(wsUrl());
-  ws = sock;
-  sock.onopen = () => {
-    if (ws !== sock || !wantToken) return;
-    // Authenticate via the first WebSocket message so the JWT never appears in URLs or access logs.
-    sock.send(JSON.stringify({ t: "auth", d: { token: wantToken } }));
-  };
-  sock.onmessage = (e) => {
-    try {
-      const { t, d } = JSON.parse(e.data);
-      if (t === "ready") {
-        setStatus("open");
-        handlers.get("open")?.forEach((h) => h(d));
-        return;
-      }
-      handlers.get(t)?.forEach((h) => h(d));
-    } catch {}
-  };
-  sock.onclose = (ev) => {
-    if (ws !== sock) return;
-    if (ev.code === 4001) {
-      wantToken = null;
-      setStatus("idle");
-      return;
-    }
-    setStatus(wantToken ? "connecting" : "idle");
-    window.clearTimeout(timer);
-    if (wantToken) timer = window.setTimeout(open, 2000);
-  };
+export function sendToNode(nodeId: string | null | undefined, type: string, data?: unknown) {
+  nodeManager.sendTo(nodeId, type, data);
+}
+
+export function broadcastAllNodes(type: string, data?: unknown) {
+  nodeManager.broadcastOnline(type, data);
 }

@@ -82,9 +82,11 @@ export function Input({ icon, onValueChange, onChange, size = "md", className = 
 
 export function Switch({
   checked,
+  disabled,
   onCheckedChange,
   "aria-label": ariaLabel,
 }: {
+  disabled?: boolean;
   checked: boolean;
   onCheckedChange: (checked: boolean) => void;
   "aria-label": string;
@@ -93,6 +95,7 @@ export function Switch({
     <button
       type="button"
       role="switch"
+      disabled={disabled}
       aria-checked={checked}
       aria-label={ariaLabel}
       className={"ui-switch" + (checked ? " on" : "")}

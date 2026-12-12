@@ -3,6 +3,8 @@ use std::env;
 #[derive(Clone)]
 pub struct Config {
     pub bind: String,
+    /// Trusted origins for challenge signing, configured independently of request headers.
+    pub key_origins: Vec<String>,
     pub database_url: String,
     pub jwt_secret: String,
     pub livekit_url: String,
@@ -16,6 +18,10 @@ pub struct Config {
     /// When true, a fresh deployment with zero guilds automatically seeds the default
     /// `Squad` Primary Hub Server (with bundled icon/banner, roles, categories, channels & guides).
     pub seed_default_guild: bool,
+    /// Optional node identity metadata for Sovereign Multi-Node deployments (e.g. "Iran Node", "Tehran", "IR").
+    pub node_name: Option<String>,
+    pub node_region: Option<String>,
+    pub node_country: Option<String>,
 }
 
 fn ws_to_http(url: &str) -> String {
@@ -36,7 +42,17 @@ impl Config {
             .ok()
             .filter(|v| !v.trim().is_empty())
             .unwrap_or_else(|| ws_to_http(&livekit_url));
+        let opt = |k: &str| {
+            env::var(k)
+                .ok()
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+        };
         Self {
+            key_origins: opt("TISCORD_PUBLIC_URL")
+                .or_else(|| opt("TISCORD_DOMAIN").map(|host| format!("https://{host}")))
+                .unwrap_or_else(|| "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173".into())
+                .split(',').map(|s| s.trim().trim_end_matches('/').to_lowercase()).collect(),
             bind: get("TISCORD_BIND", "0.0.0.0:8080"),
             database_url: get("DATABASE_URL", "sqlite://tiscord.db?mode=rwc"),
             jwt_secret: get("TISCORD_JWT_SECRET", "dev-secret-change-me"),
@@ -52,6 +68,9 @@ impl Config {
             seed_default_guild: env::var("TISCORD_SEED_DEFAULT_GUILD")
                 .map(|v| !matches!(v.trim().to_ascii_lowercase().as_str(), "0" | "false" | "no"))
                 .unwrap_or(true),
+            node_name: opt("TISCORD_NODE_NAME"),
+            node_region: opt("TISCORD_NODE_REGION"),
+            node_country: opt("TISCORD_NODE_COUNTRY"),
         }
     }
 }

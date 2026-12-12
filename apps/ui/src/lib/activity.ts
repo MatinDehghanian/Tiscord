@@ -2,7 +2,7 @@
 import { useSyncExternalStore } from "react";
 
 import { api, type GameActivity, type GameInfo } from "./api";
-import { on, send } from "./events";
+import { broadcastAllNodes, onAnyNode, sendToNode } from "./events";
 import { isDesktop, tauri } from "./session";
 import { getSettings, subscribeSettings } from "./settings";
 
@@ -22,10 +22,9 @@ class ActivityTracker {
 
   constructor() {
     subscribeSettings(() => void this.syncNow());
-    on("open", () => {
-      if (this.running) {
-        this.lastSentGameId = undefined; // re-announce after WS reconnect
-        void this.syncNow();
+    onAnyNode("open", (_d, nodeId) => {
+      if (this.running && this.lastSentGameId !== undefined) {
+        sendToNode(nodeId, "activity.update", { game_id: this.lastSentGameId });
       }
     });
   }
@@ -110,7 +109,7 @@ class ActivityTracker {
 
     if (nextId !== this.lastSentGameId) {
       this.lastSentGameId = nextId;
-      send("activity.update", { game_id: nextId });
+      broadcastAllNodes("activity.update", { game_id: nextId });
     }
   }
 }
