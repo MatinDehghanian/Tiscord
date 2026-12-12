@@ -21,6 +21,14 @@
   </p>
 </div>
 
+> [!TIP]
+> **Want to test the newest features?** The `dev` branch has its own guide and a one-command installer:
+> see **[README.dev.md](README.dev.md)**.
+>
+> ```sh
+> curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
+> ```
+
 <p align="center">
   <img src="docs/screenshots/dark-workspace.png" alt="Tiscord Dark Theme — Default Squad Hub Server" width="100%" />
 </p>
