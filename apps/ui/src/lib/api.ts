@@ -485,7 +485,15 @@ export interface DmMessage {
   e2ee_epoch?: number | null;
   sender_device_id?: string | null;
 }
+export interface FriendVoice {
+  guild_id: string;
+  guild_name: string;
+  channel_id: string;
+  channel_name: string;
+  sharing: boolean;
+}
 export interface Friend {
+  voice?: FriendVoice | null;
   id: string;
   username: string;
   close: boolean;

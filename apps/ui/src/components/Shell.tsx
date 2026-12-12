@@ -49,8 +49,9 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
+import { useSort } from "../lib/sort";
 import { useActivity } from "../lib/activity";
 import {
   ackChannel,
@@ -89,7 +90,7 @@ import { callEngine } from "../lib/call";
 import { e2eeManager } from "../lib/crypto/e2eeManager";
 import { connectionStatus, on, onAnyNode, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
-import { formatCrossNodeInvite, nodeManager, parseInviteInput, useNodes } from "../lib/nodes";
+import { inviteLink, nodeManager, parseInviteInput, useNodes } from "../lib/nodes";
 import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { getSettings, updateSettings } from "../lib/settings";
@@ -103,6 +104,8 @@ import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView, GroupDmView } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
+import { InviteDialog, copyInvite } from "./InviteDialog";
+import { ServerPreview } from "./ServerPreview";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
 import { NodeManagerModal } from "./NodeManagerModal";
@@ -140,18 +143,6 @@ type RenameState = {
   save: (name: string) => Promise<void>;
 } | null;
 
-type DragPayload =
-  | { kind: "guild"; id: string }
-  | { kind: "category"; id: string }
-  | { kind: "channel"; id: string; chKind: "text" | "voice"; categoryId: string | null }
-  | { kind: "vmember"; userId: string; fromChannelId: string };
-
-type DropHint = {
-  targetType: "guild" | "category" | "channel" | "uncat";
-  targetId: string;
-  position: "before" | "after" | "inside";
-} | null;
-
 export function Shell({
   user,
   onUserUpdate,
@@ -164,6 +155,23 @@ export function Shell({
   onChangeServer: () => void;
 }) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
+  const [preview, setPreview] = useState<{ guild: Guild; anchor: HTMLElement } | null>(null);
+  const previewTimer = useRef<number | undefined>(undefined);
+  const hidePreview = useCallback(() => {
+    window.clearTimeout(previewTimer.current);
+    setPreview(null);
+  }, []);
+  const showPreview = (guild: Guild, anchor: HTMLElement) => {
+    hidePreview();
+    previewTimer.current = window.setTimeout(() => setPreview({ guild, anchor }), 260);
+  };
+  useEffect(() => {
+    window.addEventListener("blur", hidePreview);
+    return () => {
+      window.clearTimeout(previewTimer.current);
+      window.removeEventListener("blur", hidePreview);
+    };
+  }, [hidePreview]);
   const [guildOrder, setGuildOrder] = useState<string[]>(() => {
     try {
       const raw = localStorage.getItem(`tiscord.guild_order.${user.id}`);
@@ -173,9 +181,6 @@ export function Shell({
       return [];
     }
   });
-  const dragRef = useRef<DragPayload | null>(null);
-  const [dragging, setDragging] = useState<DragPayload | null>(null);
-  const [dropHint, setDropHint] = useState<DropHint>(null);
   const [section, setSection] = useState<"home" | "guild">(localStorage.getItem("tiscord.guild") ? "guild" : "home");
   const [guildId, setGuildId] = useState<string | null>(localStorage.getItem("tiscord.guild"));
   const [channels, setChannels] = useState<Channel[]>([]);
@@ -207,6 +212,10 @@ export function Shell({
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
   const [unreadGroups, setUnreadGroups] = useState<Record<string, number>>({});
 
+  const [inviteTarget, setInviteTarget] = useState<{ channel?: Channel } | null>(null);
+  const [inviteInput, setInviteInput] = useState("");
+  const [destination, setDestination] = useState<{ guildId: string; channelId: string } | null>(null);
+  const [loadedGuild, setLoadedGuild] = useState<string | null>(null);
   const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings" | "nodes" | "security" | "createGroup" | "addGroupMember">(null);
   const { nodes, activeNodeId } = useNodes();
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? null;
@@ -222,6 +231,17 @@ export function Shell({
       }
     }).catch((err) => toast(String(err), "error"));
   }, [nodes.length, activeNodeId]);
+  useEffect(() => {
+    const url = new URL(location.href);
+    if (!url.searchParams.get("invite")) return;
+    setInviteInput(url.href);
+    setDialog("guild");
+    url.searchParams.delete("invite");
+    url.searchParams.delete("channel");
+    url.hash = "";
+    history.replaceState(history.state, "", url);
+  }, []);
+
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
@@ -336,9 +356,39 @@ export function Shell({
     }
   }, []);
 
+  const friendsRequest = useRef(0);
   const loadFriends = useCallback(() => {
-    api<FriendsResponse>("/friends").then(setFriends).catch(() => {});
+    const request = ++friendsRequest.current;
+    const nodeId = nodeManager.getActiveNodeId();
+    api<FriendsResponse>("/friends").then(data => {
+      if (request === friendsRequest.current && nodeId === nodeManager.getActiveNodeId()) setFriends(data);
+    }).catch(() => {});
   }, []);
+
+  const getFriend = useEffectEvent((id: string) => friends.friends.find(f => f.id === id));
+  useEffect(() => {
+    let timer: number | undefined;
+    const refresh = () => {
+      timer ??= window.setTimeout(() => { timer = undefined; loadFriends(); }, 180);
+    };
+    const off = [
+      on("voice.state", (d: VoiceMember & { joined: boolean }) => {
+        const f = getFriend(d.user_id);
+        if (!f?.online) return;
+        if (!d.joined || f.voice?.channel_id !== d.channel_id || f.voice?.sharing !== d.sharing) refresh();
+      }),
+      on("presence.update", d => {
+        const f = getFriend(d.user_id);
+        if (d.online && f && !f.online) refresh();
+      }),
+      ...["guild.updated", "guild.roles_updated", "guild.member_role", "guild.channel_updated",
+        "guild.channel_deleted", "guild.member_left", "guild.deleted", "guild.channels_updated"].map(t => on(t, refresh)),
+    ];
+    return () => {
+      window.clearTimeout(timer);
+      off.forEach(unsubscribe => unsubscribe());
+    };
+  }, [activeNodeId, loadFriends]);
 
   const loadGroups = useCallback(() => {
     api<DmGroup[]>("/groups").then(setDmGroups).catch(() => {});
@@ -373,7 +423,9 @@ export function Shell({
       .catch(() => {});
   }, []);
 
+  const channelRequest = useRef(0);
   const loadChannels = useCallback(async (id: string) => {
+    const request = ++channelRequest.current;
     const [ch, mem, vs, rl, cats, ems, stks, snds] = await Promise.all([
       api<Channel[]>(`/guilds/${id}/channels`),
       api<Member[]>(`/guilds/${id}/members`),
@@ -384,6 +436,8 @@ export function Shell({
       api<GuildSticker[]>(`/guilds/${id}/stickers`).catch(() => [] as GuildSticker[]),
       api<SoundboardClip[]>(`/guilds/${id}/soundboard`).catch(() => [] as SoundboardClip[]),
     ]);
+    if (request !== channelRequest.current) return;
+    setLoadedGuild(id);
     setChannels(ch);
     setMembers(mem);
     setPresence(vs);
@@ -413,7 +467,14 @@ export function Shell({
   }, [guild?.id, guild?.afk_channel_id, guild?.afk_timeout_secs]); // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
-    if (guildId && guilds.some((g) => g.id === guildId)) {
+    ++channelRequest.current;
+    setLoadedGuild(null);
+    setInviteTarget(null);
+    setChannels([]);
+    setMembers([]);
+    setCategories([]);
+    setPresence([]);
+    if (guildId && guild) {
       localStorage.setItem("tiscord.guild", guildId);
       setTextId(null);
       setPinsOpen(false);
@@ -421,10 +482,6 @@ export function Shell({
       loadChannels(guildId).catch((e) => toast(e.message, "error"));
     } else if (!guildId) {
       localStorage.removeItem("tiscord.guild");
-      setChannels([]);
-      setCategories([]);
-      setMembers([]);
-      setPresence([]);
       setRoles([]);
       setEmojis([]);
       setStickers([]);
@@ -432,10 +489,11 @@ export function Shell({
       setPinsOpen(false);
       setActiveThread(null);
     }
-  }, [guildId, guilds.length, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [guildId, guild?.id, loadChannels]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // Reload node-scoped Home data (friends, group DMs & instance policy) when user switches active node.
   useEffect(() => {
+    setFriends(EMPTY_FRIENDS);
     loadFriends();
     loadGroups();
     loadInstancePolicy();
@@ -596,7 +654,7 @@ export function Shell({
         setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, activity: d.activity } : m)));
         setFriends((prev) => ({
           ...prev,
-          friends: prev.friends.map((f) => (f.id === d.user_id ? { ...f, activity: d.activity } : f)),
+          friends: prev.friends.map((f) => (f.id === d.user_id && f.online ? { ...f, activity: d.activity } : f)),
         }));
       }),
     [],
@@ -649,7 +707,7 @@ export function Shell({
         setFriends((prev) => ({
           ...prev,
           friends: prev.friends.map((f) =>
-            f.id === d.user_id ? { ...f, online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : f,
+            f.id === d.user_id ? { ...f, ...(!d.online && { voice: null, activity: null }), online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : f,
           ),
         }));
         setMembers((prev) =>
@@ -664,7 +722,9 @@ export function Shell({
   useEffect(
     () =>
       on("guild.updated", (g: Guild) => {
-        setGuilds((prev) => prev.map((x) => (x.id === g.id ? { ...x, ...g } : x)));
+        setGuilds((prev) => prev.map(x => x.id === g.id
+          ? { ...x, ...g, invite_code: x.invite_code ? g.invite_code : "" }
+          : x));
         loadInstancePolicy();
       }),
     [loadInstancePolicy],
@@ -735,11 +795,12 @@ export function Shell({
   );
   useEffect(
     () =>
-      on("guild.roles_updated", (d: { guild_id: string }) => {
+      on("guild.roles_updated", (d: { guild_id: string; user_id?: string }) => {
         if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
+        if (!d.user_id || d.user_id === user.id) void loadGuilds().catch(() => {});
         loadInstancePolicy();
       }),
-    [guildId, loadChannels, loadInstancePolicy],
+    [guildId, loadChannels, loadGuilds, loadInstancePolicy, user.id],
   );
   useEffect(
     () =>
@@ -1012,6 +1073,7 @@ export function Shell({
         nodeManager.setActiveNode(targetNode.id);
       }
     }
+    setDestination(null);
     setGuildId(id);
     setSection("guild");
     setGuildView("chat");
@@ -1059,6 +1121,26 @@ export function Shell({
       if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch);
     });
   }
+
+  useEffect(() => {
+    if (!destination || destination.guildId !== guildId || loadedGuild !== guildId || !guild) return;
+    setDestination(null);
+    const c = channels.find(ch => ch.id === destination.channelId && ch.guild_id === guild.id);
+    if (!c) {
+      toast("Channel unavailable or you don't have access", "error");
+    } else if (c.kind === "text") {
+      openText(c);
+    } else if (v.channel?.id === c.id) {
+      setGuildView("voice");
+    } else {
+      setConfirm({
+        title: `Join ${c.name}?`,
+        description: `Connect to voice in ${guild.name}${v.channel ? " and leave your current voice channel" : ""}?`,
+        confirmLabel: "Join Voice",
+        run: async () => openVoice(c),
+      });
+    }
+  }, [destination, loadedGuild, guildId, channels, guild]);
 
   function openDm(peer: User) {
     setDmPeer(peer);
@@ -1151,14 +1233,15 @@ export function Shell({
         },
       },
     ];
-    if (guild.invite_code) {
+    if (guild.invite_code && !guild.invites_paused && (canCreateInvites || canManageServer)) {
       items.push({
-        label: `Copy invite (${guild.invite_code})`,
-        icon: <Copy size={14} strokeWidth={1.8} />,
-        onSelect: () => {
-          void navigator.clipboard?.writeText(guild.invite_code);
-          toast("Invite code copied");
-        },
+        label: "Invite Friends",
+        icon: <UserPlus size={14} />,
+        onSelect: () => setInviteTarget({}),
+      }, {
+        label: "Copy Invite Link",
+        icon: <Copy size={14} />,
+        onSelect: () => void copyInvite(inviteLink(guild.invite_code, guild._nodeId)),
       });
     }
     if (canOpenServerSettings) {
@@ -1218,7 +1301,7 @@ export function Shell({
         onSelect: () => {
           api<Guild>(`/guilds/${guild.id}/invite`, "POST")
             .then((g) => {
-              setGuilds((prev) => prev.map((x) => (x.id === g.id ? g : x)));
+              setGuilds((prev) => prev.map((x) => (x.id === g.id ? { ...x, ...g } : x)));
               toast(`New invite code: ${g.invite_code}`);
             })
             .catch((e) => toast((e as Error).message, "error"));
@@ -1581,20 +1664,6 @@ export function Shell({
     });
   }, [guildOrder, guilds]);
 
-  const clearDrag = useCallback(() => {
-    dragRef.current = null;
-    setDragging(null);
-    setDropHint(null);
-  }, []);
-
-  const startDrag = useCallback((e: React.DragEvent, payload: DragPayload) => {
-    dragRef.current = payload;
-    setDragging(payload);
-    setDropHint(null);
-    e.dataTransfer.effectAllowed = "move";
-    e.dataTransfer.setData("text/plain", `${payload.kind}:${"id" in payload ? payload.id : payload.userId}`);
-  }, []);
-
   const dropGuildOn = useCallback(
     (draggedId: string, targetId: string, pos: "before" | "after") => {
       if (draggedId === targetId) return;
@@ -1620,6 +1689,7 @@ export function Shell({
       const targetIdx = list.findIndex((c) => c.id === targetId);
       if (!draggedCat || targetIdx < 0) return;
       list.splice(pos === "after" ? targetIdx + 1 : targetIdx, 0, draggedCat);
+      if (list.every((c, idx) => categories[idx].id === c.id)) return;
       const reindexed = list.map((c, idx) => ({ ...c, position: idx }));
       setCategories(reindexed);
       api(`/guilds/${guild.id}/categories/reorder`, "PUT", { ids: reindexed.map((c) => c.id) }).catch((e) => {
@@ -1679,6 +1749,7 @@ export function Shell({
         srcList.forEach((c, idx) => updates.set(c.id, { category_id: oldCat, position: idx }));
       }
 
+      if (srcKey === destKey && destList.every((c, idx) => c.position === idx)) return;
       // Optimistically update local channel state sorted by position
       const nextChannels = channels
         .map((c) => {
@@ -1704,6 +1775,47 @@ export function Shell({
     [categories, channels, collapsedCats, guild, loadChannels],
   );
 
+  const { dragging, dropHint, startDrag } = useSort((d, hint) => {
+    const { targetId, targetType, position } = hint;
+    if (d.kind === "guild" && position !== "inside") dropGuildOn(d.id, targetId, position);
+    if (d.kind === "category" && canManageChannels && position !== "inside") dropCategoryOn(d.id, targetId, position);
+    if (d.kind === "vmember" && canVoiceMove) moderateVoice(d.userId, { move_channel_id: targetId });
+    if (d.kind === "channel" && canManageChannels) {
+      const target = targetType === "channel" ? channels.find(c => c.id === targetId) : null;
+      const categoryId = targetType === "category" ? targetId : target?.category_id ?? null;
+      moveChannelTo(d.id, categoryId, target?.id ?? null, position);
+    }
+  });
+
+  function channelSortProps(c: Channel) {
+    const categoryId = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
+    return {
+      "data-sort": "channel",
+      "data-sort-id": c.id,
+      "data-channel-kind": c.kind,
+      "data-category": categoryId,
+      onPointerDown: canManageChannels ? (e: React.PointerEvent<HTMLElement>) =>
+        startDrag(e, { kind: "channel", id: c.id, chKind: c.kind, categoryId }, c.name) : undefined,
+    };
+  }
+
+  const allowInvite = guild?.invite_code && !guild.invites_paused && (canCreateInvites || canManageServer);
+  const channelInvites = (c: Channel) => allowInvite ? [{
+    label: "Invite Friends",
+    icon: <UserPlus size={14} />,
+    onSelect: () => setInviteTarget({ channel: c }),
+  }, {
+    label: "Copy Invite Link",
+    icon: <Copy size={14} />,
+    onSelect: () => void copyInvite(inviteLink(guild.invite_code, guild._nodeId, c.id)),
+  }] : [];
+  const inviteButton = (c: Channel) => allowInvite && (
+    <button type="button" className="invite-friend-btn" title="Invite friends" aria-label={`Invite friends to ${c.name}`}
+      onClick={() => setInviteTarget({ channel: c })}>
+      <UserPlus size={14} />
+    </button>
+  );
+
   const renderTextChannel = (c: Channel) => {
     const unread = unreadChannels[c.id] ?? 0;
     const active = guildView === "chat" && textChannel?.id === c.id;
@@ -1712,45 +1824,7 @@ export function Shell({
     return (
       <div
         key={c.id}
-        draggable={canManageChannels}
-        onDragStart={
-          canManageChannels
-            ? (e) =>
-                startDrag(e, {
-                  kind: "channel",
-                  id: c.id,
-                  chKind: "text",
-                  categoryId: c.category_id ?? null,
-                })
-            : undefined
-        }
-        onDragOver={(e) => {
-          const d = dragRef.current;
-          if (!canManageChannels || !d || d.kind !== "channel" || d.id === c.id) return;
-          const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
-          if (!targetCat && d.chKind !== "text") return;
-          e.preventDefault();
-          e.dataTransfer.dropEffect = "move";
-          const rect = e.currentTarget.getBoundingClientRect();
-          const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-          setDropHint({ targetType: "channel", targetId: c.id, position: pos });
-        }}
-        onDragLeave={(e) => {
-          if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-            setDropHint((cur) => (cur?.targetType === "channel" && cur.targetId === c.id ? null : cur));
-          }
-        }}
-        onDrop={(e) => {
-          const d = dragRef.current;
-          if (!canManageChannels || !d || d.kind !== "channel" || d.id === c.id) return;
-          e.preventDefault();
-          const rect = e.currentTarget.getBoundingClientRect();
-          const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-          const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
-          moveChannelTo(d.id, targetCat, c.id, pos);
-          clearDrag();
-        }}
-        onDragEnd={clearDrag}
+        {...channelSortProps(c)}
         className={
           "chan-row" +
           (active ? " sel" : "") +
@@ -1762,6 +1836,7 @@ export function Shell({
         onContextMenu={(e) =>
           openContextMenu(e, [
             { kind: "header", label: `#${c.name}` },
+            ...channelInvites(c),
             { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
             ...(unread > 0 || (mentionChannels[c.id] ?? 0) > 0
               ? [
@@ -1832,6 +1907,7 @@ export function Shell({
             <span className="badge">{unread > 99 ? "99+" : unread}</span>
           ) : null}
         </button>
+        {allowInvite && <div className="chan-acts">{inviteButton(c)}</div>}
         {canManageChannels && guild && (
           <div className="chan-acts">
             <button
@@ -1890,59 +1966,7 @@ export function Shell({
     return (
       <div key={c.id}>
         <div
-          draggable={canManageChannels}
-          onDragStart={
-            canManageChannels
-              ? (e) =>
-                  startDrag(e, {
-                    kind: "channel",
-                    id: c.id,
-                    chKind: "voice",
-                    categoryId: c.category_id ?? null,
-                  })
-              : undefined
-          }
-          onDragOver={(e) => {
-            const d = dragRef.current;
-            if (!d) return;
-            if (d.kind === "vmember" && canVoiceMove && d.fromChannelId !== c.id) {
-              e.preventDefault();
-              e.dataTransfer.dropEffect = "move";
-              setDropHint({ targetType: "channel", targetId: c.id, position: "inside" });
-              return;
-            }
-            if (!canManageChannels || d.kind !== "channel" || d.id === c.id) return;
-            const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
-            if (!targetCat && d.chKind !== "voice") return;
-            e.preventDefault();
-            e.dataTransfer.dropEffect = "move";
-            const rect = e.currentTarget.getBoundingClientRect();
-            const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-            setDropHint({ targetType: "channel", targetId: c.id, position: pos });
-          }}
-          onDragLeave={(e) => {
-            if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-              setDropHint((cur) => (cur?.targetType === "channel" && cur.targetId === c.id ? null : cur));
-            }
-          }}
-          onDrop={(e) => {
-            const d = dragRef.current;
-            if (!d) return;
-            if (d.kind === "vmember" && canVoiceMove && d.fromChannelId !== c.id) {
-              e.preventDefault();
-              moderateVoice(d.userId, { move_channel_id: c.id });
-              clearDrag();
-              return;
-            }
-            if (!canManageChannels || d.kind !== "channel" || d.id === c.id) return;
-            e.preventDefault();
-            const rect = e.currentTarget.getBoundingClientRect();
-            const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-            const targetCat = c.category_id && validCatIds.has(c.category_id) ? c.category_id : null;
-            moveChannelTo(d.id, targetCat, c.id, pos);
-            clearDrag();
-          }}
-          onDragEnd={clearDrag}
+          {...channelSortProps(c)}
           className={
             "chan-row" +
             ((here && guildView === "voice") || chatSel ? " sel" : "") +
@@ -1954,6 +1978,7 @@ export function Shell({
           onContextMenu={(e) =>
             openContextMenu(e, [
               { kind: "header", label: c.name },
+              ...channelInvites(c),
               {
                 label: here ? "View Voice Room" : "Join Voice Channel",
                 icon: <Volume2 size={14} strokeWidth={1.8} />,
@@ -2044,6 +2069,7 @@ export function Shell({
               <span className="unread-dot" aria-label={`${unread} unread`} />
             ) : null}
           </button>
+          {allowInvite && <div className="chan-acts">{inviteButton(c)}</div>}
           <div className="chan-acts">
             <button
               type="button"
@@ -2109,13 +2135,9 @@ export function Shell({
                 (isDraggingUser ? " dragging" : "")
               }
               key={p.user_id}
-              draggable={canDragVoiceUser}
-              onDragStart={
-                canDragVoiceUser
-                  ? (e) => startDrag(e, { kind: "vmember", userId: p.user_id, fromChannelId: c.id })
-                  : undefined
-              }
-              onDragEnd={clearDrag}
+              onPointerDown={canDragVoiceUser
+                ? e => startDrag(e, { kind: "vmember", userId: p.user_id, fromChannelId: c.id }, p.username)
+                : undefined}
               title={canDragVoiceUser ? "Drag onto another voice channel to move" : undefined}
               onClick={(e) => {
                 const r = e.currentTarget.getBoundingClientRect();
@@ -2240,7 +2262,14 @@ export function Shell({
   const uncatVoice = voiceChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
 
   return (
-    <div className="shell">
+    <div className="shell" onClickCapture={e => {
+      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
+      const link = e.target.closest<HTMLAnchorElement>("a.msg-link");
+      if (!link || !new URL(link.href).searchParams.has("invite")) return;
+      e.preventDefault();
+      setInviteInput(link.href);
+      setDialog("guild");
+    }}>
       {/* 1. Server Rail */}
       <nav className="rail" aria-label="Navigation">
         <div className={"rail-item" + (section === "home" ? " active" : "")}>
@@ -2258,7 +2287,9 @@ export function Shell({
 
         <div className="rail-sep" />
 
-        <div className="rail-guilds">
+        {preview && !dragging && preview.anchor.isConnected &&
+          <ServerPreview key={preview.guild.id} guild={preview.guild} anchor={preview.anchor} />}
+        <div className="rail-guilds" onScroll={hidePreview}>
           {orderedGuilds.map((g) => {
             const gNode = g._nodeId ? nodes.find((n) => n.id === g._nodeId) : activeNode;
             const gOffline = gNode?.status === "offline";
@@ -2267,39 +2298,13 @@ export function Shell({
             const gHint = dropHint?.targetType === "guild" && dropHint.targetId === g.id ? dropHint.position : null;
             const showNodeTag = nodes.length > 1 || Boolean(gNode?.countryCode);
             const nodeTag = gNode?.countryCode || (gNode ? nodeManager.nodeDisplayName(gNode).slice(0, 2).toUpperCase() : "");
-            const copyableInvite =
-              g.invite_code && gNode && nodes.length > 1
-                ? formatCrossNodeInvite(g.invite_code, gNode.url)
-                : g.invite_code;
+            const copyableInvite = g.invite_code && !g.invites_paused;
             return (
               <div
                 key={`${g._nodeId ?? "default"}:${g.id}`}
-                draggable
-                onDragStart={(e) => startDrag(e, { kind: "guild", id: g.id })}
-                onDragOver={(e) => {
-                  const d = dragRef.current;
-                  if (!d || d.kind !== "guild" || d.id === g.id) return;
-                  e.preventDefault();
-                  e.dataTransfer.dropEffect = "move";
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-                  setDropHint({ targetType: "guild", targetId: g.id, position: pos });
-                }}
-                onDragLeave={(e) => {
-                  if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                    setDropHint((cur) => (cur?.targetType === "guild" && cur.targetId === g.id ? null : cur));
-                  }
-                }}
-                onDrop={(e) => {
-                  const d = dragRef.current;
-                  if (!d || d.kind !== "guild" || d.id === g.id) return;
-                  e.preventDefault();
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-                  dropGuildOn(d.id, g.id, pos);
-                  clearDrag();
-                }}
-                onDragEnd={clearDrag}
+                data-sort="guild"
+                data-sort-id={g.id}
+                onPointerDown={e => startDrag(e, { kind: "guild", id: g.id }, g.name)}
                 className={
                   "rail-item" +
                   (section === "guild" && guildId === g.id ? " active" : "") +
@@ -2311,13 +2316,15 @@ export function Shell({
                 <button
                   type="button"
                   className={"rail-btn" + (gIcon ? " has-icon" : "")}
-                  title={
-                    g.name +
-                    (g.is_encrypted ? " · PQ-E2EE" : "") +
-                    (gNode ? ` (${nodeManager.nodeDisplayName(gNode)}${gOffline ? " · Offline" : ""})` : "")
-                  }
+                  onMouseEnter={e => { if (!e.buttons) showPreview(g, e.currentTarget); }}
+                  onMouseLeave={hidePreview}
+                  onFocus={e => { if (e.currentTarget.matches(":focus-visible")) showPreview(g, e.currentTarget); }}
+                  onBlur={hidePreview}
+                  onPointerDown={hidePreview}
+                  onKeyDown={e => { if (e.key === "Escape") hidePreview(); }}
+                  aria-describedby={preview?.guild.id === g.id ? "server-preview" : undefined}
                   aria-label={g.name}
-                  onClick={() => selectGuild(g.id, g._nodeId)}
+                  onClick={() => { hidePreview(); selectGuild(g.id, g._nodeId); }}
                   onContextMenu={(e) => {
                     const nodeUserId = gNode?.user?.id ?? user.id;
                     const isOwner = g.owner_id === nodeUserId;
@@ -2331,9 +2338,9 @@ export function Shell({
                       ...(copyableInvite
                         ? [
                             {
-                              label: `Copy Invite (${copyableInvite})`,
+                              label: "Copy Invite Link",
                               icon: <Copy size={14} strokeWidth={1.8} />,
-                              onSelect: () => { void navigator.clipboard?.writeText(copyableInvite); toast("Invite code copied"); },
+                              onSelect: () => void copyInvite(inviteLink(g.invite_code, g._nodeId)),
                             },
                           ]
                         : []),
@@ -2740,30 +2747,15 @@ export function Shell({
             })()}
 
             <div className="side-scroll">
-              {(uncatText.length > 0 || categories.length === 0 || (dragging?.kind === "channel" && dragging.chKind === "text" && dragging.categoryId)) && (
+              {(uncatText.length > 0 || categories.length === 0) && (
                 <>
                   <div
                     className={
                       "sec-head" +
                       (dropHint?.targetType === "uncat" && dropHint.targetId === "text" ? " drop-inside" : "")
                     }
-                    onDragOver={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "text") return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      setDropHint({ targetType: "uncat", targetId: "text", position: "inside" });
-                    }}
-                    onDragLeave={() =>
-                      setDropHint((cur) => (cur?.targetType === "uncat" && cur.targetId === "text" ? null : cur))
-                    }
-                    onDrop={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "text") return;
-                      e.preventDefault();
-                      moveChannelTo(d.id, null, null, "inside");
-                      clearDrag();
-                    }}
+                    data-sort="uncat"
+                    data-sort-id="text"
                   >
                     <span>Text Channels</span>
                     {canManageChannels && (
@@ -2776,30 +2768,15 @@ export function Shell({
                 </>
               )}
 
-              {(uncatVoice.length > 0 || categories.length === 0 || (dragging?.kind === "channel" && dragging.chKind === "voice" && dragging.categoryId)) && (
+              {(uncatVoice.length > 0 || categories.length === 0) && (
                 <>
                   <div
                     className={
                       "sec-head" +
                       (dropHint?.targetType === "uncat" && dropHint.targetId === "voice" ? " drop-inside" : "")
                     }
-                    onDragOver={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "voice") return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      setDropHint({ targetType: "uncat", targetId: "voice", position: "inside" });
-                    }}
-                    onDragLeave={() =>
-                      setDropHint((cur) => (cur?.targetType === "uncat" && cur.targetId === "voice" ? null : cur))
-                    }
-                    onDrop={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "channel" || d.chKind !== "voice") return;
-                      e.preventDefault();
-                      moveChannelTo(d.id, null, null, "inside");
-                      clearDrag();
-                    }}
+                    data-sort="uncat"
+                    data-sort-id="voice"
                   >
                     <span>Voice Channels</span>
                     {canManageChannels && (
@@ -2812,42 +2789,16 @@ export function Shell({
                 </>
               )}
 
-              {categories.map((cat, catIdx) => {
+              {categories.map((cat) => {
                 const collapsed = Boolean(collapsedCats[cat.id]);
                 const catChans = channels.filter((c) => c.category_id === cat.id);
                 const isDraggingCat = dragging?.kind === "category" && dragging.id === cat.id;
                 const catHint = dropHint?.targetType === "category" && dropHint.targetId === cat.id ? dropHint.position : null;
-                const resolveCatDropPos = (e: React.DragEvent, draggedId: string): "before" | "after" => {
-                  const draggedIdx = categories.findIndex((x) => x.id === draggedId);
-                  if (draggedIdx >= 0) {
-                    if (draggedIdx > catIdx) return "before";
-                    if (draggedIdx < catIdx) return "after";
-                  }
-                  const rect = e.currentTarget.getBoundingClientRect();
-                  return e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-                };
                 return (
                   <div
                     key={cat.id}
-                    onDragOver={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "category" || d.id === cat.id) return;
-                      e.preventDefault();
-                      e.dataTransfer.dropEffect = "move";
-                      setDropHint({ targetType: "category", targetId: cat.id, position: resolveCatDropPos(e, d.id) });
-                    }}
-                    onDragLeave={(e) => {
-                      if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                        setDropHint((cur) => (cur?.targetType === "category" && cur.targetId === cat.id ? null : cur));
-                      }
-                    }}
-                    onDrop={(e) => {
-                      const d = dragRef.current;
-                      if (!canManageChannels || !d || d.kind !== "category" || d.id === cat.id) return;
-                      e.preventDefault();
-                      dropCategoryOn(d.id, cat.id, resolveCatDropPos(e, d.id));
-                      clearDrag();
-                    }}
+                    data-sort="category"
+                    data-sort-id={cat.id}
                     className={
                       "cat-group" +
                       (isDraggingCat ? " dragging" : "") +
@@ -2855,50 +2806,9 @@ export function Shell({
                     }
                   >
                     <div
-                      draggable={canManageChannels}
-                      onDragStart={
-                        canManageChannels
-                          ? (e) => startDrag(e, { kind: "category", id: cat.id })
-                          : undefined
-                      }
-                      onDragOver={(e) => {
-                        const d = dragRef.current;
-                        if (!canManageChannels || !d) return;
-                        if (d.kind === "category" && d.id !== cat.id) {
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = "move";
-                          setDropHint({ targetType: "category", targetId: cat.id, position: resolveCatDropPos(e, d.id) });
-                        } else if (d.kind === "channel") {
-                          e.preventDefault();
-                          e.dataTransfer.dropEffect = "move";
-                          setDropHint({ targetType: "category", targetId: cat.id, position: "inside" });
-                        }
-                      }}
-                      onDragLeave={(e) => {
-                        if (!e.currentTarget.contains(e.relatedTarget as Node | null)) {
-                          setDropHint((cur) =>
-                            cur?.targetType === "category" && cur.targetId === cat.id && cur.position === "inside"
-                              ? null
-                              : cur,
-                          );
-                        }
-                      }}
-                      onDrop={(e) => {
-                        const d = dragRef.current;
-                        if (!canManageChannels || !d) return;
-                        if (d.kind === "category" && d.id !== cat.id) {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          dropCategoryOn(d.id, cat.id, resolveCatDropPos(e, d.id));
-                          clearDrag();
-                        } else if (d.kind === "channel") {
-                          e.preventDefault();
-                          e.stopPropagation();
-                          moveChannelTo(d.id, cat.id, null, "inside");
-                          clearDrag();
-                        }
-                      }}
-                      onDragEnd={clearDrag}
+                      data-sort="category-head"
+                      data-sort-id={cat.id}
+                      onPointerDown={canManageChannels ? e => startDrag(e, { kind: "category", id: cat.id }, cat.name) : undefined}
                       className={
                         "sec-head cat-head" +
                         (canManageChannels ? " draggable" : "") +
@@ -2971,6 +2881,13 @@ export function Shell({
                   </div>
                 );
               })}
+              {dragging?.kind === "channel" && dragging.categoryId &&
+                !(dragging.chKind === "text" ? uncatText : uncatVoice).length && (
+                  <div data-sort="uncat" data-sort-id={dragging.chKind}
+                    className={"sec-head ungroup-drop" + (dropHint?.targetType === "uncat" ? " drop-inside" : "")}>
+                    Move out of category
+                  </div>
+                )}
             </div>
           </>
         )}
@@ -3337,6 +3254,10 @@ export function Shell({
           ) : (
             <FriendsPanel
               data={friends}
+              onJoinVoice={room => {
+                selectGuild(room.guild_id);
+                setDestination({ guildId: room.guild_id, channelId: room.channel_id });
+              }}
               reload={loadFriends}
               onOpenDm={openDm}
               onOpenProfile={(f, anchor) => openProfileFor(f.id, f.username, anchor)}
@@ -3548,23 +3469,35 @@ export function Shell({
         )}
       </main>
 
+      {inviteTarget && guild && allowInvite && (
+        <InviteDialog guild={guild} channel={inviteTarget.channel} friends={sortedFriends} onClose={() => setInviteTarget(null)} />
+      )}
       <GuildDialog
+        inviteInput={inviteInput}
         open={dialog === "guild"}
         quota={instancePolicy?.quota ?? null}
-        onOpenNodes={() => setDialog("nodes")}
-        onClose={() => setDialog(null)}
-        onDone={(g, targetNodeId) => {
+        onOpenNodes={code => {
+          if (code) setInviteInput(code);
+          setDialog("nodes");
+        }}
+        onClose={() => { setDialog(null); setInviteInput(""); }}
+        onDone={(g, targetNodeId, channelId) => {
           setDialog(null);
+          setInviteInput("");
           if (targetNodeId && targetNodeId !== nodeManager.getActiveNodeId()) {
             nodeManager.setActiveNode(targetNodeId);
           }
           loadInstancePolicy();
-          void loadGuilds().then(() => selectGuild(g.id, targetNodeId));
+          loadFriends();
+          void loadGuilds().then(() => {
+            selectGuild(g.id, targetNodeId);
+            if (channelId) setDestination({ guildId: g.id, channelId });
+          }).catch(e => toast(e.message, "error"));
         }}
       />
       <NodeManagerModal
         open={dialog === "nodes"}
-        onClose={() => setDialog(null)}
+        onClose={() => setDialog(inviteInput ? "guild" : null)}
         hasKeyIdentity
         onKeyAuthNode={async (nid, preferredUsername) => {
           await e2eeManager.authenticateNodeWithKey(nid, preferredUsername);
@@ -4081,6 +4014,7 @@ function BanMemberModal({
 }
 
 function GuildDialog({
+  inviteInput,
   open,
   quota,
   onOpenNodes,
@@ -4088,10 +4022,11 @@ function GuildDialog({
   onDone,
 }: {
   open: boolean;
+  inviteInput: string;
   quota: UserServerQuota | null;
-  onOpenNodes: () => void;
+  onOpenNodes: (code?: string) => void;
   onClose: () => void;
-  onDone: (g: Guild, nodeId?: string) => void;
+  onDone: (g: Guild, nodeId?: string, channelId?: string) => void;
 }) {
   const { nodes, activeNodeId } = useNodes();
   const authedNodes = useMemo(() => nodes.filter((n) => Boolean(n.token)), [nodes]);
@@ -4123,6 +4058,7 @@ function GuildDialog({
     if (!open) return;
     const defId = activeNodeId || authedNodes[0]?.id || "";
     setTargetNodeId(defId);
+    setCode(inviteInput);
     setTargetQuota(quota);
     setEncrypted(false);
     setAdmissionMode("admin_approve");
@@ -4143,9 +4079,9 @@ function GuildDialog({
 
   useEffect(() => {
     if (open) {
-      setTab(activeQuota && !activeQuota.can_create_servers ? "join" : "create");
+      setTab(inviteInput || (activeQuota && !activeQuota.can_create_servers) ? "join" : "create");
     }
-  }, [open, activeQuota]);
+  }, [open, inviteInput, activeQuota?.can_create_servers]);
 
   async function run(p: Promise<Guild>, nid?: string) {
     setBusy(true);
@@ -4176,14 +4112,14 @@ function GuildDialog({
         if (existing) {
           if (!existing.token) {
             toast(`Please sign in to node "${nodeManager.nodeDisplayName(existing)}" first`, "error");
-            onOpenNodes();
+            onOpenNodes(code);
             return;
           }
           joinNodeId = existing.id;
         } else {
           const added = await nodeManager.addNode(parsed.nodeUrl, { activate: false });
           toast(`Added node "${nodeManager.nodeDisplayName(added)}" — sign in to complete joining "${parsed.code}"`);
-          onOpenNodes();
+          onOpenNodes(code);
           return;
         }
       }
@@ -4196,7 +4132,7 @@ function GuildDialog({
           sessionStorage.setItem(`tiscord.e2ee_ticket.${g.id}`, parsed.ticket);
         } catch { /* ignore */ }
       }
-      onDone(g, joinNodeId || undefined);
+      onDone(g, joinNodeId || undefined, parsed.channelId);
       setCode("");
     } catch (e) {
       toast((e as Error).message, "error");
@@ -4226,7 +4162,7 @@ function GuildDialog({
     <div className="field">
       <div className="field-head-row">
         <label>Host Node (Country / Region)</label>
-        <button type="button" className="link-btn" onClick={onOpenNodes}>
+        <button type="button" className="link-btn" onClick={() => onOpenNodes(code)}>
           + Manage Nodes
         </button>
       </div>
@@ -4360,7 +4296,7 @@ function GuildDialog({
           <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); if (code.trim()) void joinWithCode(); }}>
             {nodeSelector}
             <div className="field">
-              <label htmlFor="gcode">Invite code or cross-node link</label>
+              <label htmlFor="gcode">Invite link or code</label>
               <Input
                 id="gcode"
                 placeholder="a1b2c3d4 or a1b2c3d4@de.example.com"
@@ -4369,8 +4305,9 @@ function GuildDialog({
                 autoFocus
               />
               <small className="set-hint">
-                Paste a plain code for the selected node, or a cross-node invite like <code>code@host</code> to join a
-                server in another region automatically.
+                {parseInviteInput(code).nodeUrl
+                  ? `Join on ${parseInviteInput(code).nodeUrl}. Voice connections require confirmation.`
+                  : "Paste a server, text channel or voice invite link, or enter a code."}
               </small>
             </div>
             <Button type="submit" variant="primary" loading={busy} disabled={!code.trim()} block>Join Server</Button>

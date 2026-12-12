@@ -12,8 +12,9 @@ import { useSyncExternalStore } from "react";
 import { api, nodeApi, type CallToken } from "./api";
 import { onAnyNode } from "./events";
 import { nodeManager } from "./nodes";
-import { MicProcessor, chainFor } from "./noise";
+import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
 import { getSettings } from "./settings";
+import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
@@ -71,6 +72,7 @@ class CallEngine {
   private audioHost: HTMLDivElement;
   private streams?: Streams;
   private micQueue = Promise.resolve();
+  private speaking = new SpeakingMonitor(() => this.refresh());
   private connected = false;
   getRoom = () => this.room;
   watch(enabled: boolean) {
@@ -86,7 +88,7 @@ class CallEngine {
       const active = this.snap.active;
       const { muted, deafened } = voice.getSnapshot();
       if (!active || (active.muted === muted && active.deafened === deafened)) return;
-      this.set({ active: { ...active, muted, deafened } });
+      this.set({ active: { ...active, muted, deafened, localSpeaking: !muted && active.localSpeaking } });
       this.audioHost.querySelectorAll("audio").forEach(el => { el.muted = deafened; });
       void this.syncMic();
     });
@@ -230,6 +232,9 @@ class CallEngine {
           if (this.room === room && room.remoteParticipants.size === 0) void this.end();
         })
         .on(RoomEvent.ActiveSpeakersChanged, refresh)
+        .on(RoomEvent.AudioPlaybackStatusChanged, refresh)
+        .on(RoomEvent.TrackMuted, refresh)
+        .on(RoomEvent.TrackUnmuted, refresh)
         .on(RoomEvent.LocalTrackPublished, refresh)
         .on(RoomEvent.LocalTrackUnpublished, refresh)
         .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: TrackPublication, p: Participant) => {
@@ -273,13 +278,14 @@ class CallEngine {
     if (!room || !cur) return;
     const lp = room.localParticipant;
     const rp = [...room.remoteParticipants.values()][0];
+    const speakers = this.speaking.sync(room, !cur.muted && !cur.deafened);
     this.set({
       active: {
         ...cur,
         cameraOn: lp.isCameraEnabled,
         sharing: lp.isScreenShareEnabled,
-        localSpeaking: lp.isSpeaking,
-        remoteSpeaking: Boolean(rp?.isSpeaking),
+        localSpeaking: speakers.has(lp),
+        remoteSpeaking: speakers.has(rp),
         localVideo: lp.getTrackPublication(Track.Source.Camera)?.track,
         remoteVideo: rp?.getTrackPublication(Track.Source.Camera)?.track,
         remoteSharing: !!rp?.isScreenShareEnabled,
@@ -296,18 +302,23 @@ class CallEngine {
       const lp = room.localParticipant;
       const on = !this.snap.active.muted;
       if (lp.isMicrophoneEnabled === on) return;
-      const s = getSettings();
-      await lp.setMicrophoneEnabled(on, {
-        deviceId: s.inputDeviceId,
-        echoCancellation: s.echoCancellation,
-        autoGainControl: s.autoGainControl,
-        noiseSuppression: s.noiseSuppression === "standard",
-        channelCount: 1,
-        processor: on && !lp.getTrackPublication(Track.Source.Microphone)
-          ? new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity)) : undefined,
-      });
+      if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
+        const s = getSettings();
+        const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
+        await publishProcessedMicrophone(lp, {
+          deviceId: s.inputDeviceId,
+          echoCancellation: s.echoCancellation,
+          autoGainControl: s.autoGainControl,
+          noiseSuppression: s.noiseSuppression === "standard",
+          channelCount: 1,
+        }, processor, () => this.room === room && this.snap.active?.muted === false);
+      } else {
+        await lp.setMicrophoneEnabled(on);
+      }
       this.refresh();
-    }).catch(e => this.set({ notice: e instanceof Error ? e.message : "Could not update microphone" }));
+    }).catch(e => {
+      if (this.room === room) this.set({ notice: e instanceof Error ? e.message : "Could not update microphone" });
+    });
     return this.micQueue;
   }
 
@@ -350,6 +361,7 @@ class CallEngine {
     const hadActive = Boolean(this.snap.active);
     const room = this.room;
     this.room = null;
+    this.speaking.clear();
     this.streams = undefined;
     this.connected = false;
     this.audioHost.replaceChildren();

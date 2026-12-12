@@ -1,3 +1,6 @@
+import { useSort } from "../lib/sort";
+import { inviteLink } from "../lib/nodes";
+import { copyInvite } from "./InviteDialog";
 // Unified 11-tab Discord-grade Server Settings Hub:
 // Overview (Icon/Banner/Description/AFK), Roles (Hoist/Icon/Reorder), Members Management,
 // AutoMod, Managed Invites, Custom Emojis, Custom Stickers, Soundboard, Server Templates, Bans, Audit Log.
@@ -228,8 +231,9 @@ export function ServerSettingsModal({
   const [roleHoist, setRoleHoist] = useState(false);
   const [roleIcon, setRoleIcon] = useState("");
   const [roleMaxServers, setRoleMaxServers] = useState("0");
-  const [dragRoleId, setDragRoleId] = useState<string | null>(null);
-  const [roleDropHint, setRoleDropHint] = useState<{ id: string; pos: "before" | "after" } | null>(null);
+  const { dragging, dropHint, startDrag } = useSort((source, hint) => {
+    if (source.kind === "role" && hint.position !== "inside") handleRoleDrop(source.id, hint.targetId, hint.position);
+  });
 
   // Security & Instance Policy state
   const [verLevel, setVerLevel] = useState("0");
@@ -418,6 +422,9 @@ export function ServerSettingsModal({
   if (!guild) return null;
 
   const customRolesOrdered = roles.filter((r) => !r.is_default);
+  const ownRoles = members.find(m => m.id === selfId)?.roles ?? [];
+  const rank = hasPerm(myPerms, PERM.ADMINISTRATOR) ? Infinity : Math.max(0, ...ownRoles.map(r => r.position));
+  const firstMovable = customRolesOrdered.findIndex(r => r.position < rank);
   const selectedCustomIdx = selectedRole && !selectedRole.is_default
     ? customRolesOrdered.findIndex((r) => r.id === selectedRole.id)
     : -1;
@@ -628,7 +635,7 @@ export function ServerSettingsModal({
     const idx = ids.indexOf(targetId);
     if (idx < 0) return;
     ids.splice(pos === "after" ? idx + 1 : idx, 0, draggedId);
-    void reorderRolesByIds(ids);
+    if (ids.some((id, i) => customRolesOrdered[i].id !== id)) void reorderRolesByIds(ids);
   }
 
   async function deleteRole() {
@@ -677,8 +684,7 @@ export function ServerSettingsModal({
         expires_in_secs: Number.parseInt(invExp, 10) || 0,
       });
       setInvites((prev) => [created, ...prev]);
-      void navigator.clipboard?.writeText(created.code);
-      toast(`Invite ${created.code} created & copied`);
+      await copyInvite(inviteLink(created.code, guild._nodeId));
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -1048,56 +1054,16 @@ export function ServerSettingsModal({
                 </Button>
                 <div className="roles-list">
                   {roles.map((r) => {
-                    const draggable = !r.is_default && !busy;
-                    const isDraggingThis = dragRoleId === r.id;
-                    const rHint = roleDropHint?.id === r.id ? roleDropHint.pos : null;
+                    const draggable = !r.is_default && r.position < rank && !busy;
+                    const isDraggingThis = dragging?.kind === "role" && dragging.id === r.id;
+                    const rHint = dropHint?.targetId === r.id ? dropHint.position : null;
                     return (
                       <button
                         key={r.id}
                         type="button"
-                        draggable={draggable}
-                        onDragStart={
-                          draggable
-                            ? (e) => {
-                                setDragRoleId(r.id);
-                                setRoleDropHint(null);
-                                e.dataTransfer.effectAllowed = "move";
-                                e.dataTransfer.setData("text/plain", r.id);
-                              }
-                            : undefined
-                        }
-                        onDragOver={
-                          draggable
-                            ? (e) => {
-                                if (!dragRoleId || dragRoleId === r.id) return;
-                                e.preventDefault();
-                                e.dataTransfer.dropEffect = "move";
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-                                setRoleDropHint({ id: r.id, pos });
-                              }
-                            : undefined
-                        }
-                        onDragLeave={() =>
-                          setRoleDropHint((cur) => (cur?.id === r.id ? null : cur))
-                        }
-                        onDrop={
-                          draggable
-                            ? (e) => {
-                                e.preventDefault();
-                                const fromId = dragRoleId || e.dataTransfer.getData("text/plain");
-                                const rect = e.currentTarget.getBoundingClientRect();
-                                const pos = e.clientY - rect.top > rect.height / 2 ? "after" : "before";
-                                if (fromId && fromId !== r.id) handleRoleDrop(fromId, r.id, pos);
-                                setDragRoleId(null);
-                                setRoleDropHint(null);
-                              }
-                            : undefined
-                        }
-                        onDragEnd={() => {
-                          setDragRoleId(null);
-                          setRoleDropHint(null);
-                        }}
+                        data-sort={draggable ? "role" : undefined}
+                        data-sort-id={r.id}
+                        onPointerDown={draggable ? e => startDrag(e, { kind: "role", id: r.id }, r.name) : undefined}
                         className={
                           "role-nav-item" +
                           (selectedRole?.id === r.id ? " active" : "") +
@@ -1107,7 +1073,7 @@ export function ServerSettingsModal({
                         }
                         onClick={() => setSelectedRoleId(r.id)}
                       >
-                        {!r.is_default && <GripVertical size={12} className="drag-grip" aria-hidden="true" />}
+                        {draggable && <GripVertical size={12} className="drag-grip" aria-hidden="true" />}
                         <span className="role-dot" style={{ background: r.color }} />
                         {r.icon && <span className="role-ico-inline">{r.icon}</span>}
                         <span className="nav-label">{r.name}</span>
@@ -1137,7 +1103,7 @@ export function ServerSettingsModal({
                             <Button
                               size="sm"
                               variant="ghost"
-                              disabled={busy || selectedCustomIdx <= 0}
+                              disabled={busy || firstMovable < 0 || selectedCustomIdx <= firstMovable}
                               icon={<ArrowUp size={13} />}
                               title="Move role higher"
                               aria-label="Move role higher"
@@ -1146,7 +1112,7 @@ export function ServerSettingsModal({
                             <Button
                               size="sm"
                               variant="ghost"
-                              disabled={busy || selectedCustomIdx < 0 || selectedCustomIdx >= customRolesOrdered.length - 1}
+                              disabled={busy || firstMovable < 0 || selectedCustomIdx < firstMovable || selectedCustomIdx >= customRolesOrdered.length - 1}
                               icon={<ArrowDown size={13} />}
                               title="Move role lower"
                               aria-label="Move role lower"
@@ -1652,7 +1618,7 @@ export function ServerSettingsModal({
           {tab === "invites" && canInvites && (
             <div className="set-section">
               <div className="perm-group">
-                <div className="perm-group-title">Create Managed Invite Code</div>
+                <div className="perm-group-title">Create Managed Invite Link</div>
                 <div className="set-grid-2">
                   <div className="field">
                     <label>Expiration</label>
@@ -1664,7 +1630,7 @@ export function ServerSettingsModal({
                   </div>
                 </div>
                 <Button size="sm" variant="primary" loading={busy} icon={<Plus size={14} />} onClick={() => void createInvite()}>
-                  Generate Invite Code
+                  Generate Invite Link
                 </Button>
               </div>
 
@@ -1691,7 +1657,7 @@ export function ServerSettingsModal({
                           variant="ghost"
                           icon={<Copy size={13} />}
                           aria-label={`Copy ${inv.code}`}
-                          onClick={() => { void navigator.clipboard?.writeText(inv.code); toast("Invite code copied"); }}
+                          onClick={() => void copyInvite(inviteLink(inv.code, guild._nodeId))}
                         />
                         <Button
                           size="sm"

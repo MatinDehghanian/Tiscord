@@ -155,6 +155,7 @@ pub fn router(state: AppState) -> Router {
             put(guild_extras::set_override).delete(guild_extras::delete_override),
         )
         .route("/api/guilds/{id}/members", get(api::list_members))
+        .route("/api/guilds/{id}/online", get(api::online_summary))
         .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
         .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
         .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
@@ -900,6 +901,44 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let req_gone = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req_gone).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn friend_voice_and_online_summary_respect_visibility() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (ta, a) = register(&app, "voice_alice").await;
+        let (tb, _) = register(&app, "voice_bob").await;
+        call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "voice_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{a}/accept"), Some(&tb), Value::Null).await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name":"Squad"})).await;
+        let gid = g["id"].as_str().unwrap();
+        let (_, channels) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
+        let room = channels.as_array().unwrap().iter().find(|c| c["kind"] == "voice").unwrap();
+        let _ws = state.hub.register(&a).await;
+        api::handle_client_msg(&state, &a, 1, &json!({"t":"voice.join","d":{"channel_id":room["id"]}}).to_string()).await;
+        let summary = format!("/api/guilds/{gid}/online");
+        assert_eq!(call(&app, "GET", &summary, Some(&tb), Value::Null).await.0, StatusCode::FORBIDDEN);
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert!(friends["friends"][0]["voice"].is_null());
+        call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code":g["invite_code"]})).await;
+        let (_, friends) = call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await;
+        assert_eq!(friends["friends"][0]["voice"]["channel_id"], room["id"]);
+        let (_, online) = call(&app, "GET", &summary, Some(&tb), Value::Null).await;
+        assert_eq!(online["online"], 1);
+        assert_eq!(online["members"][0]["id"], a);
+        let (_, roles) = call(&app, "GET", &format!("/api/guilds/{gid}/roles"), Some(&ta), Value::Null).await;
+        let everyone = roles.as_array().unwrap().iter().find(|r| r["is_default"] == true).unwrap();
+        let path = format!("/api/guilds/{gid}/channels/{}/overrides/{}",
+            room["id"].as_str().unwrap(), everyone["id"].as_str().unwrap());
+        let deny = json!({"allow_perms": 0, "deny_perms": roles::PERM_VIEW_CHANNEL});
+        assert_eq!(call(&app, "PUT", &path, Some(&ta), deny).await.0, StatusCode::OK);
+        assert!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"].is_null());
+        assert_eq!(call(&app, "DELETE", &path, Some(&ta), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"]["guild_name"], "Squad");
+        sqlx::query("UPDATE users SET presence_status='invisible' WHERE id=?").bind(&a).execute(&state.db).await.unwrap();
+        assert_eq!(call(&app, "GET", &summary, Some(&tb), Value::Null).await.1["online"], 0);
+        assert!(call(&app, "GET", "/api/friends", Some(&tb), Value::Null).await.1["friends"][0]["voice"].is_null());
     }
 
     #[tokio::test]

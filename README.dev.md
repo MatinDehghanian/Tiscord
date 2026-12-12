@@ -115,7 +115,8 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 |---|---|---|
 | `TISCORD_BRANCH` | `dev` | Branch to deploy (for example `main`, or a feature branch) |
 | `TISCORD_DIR` | `/opt/tiscord` | Install directory |
-| `TISCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (IP:8080, testing only) |
+| `TISCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (direct IP and port, testing only) |
+| `TISCORD_PORT` | `8080` | HTTP/WebSocket port on the host, saved in `deploy/.env` |
 | `TISCORD_DOMAIN` | *(empty → `<ip>.sslip.io`)* | Domain for the web app |
 | `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice |
 | `TISCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
@@ -129,6 +130,8 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 > [!NOTE]
 > Re-running the installer on a server that already has Tiscord **updates** it: it pulls the latest commit and rebuilds.
 > Your `deploy/.env`, database and uploads are kept.
+
+If the default port is occupied, run `sudo TISCORD_PORT=8090 tiscord update` on an existing installer-managed server. Future updates reuse the saved port. If you run your own reverse proxy, point its Tiscord upstream at `127.0.0.1:8090`.
 
 ---
 

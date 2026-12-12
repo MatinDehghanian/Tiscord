@@ -3,6 +3,9 @@ services:
     image: livekit/livekit-server:latest
     command: --config /etc/livekit.yaml
     network_mode: host   # WebRTC needs the UDP/TCP port range reachable; host networking is simplest
+    labels:
+      # Recreate LiveKit when the installer's bind-mounted webhook config changes port.
+      org.tiscord.webhook-port: "${TISCORD_PORT:-8080}"
     volumes:
       - ./livekit.yaml:/etc/livekit.yaml:ro
     restart: unless-stopped
@@ -14,7 +17,7 @@ services:
       dockerfile: deploy/Dockerfile
     network_mode: host
     environment:
-      TISCORD_BIND: 0.0.0.0:8080
+      TISCORD_BIND: "0.0.0.0:${TISCORD_PORT:-8080}"
       DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc
       TISCORD_UPLOAD_DIR: /data/uploads
       TISCORD_JWT_SECRET: ${TISCORD_JWT_SECRET:?set a long random secret}
@@ -44,6 +47,7 @@ services:
     network_mode: host
     environment:
       TISCORD_DOMAIN: ${TISCORD_DOMAIN:-chat.example.com}
+      TISCORD_PORT: "${TISCORD_PORT:-8080}"
       LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN:-lk.example.com}
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro

@@ -10,7 +10,14 @@ import noiseGateWorklet from "@sapphi-red/web-noise-suppressor/noiseGateWorklet.
 import rnnoiseWorklet from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
 import rnnoiseWasm from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
 import rnnoiseSimdWasm from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
-import type { AudioProcessorOptions, Track, TrackProcessor } from "livekit-client";
+import {
+  LocalAudioTrack,
+  type AudioCaptureOptions,
+  type AudioProcessorOptions,
+  type LocalParticipant,
+  type Track,
+  type TrackProcessor,
+} from "livekit-client";
 
 import type { NoiseMode } from "./settings";
 
@@ -28,6 +35,27 @@ export const chainFor = (mode: NoiseMode, volumePct: number, sensitivity: number
   gain: volumePct / 100,
   gateDb: sensitivity > 0 ? -80 + sensitivity * 0.7 : null,
 });
+
+export async function publishProcessedMicrophone(
+  participant: LocalParticipant,
+  capture: Omit<AudioCaptureOptions, "processor">,
+  processor: MicProcessor,
+  shouldPublish: () => boolean,
+) {
+  // LiveKit assigns the room's audio context only after creating the track.
+  const [track] = await participant.createTracks({ audio: capture });
+  let published = false;
+  try {
+    if (!(track instanceof LocalAudioTrack)) throw new Error("Could not create microphone track");
+    if (!shouldPublish()) return;
+    await track.setProcessor(processor);
+    if (!shouldPublish()) return;
+    await participant.publishTrack(track);
+    published = true;
+  } finally {
+    if (!published) track?.stop();
+  }
+}
 
 export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProcessorOptions> {
   name = "tiscord-mic";

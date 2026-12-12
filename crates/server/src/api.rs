@@ -1306,6 +1306,36 @@ pub async fn kick_member(
     Ok(Json(json!({ "removed": true, "banned": q.ban, "deleted_messages": deleted_count })))
 }
 
+pub async fn online_summary(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !is_member(&s, &guild, &me).await? {
+        return Err(ApiError::Forbidden("not a member"));
+    }
+    let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
+        "SELECT u.id, u.username, u.avatar_updated_at, u.presence_status
+         FROM guild_members m JOIN users u ON u.id = m.user_id
+         WHERE m.guild_id = ? ORDER BY u.username COLLATE NOCASE",
+    )
+    .bind(&guild)
+    .fetch_all(&s.db)
+    .await?;
+    let mut sample = Vec::new();
+    let mut online = 0;
+    for (id, username, avatar, pref) in &rows {
+        let status = s.hub.public_presence(id, Some(pref)).await;
+        if status != "offline" {
+            online += 1;
+            if sample.len() < 6 {
+                sample.push(json!({"id": id, "username": username, "avatar_updated_at": avatar, "presence_status": status}));
+            }
+        }
+    }
+    Ok(Json(json!({"total": rows.len(), "online": online, "members": sample})))
+}
+
 pub async fn voice_snapshot(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -2157,6 +2187,25 @@ struct FriendOut {
     bio: Option<String>,
     banner_updated_at: Option<i64>,
     activity: Option<crate::hub::GameActivity>,
+    voice: Option<Value>,
+}
+
+async fn visible_room(s: &AppState, viewer: &str, v: &crate::hub::VoiceState) -> ApiResult<Option<(String, String)>> {
+    if !crate::roles::effective_channel_permissions(s, &v.guild_id, &v.channel_id, viewer)
+        .await?
+        .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
+    {
+        return Ok(None);
+    }
+    let names: Option<(String, String)> = sqlx::query_as(
+        "SELECT g.name, c.name FROM channels c JOIN guilds g ON g.id = c.guild_id
+         WHERE c.id = ? AND g.id = ? AND c.kind = 'voice'",
+    )
+    .bind(&v.channel_id)
+    .bind(&v.guild_id)
+    .fetch_optional(&s.db)
+    .await?;
+    Ok(names)
 }
 
 pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
@@ -2173,11 +2222,25 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
     .fetch_all(&s.db)
     .await?;
     let mut friends = Vec::with_capacity(mine.len());
+    // Several friends can be in one room. Resolve its visibility once per request.
+    let mut rooms = std::collections::HashMap::new();
     for f in mine {
-        let activity = s.hub.get_activity(&f.id).await;
         let pub_status = s.hub.public_presence(&f.id, Some(&f.presence_status)).await;
         let online = pub_status != "offline";
+        let mut voice = None;
+        if online && let Some(v) = s.hub.voice_get(&f.id).await {
+            let room = match rooms.entry(v.channel_id.clone()) {
+                std::collections::hash_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::hash_map::Entry::Vacant(e) => e.insert(visible_room(&s, &me, &v).await?),
+            };
+            voice = room.as_ref().map(|(guild, channel)| json!({
+                "guild_id": v.guild_id, "guild_name": guild, "channel_id": v.channel_id,
+                "channel_name": channel, "sharing": v.sharing,
+            }));
+        }
         friends.push(FriendOut {
+            voice,
+            activity: if online { s.hub.get_activity(&f.id).await } else { None },
             online,
             presence_status: pub_status,
             close: f.close != 0,
@@ -2188,7 +2251,6 @@ pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> 
             avatar_updated_at: f.avatar_updated_at,
             bio: f.bio,
             banner_updated_at: f.banner_updated_at,
-            activity,
         });
     }
     let incoming: Vec<(String, String)> = sqlx::query_as(

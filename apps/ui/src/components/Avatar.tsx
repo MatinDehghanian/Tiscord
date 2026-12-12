@@ -5,6 +5,7 @@ import { hueFor } from "../lib/util";
 
 export function Avatar({
   name,
+  nodeId,
   userId,
   avatarUpdatedAt,
   size = 36,
@@ -13,6 +14,7 @@ export function Avatar({
   speaking,
 }: {
   name: string;
+  nodeId?: string;
   userId?: string;
   avatarUpdatedAt?: number | null;
   size?: number;
@@ -20,7 +22,7 @@ export function Avatar({
   presenceStatus?: PresenceStatus;
   speaking?: boolean;
 }) {
-  const src = avatarUrl(userId, avatarUpdatedAt);
+  const src = avatarUrl(userId, avatarUpdatedAt, nodeId);
   const [failedSrc, setFailedSrc] = useState<string | null>(null);
   const showImg = !!src && failedSrc !== src;
   const hue = hueFor(name);

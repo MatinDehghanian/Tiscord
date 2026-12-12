@@ -16,8 +16,9 @@ import { e2eeManager } from "./crypto/e2eeManager";
 import { createLiveKitE2eeWorker, PqVoiceKeyProvider } from "./crypto/voiceE2ee";
 import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
-import { MicProcessor, chainFor } from "./noise";
+import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
 import { getSettings, subscribeSettings } from "./settings";
+import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
 export type { StreamShareOptions } from "./streams";
 import { tauri } from "./session";
@@ -135,6 +136,7 @@ class VoiceEngine {
   private streams?: Streams;
   private selfMuted = false;
   private micQueue = Promise.resolve();
+  private speaking = new SpeakingMonitor(() => this.refresh());
   getRoom = () => this.room;
   watch(identity: string | null) {
     const watching = this.streams?.watch(identity);
@@ -501,6 +503,7 @@ class VoiceEngine {
     if (this.snap.channel) sendToNode(this.snap.nodeId, "voice.leave");
     const room = this.room;
     this.room = null;
+    this.speaking.clear();
     this.streams = undefined;
     this.processor = null;
     this.e2eeEpochUnsub?.();
@@ -612,6 +615,7 @@ class VoiceEngine {
 
   private wire(room: Room) {
     const refresh = () => {
+      if (this.room !== room) return;
       if (room.localParticipant.isSpeaking) {
         this.lastSpokeAt = Date.now();
       }
@@ -620,6 +624,7 @@ class VoiceEngine {
     };
     room
       .on(RoomEvent.ActiveSpeakersChanged, refresh)
+      .on(RoomEvent.AudioPlaybackStatusChanged, refresh)
       .on(RoomEvent.TrackMuted, refresh)
       .on(RoomEvent.TrackUnmuted, refresh)
       .on(RoomEvent.LocalTrackPublished, refresh)
@@ -678,10 +683,11 @@ class VoiceEngine {
     const room = this.room;
     if (!room) return;
     const all: Participant[] = [room.localParticipant, ...room.remoteParticipants.values()];
+    const speakers = this.speaking.sync(room, this.effectiveMicOn());
     const peers = all.map<Peer>((p) => ({
       identity: p.identity,
       name: p.name || p.identity,
-      speaking: p.isSpeaking,
+      speaking: speakers.has(p),
       micMuted: !p.isMicrophoneEnabled,
       isLocal: p === room.localParticipant,
       sharing: p.isScreenShareEnabled,
@@ -705,6 +711,7 @@ class VoiceEngine {
     return !whispering && canSpeak && !serverMuted && !serverDeafened && !muted && !deafened && (!s.pttEnabled || pttDown);
   }
   private syncMic() {
+    if (!this.effectiveMicOn() && this.snap.peers.some(p => p.isLocal && p.speaking)) this.refresh();
     if (this.whisperSendRoom && (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened)) {
       void this.stopWhisper();
     }
@@ -714,14 +721,24 @@ class VoiceEngine {
       const lp = room.localParticipant;
       const on = this.effectiveMicOn();
       if (lp.isMicrophoneEnabled === on) return;
-      const s = getSettings();
-      if (on && !this.processor) {
-        this.processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-        this.appliedCapture = JSON.stringify(this.captureOptions());
+      if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
+        const s = getSettings();
+        const capture = this.captureOptions();
+        const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
+        this.processor = processor;
+        this.appliedCapture = JSON.stringify(capture);
+        try {
+          await publishProcessedMicrophone(lp, capture, processor, () => this.room === room && this.effectiveMicOn());
+        } finally {
+          if (this.processor === processor && !lp.getTrackPublication(Track.Source.Microphone)) this.processor = null;
+        }
+      } else {
+        await lp.setMicrophoneEnabled(on);
       }
-      await lp.setMicrophoneEnabled(on, { ...this.captureOptions(), processor: this.processor ?? undefined });
       this.refresh();
-    }).catch(e => this.set({ error: e instanceof Error ? e.message : "Could not update microphone" }));
+    }).catch(e => {
+      if (this.room === room) this.set({ error: e instanceof Error ? e.message : "Could not update microphone" });
+    });
     return this.micQueue;
   }
 
@@ -818,7 +835,11 @@ class VoiceEngine {
   getUserVolume = (identity: string) => this.userVolume.get(identity) ?? 100;
 
   private isPrioritySpeaking(): boolean {
-    return this.snap.peers.some((p) => !p.isLocal && p.speaking && this.priorityIds.has(p.identity));
+    // Keep priority ducking tied to LiveKit, independent of the visual indicator.
+    for (const id of this.priorityIds) {
+      if (this.room?.remoteParticipants.get(id)?.isSpeaking) return true;
+    }
+    return false;
   }
 
   private applyNodeOutput(identity: string, node: RemoteAudioNode) {

@@ -1,7 +1,7 @@
-import { Ban, Check, Copy, MessageSquare, MonitorUp, MoreHorizontal, Phone, Star, User as UserIcon, UserMinus, UserPlus, Users, Video, X } from "lucide-react";
+import { Volume2, Ban, Check, Copy, MessageSquare, MonitorUp, MoreHorizontal, Phone, Star, User as UserIcon, UserMinus, UserPlus, Users, Video, X } from "lucide-react";
 import { useState } from "react";
 
-import { api, type Friend, type FriendsResponse, gameIconUrl, type User } from "../lib/api";
+import { api, type FriendVoice, type Friend, type FriendsResponse, gameIconUrl, type User } from "../lib/api";
 import { callEngine } from "../lib/call";
 import { remote } from "../lib/remote";
 import { toast } from "../lib/toast";
@@ -15,12 +15,14 @@ export function FriendsPanel({
   data,
   reload,
   onOpenDm,
+  onJoinVoice,
   onOpenProfile,
   unreadDms,
 }: {
   data: FriendsResponse;
   reload: () => void;
   onOpenDm: (u: User) => void;
+  onJoinVoice: (room: FriendVoice) => void;
   onOpenProfile: (f: Friend, anchor: { x: number; y: number }) => void;
   unreadDms: Record<string, number>;
 }) {
@@ -137,19 +139,26 @@ export function FriendsPanel({
             onOpenProfile(f, { x: r.left, y: r.bottom + 6 });
           }}
         >
-          <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={38} online={f.online} />
+          <Avatar name={f.username} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} size={38} online={f.online} presenceStatus={f.presence_status} />
           <div className="f-info">
             <div className="f-name">
               <b>{f.username}</b>
               {mutual && <span className="pill pill-accent">Close Friend</span>}
               {unread > 0 && <span className="badge">{unread > 99 ? "99+" : unread}</span>}
             </div>
-            {f.activity ? (
+            {f.online && f.voice && (
+              <small className="game-line friend-voice">
+                <Volume2 size={14} />
+                <span>{f.voice.guild_name} / <b>{f.voice.channel_name}</b></span>
+                {f.voice.sharing && <span className="pill">LIVE</span>}
+              </small>
+            )}
+            {f.online && f.activity ? (
               <small className="game-line">
                 <img className="game-mini-ico" src={gameIconUrl(f.activity.game_id)} alt="" />
                 <span>Playing <b>{f.activity.name}</b></span>
               </small>
-            ) : (
+            ) : !(f.online && f.voice) && (
               <small>
                 {f.close && !f.close_back
                   ? "Waiting for them to mark you as Close Friend"
@@ -163,6 +172,11 @@ export function FriendsPanel({
           </div>
         </button>
         <div className="f-actions">
+          {f.online && f.voice && (
+            <Button size="sm" variant="primary" icon={<Volume2 size={15} />}
+              title={`Join ${f.voice.guild_name} / ${f.voice.channel_name}`}
+              onClick={() => onJoinVoice(f.voice!)}>Join</Button>
+          )}
           <Button
             size="sm"
             variant="secondary"
@@ -229,7 +243,8 @@ export function FriendsPanel({
     );
   };
 
-  const list = tab === "online" ? online : data.friends;
+  const active = online.filter(f => f.voice || f.activity);
+  const list = tab === "online" ? online : [...data.friends].sort((a, b) => Number(b.online) - Number(a.online));
 
   return (
     <section className="friends-view">
@@ -279,7 +294,30 @@ export function FriendsPanel({
 
         {(tab === "online" || tab === "all") && (
           list.length > 0 ? (
-            <div className="f-list">{list.map(renderFriend)}</div>
+            <div className="friends-layout">
+              <div className="f-list">
+                <div className="f-sec">{tab === "all" ? "All friends" : "Online"} &middot; {list.length}</div>
+                {list.map(renderFriend)}
+              </div>
+              {active.length > 0 && (
+                <aside className="active-now">
+                  <h3>Active Now</h3>
+                  {active.map(f => (
+                    <button key={f.id} type="button" className="activity-card"
+                      onClick={() => f.voice ? onJoinVoice(f.voice) : onOpenDm(f)}>
+                      <Avatar name={f.username} size={32} userId={f.id} avatarUpdatedAt={f.avatar_updated_at} presenceStatus={f.presence_status} />
+                      <div>
+                        <b>{f.username}</b>
+                        {f.voice && <small>{f.voice.guild_name}</small>}
+                        {f.activity && <small>Playing {f.activity.name}</small>}
+                      </div>
+                      {f.activity && <img src={gameIconUrl(f.activity.game_id)} alt="" />}
+                      {f.voice && <span><Volume2 size={15} /><b>{f.voice.channel_name}</b> Join</span>}
+                    </button>
+                  ))}
+                </aside>
+              )}
+            </div>
           ) : (
             <div className="empty-state">
               <Users size={36} strokeWidth={1.5} />

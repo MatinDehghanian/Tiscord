@@ -112,7 +112,20 @@ export function countryDisplayName(code: string): string {
   return COUNTRY_NAMES[cc] ? `${COUNTRY_NAMES[cc]} (${cc})` : cc;
 }
 
+export function inviteLink(code: string, nodeId?: string, channelId?: string): string {
+  const id = nodeId ?? nodeManager.getActiveNodeId();
+  const url = new URL(nodeManager.getNode(id)?.url ?? location.origin);
+  url.username = "";
+  url.password = "";
+  url.hash = "";
+  url.search = "";
+  url.searchParams.set("invite", code);
+  if (channelId) url.searchParams.set("channel", channelId);
+  return url.href;
+}
+
 export interface ParsedInvite {
+  channelId?: string;
   code: string;
   nodeUrl: string | null;
   ticket: string | null;
@@ -146,6 +159,7 @@ export function parseInviteInput(raw: string): ParsedInvite {
       const node = fake.searchParams.get("node") || (fake.host !== "join" ? fake.host : "");
       const code = fake.searchParams.get("code") || fake.pathname.replace(/^\/+/, "");
       return {
+        channelId: fake.searchParams.get("channel") || undefined,
         code: code.trim(),
         nodeUrl: node ? normalizeNodeUrl(node) : null,
         ticket,
@@ -159,7 +173,8 @@ export function parseInviteInput(raw: string): ParsedInvite {
     try {
       const u = new URL(main);
       const code = u.searchParams.get("invite") || u.searchParams.get("code") || u.pathname.replace(/^\/+/, "");
-      return { code: code.trim(), nodeUrl: u.origin, ticket };
+      const nodeUrl = u.searchParams.has("invite") ? normalizeNodeUrl(u.origin + u.pathname) : u.origin;
+      return { code: code.trim(), nodeUrl, ticket, channelId: u.searchParams.get("channel") || undefined };
     } catch {
       return { code: main, nodeUrl: null, ticket };
     }

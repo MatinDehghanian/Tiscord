@@ -3942,3 +3942,82 @@ button.live-badge:hover { background: #e04051; }
   font-size: 12.5px;
   font-style: italic;
 }
+
+/* Server preview and invitations */
+.server-preview {
+  position: fixed; z-index: 100; width: min(250px, calc(100vw - 90px)); max-height: calc(100vh - 16px);
+  overflow: hidden; padding: 14px; border: 1px solid var(--border-strong); border-radius: 12px;
+  background: var(--bg-elev); box-shadow: var(--shadow); pointer-events: none; font-size: 13px;
+}
+.server-preview > strong, .server-preview > small {
+  display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+}
+.server-preview > strong { font-size: 15px; }
+.server-preview > small { color: var(--txt-2); margin-top: 4px; }
+.server-count, .preview-member, .invite-target, .invite-copy, .invite-list > div {
+  display: flex; align-items: center; gap: 10px;
+}
+.server-count { color: var(--txt-2); gap: 6px; margin: 10px 0 4px; font-size: 12px; }
+.server-count i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
+.preview-member { min-height: 34px; }
+.invite-list { max-height: min(36vh, 300px); overflow-y: auto; }
+.invite-list > div { padding: 6px; font-size: 14px; }
+.invite-target { color: var(--txt-2); overflow-wrap: anywhere; }
+.invite-copy input {
+  flex: 1; min-width: 0; border: 1px solid var(--border); padding: 9px; font-size: 13px;
+  border-radius: var(--radius-sm); background: var(--bg-input); color: var(--txt-2);
+}
+
+/* Friend activity */
+.friends-body { container-type: inline-size; }
+.friends-layout { display: flex; gap: 24px; }
+.friends-layout .f-list { min-width: 0; flex: 1; max-width: none; }
+.friends-layout .f-row { border-bottom-color: var(--border); }
+.friends-layout .f-info { grid-template-columns: minmax(0, 1fr); gap: 4px; }
+.friends-layout .f-info small, .friends-layout .f-info small b { font-size: 12px; color: var(--txt-2); }
+.friends-layout .friend-voice svg { flex: none; color: var(--ok); }
+.friend-voice .pill { flex: none; color: white; background: var(--bad); }
+.active-now { width: clamp(240px, 30%, 340px); border-left: 1px solid var(--border); padding: 6px 0 0 20px; }
+.active-now h3 { font-size: 17px; margin: 0 0 14px; }
+.activity-card {
+  display: grid; grid-template-columns: auto minmax(0, 1fr) auto; gap: 10px; align-items: center;
+  background: var(--bg-side); color: var(--txt); border: 1px solid var(--border); width: 100%;
+  border-radius: 12px; padding: 14px; margin-bottom: 10px; font-size: 13px; text-align: left; cursor: pointer;
+}
+.activity-card:hover { background: var(--bg-hover); border-color: var(--border-strong); }
+.activity-card b, .activity-card small, .friends-layout .f-name b {
+  display: block; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.activity-card small { font-size: 12px; margin-top: 3px; color: var(--txt-2); }
+.activity-card img { width: 30px; border-radius: 7px; }
+.activity-card > span:last-child {
+  grid-column: 1/-1; display: flex; gap: 7px; align-items: center; background: var(--bg-main);
+  padding: 9px; color: var(--txt-2); border-radius: 7px; font-size: 12px;
+}
+.activity-card > span:last-child b { flex: 1; color: var(--txt); }
+.activity-card > span:last-child svg { color: var(--ok); }
+@container (max-width: 850px) { .active-now { display: none; } }
+@container (max-width: 580px) {
+  .friends-layout .f-row { flex-wrap: wrap; }
+  .friends-layout .f-profile-btn { flex-basis: 100%; }
+  .friends-layout .f-actions { flex: 1; flex-wrap: wrap; }
+}
+
+[data-sort], .vmember.draggable { user-select: none; -webkit-user-select: none; -webkit-touch-callout: none; }
+[data-sort] img, .vmember.draggable img { -webkit-user-drag: none; }
+body.sorting, body.sorting * { cursor: grabbing !important; user-select: none !important; }
+body.sorting .chan-acts { display: none; }
+.sort-ghost {
+  position: fixed; z-index: 10000; left: 0; top: 0; pointer-events: none; padding: 8px 14px;
+  background: var(--bg-elev); color: var(--txt); border: 1px solid var(--acc); border-radius: 8px;
+  box-shadow: var(--shadow); font-size: 13px; font-weight: 600; white-space: nowrap; max-width: 250px;
+  overflow: hidden; text-overflow: ellipsis;
+}
+
+.ungroup-drop {
+  position: sticky; bottom: 0; z-index: 15; flex: none; padding: 12px; justify-content: center;
+  background: var(--bg-elev); border: 1px dashed var(--border-strong); border-radius: 7px; color: var(--txt-2);
+}
+@media (hover: none) {
+  .chan-row .chan-acts:has(.invite-friend-btn) { display: flex; }
+}

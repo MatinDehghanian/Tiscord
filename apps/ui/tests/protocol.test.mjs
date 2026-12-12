@@ -27,11 +27,42 @@ globalThis.window = { setTimeout, clearTimeout, setInterval, clearInterval };
 const vite = await createServer({ configFile: false, server: { middlewareMode: true, hmr: false, watch: null },
   optimizeDeps: {noDiscovery: true}, appType: "custom" });
 after(() => vite.close());
-const { nodeManager: nodes } = await vite.ssrLoadModule("/src/lib/nodes.ts");
+const { nodeManager: nodes, inviteLink, parseInviteInput } = await vite.ssrLoadModule("/src/lib/nodes.ts");
+const { resolveDrop } = await vite.ssrLoadModule("/src/lib/sort.ts");
 const { e2eeManager: keys } = await vite.ssrLoadModule("/src/lib/crypto/e2eeManager.ts");
 nodes.connectSocket = () => {};
 const nid = nodes.getActiveNodeId();
 const request = (path, method, body) => nodes.request(nid, path, method, body);
+
+test("invite URLs keep node, destination and optional E2EE ticket", () => {
+  const link = inviteLink("abc123", nid, "voice-id");
+  assert.deepEqual(parseInviteInput(link + "#ticket=abc%2Bdef"), {
+    code: "abc123", nodeUrl: origin, ticket: "abc+def", channelId: "voice-id",
+  });
+  assert.equal(parseInviteInput(inviteLink("abc123", nid)).channelId, undefined);
+  assert.equal(parseInviteInput("abc123@node.example").nodeUrl, "https://node.example");
+  assert.equal(parseInviteInput("abc123").code, "abc123");
+  assert.equal(parseInviteInput("tiscord://join?node=node.example&code=abc&channel=text").channelId, "text");
+});
+
+test("sort destinations respect channel buckets and voice moves", () => {
+  const text = {kind: "channel", id: "general", chKind: "text", categoryId: null};
+  assert.equal(resolveDrop(text, "channel", "general", true, "text"), null);
+  assert.equal(resolveDrop(text, "channel", "lobby", true, "voice"), null);
+  assert.equal(resolveDrop(text, "channel", "lobby", true, "voice", true).position, "after");
+  assert.equal(resolveDrop(text, "uncat", "voice", false), null);
+  assert.equal(resolveDrop(text, "category", "empty", false).position, "inside");
+  const member = {kind: "vmember", userId: "user", fromChannelId: "lobby"};
+  assert.equal(resolveDrop(member, "channel", "lobby", false, "voice"), null);
+  assert.equal(resolveDrop(member, "channel", "general", false, "text"), null);
+  assert.equal(resolveDrop(member, "channel", "other", false, "voice").position, "inside");
+  for (const kind of ["role", "guild", "category"]) {
+    const source = {kind, id: "a"};
+    assert.equal(resolveDrop(source, kind, "b", false).position, "before");
+    assert.equal(resolveDrop(source, kind, "b", true).position, "after");
+    assert.equal(resolveDrop(source, kind, "a", true), null);
+  }
+});
 
 test("failed writes are not replayed and an unrelated mirror receives no credentials", async () => {
   const original = globalThis.fetch;
