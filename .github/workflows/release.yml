@@ -91,14 +91,23 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
+          RUNNER_OS: ${{ runner.os }}
         run: |
           node -e '
             const fs = require("fs");
-            const v = process.env.VERSION;
+            let v = process.env.VERSION;
+            // Windows WiX MSI only allows a numeric prerelease <= 65535 (e.g. 0.2.0-1, not 0.2.0-dev.1).
+            if (process.env.RUNNER_OS === "Windows" && v.includes("-")) {
+              const [base, pre] = v.split("-", 2);
+              const m = pre.match(/(\d+)$/);
+              const num = m ? Math.min(parseInt(m[1], 10), 65535) : null;
+              v = num !== null ? `${base}-${num}` : base;
+            }
             const p = "apps/desktop/src-tauri/tauri.conf.json";
             const cfg = JSON.parse(fs.readFileSync(p, "utf8"));
             cfg.version = v;
             fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + "\n");
+            console.log("Set tauri.conf.json version to", v);
           '
 
       - name: Install desktop CLI dependencies
