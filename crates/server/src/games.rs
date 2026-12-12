@@ -26,6 +26,37 @@ struct GameSeed {
     glyph: &'static str,
 }
 
+/// Wrap an official Steam app icon (PNG, fetched via `scripts/fetch_game_icons.py`) in an SVG
+/// so the `/icon` endpoint keeps a single content type.
+fn build_image_svg(png: &[u8]) -> String {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(png);
+    // Tiny pixel-art icons (e.g. Stardew Valley's 32x32) look better scaled without smoothing.
+    let pixelated = imagesize::blob_size(png).is_ok_and(|s| s.width < 64);
+    let style = if pixelated { r#" style="image-rendering:pixelated""# } else { "" };
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><image href="data:image/png;base64,{b64}" x="0" y="0" width="64" height="64" preserveAspectRatio="xMidYMid meet"{style}/></svg>"##
+    )
+}
+
+/// Official Steam client icons (same assets SteamDB shows), keyed by catalog id.
+macro_rules! steam_icons {
+    ($($id:literal),* $(,)?) => {
+        fn steam_icon(id: &str) -> Option<&'static [u8]> {
+            match id {
+                $($id => Some(include_bytes!(concat!("../assets/games/", $id, ".png")).as_slice()),)*
+                _ => None,
+            }
+        }
+    };
+}
+
+steam_icons!(
+    "cs2", "dota2", "gtav", "apex", "warzone", "pubg", "overwatch2", "rocketleague", "r6siege", "rust",
+    "eldenring", "cyberpunk2077", "rdr2", "eafc", "terraria", "stardew", "bg3", "dbd", "helldivers2",
+    "lethalcompany", "tarkov", "witcher3", "palworld",
+);
+
 fn build_svg(bg: &str, badge: &str, glyph: &str) -> String {
     format!(
         r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="64" height="64"><defs><linearGradient id="g" x1="0" y1="0" x2="1" y2="1"><stop offset="0%" stop-color="{bg}"/><stop offset="100%" stop-color="#11131a"/></linearGradient></defs><rect width="64" height="64" rx="14" fill="url(#g)"/><rect x="2" y="2" width="60" height="60" rx="12" fill="none" stroke="rgba(255,255,255,0.18)" stroke-width="2"/>{glyph}<text x="32" y="53" text-anchor="middle" fill="#ffffff" font-family="system-ui, -apple-system, Segoe UI, sans-serif" font-weight="800" font-size="13" letter-spacing="0.5">{badge}</text></svg>"##
@@ -82,7 +113,10 @@ const CATALOG: &[GameSeed] = &[
 pub async fn seed_games(pool: &SqlitePool) -> Result<(), sqlx::Error> {
     for g in CATALOG {
         let exes_json = serde_json::to_string(g.exes).unwrap_or_else(|_| "[]".into());
-        let svg = build_svg(g.color, g.badge, g.glyph);
+        let svg = match steam_icon(g.id) {
+            Some(png) => build_image_svg(png),
+            None => build_svg(g.color, g.badge, g.glyph),
+        };
         sqlx::query(
             "INSERT INTO games (id, name, exe_names, category, color, icon_svg)
              VALUES (?, ?, ?, ?, ?, ?)
