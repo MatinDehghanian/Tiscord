@@ -1,5 +1,6 @@
 //! Tiscord desktop shell (Tauri 2). Hosts the shared web UI and owns the only code path that
 //! can inject mouse/keyboard input on this machine, behind a native consent dialog.
+mod crypto_store;
 mod games;
 mod ptt;
 
@@ -150,6 +151,51 @@ fn list_running_processes() -> Vec<String> {
     games::list_running_processes()
 }
 
+#[tauri::command]
+fn crypto_native_status() -> crypto_store::NativeCryptoStatus {
+    crypto_store::status()
+}
+
+#[tauri::command]
+fn crypto_keychain_get(key: String) -> Result<Option<String>, String> {
+    crypto_store::keychain_get(&key)
+}
+
+#[tauri::command]
+fn crypto_keychain_set(key: String, value: String) -> Result<(), String> {
+    crypto_store::keychain_set(&key, &value)
+}
+
+#[tauri::command]
+fn crypto_keychain_delete(key: String) -> Result<(), String> {
+    crypto_store::keychain_delete(&key)
+}
+
+#[tauri::command]
+fn crypto_generate_identity() -> Result<crypto_store::NativeIdentityOut, String> {
+    crypto_store::native_generate_identity()
+}
+
+#[tauri::command]
+fn crypto_generate_xwing() -> Result<crypto_store::NativeXWingOut, String> {
+    crypto_store::native_generate_xwing()
+}
+
+#[tauri::command]
+fn crypto_xwing_encapsulate(public_b64: String) -> Result<crypto_store::NativeEncapOut, String> {
+    crypto_store::native_xwing_encapsulate(&public_b64)
+}
+
+#[tauri::command]
+fn crypto_xwing_decapsulate(seed_b64: String, ciphertext_b64: String) -> Result<String, String> {
+    crypto_store::native_xwing_decapsulate(&seed_b64, &ciphertext_b64)
+}
+
+#[tauri::command]
+fn crypto_ed25519_sign(secret_b64: String, message: String) -> Result<String, String> {
+    crypto_store::native_ed25519_sign(&secret_b64, &message)
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -170,7 +216,16 @@ pub fn run() {
             remote_input,
             remote_set_display,
             ptt_set,
-            list_running_processes
+            list_running_processes,
+            crypto_native_status,
+            crypto_keychain_get,
+            crypto_keychain_set,
+            crypto_keychain_delete,
+            crypto_generate_identity,
+            crypto_generate_xwing,
+            crypto_xwing_encapsulate,
+            crypto_xwing_decapsulate,
+            crypto_ed25519_sign
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.

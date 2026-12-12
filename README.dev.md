@@ -1,0 +1,260 @@
+<div align="center">
+  <img src="apps/ui/public/icon-512.png" alt="Tiscord Logo" width="88" height="88" />
+  <h1>Tiscord — <code>dev</code> branch</h1>
+  <p><strong>Preview builds for testers.</strong> Newest features first, rough edges included.</p>
+</div>
+
+> [!WARNING]
+> `dev` is **unstable**. Features may change or break between updates, and database migrations are not
+> guaranteed to be reversible. Don't run your main community on it. Use a throwaway VPS or a test machine,
+> and take a backup before you update (`tiscord backup`).
+>
+> For the stable version, use the [`main` branch](https://github.com/MatinDehghanian/Tiscord/tree/main) and its [README](README.md).
+
+---
+
+## Contents
+
+- [What's new on dev](#whats-new-on-dev)
+- [Ez-mode install (one command)](#ez-mode-install-one-command)
+- [Installer options](#installer-options)
+- [Managing your test server](#managing-your-test-server)
+- [Restricted networks (Iran, etc.)](#restricted-networks-iran-etc)
+- [Manual install & local development](#manual-install--local-development)
+- [What to test](#what-to-test)
+- [Reporting bugs](#reporting-bugs)
+- [Troubleshooting](#troubleshooting)
+
+---
+
+## What's new on dev
+
+Compared to `main`, the `dev` branch currently adds:
+
+| Area | What to look at |
+|---|---|
+| **Post-Quantum E2EE servers** | Tick *Enable Post-Quantum E2EE* when creating a server. Messages, attachments, threads, Text-in-Voice and voice/video (SFrame) are end-to-end encrypted with X-Wing (ML-KEM-768 + X25519). |
+| **Sovereign multi-node** | Connect several independent Tiscord nodes in one client, with country pills, latency probes, fallback URLs and cross-node invites (`CODE@host`). |
+| **One identity across nodes** | Ed25519 key sign-in, an encrypted identity backup and a recovery vault. |
+| **Group DMs & Saved Messages** | Up to 25 friends per group, with group calls. |
+| **Bots & webhooks** | `Authorization: Bot <token>` accounts, Discord- and GitHub-compatible incoming webhooks, and masquerade. |
+| **Hardened gateway** | MessagePack WebSocket framing, priority shedding, cross-device unread sync, idempotent retries. |
+| **Media engine** | Up to 10 attachments per message, spoilers, metadata stripping, WebP previews, ThumbHash placeholders, range streaming. |
+| **Game activity** | Official Steam icons for detected games. |
+
+The full feature list is in the main [README](README.md#key-features).
+
+---
+
+## Ez-mode install (one command)
+
+**You need:** a Linux VPS (Ubuntu 22.04+/Debian 12 recommended, x86_64 or arm64) with **1 vCPU, 2 GB RAM and 10 GB disk**, plus root access.
+You don't need a domain: the installer can give you a free HTTPS domain automatically.
+
+SSH into the server and run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
+```
+
+That's it. The installer will:
+
+1. Check your OS, RAM and disk, and add a swap file on small VPSes so the build doesn't run out of memory.
+2. Install **git, curl, openssl and Docker + Compose**. If `get.docker.com` is unreachable, it uses your distro's packages instead.
+3. Clone the `dev` branch into `/opt/tiscord`.
+4. Ask you a few questions (Enter accepts the default):
+   - **How to reach the server.** Options:
+     - Free automatic HTTPS domain `<your-ip>.sslip.io` (default)
+     - Your own domain
+     - Plain HTTP (LAN testing only)
+   - **Owner username and password.** If you leave the password empty, a strong one is generated for you.
+5. Generate all secrets (JWT, LiveKit key/secret) and write `deploy/.env`.
+6. Open the firewall ports (ufw or firewalld), then build and start **Tiscord + LiveKit + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
+7. Print your URL and owner login, and install a `tiscord` management command.
+
+The first build compiles Rust and the web UI, which takes **about 5–15 minutes**. Later updates are faster.
+
+### Using your own domain
+
+Create **two DNS A records** that point to your server's IP:
+
+| Name | Purpose |
+|---|---|
+| `chat.example.com` | Web app and API |
+| `lk.chat.example.com` | Voice and video (LiveKit) |
+
+If you use Cloudflare, set both records to **DNS only** (grey cloud). Then pick option 2 in the installer, or run:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
+  | sudo TISCORD_DOMAIN=chat.example.com LIVEKIT_DOMAIN=lk.chat.example.com bash
+```
+
+### Ports
+
+| Port | Protocol | Used for |
+|---|---|---|
+| 80, 443 | TCP | HTTPS and certificates (Caddy) |
+| 7881 | TCP | WebRTC over TCP (fallback) |
+| 50000–50100 | UDP | Voice, video and screen-share media |
+
+The installer opens these on the host firewall. If your provider also has a **cloud firewall or security group** (Hetzner, AWS, Oracle, …), allow them there too.
+
+---
+
+## Installer options
+
+Every question can be answered in advance with an environment variable. This is useful for scripts and unattended installs:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
+  | sudo TISCORD_ADMIN_USER=matin TISCORD_YES=1 bash
+```
+
+| Variable | Default | Meaning |
+|---|---|---|
+| `TISCORD_BRANCH` | `dev` | Branch to deploy (for example `main`, or a feature branch) |
+| `TISCORD_DIR` | `/opt/tiscord` | Install directory |
+| `TISCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (IP:8080, testing only) |
+| `TISCORD_DOMAIN` | *(empty → `<ip>.sslip.io`)* | Domain for the web app |
+| `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice |
+| `TISCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
+| `TISCORD_ADMIN_PASS` | *(random)* | Owner password (8+ characters) |
+| `DOCKER_MIRROR` | *(none)* | Docker Hub mirror, for example `https://docker.arvancloud.ir` |
+| `TISCORD_SKIP_SWAP` | `0` | Set to `1` to skip creating a swap file |
+| `TISCORD_YES` | `0` | Set to `1` to never ask and always use defaults |
+
+> [!NOTE]
+> Re-running the installer on a server that already has Tiscord **updates** it: it pulls the latest commit and rebuilds.
+> Your `deploy/.env`, database and uploads are kept.
+
+---
+
+## Managing your test server
+
+The installer adds a `tiscord` command:
+
+```sh
+tiscord status        # container status
+tiscord logs          # follow all logs   (tiscord logs tiscord | livekit | caddy)
+tiscord update        # pull the latest dev commit and rebuild
+tiscord backup        # archive the database + uploads to /opt/tiscord/backup-*.tar.gz
+tiscord restart       # apply edits to /opt/tiscord/deploy/.env
+tiscord info          # show the URL and owner login again
+tiscord uninstall     # remove everything (asks first)
+```
+
+**Desktop app:** build it from source (see [below](#desktop-app)) and enter your server URL (`https://…`) on the login screen.
+**Mobile and web:** just open the URL in a browser.
+
+---
+
+## Restricted networks (Iran, etc.)
+
+If Docker Hub or `get.docker.com` is blocked or rate-limited where your server is:
+
+- The installer automatically falls back to the distro's `docker.io` package.
+- Pass a registry mirror so base images (`rust`, `node`, `livekit`, `caddy`) can be pulled:
+
+  ```sh
+  curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
+    | sudo DOCKER_MIRROR=https://docker.arvancloud.ir bash
+  ```
+
+- If UDP is throttled, voice falls back to TCP port 7881. For very restrictive networks, enable LiveKit's TURN/TLS server. See the comments in [`deploy/livekit.yaml`](deploy/livekit.yaml).
+- For blackout resilience, run a second node in another country and add both in the client's **Node Manager**.
+
+---
+
+## Manual install & local development
+
+### Docker Compose (without the installer)
+
+```sh
+git clone -b dev https://github.com/MatinDehghanian/Tiscord.git
+cd Tiscord/deploy
+cp .env.example .env      # set TISCORD_JWT_SECRET and LIVEKIT_API_SECRET
+# also put the same LiveKit key/secret into deploy/livekit.yaml
+docker compose up -d --build                  # http://localhost:8080
+docker compose --profile tls up -d --build    # with HTTPS (set TISCORD_DOMAIN / LIVEKIT_DOMAIN)
+```
+
+### From source (hacking on dev)
+
+Prerequisites: **Rust (stable)**, **Node.js 22**, and [`livekit-server`](https://docs.livekit.io/home/self-hosting/local/).
+
+```sh
+git clone -b dev https://github.com/MatinDehghanian/Tiscord.git && cd Tiscord
+
+livekit-server --dev                                   # terminal 1 (key: devkey, secret: secret)
+cd apps/ui && npm ci && npm run build && cd ../..      # build the web UI once
+LIVEKIT_API_SECRET=secret cargo run -p tiscord-server  # terminal 2 → http://localhost:8080
+cd apps/ui && npm run dev                              # optional: hot-reload UI on :5173
+```
+
+### Desktop app
+
+```sh
+# Linux only:
+sudo apt install libwebkit2gtk-4.1-dev libgtk-3-dev libxdo-dev libayatana-appindicator3-dev librsvg2-dev
+cd apps/desktop && npm i && npx tauri dev
+```
+
+On Windows you also need the Visual Studio **C++ Build Tools** (MSVC linker).
+
+### Tests
+
+```sh
+cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
+cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
+cd apps/ui && npm run build && npm run test:protocol
+```
+
+---
+
+## What to test
+
+These are the areas where feedback helps most:
+
+- [ ] **Sign-up and owner bootstrap.** Is the owner account created, and does the default *Squad* server appear?
+- [ ] **E2EE server.** Create one, then try messages, edits, replies, threads, attachments, and voice with E2EE on, across 2+ accounts and devices.
+- [ ] **Key identity.** Download an encrypted identity backup, sign in on a new device with it, and complete device admission.
+- [ ] **Multi-node.** Add a second node in the Node Manager, use a cross-node invite (`CODE@host`), and take one node offline.
+- [ ] **Voice.** Push-to-talk, noise suppression, per-user volume, moving users by drag and drop, screen share, AFK move.
+- [ ] **Group DMs and calls.** Create a group, add and remove members, start a group call.
+- [ ] **Bots and webhooks.** Post with a Discord-style webhook and with a GitHub webhook; use a bot token over REST and the gateway.
+- [ ] **Uploads.** 10 files at once, spoilers, large videos (seeking), and checking that EXIF/GPS metadata is stripped.
+- [ ] **Desktop.** Game detection, rich presence, *Ask to Remote Desktop* between Close Friends.
+
+---
+
+## Reporting bugs
+
+Open an issue with the title prefixed `[dev]` and include:
+
+1. **The commit you're running:** `git -C /opt/tiscord rev-parse --short HEAD`
+2. **Client:** browser + version, or desktop OS.
+3. **Steps to reproduce**, what you expected, and what happened instead.
+4. **Logs:** `tiscord logs tiscord` (and `livekit` for voice issues), plus the browser console (F12).
+
+> [!CAUTION]
+> Logs and `.env` can contain secrets and usernames. Remove `TISCORD_JWT_SECRET`, `LIVEKIT_API_SECRET`,
+> passwords and tokens before posting. Report security vulnerabilities **privately**, as described in [SECURITY.md](SECURITY.md).
+
+---
+
+## Troubleshooting
+
+| Symptom | Fix |
+|---|---|
+| Build killed / `exit code 137` | Out of memory. Make sure swap exists (`swapon --show`) or use a 2 GB+ VPS, then re-run the installer. |
+| `HTTPS isn't ready` / certificate errors | DNS must point to the server and ports 80/443 must be open (check the cloud firewall too). See `tiscord logs caddy`. |
+| Page loads but **voice doesn't connect** | Allow UDP 50000–50100 and TCP 7881. Check that `lk.` resolves to the server. See `tiscord logs livekit`. |
+| Mic or screen share unavailable | Browsers only allow them on `https://` or `localhost`. Use TLS mode, not HTTP mode. |
+| `unconfigured key origin` on key sign-in | `TISCORD_PUBLIC_URL` in `deploy/.env` must exactly match the URL you open (scheme + host + port). Then run `tiscord restart`. |
+| Image pulls fail / `toomanyrequests` | Re-run with `DOCKER_MIRROR=…` (see [Restricted networks](#restricted-networks-iran-etc)). |
+| Want a clean slate | `tiscord uninstall`, then run the installer again. |
+
+---
+
+Licensed under [AGPL-3.0-or-later](LICENSE).

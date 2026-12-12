@@ -1,6 +1,6 @@
 // Channel Settings (name, category, voice user_limit/bitrate/password, per-role permission overrides)
 // + Channel Category create/rename dialog.
-import { Check, Lock, Minus, Shield, SlidersHorizontal, X } from "lucide-react";
+import { Check, Copy, Link2, Lock, Minus, Plus, Shield, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import {
@@ -8,10 +8,12 @@ import {
   type Channel,
   type ChannelCategory,
   type ChannelOverride,
+  type ChannelWebhook,
   type Guild,
   type GuildRole,
 } from "../lib/api";
-import { CHANNEL_OVERRIDE_PERMS } from "../lib/permissions";
+import { CHANNEL_OVERRIDE_PERMS, clearPermBit, hasPermBit, setPermBit } from "../lib/permissions";
+import { getServer } from "../lib/session";
 import { toast } from "../lib/toast";
 import { Button, Input, Modal, Select } from "./ui";
 
@@ -51,7 +53,7 @@ export function ChannelSettingsModal({
   onSaved: () => void;
   onClose: () => void;
 }) {
-  const [tab, setTab] = useState<"general" | "overrides">("general");
+  const [tab, setTab] = useState<"general" | "overrides" | "webhooks">("general");
   const [name, setName] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [userLimit, setUserLimit] = useState("0");
@@ -67,6 +69,12 @@ export function ChannelSettingsModal({
   const [allowMask, setAllowMask] = useState(0);
   const [denyMask, setDenyMask] = useState(0);
 
+  // Channel Webhooks
+  const [webhooks, setWebhooks] = useState<ChannelWebhook[]>([]);
+  const [whName, setWhName] = useState("");
+  const [whAvatar, setWhAvatar] = useState("");
+  const [whBusy, setWhBusy] = useState(false);
+
   useEffect(() => {
     if (!channel || !guild) return;
     setTab("general");
@@ -77,10 +85,19 @@ export function ChannelSettingsModal({
     setSlowmodeSecs(String(channel.slowmode_secs ?? 0));
     setPassword("");
     setClearPassword(false);
+    setWhName("");
+    setWhAvatar("");
     setSelectedRoleId(roles[0]?.id ?? "");
     api<ChannelOverride[]>(`/guilds/${guild.id}/channels/${channel.id}/overrides`)
       .then(setOverrides)
       .catch(() => setOverrides([]));
+    if (!guild.is_encrypted) {
+      api<ChannelWebhook[]>(`/channels/${channel.id}/webhooks`)
+        .then(setWebhooks)
+        .catch(() => setWebhooks([]));
+    } else {
+      setWebhooks([]);
+    }
   }, [channel, guild, roles]);
 
   useEffect(() => {
@@ -138,14 +155,47 @@ export function ChannelSettingsModal({
 
   function setTri(bit: number, mode: "deny" | "inherit" | "allow") {
     if (mode === "allow") {
-      setAllowMask((a) => a | bit);
-      setDenyMask((d) => d & ~bit);
+      setAllowMask((a) => setPermBit(a, bit));
+      setDenyMask((d) => clearPermBit(d, bit));
     } else if (mode === "deny") {
-      setDenyMask((d) => d | bit);
-      setAllowMask((a) => a & ~bit);
+      setDenyMask((d) => setPermBit(d, bit));
+      setAllowMask((a) => clearPermBit(a, bit));
     } else {
-      setAllowMask((a) => a & ~bit);
-      setDenyMask((d) => d & ~bit);
+      setAllowMask((a) => clearPermBit(a, bit));
+      setDenyMask((d) => clearPermBit(d, bit));
+    }
+  }
+
+  async function createWebhook() {
+    if (!channel || !whName.trim() || whBusy) return;
+    setWhBusy(true);
+    try {
+      const created = await api<ChannelWebhook>(`/channels/${channel.id}/webhooks`, "POST", {
+        name: whName.trim(),
+        avatar_url: whAvatar.trim() || undefined,
+      });
+      setWebhooks((prev) => [created, ...prev]);
+      setWhName("");
+      setWhAvatar("");
+      toast(`Created webhook "${created.name}"`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setWhBusy(false);
+    }
+  }
+
+  async function removeWebhook(wh: ChannelWebhook) {
+    if (whBusy) return;
+    setWhBusy(true);
+    try {
+      await api(`/webhooks/${wh.id}`, "DELETE");
+      setWebhooks((prev) => prev.filter((x) => x.id !== wh.id));
+      toast("Webhook deleted");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setWhBusy(false);
     }
   }
 
@@ -163,6 +213,10 @@ export function ChannelSettingsModal({
             <button type="button" className={"set-nav-item" + (tab === "overrides" ? " active" : "")} onClick={() => setTab("overrides")}>
               <Shield size={15} strokeWidth={1.8} />
               <span>Permissions</span>
+            </button>
+            <button type="button" className={"set-nav-item" + (tab === "webhooks" ? " active" : "")} onClick={() => setTab("webhooks")}>
+              <Link2 size={15} strokeWidth={1.8} />
+              <span>Webhooks</span>
             </button>
           </nav>
 
@@ -253,7 +307,7 @@ export function ChannelSettingsModal({
                   </Button>
                 </div>
               </div>
-            ) : (
+            ) : tab === "overrides" ? (
               <div className="set-section">
                 <div className="ov-role-strip">
                   {roles.map((r) => {
@@ -276,7 +330,7 @@ export function ChannelSettingsModal({
                 <div className="perm-group">
                   {relevantPerms.map((p) => {
                     const state: "deny" | "inherit" | "allow" =
-                      (allowMask & p.bit) !== 0 ? "allow" : (denyMask & p.bit) !== 0 ? "deny" : "inherit";
+                      hasPermBit(allowMask, p.bit) ? "allow" : hasPermBit(denyMask, p.bit) ? "deny" : "inherit";
                     return (
                       <div className="set-toggle" key={p.bit}>
                         <div>
@@ -323,6 +377,82 @@ export function ChannelSettingsModal({
                     Save Overrides
                   </Button>
                 </div>
+              </div>
+            ) : (
+              <div className="set-section">
+                {guild?.is_encrypted ? (
+                  <div className="info-banner">
+                    <Lock size={18} strokeWidth={2} />
+                    <div>
+                      <b>Zero-Knowledge PQ-E2EE Server</b>
+                      <p>Unauthenticated external HTTP webhooks are disabled on encrypted servers so zero plaintext ever enters this server.</p>
+                    </div>
+                  </div>
+                ) : (
+                  <>
+                    <p className="set-hint">
+                      Incoming webhooks accept native Tiscord/Stoat JSON, Discord webhook payloads (<code>embeds</code>, <code>username</code>, <code>avatar_url</code>), and direct GitHub repository webhooks!
+                    </p>
+                    <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void createWebhook(); }}>
+                      <div className="set-grid-2">
+                        <div className="field">
+                          <label htmlFor="wh-name-in">Webhook Name</label>
+                          <Input id="wh-name-in" placeholder="e.g. GitHub CI, Grafana Alerts" maxLength={32} value={whName} onValueChange={setWhName} />
+                        </div>
+                        <div className="field">
+                          <label htmlFor="wh-av-in">Avatar URL (optional)</label>
+                          <Input id="wh-av-in" placeholder="https://..." maxLength={512} value={whAvatar} onValueChange={setWhAvatar} />
+                        </div>
+                      </div>
+                      <div>
+                        <Button type="submit" size="sm" variant="primary" loading={whBusy} disabled={!whName.trim()} icon={<Plus size={14} />}>
+                          Create Webhook
+                        </Button>
+                      </div>
+                    </form>
+
+                    <div className="modal-stack" style={{ marginTop: 10 }}>
+                      {webhooks.length === 0 ? (
+                        <p className="side-empty">No webhooks configured for this channel yet.</p>
+                      ) : (
+                        webhooks.map((wh) => {
+                          const base = getServer(guild?._nodeId) || window.location.origin;
+                          const url = `${base}/api/webhooks/${wh.id}/${wh.token}`;
+                          return (
+                            <div key={wh.id} className="assign-role-row" style={{ justifyContent: "space-between", cursor: "default" }}>
+                              <div style={{ minWidth: 0 }}>
+                                <div className="set-title">{wh.name}</div>
+                                <div className="set-hint" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                                  /api/webhooks/{wh.id}/••••••
+                                </div>
+                              </div>
+                              <div style={{ display: "flex", gap: 6, flex: "none" }}>
+                                <Button
+                                  size="sm"
+                                  variant="secondary"
+                                  icon={<Copy size={13} />}
+                                  onClick={() => {
+                                    void navigator.clipboard?.writeText(url);
+                                    toast("Webhook URL copied");
+                                  }}
+                                >
+                                  Copy URL
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={whBusy}
+                                  icon={<Trash2 size={13} />}
+                                  onClick={() => void removeWebhook(wh)}
+                                />
+                              </div>
+                            </div>
+                          );
+                        })
+                      )}
+                    </div>
+                  </>
+                )}
               </div>
             )}
           </div>

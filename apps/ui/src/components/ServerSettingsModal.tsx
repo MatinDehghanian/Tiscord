@@ -57,7 +57,8 @@ import {
   uploadGuildSound,
   uploadGuildSticker,
 } from "../lib/api";
-import { hasPerm, PERM, PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
+import { type NodeInfo, nodeManager } from "../lib/nodes";
+import { hasPermBit, setPermBit, clearPermBit, hasPerm, PERM, PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
 import { playSoundboardClip } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
@@ -287,6 +288,41 @@ export function ServerSettingsModal({
   const [bans, setBans] = useState<BanEntry[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>([]);
   const [loadingSub, setLoadingSub] = useState(false);
+
+  // Sovereign Node Region & Identity state (Instance Admin)
+  const [nodeNameIn, setNodeNameIn] = useState("");
+  const [nodeCountryIn, setNodeCountryIn] = useState("");
+  const [nodeRegionIn, setNodeRegionIn] = useState("");
+
+  useEffect(() => {
+    if (!open) return;
+    void api<NodeInfo>("/node/info")
+      .then((info) => {
+        setNodeNameIn(info.name || "");
+        setNodeCountryIn(info.country_code || "");
+        setNodeRegionIn(info.region || "");
+      })
+      .catch(() => {});
+  }, [open]);
+
+  async function saveNodeIdentity() {
+    if (!nodeNameIn.trim() || busy) return;
+    setBusy(true);
+    try {
+      await api<NodeInfo>("/node/info", "PATCH", {
+        name: nodeNameIn.trim(),
+        country_code: nodeCountryIn.trim().toUpperCase().slice(0, 2),
+        region: nodeRegionIn.trim(),
+      });
+      const aid = nodeManager.getActiveNodeId();
+      if (aid) await nodeManager.refreshNodeInfo(aid);
+      toast("Node identity & region updated");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   useEffect(() => {
     if (!open || !guild) return;
@@ -1221,8 +1257,8 @@ export function ServerSettingsModal({
                               </div>
                               <Switch
                                 aria-label={p.label}
-                                checked={(rolePerms & p.bit) !== 0}
-                                onCheckedChange={(on) => setRolePerms((cur) => (on ? cur | p.bit : cur & ~p.bit))}
+                                checked={hasPermBit(rolePerms, p.bit)}
+                                onCheckedChange={(on) => setRolePerms((cur) => (on ? setPermBit(cur, p.bit) : clearPermBit(cur, p.bit)))}
                               />
                             </div>
                           ))}
@@ -1441,6 +1477,30 @@ export function ServerSettingsModal({
                       Save Platform Policy
                     </Button>
                   </div>
+
+                  <div className="perm-group-title" style={{ marginTop: 14 }}>Sovereign Node Identity &amp; Region</div>
+                  <div className="set-hint">
+                    Label this Tiscord node so Multi-Node clients see its country badge and region (e.g. IR · Tehran or DE · Frankfurt).
+                  </div>
+                  <div className="set-grid-2">
+                    <div className="field">
+                      <label htmlFor="node-nm-in">Node Display Name</label>
+                      <Input id="node-nm-in" placeholder="e.g. Iran Private Node" maxLength={64} value={nodeNameIn} onValueChange={setNodeNameIn} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="node-cc-in">Country Code (ISO-2)</label>
+                      <Input id="node-cc-in" placeholder="IR, DE, TR, NL…" maxLength={2} value={nodeCountryIn} onValueChange={setNodeCountryIn} />
+                    </div>
+                    <div className="field">
+                      <label htmlFor="node-rg-in">Region / City</label>
+                      <Input id="node-rg-in" placeholder="e.g. Tehran, Frankfurt" maxLength={64} value={nodeRegionIn} onValueChange={setNodeRegionIn} />
+                    </div>
+                  </div>
+                  <div>
+                    <Button size="sm" variant="secondary" loading={busy} disabled={!nodeNameIn.trim()} onClick={() => void saveNodeIdentity()}>
+                      Save Node Info
+                    </Button>
+                  </div>
                 </div>
               )}
 
@@ -1490,6 +1550,15 @@ export function ServerSettingsModal({
 
           {tab === "automod" && canServer && (
             <div className="set-section">
+              {guild.is_encrypted && (
+                <div className="e2ee-banner warn" style={{ borderRadius: 8, marginBottom: 8 }}>
+                  <Lock size={15} strokeWidth={2} />
+                  <span>
+                    <strong>Server-side AutoMod is disabled for PQ-E2EE servers</strong> because the server never sees
+                    plaintext message content.
+                  </span>
+                </div>
+              )}
               {loadingSub ? (
                 <div className="search-empty"><Spinner size={18} /></div>
               ) : (

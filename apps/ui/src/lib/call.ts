@@ -10,8 +10,9 @@ import {
 } from "livekit-client";
 import { useSyncExternalStore } from "react";
 
-import { api, type CallToken } from "./api";
-import { on } from "./events";
+import { api, nodeApi, type CallToken } from "./api";
+import { onAnyNode } from "./events";
+import { nodeManager } from "./nodes";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings } from "./settings";
 import { notifyDesktop, playMuteSound, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
@@ -23,6 +24,7 @@ export interface IncomingCall {
   from: string;
   from_avatar_updated_at?: number | null;
   video: boolean;
+  nodeId?: string;
 }
 
 export interface OutgoingCall {
@@ -31,6 +33,7 @@ export interface OutgoingCall {
   peerName: string;
   peerAvatarUpdatedAt?: number | null;
   video: boolean;
+  nodeId?: string;
 }
 
 export interface ActiveCall {
@@ -38,6 +41,7 @@ export interface ActiveCall {
   peerId: string;
   peerName: string;
   peerAvatarUpdatedAt?: number | null;
+  nodeId?: string;
   startedAt: number;
   muted: boolean;
   deafened: boolean;
@@ -69,9 +73,9 @@ class CallEngine {
     this.audioHost.style.display = "none";
     document.body.append(this.audioHost);
 
-    on("call.incoming", (d: IncomingCall) => {
+    onAnyNode("call.incoming", (d: IncomingCall, nodeId: string) => {
       if (this.snap.active) return; // busy in another call
-      this.set({ incoming: d });
+      this.set({ incoming: { ...d, nodeId } });
       startRingtone("incoming");
       notifyDesktop(
         `${d.from} is calling…`,
@@ -79,22 +83,29 @@ class CallEngine {
       );
     });
 
-    on("call.accepted", (d: { id: string; video?: boolean }) => {
+    onAnyNode("call.accepted", (d: { id: string; video?: boolean }, nodeId: string) => {
       const out = this.snap.outgoing;
       if (out?.id === d.id) {
         stopRingtone();
-        void this.connect(d.id, out.peerId, out.peerName, out.peerAvatarUpdatedAt, Boolean(d.video ?? out.video));
+        void this.connect(
+          d.id,
+          out.peerId,
+          out.peerName,
+          out.peerAvatarUpdatedAt,
+          Boolean(d.video ?? out.video),
+          out.nodeId ?? nodeId,
+        );
       }
     });
 
-    on("call.declined", (d: { id: string }) => {
+    onAnyNode("call.declined", (d: { id: string }) => {
       if (this.snap.outgoing?.id === d.id) {
         stopRingtone();
         this.set({ outgoing: null, notice: `${this.snap.outgoing.peerName} declined the call` });
       }
     });
 
-    on("call.ended", (d: { id: string }) => {
+    onAnyNode("call.ended", (d: { id: string }) => {
       if (this.snap.incoming?.id === d.id) {
         stopRingtone();
         this.set({ incoming: null });
@@ -103,6 +114,10 @@ class CallEngine {
         void this.teardown("Call ended");
       }
     });
+  }
+
+  private callApi<T = unknown>(nodeId: string | undefined, path: string, method = "GET", body?: unknown): Promise<T> {
+    return nodeId ? nodeApi<T>(nodeId, path, method, body) : api<T>(path, method, body);
   }
 
   subscribe = (l: () => void) => (this.listeners.add(l), () => this.listeners.delete(l));
@@ -115,11 +130,12 @@ class CallEngine {
     this.set({ notice: null });
   }
 
-  async start(peerId: string, peerName: string, peerAvatarUpdatedAt?: number | null, video = false) {
+  async start(peerId: string, peerName: string, peerAvatarUpdatedAt?: number | null, video = false, nodeId?: string) {
     if (this.snap.active || this.snap.outgoing) return;
+    const targetNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
     try {
-      const r = await api<{ id: string }>("/calls", "POST", { peer_id: peerId, video });
-      this.set({ outgoing: { id: r.id, peerId, peerName, peerAvatarUpdatedAt, video }, notice: null });
+      const r = await this.callApi<{ id: string }>(targetNodeId, "/calls", "POST", { peer_id: peerId, video });
+      this.set({ outgoing: { id: r.id, peerId, peerName, peerAvatarUpdatedAt, video, nodeId: targetNodeId }, notice: null });
       startRingtone("outgoing");
     } catch (e) {
       this.set({ notice: e instanceof Error ? e.message : "Could not start call" });
@@ -131,7 +147,7 @@ class CallEngine {
     if (!out) return;
     stopRingtone();
     this.set({ outgoing: null });
-    await api(`/calls/${out.id}/end`, "POST").catch(() => {});
+    await this.callApi(out.nodeId, `/calls/${out.id}/end`, "POST").catch(() => {});
   }
 
   async respond(accept: boolean) {
@@ -140,9 +156,9 @@ class CallEngine {
     stopRingtone();
     this.set({ incoming: null });
     try {
-      await api(`/calls/${inc.id}/respond`, "POST", { accept });
+      await this.callApi(inc.nodeId, `/calls/${inc.id}/respond`, "POST", { accept });
       if (accept) {
-        await this.connect(inc.id, inc.from_id, inc.from, inc.from_avatar_updated_at, inc.video);
+        await this.connect(inc.id, inc.from_id, inc.from, inc.from_avatar_updated_at, inc.video, inc.nodeId);
       }
     } catch (e) {
       this.set({ notice: e instanceof Error ? e.message : "Could not answer call" });
@@ -155,12 +171,13 @@ class CallEngine {
     peerName: string,
     peerAvatarUpdatedAt: number | null | undefined,
     startVideo: boolean,
+    nodeId?: string,
   ) {
     try {
       // Leave guild voice channel first so mics don't collide.
       if (voice.getSnapshot().status !== "idle") await voice.leave();
 
-      const t = await api<CallToken>(`/calls/${id}/token`, "POST");
+      const t = await this.callApi<CallToken>(nodeId, `/calls/${id}/token`, "POST");
       const s = getSettings();
       const room = new Room({
         adaptiveStream: true,
@@ -174,6 +191,7 @@ class CallEngine {
         peerId,
         peerName,
         peerAvatarUpdatedAt,
+        nodeId,
         startedAt: Math.floor(Date.now() / 1000),
         muted: false,
         deafened: false,
@@ -228,7 +246,7 @@ class CallEngine {
       playVoiceJoinSound();
       this.refresh();
     } catch (e) {
-      await api(`/calls/${id}/end`, "POST").catch(() => {});
+      await this.callApi(nodeId, `/calls/${id}/end`, "POST").catch(() => {});
       await this.teardown(e instanceof Error ? e.message : "Could not connect call");
     }
   }
@@ -299,8 +317,9 @@ class CallEngine {
 
   async end() {
     const a = this.snap.active;
-    if (a) await api(`/calls/${a.id}/end`, "POST").catch(() => {});
+    const notify = a ? this.callApi(a.nodeId, `/calls/${a.id}/end`, "POST").catch(() => {}) : undefined;
     await this.teardown();
+    await notify;
   }
 
   private async teardown(notice?: string) {

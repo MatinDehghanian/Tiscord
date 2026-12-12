@@ -1,3 +1,4 @@
+import { nodeManager } from "./nodes";
 import { getServer, getToken } from "./session";
 
 export class ApiError extends Error {
@@ -7,15 +8,45 @@ export class ApiError extends Error {
 }
 
 let onUnauthorized: () => void = () => {};
-export const setUnauthorizedHandler = (fn: () => void) => (onUnauthorized = fn);
+export const setUnauthorizedHandler = (fn: () => void) => {
+  onUnauthorized = fn;
+  nodeManager.setUnauthorizedHandler(fn);
+};
+
+export async function nodeApi<T = unknown>(nodeId: string, path: string, method = "GET", body?: unknown): Promise<T> {
+  try {
+    return await nodeManager.request<T>(nodeId, path, method, body);
+  } catch (e) {
+    const status = (e as { status?: number })?.status ?? 0;
+    const message = e instanceof Error ? e.message : "Request failed";
+    throw new ApiError(status, message);
+  }
+}
 
 export async function api<T = unknown>(path: string, method = "GET", body?: unknown): Promise<T> {
+  const activeId = nodeManager.getActiveNodeId();
+  if (activeId) {
+    return nodeApi<T>(activeId, path, method, body);
+  }
   const token = getToken();
+  const needsIdempotency =
+    method === "POST" &&
+    (/\/(channels|dms|threads|groups)\/[^/]+\/messages$/.test(path) || path === "/saved-messages");
+  const idempKey =
+    needsIdempotency && typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+      ? crypto.randomUUID()
+      : needsIdempotency
+        ? `idemp-${Date.now()}-${Math.random().toString(36).slice(2)}`
+        : null;
   let res: Response;
   try {
     res = await fetch(getServer() + "/api" + path, {
       method,
-      headers: { "content-type": "application/json", ...(token ? { authorization: "Bearer " + token } : {}) },
+      headers: {
+        "content-type": "application/json",
+        ...(token ? { authorization: "Bearer " + token } : {}),
+        ...(idempKey ? { "idempotency-key": idempKey } : {}),
+      },
       body: body === undefined ? undefined : JSON.stringify(body),
     });
   } catch {
@@ -27,11 +58,17 @@ export async function api<T = unknown>(path: string, method = "GET", body?: unkn
   return data as T;
 }
 
-export async function uploadFile(scope: "channel" | "dm", scopeId: string, file: File): Promise<Attachment> {
+export async function uploadFile(
+  scope: "channel" | "dm" | "saved" | "group",
+  scopeId: string,
+  file: File,
+  spoiler = false,
+): Promise<Attachment> {
   const token = getToken();
   const form = new FormData();
   form.append("scope", scope);
   form.append("scope_id", scopeId);
+  if (spoiler) form.append("spoiler", "true");
   form.append("file", file, file.name);
   let res: Response;
   try {
@@ -52,6 +89,16 @@ export async function uploadFile(scope: "channel" | "dm", scopeId: string, file:
 export async function fetchAttachmentBlob(id: string): Promise<Blob> {
   const token = getToken();
   const res = await fetch(getServer() + "/api/uploads/" + encodeURIComponent(id), {
+    headers: token ? { authorization: "Bearer " + token } : {},
+  });
+  if (res.status === 401 && token) onUnauthorized();
+  if (!res.ok) throw new ApiError(res.status, res.statusText);
+  return res.blob();
+}
+
+export async function fetchAttachmentPreviewBlob(id: string): Promise<Blob> {
+  const token = getToken();
+  const res = await fetch(getServer() + "/api/uploads/" + encodeURIComponent(id) + "/preview", {
     headers: token ? { authorization: "Bearer " + token } : {},
   });
   if (res.status === 401 && token) onUnauthorized();
@@ -97,24 +144,24 @@ export async function uploadAvatar(file: File): Promise<{ avatar_updated_at: num
   return data;
 }
 
-export function avatarUrl(userId?: string, updatedAt?: number | null): string | null {
+export function avatarUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
   if (!userId || !updatedAt) return null;
-  return `${getServer()}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
+  return `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
 }
 
-export function userBannerUrl(userId?: string, updatedAt?: number | null): string | null {
+export function userBannerUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
   if (!userId || !updatedAt) return null;
-  return `${getServer()}/api/users/${encodeURIComponent(userId)}/banner?v=${updatedAt}`;
+  return `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/banner?v=${updatedAt}`;
 }
 
-export function guildIconUrl(guildId?: string, updatedAt?: number | null): string | null {
+export function guildIconUrl(guildId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
   if (!guildId || !updatedAt) return null;
-  return `${getServer()}/api/guilds/${encodeURIComponent(guildId)}/icon?v=${updatedAt}`;
+  return `${getServer(nodeId)}/api/guilds/${encodeURIComponent(guildId)}/icon?v=${updatedAt}`;
 }
 
-export function guildBannerUrl(guildId?: string, updatedAt?: number | null): string | null {
+export function guildBannerUrl(guildId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
   if (!guildId || !updatedAt) return null;
-  return `${getServer()}/api/guilds/${encodeURIComponent(guildId)}/banner?v=${updatedAt}`;
+  return `${getServer(nodeId)}/api/guilds/${encodeURIComponent(guildId)}/banner?v=${updatedAt}`;
 }
 
 export function stickerUrl(stickerId: string): string {
@@ -245,7 +292,17 @@ export interface CallToken {
 
 export type PresenceStatus = "online" | "idle" | "dnd" | "invisible" | "offline";
 
-export interface Attachment { id: string; filename: string; mime: string; size: number }
+export interface Attachment {
+  id: string;
+  filename: string;
+  mime: string;
+  size: number;
+  width?: number | null;
+  height?: number | null;
+  thumbhash_b64?: string | null;
+  spoiler?: boolean;
+  has_preview?: boolean;
+}
 export interface ReplyRef { id: string; author: string; content: string }
 export interface Reaction { emoji: string; count: number; me: boolean }
 export interface User {
@@ -271,6 +328,11 @@ export interface Guild {
   verification_level?: number;
   invites_paused?: boolean;
   is_primary?: boolean;
+  is_encrypted?: boolean;
+  e2ee_suite?: string | null;
+  e2ee_admission_mode?: "admin_approve" | "signed_ticket";
+  /** Client-attached node metadata in Multi-Node mode */
+  _nodeId?: string;
 }
 export interface InstanceSettings {
   primary_guild_id: string | null;
@@ -320,12 +382,41 @@ export interface ChannelOverride {
   allow_perms: number;
   deny_perms: number;
 }
+export interface Masquerade {
+  name?: string | null;
+  avatar?: string | null;
+  color?: string | null;
+}
+
+export interface ChannelWebhook {
+  id: string;
+  guild_id: string;
+  channel_id: string;
+  creator_id: string;
+  name: string;
+  avatar_url?: string | null;
+  token: string;
+  created_at: number;
+}
+
+export interface BotAccount {
+  id: string;
+  username: string;
+  owner_id: string;
+  avatar_updated_at?: number | null;
+  bio?: string | null;
+  created_at: number;
+}
+
 export interface Message {
   id: string;
   channel_id: string;
   author_id: string;
   author: string;
   author_avatar_updated_at?: number | null;
+  author_is_bot?: boolean;
+  webhook_id?: string | null;
+  masquerade?: Masquerade | null;
   content: string;
   created_at: number;
   edited_at?: number | null;
@@ -333,8 +424,12 @@ export interface Message {
   thread_id?: string | null;
   thread_count?: number;
   attachment?: Attachment | null;
+  attachments?: Attachment[];
   reply_to?: ReplyRef | null;
   reactions?: Reaction[];
+  encryption_version?: number;
+  e2ee_epoch?: number | null;
+  sender_device_id?: string | null;
 }
 export interface PinnedMessage {
   id: string;
@@ -346,6 +441,9 @@ export interface PinnedMessage {
   created_at: number;
   pinned_at: number;
   pinned_by?: string | null;
+  encryption_version?: number;
+  e2ee_epoch?: number | null;
+  sender_device_id?: string | null;
 }
 export interface ThreadInfo {
   id: string;
@@ -366,6 +464,9 @@ export interface ThreadMessage {
   author_avatar_updated_at?: number | null;
   content: string;
   created_at: number;
+  encryption_version?: number;
+  e2ee_epoch?: number | null;
+  sender_device_id?: string | null;
 }
 export interface DmMessage {
   id: string;
@@ -377,8 +478,12 @@ export interface DmMessage {
   created_at: number;
   edited_at?: number | null;
   attachment?: Attachment | null;
+  attachments?: Attachment[];
   reply_to?: ReplyRef | null;
   reactions?: Reaction[];
+  encryption_version?: number;
+  e2ee_epoch?: number | null;
+  sender_device_id?: string | null;
 }
 export interface Friend {
   id: string;
@@ -419,6 +524,7 @@ export interface MemberRoleTag {
 export interface Member {
   id: string;
   username: string;
+  is_bot?: boolean;
   role: "owner" | "admin" | "member";
   roles?: MemberRoleTag[];
   permissions?: number;
@@ -538,3 +644,62 @@ export interface VoiceToken {
   bitrate?: number;
 }
 export interface RemoteToken { url: string; token: string; room: string; role: "host" | "controller"; mode: "view" | "control" }
+
+export interface UnreadEntry {
+  unread: number;
+  mentions: number;
+  last_read_message_id?: string | null;
+  last_read_at: number;
+}
+
+export interface UnreadsSnapshot {
+  channels: Record<string, UnreadEntry>;
+  dms: Record<string, UnreadEntry>;
+  groups: Record<string, UnreadEntry>;
+}
+
+export const fetchUnreads = () => api<UnreadsSnapshot>("/unreads");
+export const ackChannel = (channelId: string, messageId?: string) =>
+  api(`/channels/${encodeURIComponent(channelId)}/ack`, "POST", messageId ? { message_id: messageId } : {});
+export const ackDm = (peerId: string, messageId?: string) =>
+  api(`/dms/${encodeURIComponent(peerId)}/ack`, "POST", messageId ? { message_id: messageId } : {});
+export const ackGuild = (guildId: string) => api(`/guilds/${encodeURIComponent(guildId)}/ack`, "POST", {});
+export const ackGroup = (groupId: string, messageId?: string) =>
+  api(`/groups/${encodeURIComponent(groupId)}/ack`, "POST", messageId ? { message_id: messageId } : {});
+
+export interface DmGroupMember {
+  id: string;
+  username: string;
+  avatar_updated_at?: number | null;
+  joined_at: number;
+  online: boolean;
+}
+
+export interface DmGroup {
+  id: string;
+  name: string;
+  owner_id: string;
+  is_encrypted: boolean;
+  created_at: number;
+  last_message_at: number;
+  members: DmGroupMember[];
+}
+
+export interface GroupMessage {
+  id: string;
+  group_id: string;
+  author_id: string;
+  author: string;
+  author_avatar_updated_at?: number | null;
+  content: string;
+  system_event?: string | null;
+  created_at: number;
+  edited_at?: number | null;
+  attachment?: Attachment | null;
+  attachments?: Attachment[];
+  reply_to?: ReplyRef | null;
+  reactions?: Reaction[];
+  encryption_version?: number;
+  e2ee_epoch?: number | null;
+  sender_device_id?: string | null;
+}

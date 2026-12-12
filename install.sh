@@ -1,0 +1,533 @@
+#!/usr/bin/env bash
+# =============================================================================
+#  Tiscord — ez-mode installer (Linux + Docker)
+#
+#  One command, fresh server, working Tiscord with HTTPS + voice:
+#
+#    curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
+#
+#  Re-running the same command later UPDATES an existing install (your .env,
+#  database and uploads are kept).
+#
+#  Every prompt can be pre-answered with an environment variable, e.g.:
+#
+#    curl -fsSL .../install.sh | sudo TISCORD_DOMAIN=chat.example.com TISCORD_YES=1 bash
+#
+#  Variables:
+#    TISCORD_BRANCH        git branch to deploy                (default: dev)
+#    TISCORD_REPO          git repository                      (default: GitHub repo)
+#    TISCORD_DIR           install directory                   (default: /opt/tiscord)
+#    TISCORD_MODE          tls | http                          (default: tls)
+#    TISCORD_DOMAIN        your domain; empty = free <ip>.sslip.io domain
+#    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
+#    TISCORD_ADMIN_USER    first owner account                 (default: admin)
+#    TISCORD_ADMIN_PASS    owner password                      (default: random)
+#    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
+#    TISCORD_SKIP_SWAP=1   don't create a swap file on low-RAM machines
+#    TISCORD_YES=1         never ask, use defaults
+# =============================================================================
+set -Eeuo pipefail
+
+TISCORD_REPO="${TISCORD_REPO:-https://github.com/MatinDehghanian/Tiscord.git}"
+TISCORD_BRANCH="${TISCORD_BRANCH:-dev}"
+TISCORD_DIR="${TISCORD_DIR:-/opt/tiscord}"
+TISCORD_MODE="${TISCORD_MODE:-}"
+TISCORD_DOMAIN="${TISCORD_DOMAIN:-}"
+LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
+TISCORD_ADMIN_USER="${TISCORD_ADMIN_USER:-}"
+TISCORD_ADMIN_PASS="${TISCORD_ADMIN_PASS:-}"
+DOCKER_MIRROR="${DOCKER_MIRROR:-}"
+TISCORD_SKIP_SWAP="${TISCORD_SKIP_SWAP:-0}"
+TISCORD_YES="${TISCORD_YES:-0}"
+
+# ----------------------------------------------------------------------------- ui
+if [ -t 1 ]; then
+  C_R=$'\033[31m'; C_G=$'\033[32m'; C_Y=$'\033[33m'; C_B=$'\033[34m'; C_C=$'\033[36m'; C_BOLD=$'\033[1m'; C_0=$'\033[0m'
+else
+  C_R=; C_G=; C_Y=; C_B=; C_C=; C_BOLD=; C_0=
+fi
+step()  { printf '\n%s==>%s %s%s%s\n' "$C_B" "$C_0" "$C_BOLD" "$*" "$C_0"; }
+info()  { printf '    %s\n' "$*"; }
+ok()    { printf '    %s✔%s %s\n' "$C_G" "$C_0" "$*"; }
+warn()  { printf '    %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
+die()   { printf '\n%s✖ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
+trap 'die "Installer failed on line $LINENO. Fix the error above and re-run the same command (it is safe to re-run)."' ERR
+
+HAS_TTY=0
+if [ "$TISCORD_YES" != "1" ] && { : </dev/tty; } 2>/dev/null; then HAS_TTY=1; fi
+
+# ask "Question" "default" -> echoes answer (reads from the terminal even under curl | bash)
+ask() {
+  local q="$1" def="${2:-}" ans=""
+  if [ "$HAS_TTY" = "1" ]; then
+    if [ -n "$def" ]; then printf '    %s?%s %s [%s]: ' "$C_C" "$C_0" "$q" "$def" >/dev/tty
+    else printf '    %s?%s %s: ' "$C_C" "$C_0" "$q" >/dev/tty; fi
+    IFS= read -r ans </dev/tty || true
+  fi
+  printf '%s' "${ans:-$def}"
+}
+# confirm "Question" y|n -> exit status
+confirm() {
+  local def="${2:-n}" ans
+  ans="$(ask "$1 (y/n)" "$def")"
+  case "$ans" in [Yy]*) return 0 ;; *) return 1 ;; esac
+}
+
+have() { command -v "$1" >/dev/null 2>&1; }
+rand_hex() { openssl rand -hex "$1"; }
+rand_pass() { openssl rand -base64 24 | tr -dc 'A-Za-z0-9' | head -c 20; }
+
+# ------------------------------------------------------------------- preflight
+preflight() {
+  step "Checking your system"
+  [ "$(id -u)" -eq 0 ] || die "Please run as root, e.g.:  curl -fsSL <url>/install.sh | sudo bash"
+  [ "$(uname -s)" = "Linux" ] || die "This installer supports Linux only (on Windows use WSL2 or a Linux VPS)."
+
+  case "$(uname -m)" in
+    x86_64|amd64|aarch64|arm64) ok "Architecture: $(uname -m)" ;;
+    *) die "Unsupported CPU architecture: $(uname -m) (need x86_64 or arm64)" ;;
+  esac
+
+  OS_ID=unknown; OS_NAME="Linux"
+  if [ -r /etc/os-release ]; then
+    # shellcheck disable=SC1091
+    . /etc/os-release
+    OS_ID="${ID:-unknown}"; OS_NAME="${PRETTY_NAME:-$OS_ID}"
+  fi
+  ok "OS: $OS_NAME"
+
+  if have apt-get; then PKG=apt
+  elif have dnf; then PKG=dnf
+  elif have yum; then PKG=yum
+  elif have pacman; then PKG=pacman
+  elif have zypper; then PKG=zypper
+  elif have apk; then PKG=apk
+  else PKG=none; warn "No known package manager found; make sure git, curl, openssl and Docker are installed."
+  fi
+
+  local mem_mb swap_mb disk_gb
+  mem_mb=$(awk '/MemTotal/ {print int($2/1024)}' /proc/meminfo)
+  swap_mb=$(awk '/SwapTotal/ {print int($2/1024)}' /proc/meminfo)
+  mkdir -p "$(dirname "$TISCORD_DIR")"
+  disk_gb=$(df -Pk "$(dirname "$TISCORD_DIR")" | awk 'NR==2 {print int($4/1024/1024)}')
+  ok "RAM: ${mem_mb} MB, swap: ${swap_mb} MB, free disk: ${disk_gb} GB"
+  [ "$disk_gb" -ge 6 ] || warn "Less than 6 GB free disk. The first build needs ~5 GB (Rust + Node images)."
+  MEM_MB=$mem_mb; SWAP_MB=$swap_mb
+}
+
+# ----------------------------------------------------------------- packages
+pkg_install() {
+  case "$PKG" in
+    apt)    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq "$@" >/dev/null ;;
+    dnf)    dnf install -y -q "$@" >/dev/null ;;
+    yum)    yum install -y -q "$@" >/dev/null ;;
+    pacman) pacman -Sy --noconfirm --needed "$@" >/dev/null ;;
+    zypper) zypper -n -q install "$@" >/dev/null ;;
+    apk)    apk add -q "$@" >/dev/null ;;
+    *)      return 1 ;;
+  esac
+}
+
+install_base() {
+  step "Installing prerequisites (git, curl, openssl)"
+  local need=()
+  for b in git curl openssl; do have "$b" || need+=("$b"); done
+  if [ "${#need[@]}" -gt 0 ]; then
+    [ "$PKG" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
+    pkg_install "${need[@]}" ca-certificates || die "Could not install: ${need[*]}"
+  fi
+  ok "git, curl and openssl are ready"
+}
+
+ensure_swap() {
+  # The Rust release build is memory hungry; tiny VPSes get OOM-killed without swap.
+  [ "$TISCORD_SKIP_SWAP" = "1" ] && return 0
+  local total=$((MEM_MB + SWAP_MB))
+  [ "$total" -ge 3500 ] && return 0
+  [ -e /swapfile ] && return 0
+  step "Low memory (${total} MB) — creating a 4 GB swap file so the build doesn't crash"
+  if fallocate -l 4G /swapfile 2>/dev/null || dd if=/dev/zero of=/swapfile bs=1M count=4096 status=none; then
+    chmod 600 /swapfile
+    mkswap /swapfile >/dev/null && swapon /swapfile
+    grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab
+    ok "Swap enabled (/swapfile)"
+  else
+    warn "Could not create swap; the build may fail on machines with < 2 GB RAM."
+  fi
+}
+
+# ------------------------------------------------------------------- docker
+configure_docker_mirror() {
+  [ -n "$DOCKER_MIRROR" ] || return 0
+  step "Configuring Docker registry mirror: $DOCKER_MIRROR"
+  mkdir -p /etc/docker
+  if [ -s /etc/docker/daemon.json ] && ! grep -q registry-mirrors /etc/docker/daemon.json; then
+    if have python3; then
+      cp /etc/docker/daemon.json /etc/docker/daemon.json.bak
+      python3 - "$DOCKER_MIRROR" <<'PY'
+import json, sys
+p = "/etc/docker/daemon.json"
+d = json.load(open(p))
+d["registry-mirrors"] = [sys.argv[1]]
+json.dump(d, open(p, "w"), indent=2)
+PY
+    else
+      warn "/etc/docker/daemon.json already exists; add \"registry-mirrors\": [\"$DOCKER_MIRROR\"] manually."
+      return 0
+    fi
+  elif [ ! -s /etc/docker/daemon.json ]; then
+    printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$DOCKER_MIRROR" > /etc/docker/daemon.json
+  fi
+  if have systemctl; then systemctl restart docker 2>/dev/null || true; fi
+  ok "Mirror configured"
+}
+
+install_docker() {
+  step "Installing Docker"
+  if have docker && docker compose version >/dev/null 2>&1; then
+    ok "Docker $(docker --version | awk '{print $3}' | tr -d ,) with Compose is already installed"
+  else
+    if ! have docker; then
+      info "Trying the official Docker install script (get.docker.com)…"
+      if curl -fsSL --max-time 60 https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >/tmp/get-docker.log 2>&1; then
+        ok "Docker installed from download.docker.com"
+      else
+        warn "Official Docker repo unreachable (common on restricted networks). Falling back to distro packages…"
+        case "$PKG" in
+          apt)    apt-get update -qq >/dev/null
+                  pkg_install docker.io || die "Could not install docker.io"
+                  pkg_install docker-compose-v2 || pkg_install docker-compose-plugin || true ;;
+          dnf|yum) pkg_install moby-engine docker-compose || pkg_install docker docker-compose-plugin || die "Could not install Docker" ;;
+          pacman) pkg_install docker docker-compose || die "Could not install Docker" ;;
+          zypper) pkg_install docker docker-compose || die "Could not install Docker" ;;
+          apk)    pkg_install docker docker-cli-compose || die "Could not install Docker" ;;
+          *)      die "Install Docker manually (https://docs.docker.com/engine/install/) and re-run." ;;
+        esac
+      fi
+    fi
+    if ! docker compose version >/dev/null 2>&1; then
+      info "Installing the Docker Compose plugin from GitHub…"
+      local arch; arch="$(uname -m)"; [ "$arch" = arm64 ] && arch=aarch64; [ "$arch" = amd64 ] && arch=x86_64
+      mkdir -p /usr/local/lib/docker/cli-plugins
+      curl -fsSL --max-time 120 "https://github.com/docker/compose/releases/latest/download/docker-compose-linux-${arch}" \
+        -o /usr/local/lib/docker/cli-plugins/docker-compose || die "Could not download Docker Compose"
+      chmod +x /usr/local/lib/docker/cli-plugins/docker-compose
+    fi
+  fi
+  if have systemctl; then systemctl enable --now docker >/dev/null 2>&1 || true
+  elif have rc-service; then rc-update add docker default >/dev/null 2>&1 || true; rc-service docker start >/dev/null 2>&1 || true
+  fi
+  configure_docker_mirror
+  docker info >/dev/null 2>&1 || die "Docker is installed but the daemon is not running (try: systemctl status docker)"
+  ok "Docker Compose $(docker compose version --short 2>/dev/null || echo ready)"
+}
+
+# --------------------------------------------------------------------- code
+fetch_code() {
+  step "Getting Tiscord ($TISCORD_BRANCH branch) into $TISCORD_DIR"
+  if [ -d "$TISCORD_DIR/.git" ]; then
+    git -C "$TISCORD_DIR" fetch --depth 1 origin "$TISCORD_BRANCH" -q
+    git -C "$TISCORD_DIR" checkout -q -B "$TISCORD_BRANCH" FETCH_HEAD
+    git -C "$TISCORD_DIR" reset -q --hard FETCH_HEAD
+    ok "Updated to $(git -C "$TISCORD_DIR" rev-parse --short HEAD)"
+  else
+    [ -e "$TISCORD_DIR" ] && [ -n "$(ls -A "$TISCORD_DIR" 2>/dev/null)" ] && die "$TISCORD_DIR exists and is not a Tiscord checkout"
+    git clone -q --depth 1 --branch "$TISCORD_BRANCH" "$TISCORD_REPO" "$TISCORD_DIR"
+    ok "Cloned $(git -C "$TISCORD_DIR" rev-parse --short HEAD)"
+  fi
+  DEPLOY="$TISCORD_DIR/deploy"
+}
+
+# ------------------------------------------------------------------- config
+public_ip() {
+  local ip=""
+  for u in https://api.ipify.org https://ifconfig.me/ip https://icanhazip.com https://ipv4.icanhazip.com; do
+    ip="$(curl -4 -fsS --max-time 6 "$u" 2>/dev/null | tr -d '[:space:]')" || true
+    [[ "$ip" =~ ^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$ ]] && { printf '%s' "$ip"; return 0; }
+  done
+  hostname -I 2>/dev/null | awk '{print $1}'
+}
+
+resolve_ip() { getent ahostsv4 "$1" 2>/dev/null | awk 'NR==1 {print $1}'; }
+
+env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
+
+configure() {
+  step "Configuring"
+  if [ -f "$DEPLOY/.env" ] && grep -q '^LIVEKIT_API_KEY=' "$DEPLOY/.env"; then
+    ok "Existing configuration found ($DEPLOY/.env) — keeping it"
+    TISCORD_MODE="$(env_get TISCORD_MODE)"; TISCORD_MODE="${TISCORD_MODE:-tls}"
+    TISCORD_DOMAIN="$(env_get TISCORD_DOMAIN)"
+    LIVEKIT_DOMAIN="$(env_get LIVEKIT_DOMAIN)"
+    TISCORD_ADMIN_USER="$(env_get TISCORD_ADMIN_USER)"
+    TISCORD_ADMIN_PASS="$(env_get TISCORD_ADMIN_PASS)"
+    PUBLIC_IP="$(env_get TISCORD_SERVER_IP)"
+    FRESH=0
+    return 0
+  fi
+  FRESH=1
+
+  PUBLIC_IP="$(public_ip)"
+  [ -n "$PUBLIC_IP" ] || die "Could not detect this server's IP address"
+  ok "Server IP: $PUBLIC_IP"
+
+  if [ -z "$TISCORD_MODE" ]; then
+    info ""
+    info "Voice & screen share need HTTPS. Choose how people will reach your server:"
+    info "  1) HTTPS with a free automatic domain ($(echo "$PUBLIC_IP" | tr . -).sslip.io) — easiest"
+    info "  2) HTTPS with my own domain (needs 2 DNS records)"
+    info "  3) Plain HTTP on the IP (LAN/testing only — browsers block the mic over HTTP)"
+    case "$(ask "Pick 1, 2 or 3" "$([ -n "$TISCORD_DOMAIN" ] && echo 2 || echo 1)")" in
+      2) TISCORD_MODE=tls; [ -n "$TISCORD_DOMAIN" ] || TISCORD_DOMAIN="$(ask "Your domain for Tiscord (e.g. chat.example.com)")" ;;
+      3) TISCORD_MODE=http ;;
+      *) TISCORD_MODE=tls; TISCORD_DOMAIN="" ;;
+    esac
+  fi
+
+  if [ "$TISCORD_MODE" = tls ]; then
+    if [ -z "$TISCORD_DOMAIN" ]; then
+      local dashed; dashed="$(echo "$PUBLIC_IP" | tr . -)"
+      TISCORD_DOMAIN="${dashed}.sslip.io"
+      LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-lk.${dashed}.sslip.io}"
+      ok "Using free domains $TISCORD_DOMAIN + $LIVEKIT_DOMAIN"
+    else
+      TISCORD_DOMAIN="${TISCORD_DOMAIN#http://}"; TISCORD_DOMAIN="${TISCORD_DOMAIN#https://}"; TISCORD_DOMAIN="${TISCORD_DOMAIN%%/*}"
+      [ -n "$LIVEKIT_DOMAIN" ] || LIVEKIT_DOMAIN="$(ask "Domain for voice (LiveKit)" "lk.${TISCORD_DOMAIN}")"
+      info "Both names need a DNS A record pointing to $PUBLIC_IP (if using Cloudflare: DNS only, grey cloud)."
+      local d r
+      for d in "$TISCORD_DOMAIN" "$LIVEKIT_DOMAIN"; do
+        r="$(resolve_ip "$d")"
+        if [ "$r" = "$PUBLIC_IP" ]; then ok "$d → $r"
+        else warn "$d resolves to '${r:-nothing}', expected $PUBLIC_IP. HTTPS certificates will fail until DNS is fixed."
+        fi
+      done
+    fi
+  fi
+
+  if [ -z "$TISCORD_ADMIN_USER" ]; then TISCORD_ADMIN_USER="$(ask "Owner (admin) username" "admin")"; fi
+  [[ "$TISCORD_ADMIN_USER" =~ ^[A-Za-z0-9_.-]{2,32}$ ]] || die "Username must be 2-32 chars: letters, digits, _ . -"
+  if [ -z "$TISCORD_ADMIN_PASS" ]; then
+    TISCORD_ADMIN_PASS="$(ask "Owner password (leave empty to generate a strong one)" "")"
+    [ -n "$TISCORD_ADMIN_PASS" ] || TISCORD_ADMIN_PASS="$(rand_pass)"
+  fi
+  [ "${#TISCORD_ADMIN_PASS}" -ge 8 ] || die "Password must be at least 8 characters"
+  case "$TISCORD_ADMIN_PASS" in *[[:space:]\"\'\$\`\\]*) die "Password must not contain spaces, quotes, \$, \` or \\" ;; esac
+
+  local lk_key lk_secret livekit_url public_url profiles
+  lk_key="tiscord$(rand_hex 4)"
+  lk_secret="$(rand_hex 32)"
+  if [ "$TISCORD_MODE" = tls ]; then
+    livekit_url="wss://${LIVEKIT_DOMAIN}"; public_url="https://${TISCORD_DOMAIN}"; profiles="tls"
+  else
+    livekit_url="ws://${PUBLIC_IP}:7880"; public_url="http://${PUBLIC_IP}:8080"; profiles=""
+  fi
+
+  umask 077
+  cat > "$DEPLOY/.env" <<EOF
+# Generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Keep this file secret.
+# After editing, apply with:  tiscord restart
+TISCORD_MODE=${TISCORD_MODE}
+COMPOSE_PROFILES=${profiles}
+TISCORD_SERVER_IP=${PUBLIC_IP}
+
+TISCORD_JWT_SECRET=$(rand_hex 32)
+LIVEKIT_API_KEY=${lk_key}
+LIVEKIT_API_SECRET=${lk_secret}
+LIVEKIT_URL=${livekit_url}
+LIVEKIT_HTTP_URL=http://127.0.0.1:7880
+
+TISCORD_DOMAIN=${TISCORD_DOMAIN}
+LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN}
+TISCORD_PUBLIC_URL=${public_url}
+
+TISCORD_NODE_NAME=
+TISCORD_NODE_REGION=
+TISCORD_NODE_COUNTRY=
+TISCORD_SEED_DEFAULT_GUILD=true
+
+# Only used on the very first boot (empty database) to create the owner account.
+TISCORD_ADMIN_USER=${TISCORD_ADMIN_USER}
+TISCORD_ADMIN_PASS=${TISCORD_ADMIN_PASS}
+EOF
+  umask 022
+  ok "Wrote $DEPLOY/.env (secrets generated)"
+}
+
+# Regenerated on every run from .env so LiveKit's key always matches tiscord-server.
+write_livekit_config() {
+  local key secret
+  key="$(env_get LIVEKIT_API_KEY)"; secret="$(env_get LIVEKIT_API_SECRET)"
+  [ -n "$key" ] && [ -n "$secret" ] || die "LIVEKIT_API_KEY / LIVEKIT_API_SECRET missing in $DEPLOY/.env"
+  umask 077
+  cat > "$DEPLOY/livekit.generated.yaml" <<EOF
+# Generated by install.sh from deploy/.env — do not edit (edit deploy/livekit.yaml for reference only).
+port: 7880
+rtc:
+  tcp_port: 7881
+  port_range_start: 50000
+  port_range_end: 50100
+  use_external_ip: true
+keys:
+  ${key}: ${secret}
+webhook:
+  api_key: ${key}
+  urls:
+    - http://127.0.0.1:8080/api/livekit/webhook
+EOF
+  umask 022
+  chmod 644 "$DEPLOY/livekit.generated.yaml"   # read by the livekit container user
+  cat > "$DEPLOY/docker-compose.override.yml" <<'EOF'
+# Generated by install.sh — uses the LiveKit config generated from deploy/.env.
+services:
+  livekit:
+    volumes:
+      - ./livekit.generated.yaml:/etc/livekit.yaml:ro
+EOF
+  ok "LiveKit config generated"
+}
+
+# ------------------------------------------------------------------ network
+check_ports() {
+  [ "$TISCORD_MODE" = tls ] || return 0
+  have ss || return 0
+  local p owner
+  for p in 80 443; do
+    owner="$(ss -ltnpH "sport = :$p" 2>/dev/null | grep -o 'users:(("[^"]*' | head -n1 | cut -d'"' -f2 || true)"
+    if [ -n "$owner" ] && [ "$owner" != caddy ] && [ "$owner" != docker-proxy ]; then
+      warn "Port $p is already used by '$owner'. Caddy needs ports 80 and 443 for HTTPS."
+      if confirm "Stop and disable '$owner' now?" n; then
+        systemctl disable --now "$owner" >/dev/null 2>&1 || warn "Could not stop $owner — stop it manually."
+      fi
+    fi
+  done
+}
+
+open_firewall() {
+  step "Opening firewall ports"
+  local tcp=(7881) udp="50000:50100"
+  if [ "$TISCORD_MODE" = tls ]; then tcp+=(80 443); else tcp+=(8080 7880); fi
+  if have ufw && ufw status 2>/dev/null | grep -q "Status: active"; then
+    local p; for p in "${tcp[@]}"; do ufw allow "$p/tcp" >/dev/null; done
+    ufw allow "$udp/udp" >/dev/null
+    ok "ufw: allowed tcp ${tcp[*]} and udp 50000-50100"
+  elif have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
+    local p; for p in "${tcp[@]}"; do firewall-cmd -q --permanent --add-port="$p/tcp"; done
+    firewall-cmd -q --permanent --add-port=50000-50100/udp
+    firewall-cmd -q --reload
+    ok "firewalld: allowed tcp ${tcp[*]} and udp 50000-50100"
+  else
+    ok "No active host firewall detected"
+  fi
+  info "If your provider has a cloud firewall / security group, allow: tcp ${tcp[*]} and udp 50000-50100"
+}
+
+# ---------------------------------------------------------------- management
+install_cli() {
+  cat > /usr/local/bin/tiscord <<EOF
+#!/usr/bin/env bash
+# Tiscord management helper (installed by install.sh)
+set -euo pipefail
+DIR="${TISCORD_DIR}"
+cd "\$DIR/deploy"
+case "\${1:-help}" in
+  status)   docker compose ps ;;
+  logs)     shift; docker compose logs -f --tail=200 "\$@" ;;
+  restart)  docker compose up -d --force-recreate ;;
+  stop)     docker compose stop ;;
+  start)    docker compose up -d ;;
+  update)   curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)/install.sh" \\
+              | TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" TISCORD_YES=1 bash ;;
+  backup)   out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
+            docker compose stop tiscord
+            docker run --rm -v deploy_tiscord-data:/data -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
+            docker compose start tiscord
+            echo "Backup written to \$out" ;;
+  info)     grep -E '^(TISCORD_DOMAIN|LIVEKIT_DOMAIN|TISCORD_PUBLIC_URL|TISCORD_ADMIN_USER|TISCORD_ADMIN_PASS)=' .env ;;
+  uninstall) read -r -p "Delete Tiscord, its database and uploads permanently? Type 'yes': " a </dev/tty
+            [ "\$a" = yes ] || exit 1
+            docker compose --profile tls down -v --rmi local
+            rm -rf "\$DIR" /usr/local/bin/tiscord
+            echo "Tiscord removed." ;;
+  *) cat <<'H'
+Usage: tiscord <command>
+  status      show containers
+  logs [svc]  follow logs (svc: tiscord | livekit | caddy)
+  restart     apply .env changes / restart everything
+  start|stop  start or stop the stack
+  update      pull the latest code from the same branch and rebuild
+  backup      archive the database + uploads
+  info        print URL and owner login
+  uninstall   remove everything (asks first)
+H
+  ;;
+esac
+EOF
+  chmod 755 /usr/local/bin/tiscord
+  ok "Installed the 'tiscord' command (try: tiscord help)"
+}
+
+# --------------------------------------------------------------------- start
+start_stack() {
+  step "Building and starting Tiscord (first build takes ~5-15 minutes)"
+  cd "$DEPLOY"
+  docker compose pull --quiet --ignore-buildable 2>/dev/null || docker compose pull --quiet 2>/dev/null || true
+  if ! docker compose up -d --build --remove-orphans; then
+    die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+  fi
+
+  info "Waiting for the server to come up…"
+  local _ code=000
+  for _ in $(seq 1 90); do
+    code="$(curl -s -o /dev/null -w '%{http_code}' --max-time 3 http://127.0.0.1:8080/ || true)"
+    [ "$code" != 000 ] && break
+    sleep 2
+  done
+  [ "$code" != 000 ] || die "Tiscord did not start. Check:  tiscord logs tiscord"
+  ok "Tiscord is responding on :8080"
+
+  if [ "$TISCORD_MODE" = tls ]; then
+    info "Waiting for the HTTPS certificate for $TISCORD_DOMAIN…"
+    for _ in $(seq 1 30); do
+      curl -fsS -o /dev/null --max-time 5 "https://$TISCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
+      sleep 4
+    done
+    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  tiscord logs caddy"
+  fi
+}
+
+summary() {
+  local url
+  if [ "$TISCORD_MODE" = tls ]; then url="https://${TISCORD_DOMAIN}"; else url="http://${PUBLIC_IP}:8080"; fi
+  printf '\n%s' "$C_G"
+  printf '  ┌────────────────────────────────────────────────────────────┐\n'
+  printf '  │  Tiscord is up!                                            │\n'
+  printf '  └────────────────────────────────────────────────────────────┘%s\n' "$C_0"
+  printf '    Open:        %s%s%s\n' "$C_BOLD" "$url" "$C_0"
+  if [ "$FRESH" = 1 ]; then
+    printf '    Owner login: %s / %s\n' "$TISCORD_ADMIN_USER" "$TISCORD_ADMIN_PASS"
+    printf '    %s(saved in %s/.env — run "tiscord info" to see it again)%s\n' "$C_Y" "$DEPLOY" "$C_0"
+  else
+    printf '    Owner login: run "tiscord info"\n'
+  fi
+  printf '    Desktop app: enter %s as the server URL on the login screen\n' "$url"
+  [ "$TISCORD_MODE" = http ] && warn "HTTP mode: voice/screen-share only work from http://localhost. Re-run with TISCORD_MODE=tls for real use."
+  printf '\n    Manage:  tiscord status | logs | update | backup | restart | uninstall\n\n'
+}
+
+main() {
+  printf '%s%s  Tiscord ez-mode installer  %s(branch: %s)\n' "$C_BOLD" "$C_C" "$C_0" "$TISCORD_BRANCH"
+  preflight
+  install_base
+  ensure_swap
+  install_docker
+  fetch_code
+  configure
+  write_livekit_config
+  check_ports
+  open_firewall
+  install_cli
+  start_stack
+  summary
+}
+
+main "$@"

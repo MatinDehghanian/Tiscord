@@ -1,8 +1,8 @@
-import { Bell, Camera, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, gameIconUrl, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { getServer, isDesktop } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { playMessageSound, requestNotificationPermission } from "../lib/sound";
@@ -131,8 +131,17 @@ export function SettingsModal({
 }) {
   const s = useSettings();
   const act = useActivity();
-  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote">("account");
+  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots">("account");
   const [binding, setBinding] = useState(false);
+
+  // Developer Bots state
+  const [bots, setBots] = useState<BotAccount[]>([]);
+  const [myGuilds, setMyGuilds] = useState<Guild[]>([]);
+  const [newBotName, setNewBotName] = useState("");
+  const [newBotBio, setNewBotBio] = useState("");
+  const [latestBotToken, setLatestBotToken] = useState<{ botName: string; token: string } | null>(null);
+  const [inviteGuildByBot, setInviteGuildByBot] = useState<Record<string, string>>({});
+  const [botBusy, setBotBusy] = useState(false);
   const [statusDraft, setStatusDraft] = useState(user.status_text ?? "");
   const [savingStatus, setSavingStatus] = useState(false);
   const [bioDraft, setBioDraft] = useState(user.bio ?? "");
@@ -153,6 +162,76 @@ export function SettingsModal({
       setBioDraft(user.bio ?? "");
     }
   }, [open, user.bio, user.status_text]);
+
+  useEffect(() => {
+    if (!open || tab !== "bots") return;
+    api<BotAccount[]>("/bots").then(setBots).catch(() => setBots([]));
+    api<Guild[]>("/guilds")
+      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_encrypted)))
+      .catch(() => setMyGuilds([]));
+  }, [open, tab]);
+
+  async function createBotAccount() {
+    if (!newBotName.trim() || botBusy) return;
+    setBotBusy(true);
+    try {
+      const res = await api<{ bot: BotAccount; token: string }>("/bots", "POST", {
+        username: newBotName.trim(),
+        bio: newBotBio.trim() || undefined,
+      });
+      setBots((prev) => [res.bot, ...prev]);
+      setLatestBotToken({ botName: res.bot.username, token: res.token });
+      setNewBotName("");
+      setNewBotBio("");
+      toast(`Created bot @${res.bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function rotateBotToken(bot: BotAccount) {
+    if (botBusy) return;
+    setBotBusy(true);
+    try {
+      const res = await api<{ token: string }>(`/bots/${bot.id}/regenerate-token`, "POST", {});
+      setLatestBotToken({ botName: bot.username, token: res.token });
+      toast(`Regenerated token for @${bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function removeBot(bot: BotAccount) {
+    if (botBusy) return;
+    setBotBusy(true);
+    try {
+      await api(`/bots/${bot.id}`, "DELETE");
+      setBots((prev) => prev.filter((b) => b.id !== bot.id));
+      toast(`Deleted bot @${bot.username}`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
+
+  async function addBotToGuild(bot: BotAccount) {
+    const gid = inviteGuildByBot[bot.id] ?? myGuilds[0]?.id;
+    if (!gid || botBusy) return;
+    setBotBusy(true);
+    try {
+      await api(`/bots/${bot.id}/invite`, "POST", { guild_id: gid });
+      toast(`Added @${bot.username} to server`);
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setBotBusy(false);
+    }
+  }
 
   async function saveStatus(nextText: string) {
     setSavingStatus(true);
@@ -290,6 +369,9 @@ export function SettingsModal({
           </button>
           <button type="button" className={"set-nav-item" + (tab === "remote" ? " active" : "")} onClick={() => setTab("remote")}>
             <Monitor size={16} strokeWidth={1.8} /> Remote Desktop
+          </button>
+          <button type="button" className={"set-nav-item" + (tab === "bots" ? " active" : "")} onClick={() => setTab("bots")}>
+            <Bot size={16} strokeWidth={1.8} /> Developer Bots
           </button>
           <div className="set-nav-sep" />
           <button type="button" className="set-nav-item danger" onClick={onLogout}>
@@ -605,6 +687,104 @@ export function SettingsModal({
                 <li>{isDesktop ? "Control requires a second native OS dialog and can be revoked instantly with Ctrl/Cmd + Alt + Shift + Q." : "Hosting remote control requires the Tiscord desktop app."}</li>
                 <li>Removing Close Friend or disconnecting ends the session and evicts the LiveKit room immediately.</li>
               </ul>
+            </div>
+          )}
+
+          {tab === "bots" && (
+            <div className="set-section">
+              <div className="info-banner">
+                <Bot size={20} strokeWidth={1.8} />
+                <div>
+                  <b>Developer Bot Accounts</b>
+                  <p>
+                    Authenticate REST requests with <code>Authorization: Bot &lt;token&gt;</code> and connect to <code>/ws?format=json|msgpack</code>. Grant the <b>Masquerade</b> role permission to let bridges override display names &amp; avatars.
+                  </p>
+                </div>
+              </div>
+
+              {latestBotToken && (
+                <div className="info-banner" style={{ borderColor: "var(--accent)" }}>
+                  <ShieldCheck size={18} strokeWidth={2} />
+                  <div style={{ flex: 1, minWidth: 0 }}>
+                    <b>One-time Bot Token for @{latestBotToken.botName}</b>
+                    <p style={{ wordBreak: "break-all", fontFamily: "monospace", fontSize: 12 }}>
+                      {latestBotToken.token}
+                    </p>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<Copy size={13} />}
+                    onClick={() => {
+                      void navigator.clipboard?.writeText(latestBotToken.token);
+                      toast("Bot token copied");
+                    }}
+                  >
+                    Copy
+                  </Button>
+                </div>
+              )}
+
+              <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void createBotAccount(); }}>
+                <div className="set-grid-2">
+                  <div className="field">
+                    <label htmlFor="bot-uname-in">Bot Username</label>
+                    <Input id="bot-uname-in" placeholder="e.g. bridge_bot" maxLength={32} value={newBotName} onValueChange={setNewBotName} />
+                  </div>
+                  <div className="field">
+                    <label htmlFor="bot-bio-in">Description (optional)</label>
+                    <Input id="bot-bio-in" placeholder="Matrix/Telegram bridge or moderation bot" maxLength={160} value={newBotBio} onValueChange={setNewBotBio} />
+                  </div>
+                </div>
+                <div>
+                  <Button type="submit" size="sm" variant="primary" loading={botBusy} disabled={newBotName.trim().length < 2} icon={<Plus size={14} />}>
+                    Create Bot Account
+                  </Button>
+                </div>
+              </form>
+
+              <div className="modal-stack" style={{ marginTop: 8 }}>
+                {bots.length === 0 ? (
+                  <p className="side-empty">You haven't created any bots yet.</p>
+                ) : (
+                  bots.map((b) => (
+                    <div key={b.id} className="assign-role-row" style={{ flexDirection: "column", alignItems: "stretch", gap: 8, cursor: "default" }}>
+                      <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", gap: 8 }}>
+                        <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
+                          <Avatar name={b.username} userId={b.id} avatarUpdatedAt={b.avatar_updated_at} size={28} />
+                          <div>
+                            <div className="set-title">
+                              @{b.username} <span className="bot-tag">BOT</span>
+                            </div>
+                            {b.bio && <div className="set-hint">{b.bio}</div>}
+                          </div>
+                        </div>
+                        <div style={{ display: "flex", gap: 6 }}>
+                          <Button size="sm" variant="secondary" disabled={botBusy} icon={<RefreshCw size={13} />} onClick={() => void rotateBotToken(b)}>
+                            Reset Token
+                          </Button>
+                          <Button size="sm" variant="ghost" disabled={botBusy} icon={<Trash2 size={13} />} onClick={() => void removeBot(b)} />
+                        </div>
+                      </div>
+                      {myGuilds.length > 0 && (
+                        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
+                          <div style={{ flex: 1 }}>
+                            <Select
+                              aria-label={`Select server for ${b.username}`}
+                              value={inviteGuildByBot[b.id] ?? myGuilds[0].id}
+                              onValueChange={(v) => setInviteGuildByBot((prev) => ({ ...prev, [b.id]: v }))}
+                              items={myGuilds.map((g) => ({ value: g.id, label: g.name }))}
+                            />
+                          </div>
+                          <Button size="sm" variant="primary" disabled={botBusy} onClick={() => void addBotToGuild(b)}>
+                            Add to Server
+                          </Button>
+                        </div>
+                      )}
+                    </div>
+                  ))
+                )}
+              </div>
             </div>
           )}
         </div>

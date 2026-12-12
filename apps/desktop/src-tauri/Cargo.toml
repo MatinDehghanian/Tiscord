@@ -12,6 +12,8 @@ tauri = { version = "2", features = ["tray-icon"] }
 tauri-plugin-dialog = "2"
 tauri-plugin-global-shortcut = "2"
 tiscord-remote = { path = "../../../crates/remote" }
+tiscord-crypto = { path = "../../../crates/crypto" }
+keyring = "4.2.0"
 serde = { version = "1", features = ["derive"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
