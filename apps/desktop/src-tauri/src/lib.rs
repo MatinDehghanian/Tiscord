@@ -3,6 +3,7 @@
 mod crypto_store;
 mod games;
 mod ptt;
+mod updater;
 
 use std::sync::mpsc::{Sender, channel};
 
@@ -208,8 +209,11 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
+        .plugin(tauri_plugin_process::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(spawn_agent())
         .manage(ptt::PttMonitor::default())
+        .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
             remote_grant,
             remote_revoke,
@@ -225,7 +229,10 @@ pub fn run() {
             crypto_generate_xwing,
             crypto_xwing_encapsulate,
             crypto_xwing_decapsulate,
-            crypto_ed25519_sign
+            crypto_ed25519_sign,
+            updater::updater_current_version,
+            updater::updater_check,
+            updater::updater_install
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.
@@ -248,14 +255,15 @@ pub fn run() {
                 }
             })?;
 
-            // System tray with quick voice controls and clean exit.
+            // System tray with quick voice controls, updater, and clean exit.
             let show_i = MenuItem::with_id(app, "show", "Show / Hide Tiscord", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
             let mute_i = MenuItem::with_id(app, "mute", "Toggle Mute", true, None::<&str>)?;
             let deafen_i = MenuItem::with_id(app, "deafen", "Toggle Deafen", true, None::<&str>)?;
             let sep2 = PredefinedMenuItem::separator(app)?;
+            let update_i = MenuItem::with_id(app, "check-updates", "Check for Updates…", true, None::<&str>)?;
             let quit_i = MenuItem::with_id(app, "quit", "Quit Tiscord", true, None::<&str>)?;
-            let tray_menu = Menu::with_items(app, &[&show_i, &sep1, &mute_i, &deafen_i, &sep2, &quit_i])?;
+            let tray_menu = Menu::with_items(app, &[&show_i, &sep1, &mute_i, &deafen_i, &sep2, &update_i, &quit_i])?;
 
             let mut tray = TrayIconBuilder::with_id("main-tray")
                 .menu(&tray_menu)
@@ -276,6 +284,10 @@ pub fn run() {
                     }
                     "deafen" => {
                         let _ = app.emit("tray-toggle-deafen", ());
+                    }
+                    "check-updates" => {
+                        show_main_window(app);
+                        let _ = app.emit("tray-check-updates", ());
                     }
                     "quit" => {
                         let _ = app.state::<Agent>().tx.send(Cmd::Revoke);

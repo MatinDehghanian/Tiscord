@@ -4,6 +4,7 @@ import { AuthScreen, ConnectScreen, Offline, Splash } from "./components/AuthScr
 import { ContextMenuHost } from "./components/ContextMenu";
 import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
+import { UpdateBanner } from "./components/UpdateBanner";
 import { activityTracker } from "./lib/activity";
 import { ApiError, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
 import { e2eeManager } from "./lib/crypto/e2eeManager";
@@ -143,6 +144,7 @@ export default function App() {
         />
       )}
       <ContextMenuHost />
+      <UpdateBanner />
       <Toasts />
     </div>
   );

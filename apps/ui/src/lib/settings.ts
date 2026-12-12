@@ -20,6 +20,8 @@ export interface Settings {
   desktopNotifications: boolean;
   gameDetectionEnabled: boolean;
   manualGameId: string | null;
+  autoCheckUpdates: boolean;
+  updateIncludePrerelease: boolean;
 }
 
 const DEFAULTS: Settings = {
@@ -38,6 +40,8 @@ const DEFAULTS: Settings = {
   desktopNotifications: false,
   gameDetectionEnabled: true,
   manualGameId: null,
+  autoCheckUpdates: true,
+  updateIncludePrerelease: true,
 };
 
 const KEY = "tiscord.settings";

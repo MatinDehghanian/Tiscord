@@ -1,4 +1,4 @@
-import { Bell, Bot, Camera, Copy, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
@@ -7,6 +7,7 @@ import { getServer, isDesktop } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { playMessageSound, requestNotificationPermission } from "../lib/sound";
 import { toast } from "../lib/toast";
+import { desktopUpdater, useUpdater } from "../lib/updater";
 import { keyLabel } from "../lib/util";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
@@ -131,7 +132,8 @@ export function SettingsModal({
 }) {
   const s = useSettings();
   const act = useActivity();
-  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots">("account");
+  const upd = useUpdater();
+  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
   const [binding, setBinding] = useState(false);
 
   // Developer Bots state
@@ -373,6 +375,11 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "bots" ? " active" : "")} onClick={() => setTab("bots")}>
             <Bot size={16} strokeWidth={1.8} /> Developer Bots
           </button>
+          {isDesktop && (
+            <button type="button" className={"set-nav-item" + (tab === "updates" ? " active" : "")} onClick={() => setTab("updates")}>
+              <Download size={16} strokeWidth={1.8} /> Updates
+            </button>
+          )}
           <div className="set-nav-sep" />
           <button type="button" className="set-nav-item danger" onClick={onLogout}>
             <LogOut size={16} strokeWidth={1.8} /> Log out
@@ -785,6 +792,78 @@ export function SettingsModal({
                   ))
                 )}
               </div>
+            </div>
+          )}
+
+          {tab === "updates" && isDesktop && (
+            <div className="set-section">
+              <SettingRow
+                title="Tiscord Desktop"
+                hint={
+                  upd.status === "available" && upd.available
+                    ? `Version v${upd.available.version} is ready to install.`
+                    : upd.status === "up-to-date"
+                      ? "You are running the latest version."
+                      : upd.status === "checking"
+                        ? "Checking GitHub Releases…"
+                        : upd.status === "downloading"
+                          ? "Downloading and verifying signature…"
+                          : "Signed updates are downloaded directly from GitHub Releases."
+                }
+                value={upd.currentVersion ? `v${upd.currentVersion}` : undefined}
+              >
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={upd.status === "checking" || upd.status === "downloading"}
+                    icon={<RefreshCw size={14} />}
+                    onClick={() => void desktopUpdater.check(true)}
+                  >
+                    {upd.status === "checking" ? "Checking…" : "Check for Updates"}
+                  </Button>
+                  {upd.status === "available" && upd.available && (
+                    <Button
+                      size="sm"
+                      variant="primary"
+                      icon={<Download size={14} />}
+                      onClick={() => void desktopUpdater.install()}
+                    >
+                      Install v{upd.available.version} &amp; Restart
+                    </Button>
+                  )}
+                </div>
+              </SettingRow>
+
+              {upd.status === "downloading" && (
+                <div style={{ display: "flex", flexDirection: "column", gap: 6 }}>
+                  <Progress
+                    aria-label="Update download progress"
+                    value={upd.total && upd.total > 0 ? Math.min(100, Math.round((upd.downloaded / upd.total) * 100)) : 0}
+                    max={100}
+                  />
+                  <small className="set-hint">
+                    {upd.total && upd.total > 0
+                      ? `${Math.min(100, Math.round((upd.downloaded / upd.total) * 100))}% downloaded`
+                      : "Downloading…"}
+                  </small>
+                </div>
+              )}
+
+              {upd.error && <small className="err-msg">{upd.error}</small>}
+
+              <ToggleRow
+                title="Check for updates automatically"
+                hint="Checks in the background shortly after Tiscord starts."
+                checked={s.autoCheckUpdates}
+                onChange={(v) => updateSettings({ autoCheckUpdates: v })}
+              />
+              <ToggleRow
+                title="Include dev pre-releases"
+                hint="Receive preview builds (e.g. v0.2.0-dev.x) in addition to stable releases."
+                checked={s.updateIncludePrerelease}
+                onChange={(v) => updateSettings({ updateIncludePrerelease: v })}
+              />
             </div>
           )}
         </div>
