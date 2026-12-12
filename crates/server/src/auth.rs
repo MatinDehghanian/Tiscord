@@ -62,6 +62,10 @@ pub fn verify_token(secret: &str, token: &str) -> Option<String> {
 
 /// SHA-256 hex digest for Bot tokens (`Authorization: Bot tbot_...`) and Webhook execution tokens.
 pub fn hash_bot_token(raw: &str) -> String {
+    sha256_hex(raw)
+}
+
+pub(crate) fn sha256_hex(raw: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(raw.as_bytes());
     let digest = hasher.finalize();
@@ -94,16 +98,16 @@ pub async fn resolve_auth_credential(
     raw: &str,
 ) -> Option<String> {
     let t = raw.trim();
-    if let Some(rest) = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")) {
-        return verify_token(jwt_secret, rest.trim());
-    }
     if let Some(rest) = t.strip_prefix("Bot ").or_else(|| t.strip_prefix("bot ")) {
         return verify_bot_token(db, rest.trim()).await;
     }
     if t.starts_with("tbot_") {
         return verify_bot_token(db, t).await;
     }
-    verify_token(jwt_secret, t)
+    let jwt = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")).unwrap_or(t);
+    let id = verify_token(jwt_secret, jwt.trim())?;
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ? AND is_bot = 0")
+        .bind(id).fetch_optional(db).await.ok().flatten()
 }
 
 /// Per-key fixed-window rate limiter for authentication endpoints.

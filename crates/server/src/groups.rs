@@ -376,7 +376,12 @@ pub async fn add_group_member(
     if !crate::dm::are_friends(&s, &me, target).await? {
         return Err(ApiError::Forbidden("you can only add friends to a group DM"));
     }
-    let cur_members = group_member_ids(&s, &group_id).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let cur_members: Vec<String> = sqlx::query_scalar("SELECT user_id FROM dm_group_members WHERE group_id = ?")
+        .bind(&group_id).fetch_all(&mut *tx).await?;
+    if !cur_members.contains(&me) || cur_members.iter().any(|id| id == target) {
+        return Err(ApiError::BadRequest("group membership changed"));
+    }
     if cur_members.len() >= MAX_GROUP_MEMBERS {
         return Err(ApiError::BadRequest("group DM has reached the 25-member limit"));
     }
@@ -386,8 +391,8 @@ pub async fn add_group_member(
         .bind(&group_id)
         .bind(target)
         .bind(ts)
-        .execute(&s.db)
-        .await?;
+        .execute(&mut *tx).await?;
+    tx.commit().await?;
 
     let (is_enc,): (i64,) = sqlx::query_as("SELECT is_encrypted FROM dm_groups WHERE id = ?")
         .bind(&group_id)
@@ -429,34 +434,52 @@ pub async fn remove_group_member(
     AuthUser(me): AuthUser,
     Path((group_id, target_uid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let mut remaining: Vec<String> = sqlx::query_scalar("SELECT user_id FROM dm_group_members WHERE group_id = ? ORDER BY joined_at, rowid")
+        .bind(&group_id).fetch_all(&mut *tx).await?;
     let grp: Option<(String, i64)> =
         sqlx::query_as("SELECT owner_id, is_encrypted FROM dm_groups WHERE id = ?")
             .bind(&group_id)
-            .fetch_optional(&s.db)
+            .fetch_optional(&mut *tx)
             .await?;
     let (owner_id, is_enc) = grp.ok_or(ApiError::NotFound)?;
-    if !is_group_member(&s, &group_id, &me).await? {
+    if !remaining.contains(&me) {
         return Err(ApiError::Forbidden("not a member of this group"));
     }
     if target_uid != me && owner_id != me {
         return Err(ApiError::Forbidden("only the group owner can remove other members"));
     }
-    if !is_group_member(&s, &group_id, &target_uid).await? {
+    if !remaining.contains(&target_uid) {
         return Err(ApiError::NotFound);
     }
 
     let target_name: String = sqlx::query_scalar("SELECT username FROM users WHERE id = ?")
         .bind(&target_uid)
-        .fetch_optional(&s.db)
+        .fetch_optional(&mut *tx)
         .await?
         .unwrap_or_else(|| "User".to_string());
 
     sqlx::query("DELETE FROM dm_group_members WHERE group_id = ? AND user_id = ?")
         .bind(&group_id)
         .bind(&target_uid)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
 
+    remaining.retain(|id| id != &target_uid);
+    if remaining.is_empty() {
+        sqlx::query("DELETE FROM dm_groups WHERE id = ?")
+            .bind(&group_id)
+            .execute(&mut *tx)
+            .await?;
+    } else if owner_id == target_uid {
+        sqlx::query("UPDATE dm_groups SET owner_id = ? WHERE id = ?")
+            .bind(&remaining[0])
+            .bind(&group_id)
+            .execute(&mut *tx)
+            .await?;
+    }
+
+    tx.commit().await?;
     s.hub
         .send(
             &target_uid,
@@ -465,23 +488,8 @@ pub async fn remove_group_member(
         )
         .await;
 
-    let remaining = group_member_ids(&s, &group_id).await?;
-    if remaining.is_empty() {
-        sqlx::query("DELETE FROM dm_groups WHERE id = ?")
-            .bind(&group_id)
-            .execute(&s.db)
-            .await?;
-        return Ok(Json(json!({ "deleted": true })));
-    }
-
-    if owner_id == target_uid {
-        sqlx::query("UPDATE dm_groups SET owner_id = ? WHERE id = ?")
-            .bind(&remaining[0])
-            .bind(&group_id)
-            .execute(&s.db)
-            .await?;
-    }
-
+    crate::livekit::remove_participant(&s.config, &format!("group-{group_id}"), &target_uid).await;
+    if remaining.is_empty() { return Ok(Json(json!({ "deleted": true }))); }
     let out = load_group_out(&s, &group_id).await?;
     for uid in &remaining {
         s.hub.send(uid, "group.updated", &out).await;
@@ -648,6 +656,8 @@ const GROUP_MSG_SELECT: &str =
 pub struct GroupHistoryQuery {
     before: Option<i64>,
     after: Option<i64>,
+    before_id: Option<String>,
+    after_id: Option<String>,
     nearby: Option<String>,
     limit: Option<i64>,
     q: Option<String>,
@@ -768,11 +778,12 @@ pub async fn list_group_messages(
             }
             let mut r: Vec<GroupMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "{GROUP_MSG_SELECT}
-                 WHERE m.group_id = ? AND m.created_at < ? AND m.encryption_version = 0 AND m.content LIKE ? ESCAPE '\\'
+                 WHERE m.group_id = ? AND (m.created_at, m.rowid) < (?, COALESCE((SELECT rowid FROM dm_group_messages WHERE id = ?), 0)) AND m.encryption_version = 0 AND m.content LIKE ? ESCAPE '\\'
                  ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
             )))
             .bind(&group_id)
             .bind(q.before.unwrap_or(i64::MAX))
+            .bind(&q.before_id)
             .bind(crate::rich::escape_like(term))
             .bind(lim)
             .fetch_all(&s.db)
@@ -782,22 +793,24 @@ pub async fn list_group_messages(
         } else if let Some(after_ts) = q.after {
             sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "{GROUP_MSG_SELECT}
-                 WHERE m.group_id = ? AND m.created_at > ?
+                 WHERE m.group_id = ? AND (m.created_at, m.rowid) > (?, COALESCE((SELECT rowid FROM dm_group_messages WHERE id = ?), 9223372036854775807))
                  ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?"
             )))
             .bind(&group_id)
             .bind(after_ts)
+            .bind(&q.after_id)
             .bind(lim)
             .fetch_all(&s.db)
             .await?
         } else {
             let mut r: Vec<GroupMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
                 "{GROUP_MSG_SELECT}
-                 WHERE m.group_id = ? AND m.created_at < ?
+                 WHERE m.group_id = ? AND (m.created_at, m.rowid) < (?, COALESCE((SELECT rowid FROM dm_group_messages WHERE id = ?), 0))
                  ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
             )))
             .bind(&group_id)
             .bind(q.before.unwrap_or(i64::MAX))
+            .bind(&q.before_id)
             .bind(lim)
             .fetch_all(&s.db)
             .await?;
@@ -947,6 +960,7 @@ async fn post_group_message_inner(
     let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
     let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
 
+    let mut tx = crate::e2ee::message_write(s, me, &format!("gdm:{group_id}"), enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
     sqlx::query(
         "INSERT INTO dm_group_messages (id, group_id, author_id, content, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -961,10 +975,11 @@ async fn post_group_message_inner(
     .bind(e2ee_epoch)
     .bind(&sender_device_id)
     .bind(created_at)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
 
-    crate::uploads::link_message_attachments(s, "group", &id, &attachments).await?;
+    crate::uploads::link_message_attachments(&mut tx, "group", &id, &attachments).await?;
+    tx.commit().await?;
 
     let (author, author_avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
@@ -992,8 +1007,7 @@ async fn post_group_message_inner(
     };
 
     let member_ids = group_member_ids(s, &group_id).await?;
-    crate::unreads::bump_group_unreads(s, &group_id, me, &member_ids, &msg.id, msg.created_at)
-        .await;
+    crate::unreads::mark_sent(s, me, "group", &group_id, &msg.id).await;
     for uid in member_ids {
         s.hub.send(&uid, "group.message", &msg).await;
     }
@@ -1050,6 +1064,7 @@ pub async fn edit_group_message(
         existing.sender_device_id
     };
 
+    let mut tx = crate::e2ee::message_write(&s, &me, &format!("gdm:{group_id}"), existing.encryption_version > 0, next_epoch, next_dev.as_deref(), content).await?;
     sqlx::query(
         "UPDATE dm_group_messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?",
     )
@@ -1058,8 +1073,9 @@ pub async fn edit_group_message(
     .bind(next_epoch)
     .bind(&next_dev)
     .bind(&msg_id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let (author, author_avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
@@ -1227,32 +1243,7 @@ pub async fn ack_group(
     if !is_group_member(&s, &group_id, &me).await? {
         return Err(ApiError::Forbidden("not a member of this group"));
     }
-    let parsed: crate::unreads::AckBody = serde_json::from_str(&body).unwrap_or_default();
-    let mut ts = now();
-    let mut resolved_mid = parsed.message_id;
-    if resolved_mid.is_none()
-        && let Some((mid, msg_ts)) = sqlx::query_as::<_, (String, i64)>(
-            "SELECT id, created_at FROM dm_group_messages WHERE group_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        )
-        .bind(&group_id)
-        .fetch_optional(&s.db)
-        .await?
-    {
-        resolved_mid = Some(mid);
-        ts = ts.max(msg_ts);
-    }
-
-    s.acker
-        .record(&me, "group", &group_id, resolved_mid.clone(), ts)
-        .await;
-    let payload = json!({
-        "scope": "group",
-        "target_id": group_id,
-        "last_read_message_id": resolved_mid,
-        "last_read_at": ts,
-    });
-    s.hub.send(&me, "unread.ack", &payload).await;
-    Ok(Json(payload))
+    crate::unreads::acknowledge(&s, &me, "group", &group_id, None, &body).await
 }
 
 pub async fn group_call_token(
@@ -1279,7 +1270,7 @@ pub async fn group_call_token(
             can_publish_data: Some(true),
             ..Default::default()
         })
-        .with_ttl(std::time::Duration::from_secs(60 * 60))
+        .with_ttl(std::time::Duration::from_secs(90))
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 

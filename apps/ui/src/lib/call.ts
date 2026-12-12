@@ -317,8 +317,9 @@ class CallEngine {
 
   async end() {
     const a = this.snap.active;
-    if (a) await this.callApi(a.nodeId, `/calls/${a.id}/end`, "POST").catch(() => {});
+    const notify = a ? this.callApi(a.nodeId, `/calls/${a.id}/end`, "POST").catch(() => {}) : undefined;
     await this.teardown();
+    await notify;
   }
 
   private async teardown(notice?: string) {

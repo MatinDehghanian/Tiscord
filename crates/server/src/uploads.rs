@@ -305,7 +305,7 @@ fn process_unencrypted_media_sync(bytes: Vec<u8>, mime: String) -> ApiResult<Pro
         });
     }
 
-    let (has_exif, orientation) = read_exif_info(&bytes);
+    let (_, orientation) = read_exif_info(&bytes);
     let oriented = apply_exif_orientation(decoded, orientation);
     let width = oriented.width() as i64;
     let height = oriented.height() as i64;
@@ -313,7 +313,6 @@ fn process_unencrypted_media_sync(bytes: Vec<u8>, mime: String) -> ApiResult<Pro
     let preview_webp = encode_webp_preview(&oriented);
 
     // Strip all EXIF/GPS/XMP/tEXt metadata by re-encoding clean pixel data.
-    // For WebP without EXIF/orientation changes, keep original bytes so lossy WebPs aren't enlarged.
     let clean_bytes = match fmt {
         ImageFormat::Jpeg => {
             let mut out = Vec::with_capacity(bytes.len());
@@ -331,15 +330,11 @@ fn process_unencrypted_media_sync(bytes: Vec<u8>, mime: String) -> ApiResult<Pro
             out
         }
         ImageFormat::WebP => {
-            if has_exif || orientation > 1 {
-                let mut out = Vec::new();
-                oriented
-                    .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
-                    .map_err(|_| ApiError::Internal("failed to encode sanitized WebP".into()))?;
-                out
-            } else {
-                bytes
-            }
+            let mut out = Vec::new();
+            oriented
+                .write_to(&mut Cursor::new(&mut out), ImageFormat::WebP)
+                .map_err(|_| ApiError::Internal("failed to encode sanitized WebP".into()))?;
+            out
         }
         _ => bytes,
     };
@@ -551,7 +546,7 @@ pub async fn resolve_and_verify_attachments(
 
 /// Persist `message_attachments` rows and mark each attachment's `attached_at` timestamp.
 pub async fn link_message_attachments(
-    s: &AppState,
+    conn: &mut sqlx::SqliteConnection,
     message_kind: &str,
     message_id: &str,
     attachments: &[AttachmentOut],
@@ -561,68 +556,48 @@ pub async fn link_message_attachments(
     }
     let ts = now();
     for (idx, att) in attachments.iter().enumerate() {
+        let claim = sqlx::query("UPDATE attachments SET attached_at = ? WHERE id = ? AND attached_at IS NULL")
+            .bind(ts)
+            .bind(&att.id)
+            .execute(&mut *conn)
+            .await?;
+        if claim.rows_affected() != 1 {
+            return Err(ApiError::BadRequest("attachment is missing or already attached"));
+        }
         sqlx::query(
-            "INSERT OR IGNORE INTO message_attachments (message_kind, message_id, attachment_id, position)
+            "INSERT INTO message_attachments (message_kind, message_id, attachment_id, position)
              VALUES (?, ?, ?, ?)",
         )
         .bind(message_kind)
         .bind(message_id)
         .bind(&att.id)
         .bind(idx as i64)
-        .execute(&s.db)
-        .await?;
-        sqlx::query("UPDATE attachments SET attached_at = ? WHERE id = ?")
-            .bind(ts)
-            .bind(&att.id)
-            .execute(&s.db)
-            .await?;
+        .execute(&mut *conn).await?;
     }
     Ok(())
 }
 
-/// Delete a single attachment row and garbage-collect its underlying CAS or direct file if unreferenced.
-pub async fn cleanup_attachment(s: &AppState, id: &str) {
-    let sha_opt: Option<Option<String>> =
-        sqlx::query_scalar("SELECT sha256 FROM attachments WHERE id = ?")
-            .bind(id)
-            .fetch_optional(&s.db)
-            .await
-            .ok()
-            .flatten();
+// Serialize filesystem changes with the DB reference check, including the first upload.
+static CAS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-    let _ = sqlx::query("DELETE FROM attachments WHERE id = ?")
-        .bind(id)
-        .execute(&s.db)
-        .await;
-
-    match sha_opt {
-        Some(Some(sha)) => cleanup_unreferenced_hash(s, &sha).await,
-        _ => {
-            let _ = tokio::fs::remove_file(legacy_file_path(s, id)).await;
-        }
+async fn cleanup_attachment(s: &AppState, id: &str, orphan_only: bool) -> bool {
+    let removed = sqlx::query_scalar::<_, Option<String>>(
+        "DELETE FROM attachments WHERE id = ? AND (? = 0 OR attached_at IS NULL) RETURNING sha256",
+    ).bind(id).bind(orphan_only).fetch_optional(&s.db).await;
+    match removed {
+        Ok(Some(Some(sha))) => cleanup_unreferenced_hash(s, &sha).await,
+        Ok(Some(None)) => { let _ = tokio::fs::remove_file(legacy_file_path(s, id)).await; }
+        _ => return false,
     }
+    true
 }
 
 async fn cleanup_unreferenced_hash(s: &AppState, sha: &str) {
-    let refs: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE sha256 = ?")
-        .bind(sha)
-        .fetch_one(&s.db)
-        .await
-        .unwrap_or(1);
-    if refs > 0 {
-        return;
-    }
-    let paths: Option<(String, Option<String>)> =
-        sqlx::query_as("SELECT disk_path, preview_path FROM file_hashes WHERE sha256 = ?")
-            .bind(sha)
-            .fetch_optional(&s.db)
-            .await
-            .ok()
-            .flatten();
-    let _ = sqlx::query("DELETE FROM file_hashes WHERE sha256 = ?")
-        .bind(sha)
-        .execute(&s.db)
-        .await;
+    let _guard = CAS_WRITE.lock().await;
+    let paths: Option<(String, Option<String>)> = sqlx::query_as(
+        "DELETE FROM file_hashes WHERE sha256 = ?1 AND NOT EXISTS
+         (SELECT 1 FROM attachments WHERE sha256 = ?1) RETURNING disk_path, preview_path",
+    ).bind(sha).fetch_optional(&s.db).await.ok().flatten();
     if let Some((disk_rel, prev_rel)) = paths {
         let _ = tokio::fs::remove_file(resolve_upload_rel(s, &disk_rel)).await;
         if let Some(p) = prev_rel {
@@ -657,7 +632,7 @@ pub async fn cleanup_message_attachments(
         .execute(&s.db)
         .await;
     for aid in ids {
-        cleanup_attachment(s, &aid).await;
+        cleanup_attachment(s, &aid, false).await;
     }
 }
 
@@ -672,9 +647,9 @@ pub async fn reap_orphan_uploads_older_than(s: &AppState, max_age_secs: i64) -> 
     .await
     .unwrap_or_default();
 
-    let count = orphan_ids.len();
+    let mut count = 0;
     for id in orphan_ids {
-        cleanup_attachment(s, &id).await;
+        count += usize::from(cleanup_attachment(s, &id, true).await);
     }
 
     // Also sweep any file_hashes that have zero referencing attachments.
@@ -910,6 +885,7 @@ pub async fn upload(
         has_preview: i64,
     }
 
+    let _guard = CAS_WRITE.lock().await;
     let existing: Option<ExistingHash> = sqlx::query_as(
         "SELECT mime, size, width, height, thumbhash_b64, has_preview FROM file_hashes WHERE sha256 = ?",
     )

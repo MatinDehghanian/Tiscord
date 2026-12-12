@@ -6,6 +6,7 @@ import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
 import { activityTracker } from "./lib/activity";
 import { ApiError, setUnauthorizedHandler, type AuthResult, type User } from "./lib/api";
+import { e2eeManager } from "./lib/crypto/e2eeManager";
 import { callEngine } from "./lib/call";
 import * as events from "./lib/events";
 import { nodeManager, useNodes } from "./lib/nodes";
@@ -49,9 +50,22 @@ export default function App() {
     setPhase("app");
   }, []);
 
-  const logout = useCallback(() => {
+  const logout = useCallback(async () => {
     const active = nodeManager.getActiveNode();
     if (active) {
+      const calls = callEngine.getSnapshot();
+      const sessions = remote.getSnapshot();
+      await Promise.allSettled([
+        calls.active?.nodeId === active.id && callEngine.end(),
+        calls.outgoing?.nodeId === active.id && callEngine.cancelOutgoing(),
+        calls.incoming?.nodeId === active.id && callEngine.respond(false),
+        voice.getSnapshot().nodeId === active.id && voice.leave(),
+        sessions.active?.nodeId === active.id && remote.end(),
+        sessions.outgoing?.nodeId === active.id && remote.cancelOutgoing(),
+        remote.dismissNode(active.id),
+      ]);
+      if (nodeManager.getNode(active.id)?.token !== active.token) return;
+      e2eeManager.clearSession(active.id);
       nodeManager.setNodeAuth(active.id, null, null);
     }
     // If another authenticated node is still connected, seamlessly switch to it instead of kicking user out!
@@ -83,15 +97,9 @@ export default function App() {
     }
     setPhase("boot");
     try {
-      await nodeManager.bootAllAuthenticatedNodes();
+      const readyId = await nodeManager.bootAllAuthenticatedNodes();
       const after = nodeManager.getSnapshot();
-      const active = nodeManager.getActiveNode();
-      // Prefer active node if online/authenticated; otherwise fail over to ANY healthy online node!
-      const healthy =
-        (active && active.token && active.user && active.status !== "offline" ? active : null) ??
-        after.nodes.find((n) => n.token && n.user && (n.status === "online" || n.status === "connecting")) ??
-        after.nodes.find((n) => n.token && n.user);
-
+      const healthy = readyId ? nodeManager.getNode(readyId) : null;
       if (healthy && healthy.user) {
         nodeManager.setActiveNode(healthy.id);
         setUser(healthy.user);
@@ -109,16 +117,7 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    setUnauthorizedHandler(() => {
-      const active = nodeManager.getActiveNode();
-      const other = nodeManager.getSnapshot().nodes.find((n) => n.id !== active?.id && n.token && n.user);
-      if (other && other.user) {
-        nodeManager.setActiveNode(other.id);
-        setUser(other.user);
-      } else {
-        logout();
-      }
-    });
+    setUnauthorizedHandler(() => { void logout(); });
   }, [logout]);
 
   useEffect(() => {

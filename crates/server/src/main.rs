@@ -314,6 +314,7 @@ mod tests {
         let uploads = std::env::temp_dir().join(format!("tiscord-uploads-{}", new_id()));
         let mut config = config::Config::from_env();
         config.database_url = format!("sqlite://{}?mode=rwc", path.display());
+        config.key_origins = vec!["https://iran.tiscord.local".into(), "https://ir.example".into()];
         config.web_dir = "does-not-exist".into();
         config.upload_dir = uploads.display().to_string();
         config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
@@ -1676,13 +1677,16 @@ mod tests {
         let app = router(state);
         let kp = generate_identity_keypair().unwrap();
 
+        let denied = call(&app, "POST", "/api/auth/key/challenge", None,
+            json!({"identity_pubkey": kp.public_b64, "host":"https://unconfigured.invalid"})).await;
+        assert_eq!(denied.0, StatusCode::FORBIDDEN);
         // 1. Challenge -> wrong host signature fails (anti-phishing domain binding)
         let (st, ch1) = call(
             &app,
             "POST",
             "/api/auth/key/challenge",
             None,
-            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.tiscord.local" }),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{ch1}");
@@ -1714,7 +1718,7 @@ mod tests {
             "POST",
             "/api/auth/key/challenge",
             None,
-            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.tiscord.local" }),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
@@ -1777,7 +1781,7 @@ mod tests {
             "POST",
             "/api/auth/key/challenge",
             None,
-            json!({ "identity_pubkey": kp_new.public_b64, "host": "iran.tiscord.local" }),
+            json!({ "identity_pubkey": kp_new.public_b64, "host": "https://iran.tiscord.local" }),
         )
         .await;
         let msg_new = auth_challenge_message(
@@ -1807,7 +1811,7 @@ mod tests {
             "POST",
             "/api/auth/key/challenge",
             None,
-            json!({ "identity_pubkey": kp.public_b64, "host": "iran.tiscord.local" }),
+            json!({ "identity_pubkey": kp.public_b64, "host": "https://iran.tiscord.local" }),
         )
         .await;
         let msg3 = auth_challenge_message(
@@ -1847,12 +1851,12 @@ mod tests {
             "POST",
             "/api/auth/key/challenge",
             None,
-            json!({ "identity_pubkey": kp_link.public_b64, "host": "iran.tiscord.local" }),
+            json!({ "identity_pubkey": kp_link.public_b64, "host": "https://iran.tiscord.local" }),
         )
         .await;
         let msg_l = auth_challenge_message(
             ch_l["node_id"].as_str().unwrap(),
-            ch_l["host"].as_str().unwrap(),
+            &format!("{}\nlink:{pw_uid}", ch_l["host"].as_str().unwrap()),
             ch_l["nonce"].as_str().unwrap(),
             ch_l["expires_at"].as_i64().unwrap(),
         );
@@ -1915,7 +1919,7 @@ mod tests {
                 "POST",
                 "/api/auth/key/challenge",
                 None,
-                json!({ "identity_pubkey": kp.public_b64, "host": "ir.example" }),
+                json!({ "identity_pubkey": kp.public_b64, "host": "https://ir.example" }),
             )
             .await;
             let msg = auth_challenge_message(
@@ -2116,12 +2120,20 @@ mod tests {
         assert_eq!(up_json["mime"], "application/octet-stream");
 
         // Alice commits Epoch 1 (only Alice's device).
+        use crate::e2ee::digest;
+        let signed = |env: &tiscord_crypto::EncryptedEnvelope, group: &str| {
+            let bytes = json!(["tiscord-message-v1", group, ida, env.e, env.d, env.c, env.salt, env.n, env.ct]).to_string();
+            let mut out = json!(env);
+            out["sig"] = json!(ed25519_sign(&dev_a_sign.secret_b64, bytes.as_bytes()).unwrap());
+            out.to_string()
+        };
         let ent1 = random_bytes::<32>().unwrap();
-        let r1_json = json!([{"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64}]).to_string();
-        let r1_hash = "roster-hash-1";
+        let r1_json = json!([{"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64,"identity_pubkey":master_a.public_b64,"xwing_pubkey":dev_a_xw.public_b64,"identity_sig":sig_a}]).to_string();
+        let r1_hash = &digest(&r1_json);
         let e1_secret = derive_epoch_secret(None, &ent1, &general, 1, r1_hash, "").unwrap();
         let (w1_a_ct, w1_a_wrap) = wrap_epoch_secret(&general, 1, "dev-a1", &dev_a_xw.public_b64, &e1_secret).unwrap();
-        let hdr1 = commit_header_message(&general, 1, "", r1_hash, "wh-1", &ida, "dev-a1");
+        let wh1 = &digest(&format!("dev-a1::{}", digest(&format!("{w1_a_ct}:{w1_a_wrap}"))));
+        let hdr1 = commit_header_message(&general, 1, "", r1_hash, wh1, &ida, "dev-a1");
         let csig1 = ed25519_sign(&dev_a_sign.secret_b64, hdr1.as_bytes()).unwrap();
 
         // Forged commit signature rejected (403).
@@ -2132,7 +2144,7 @@ mod tests {
             Some(&ta),
             json!({
                 "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
-                "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": "wh-1",
+                "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": wh1,
                 "committer_device_id": "dev-a1", "signature": bad_sig,
                 "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
             }),
@@ -2143,7 +2155,7 @@ mod tests {
         // Valid Epoch 1 commit succeeds, duplicate Epoch 1 fails with 409 Conflict.
         let commit1_body = json!({
             "guild_id": gid, "scope": "text", "epoch": 1, "prev_epoch_hash": "",
-            "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": "wh-1",
+            "roster_json": r1_json, "roster_hash": r1_hash, "wraps_hash": wh1,
             "committer_device_id": "dev-a1", "signature": csig1,
             "wraps": [{ "target_device_id": "dev-a1", "xwing_ct": w1_a_ct, "wrapped_secret": w1_a_wrap }]
         });
@@ -2164,7 +2176,7 @@ mod tests {
             &format!("/api/channels/{general}/messages"),
             Some(&ta),
             json!({
-                "content": serde_json::to_string(&env1).unwrap(),
+                "content": signed(&env1, &general),
                 "encryption_version": 1,
                 "e2ee_epoch": 1,
                 "sender_device_id": "dev-a1",
@@ -2193,27 +2205,36 @@ mod tests {
         );
 
         // Alice approves Bob and commits Epoch 2 wrapping keys with X-Wing for both Alice & Bob!
+        let (_, directory) = call(&app, "GET", &format!("/api/guilds/{gid}/e2ee/devices"), Some(&ta), Value::Null).await;
+        let nonce = directory.as_array().unwrap().iter().find(|r| r["device_id"] == "dev-b1").unwrap()["ticket_id"].as_str().unwrap();
+        let admission = format!("tiscord-admit-v1\n{gid}\n{nonce}\n{idb}\ndev-b1\n{}\n{sig_b}", master_b.public_b64);
+        let proof = ed25519_sign(&master_a.secret_b64, admission.as_bytes()).unwrap();
         let (st, adm_ok) = call(
             &app,
             "POST",
             &format!("/api/guilds/{gid}/e2ee/admissions/dev-b1"),
             Some(&ta),
-            json!({ "approve": true }),
+            json!({ "approve": true, "proof": proof }),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{adm_ok}");
         assert_eq!(adm_ok["status"], "admitted");
 
+        assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&ta),
+            json!({"content": signed(&env1,&general), "encryption_version":1,"sender_device_id":"dev-a1","e2ee_epoch":1})).await.0,
+            StatusCode::CONFLICT);
+        let prev = &digest(&csig1);
         let ent2 = random_bytes::<32>().unwrap();
         let r2_json = json!([
-            {"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64},
-            {"device_id":"dev-b1","user_id":idb,"sign_pubkey":dev_b_sign.public_b64}
+            {"device_id":"dev-a1","user_id":ida,"sign_pubkey":dev_a_sign.public_b64,"identity_pubkey":master_a.public_b64,"xwing_pubkey":dev_a_xw.public_b64,"identity_sig":sig_a},
+            {"device_id":"dev-b1","user_id":idb,"sign_pubkey":dev_b_sign.public_b64,"identity_pubkey":master_b.public_b64,"xwing_pubkey":dev_b_xw.public_b64,"identity_sig":sig_b}
         ]).to_string();
-        let r2_hash = "roster-hash-2";
-        let e2_secret = derive_epoch_secret(Some(&e1_secret), &ent2, &general, 2, r2_hash, r1_hash).unwrap();
+        let r2_hash = &digest(&r2_json);
+        let e2_secret = derive_epoch_secret(Some(&e1_secret), &ent2, &general, 2, r2_hash, prev).unwrap();
         let (w2_a_ct, w2_a_wrap) = wrap_epoch_secret(&general, 2, "dev-a1", &dev_a_xw.public_b64, &e2_secret).unwrap();
         let (w2_b_ct, w2_b_wrap) = wrap_epoch_secret(&general, 2, "dev-b1", &dev_b_xw.public_b64, &e2_secret).unwrap();
-        let hdr2 = commit_header_message(&general, 2, r1_hash, r2_hash, "wh-2", &ida, "dev-a1");
+        let wh2 = &digest(&format!("dev-a1::{}\ndev-b1::{}", digest(&format!("{w2_a_ct}:{w2_a_wrap}")),digest(&format!("{w2_b_ct}:{w2_b_wrap}"))));
+        let hdr2 = commit_header_message(&general, 2, prev, r2_hash, wh2, &ida, "dev-a1");
         let csig2 = ed25519_sign(&dev_a_sign.secret_b64, hdr2.as_bytes()).unwrap();
         let (st, c2_res) = call(
             &app,
@@ -2221,8 +2242,8 @@ mod tests {
             &format!("/api/e2ee/groups/{general}/commit"),
             Some(&ta),
             json!({
-                "guild_id": gid, "scope": "text", "epoch": 2, "prev_epoch_hash": r1_hash,
-                "roster_json": r2_json, "roster_hash": r2_hash, "wraps_hash": "wh-2",
+                "guild_id": gid, "scope": "text", "epoch": 2, "prev_epoch_hash": prev,
+                "roster_json": r2_json, "roster_hash": r2_hash, "wraps_hash": wh2,
                 "committer_device_id": "dev-a1", "signature": csig2,
                 "wraps": [
                     { "target_device_id": "dev-a1", "xwing_ct": w2_a_ct, "wrapped_secret": w2_a_wrap },
@@ -2241,7 +2262,7 @@ mod tests {
             &format!("/api/channels/{general}/messages"),
             Some(&ta),
             json!({
-                "content": serde_json::to_string(&env2).unwrap(),
+                "content": signed(&env2, &general),
                 "encryption_version": 1,
                 "e2ee_epoch": 2,
                 "sender_device_id": "dev-a1",
@@ -2270,7 +2291,7 @@ mod tests {
                 &format!("/api/threads/{tid}/messages"),
                 Some(&ta),
                 json!({
-                    "content": serde_json::to_string(&env_t).unwrap(),
+                    "content": signed(&env_t, &general),
                     "encryption_version": 1,
                     "e2ee_epoch": 2,
                     "sender_device_id": "dev-a1",
@@ -2350,6 +2371,17 @@ mod tests {
         assert_eq!(call(&app, "POST", &format!("/api/friends/{ida}/accept"), Some(&tb), Value::Null).await.0, StatusCode::OK);
         let dm_gid = if ida < idb { format!("dm:{ida}:{idb}") } else { format!("dm:{idb}:{ida}") };
         let dm_secret = derive_epoch_secret(None, &random_bytes::<32>().unwrap(), &dm_gid, 1, "dm-r1", "").unwrap();
+        let (dca, dwa) = wrap_epoch_secret(&dm_gid, 1, "dev-a1", &dev_a_xw.public_b64, &dm_secret).unwrap();
+        let (dcb, dwb) = wrap_epoch_secret(&dm_gid, 1, "dev-b1", &dev_b_xw.public_b64, &dm_secret).unwrap();
+        let dwh = digest(&format!("dev-a1::{}\ndev-b1::{}", digest(&format!("{dca}:{dwa}")), digest(&format!("{dcb}:{dwb}"))));
+        let dh = commit_header_message(&dm_gid, 1, "", r2_hash, &dwh, &ida, "dev-a1");
+        let ds = ed25519_sign(&dev_a_sign.secret_b64, dh.as_bytes()).unwrap();
+        assert_eq!(call(&app,"POST",&format!("/api/e2ee/groups/{dm_gid}/commit"),Some(&ta),json!({
+            "scope":"dm","epoch":1,"roster_json":r2_json,"roster_hash":r2_hash,"wraps_hash":dwh,
+            "committer_device_id":"dev-a1","signature":ds,"wraps":[
+                {"target_device_id":"dev-a1","xwing_ct":dca,"wrapped_secret":dwa},
+                {"target_device_id":"dev-b1","xwing_ct":dcb,"wrapped_secret":dwb}]
+        })).await.0, StatusCode::OK);
         let dm_env = encrypt_group_message(&dm_secret, &dm_gid, 1, "dev-a1", 1, br#"{"v":1,"text":"private pq dm"}"#).unwrap();
         let (st, dm_out) = call(
             &app,
@@ -2357,7 +2389,7 @@ mod tests {
             &format!("/api/dms/{idb}/messages"),
             Some(&ta),
             json!({
-                "content": serde_json::to_string(&dm_env).unwrap(),
+                "content": signed(&dm_env, &dm_gid),
                 "encryption_version": 1,
                 "e2ee_epoch": 1,
                 "sender_device_id": "dev-a1",
@@ -2883,6 +2915,31 @@ mod tests {
 
         let (_, unr2) = call(&app, "GET", "/api/unreads", Some(&t_bob), Value::Null).await;
         assert!(unr2["channels"].get(&text).is_none(), "acked channel must disappear from unreads snapshot");
+
+        // Force a timestamp tie at the page boundary. An older ack must keep later mentions.
+        let ts = now() + 1;
+        for id in ["cursor-a","cursor-b","cursor-c"] {
+            sqlx::query("INSERT INTO messages(id,channel_id,author_id,content,created_at,mentions_json)
+                VALUES(?,?,?,'mention',?,?)").bind(id).bind(&text).bind(&_id_owner).bind(ts)
+                .bind(json!([id_bob]).to_string()).execute(&state.db).await.unwrap();
+        }
+        let (_,older) = call(&app,"GET",&format!("/api/channels/{text}/messages?before={ts}&before_id=cursor-c&limit=1"),Some(&t_bob),Value::Null).await;
+        assert_eq!(older[0]["id"],"cursor-b");
+        let (_,newer) = call(&app,"GET",&format!("/api/channels/{text}/messages?after={ts}&after_id=cursor-b"),Some(&t_bob),Value::Null).await;
+        assert_eq!(newer[0]["id"],"cursor-c");
+        let ack_url = format!("/api/channels/{text}/ack");
+        assert_eq!(call(&app,"POST",&ack_url,Some(&t_bob),json!({"message_id":"wrong"})).await.0, StatusCode::NOT_FOUND);
+        for id in ["cursor-b","cursor-a"] {
+            assert_eq!(call(&app,"POST",&ack_url,Some(&t_bob),json!({"message_id":id})).await.0, StatusCode::OK);
+        }
+        sqlx::query("CREATE TRIGGER fail_flush BEFORE UPDATE ON read_states BEGIN SELECT RAISE(FAIL, 'test'); END")
+            .execute(&state.db).await.unwrap();
+        assert!(state.acker.flush_to_db(&state.db).await.is_err());
+        sqlx::query("DROP TRIGGER fail_flush").execute(&state.db).await.unwrap();
+        assert_eq!(state.acker.flush_to_db(&state.db).await.unwrap(),1);
+        let (_, snapshot) = call(&app,"GET","/api/unreads",Some(&t_bob),Value::Null).await;
+        assert_eq!(snapshot["channels"][&text]["last_read_message_id"],"cursor-b");
+        assert_eq!(snapshot["channels"][&text]["mentions"],1);
     }
 
     #[tokio::test]
@@ -3041,10 +3098,9 @@ mod tests {
             true,
         )
         .await;
-        assert_eq!(st_trk, StatusCode::OK);
-        assert_eq!(trk_res["track_rejected"], true);
-        let rej_evt: Value = serde_json::from_str(&ws_bob.recv().await.unwrap()).unwrap();
-        assert_eq!(rej_evt["t"], "voice.track_rejected");
+        // No SFU is configured in this test. Never report a successful mute.
+        assert!(st_trk.is_server_error(), "{trk_res}");
+        assert!(ws_bob.try_recv().is_err());
 
         // Crash / disconnect in SFU fires `participant_left` -> removes ghost voice state!
         let (st_left, _) = post_lk_webhook(
@@ -3147,6 +3203,30 @@ mod tests {
         assert_eq!(st_sav_list, StatusCode::OK);
         assert_eq!(sav_hist.as_array().unwrap().len(), 1);
         assert_eq!(sav_hist[0]["reactions"][0]["emoji"], "🔖");
+
+        // Saved attachment scope is distinct, but the message and all links are DMs.
+        for aid in ["saved-a", "saved-b"] {
+            sqlx::query("INSERT INTO attachments(id,uploader_id,filename,mime,size,scope,subscope,scope_id,created_at)
+                VALUES(?1,?2,'doc.txt','text/plain',5,'dm','saved',?2,?3)")
+                .bind(aid).bind(&id_alice).bind(now()).execute(&state.db).await.unwrap();
+        }
+        let save = json!({"content":"both","attachment_ids":["saved-a","saved-b"]});
+        let (one, two) = tokio::join!(
+            call(&app,"POST","/api/saved-messages",Some(&t_alice),save.clone()),
+            call(&app,"POST","/api/saved-messages",Some(&t_alice),save.clone())
+        );
+        assert_ne!(one.0.is_success(),two.0.is_success(),"{one:?} {two:?}");
+        let (_, history) = call(&app,"GET","/api/saved-messages",Some(&t_alice),Value::Null).await;
+        assert_eq!(history.as_array().unwrap().len(),2);
+        assert_eq!(history[1]["attachments"].as_array().unwrap().len(),2);
+        let id = history[1]["id"].as_str().unwrap();
+        let uri = format!("/api/dms/{id_alice}/messages/{id}");
+        let (_, edited) = call(&app,"PATCH",&uri,Some(&t_alice),json!({"content":"both edited"})).await;
+        assert_eq!(edited["attachments"].as_array().unwrap().len(),2);
+        assert_eq!(call(&app,"DELETE",&uri,Some(&t_alice),Value::Null).await.0,StatusCode::OK);
+        let count:i64 = sqlx::query_scalar("SELECT COUNT(*) FROM attachments WHERE id IN ('saved-a','saved-b')")
+            .fetch_one(&state.db).await.unwrap();
+        assert_eq!(count,0);
 
         // 2. Group DMs: Non-friends cannot be added to a Group DM.
         let (st_no_friend, _) = call(
@@ -3490,5 +3570,11 @@ mod tests {
         let (st_new_tok, me_bot) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
         assert_eq!(st_new_tok, StatusCode::OK);
         assert_eq!(me_bot["id"], bot_id);
+        let (refresh, _) = call_as_bot(new_bot_token, "POST", "/api/auth/refresh", Value::Null).await;
+        assert_eq!(refresh, StatusCode::FORBIDDEN);
+        let (deleted, _) = call(&app, "DELETE", &format!("/api/bots/{bot_id}"), Some(&t_owner), Value::Null).await;
+        assert_eq!(deleted, StatusCode::OK);
+        let (revoked, _) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
+        assert_eq!(revoked, StatusCode::UNAUTHORIZED);
     }
 }

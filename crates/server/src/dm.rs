@@ -194,6 +194,8 @@ impl DmMessageRow {
 pub struct DmHistoryQuery {
     before: Option<i64>,
     after: Option<i64>,
+    before_id: Option<String>,
+    after_id: Option<String>,
     nearby: Option<String>,
     limit: Option<i64>,
     q: Option<String>,
@@ -372,12 +374,13 @@ pub async fn list_dm_messages(
         let mut r: Vec<DmMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{DM_MSG_SELECT}
              WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
-               AND m.created_at < ?3 AND m.encryption_version = 0 AND m.content LIKE ?4 ESCAPE '\\'
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?5"
+               AND (m.created_at, m.rowid) < (?3, COALESCE((SELECT rowid FROM dm_messages WHERE id = ?4), 0)) AND m.encryption_version = 0 AND m.content LIKE ?5 ESCAPE '\\'
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?6"
         )))
         .bind(&me)
         .bind(&peer)
         .bind(q.before.unwrap_or(i64::MAX))
+        .bind(&q.before_id)
         .bind(crate::rich::escape_like(term))
         .bind(lim)
         .fetch_all(&s.db)
@@ -388,12 +391,13 @@ pub async fn list_dm_messages(
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{DM_MSG_SELECT}
              WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
-               AND m.created_at > ?3
-             ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?4"
+               AND (m.created_at, m.rowid) > (?3, COALESCE((SELECT rowid FROM dm_messages WHERE id = ?4), 9223372036854775807))
+             ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?5"
         )))
         .bind(&me)
         .bind(&peer)
         .bind(after_ts)
+        .bind(&q.after_id)
         .bind(lim)
         .fetch_all(&s.db)
         .await?
@@ -401,12 +405,13 @@ pub async fn list_dm_messages(
         let mut r: Vec<DmMessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{DM_MSG_SELECT}
              WHERE ((m.sender_id = ?1 AND m.recipient_id = ?2) OR (m.sender_id = ?2 AND m.recipient_id = ?1))
-               AND m.created_at < ?3
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?4"
+               AND (m.created_at, m.rowid) < (?3, COALESCE((SELECT rowid FROM dm_messages WHERE id = ?4), 0))
+             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?5"
         )))
         .bind(&me)
         .bind(&peer)
         .bind(q.before.unwrap_or(i64::MAX))
+        .bind(&q.before_id)
         .bind(lim)
         .fetch_all(&s.db)
         .await?;
@@ -414,7 +419,7 @@ pub async fn list_dm_messages(
         r
     };
     let ids: Vec<String> = rows.iter().map(|r| r.id.clone()).collect();
-    let att_kind = if peer == me { "saved" } else { "dm" };
+    let att_kind = "dm";
     let mut rx_map = crate::rich::load_reactions(&s, true, &ids, &me).await?;
     let mut att_map = crate::uploads::load_message_attachments_map(&s, att_kind, &ids).await?;
     let out = rows
@@ -515,6 +520,7 @@ async fn post_dm_message_inner(
     let created_at = now();
     let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
     let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
+    let mut tx = crate::e2ee::message_write(s, me, &crate::e2ee::dm_group(me, &peer), enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
     sqlx::query(
         "INSERT INTO dm_messages (id, sender_id, recipient_id, content, created_at, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -529,9 +535,10 @@ async fn post_dm_message_inner(
     .bind(enc_ver)
     .bind(e2ee_epoch)
     .bind(&sender_device_id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
-    crate::uploads::link_message_attachments(s, att_kind, &id, &attachments).await?;
+    crate::uploads::link_message_attachments(&mut tx, "dm", &id, &attachments).await?;
+    tx.commit().await?;
     let (sender, sender_avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
             .bind(me)
@@ -554,7 +561,7 @@ async fn post_dm_message_inner(
         e2ee_epoch,
         sender_device_id,
     };
-    crate::unreads::bump_dm_unreads(s, me, &peer, &msg.id, msg.created_at).await;
+    crate::unreads::mark_sent(s, me, "dm", &peer, &msg.id).await;
     s.hub.send(me, "dm.message", &msg).await;
     if !is_saved {
         s.hub.send(&peer, "dm.message", &msg).await;
@@ -592,6 +599,9 @@ pub async fn edit_dm_message(
     .fetch_optional(&s.db)
     .await?;
     let existing = row.ok_or(ApiError::NotFound)?;
+    if b.encryption_version != existing.encryption_version {
+        return Err(ApiError::BadRequest("editing cannot change message encryption"));
+    }
     let max_len = if existing.encryption_version > 0 { 24_000 } else { 4000 };
     if content.is_empty() || content.len() > max_len {
         return Err(ApiError::BadRequest("message size out of range"));
@@ -602,20 +612,22 @@ pub async fn edit_dm_message(
     let edited_at = now();
     let next_epoch = if existing.encryption_version > 0 { b.e2ee_epoch.or(existing.e2ee_epoch) } else { existing.e2ee_epoch };
     let next_dev = if existing.encryption_version > 0 { b.sender_device_id.or(existing.sender_device_id) } else { existing.sender_device_id };
+    let mut tx = crate::e2ee::message_write(&s, &me, &crate::e2ee::dm_group(&me, &peer), existing.encryption_version > 0, next_epoch, next_dev.as_deref(), content).await?;
     sqlx::query("UPDATE dm_messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?")
         .bind(content)
         .bind(edited_at)
         .bind(next_epoch)
         .bind(&next_dev)
         .bind(&msg_id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let (sender, sender_avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
             .bind(&me)
             .fetch_one(&s.db)
             .await?;
-    let att_kind = if peer == me { "saved" } else { "dm" };
+    let att_kind = "dm";
     let mut att_map =
         crate::uploads::load_message_attachments_map(&s, att_kind, std::slice::from_ref(&msg_id)).await?;
     let mut attachments = att_map.remove(&msg_id).unwrap_or_default();
@@ -675,7 +687,7 @@ pub async fn delete_dm_message(
         return Err(ApiError::Forbidden("you can only delete your own messages"));
     }
     sqlx::query("DELETE FROM dm_messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
-    let att_kind = if recipient_id == me && sender_id == me { "saved" } else { "dm" };
+    let att_kind = "dm";
     crate::uploads::cleanup_message_attachments(&s, att_kind, &msg_id, att_id.as_deref()).await;
     let payload = json!({ "id": msg_id, "sender_id": sender_id, "recipient_id": recipient_id });
     s.hub.send(&me, "dm.deleted", &payload).await;

@@ -53,6 +53,7 @@ export function E2eeSecurityModal({
   // Recovery vault state
   const [showRecovery, setShowRecovery] = useState(false);
   const [restoreInput, setRestoreInput] = useState("");
+  const [ticket, setTicket] = useState("");
   const [vaultBusy, setVaultBusy] = useState(false);
 
   const groupState = channel ? e2eeManager.getGroupState(nodeId, channel.id) : null;
@@ -65,8 +66,9 @@ export function E2eeSecurityModal({
     try {
       const list = await e2eeManager.listGuildDevices(nodeId, guild.id);
       setDevices(list);
-    } catch {
-      /* ignore */
+    } catch (err) {
+      setDevices([]);
+      toast(String(err), "error");
     } finally {
       setLoading(false);
     }
@@ -74,7 +76,7 @@ export function E2eeSecurityModal({
 
   useEffect(() => {
     if (open) {
-      void e2eeManager.ensureIdentity();
+      void e2eeManager.ensureIdentity(nodeId).catch(err => toast(String(err), "error"));
       void loadDirectory();
     }
   }, [open, loadDirectory]);
@@ -169,9 +171,7 @@ export function E2eeSecurityModal({
           <div className="e2ee-banner warn">
             <AlertTriangle size={15} strokeWidth={2} />
             <span>
-              <strong>Web Security Notice:</strong> Your messages are post-quantum encrypted against DB/disk leaks, but
-              for maximum defense against an active root-SSH attacker modifying web JS, use the signed{" "}
-              <strong>Tiscord Desktop App</strong>.
+              Your browser stores identity secrets locally. Scripts served by this node can access them. Use a trusted desktop build for OS key storage.
             </span>
           </div>
         )}
@@ -206,8 +206,8 @@ export function E2eeSecurityModal({
                 Voice: <b>LiveKit SFrame 256-bit</b>
               </div>
               <div className="node-card-sub">
-                Engine: <b>{e2ee.nativeCrypto ? "Native Rust (crates/crypto)" : "Audited WebCrypto + @noble/post-quantum"}</b>{" "}
-                · Key Storage: <b>{e2ee.keychainBacked ? "OS Native Keychain" : "Browser Local Storage"}</b>
+                Engine: <b>{e2ee.nativeCrypto ? "Native signing and WebCrypto" : "WebCrypto + @noble/post-quantum"}</b>{" "}
+                · Key Storage: <b>{e2ee.keychainBacked ? "OS Native Keychain" : isDesktop ? "Unavailable" : "Browser Local Storage"}</b>
               </div>
             </div>
 
@@ -263,9 +263,15 @@ export function E2eeSecurityModal({
                   </Button>
                 </div>
                 <p className="set-hint">
-                  Even if an attacker inserts a rogue account into SQLite via SSH, they receive ZERO encryption keys
-                  unless explicitly approved here.
+                  Verify the device fingerprint with its owner before signing an admission.
                 </p>
+                {guild.e2ee_admission_mode === "signed_ticket" && !canManage && (
+                  <div className="srv-upload-row">
+                    <Input placeholder="Single-use ticket from the server owner" value={ticket} onValueChange={setTicket} />
+                    <Button disabled={!ticket.trim()} onClick={() => void e2eeManager.redeemTicket(nodeId, guild.id, ticket.trim())
+                      .then(() => { setTicket(""); void loadDirectory(); }).catch(err => toast(String(err), "error"))}>Redeem</Button>
+                  </div>
+                )}
                 {pendingDevices.length === 0 ? (
                   <p className="set-hint">No pending device admission requests.</p>
                 ) : (
@@ -276,11 +282,16 @@ export function E2eeSecurityModal({
                           <strong>{d.username}</strong> · <small>{d.device_label}</small>
                           <div className="node-card-sub">
                             Fingerprint: <code>{d.fingerprint ?? "unlinked"}</code>
-                            {d.ticket_proof && " · Presented signed invite ticket"}
+                            <div>Device {d.device_id}</div>
                           </div>
                         </div>
                         {canManage && (
                           <div className="node-card-actions">
+                            {guild.e2ee_admission_mode === "signed_ticket" && (
+                              <Button size="sm" onClick={() => void e2eeManager.signAdmission(nodeId, guild.id, d.device_id)
+                                .then(proof => navigator.clipboard.writeText(proof)).then(() => toast("Device ticket copied"))
+                                .catch(err => toast(String(err), "error"))}>Copy signed ticket</Button>
+                            )}
                             <Button
                               size="sm"
                               variant="primary"
@@ -387,7 +398,7 @@ export function E2eeSecurityModal({
             </div>
 
             <div className="node-card">
-              <strong>256-Bit Master Recovery Key (Keep Offline!)</strong>
+              <strong>Master Recovery Key (Keep Offline!)</strong>
               <p className="set-hint">
                 This key encrypts your Zero-Knowledge Vault locally with Argon2id + AES-256-GCM before uploading. The
                 server never sees your Recovery Key and cannot decrypt your backup even with root SSH.
@@ -418,6 +429,14 @@ export function E2eeSecurityModal({
                 <Button size="sm" variant="primary" loading={vaultBusy} icon={<UploadCloud size={14} />} onClick={() => void backupVault()}>
                   Backup Encrypted Vault to Node
                 </Button>
+                <Button size="sm" variant="secondary" onClick={() => void e2eeManager.exportVault(nodeId).then(vault => {
+                  const link = document.createElement("a");
+                  link.href = URL.createObjectURL(new Blob([JSON.stringify(vault)], {type:"application/json"}));
+                  link.download = "tiscord-recovery.json";
+                  link.click();
+                  window.setTimeout(() => URL.revokeObjectURL(link.href), 5000);
+                }).catch(err => toast(String(err), "error"))}>Download encrypted backup</Button>
+                <p className="set-hint">For key-only sign-in, save this file and the recovery key separately. The backup restores your identity. Message history keys stay on this device.</p>
               </div>
             </div>
 
@@ -425,7 +444,7 @@ export function E2eeSecurityModal({
               <strong>Restore Identity on a New Device</strong>
               <div className="srv-upload-row">
                 <Input
-                  placeholder="Paste your 256-bit Recovery Key"
+                  placeholder="Paste your Recovery Key"
                   value={restoreInput}
                   onValueChange={setRestoreInput}
                 />

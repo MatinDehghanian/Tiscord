@@ -1,13 +1,12 @@
 // Sovereign PQ-E2EE State Manager & Unified Cryptographic Identity Controller.
-// - On Tauri Desktop: stores secret keys in OS Native Keychain (Windows Credential Manager / macOS Keychain / Linux Secret Service)
-//   and runs X-Wing / Ed25519 natively in Rust (`crates/crypto`).
+// - On Tauri Desktop, compact secret seeds are stored in the OS keychain. Signing uses Rust.
 // - On Web: runs byte-for-byte compatible `@noble/post-quantum` (`ml_kem768_x25519`) + WebCrypto `AES-256-GCM`.
 import { useSyncExternalStore } from "react";
 import { rgbaToThumbHash } from "thumbhash";
 
 import { type AuthResult, type Guild, nodeApi } from "../api";
 import { onAnyNode } from "../events";
-import { hostLabelOf, nodeManager } from "../nodes";
+import { nodeManager } from "../nodes";
 import { isDesktop, tauri } from "../session";
 import {
   authChallengeMessage,
@@ -53,6 +52,7 @@ export interface LocalIdentityBundle {
   deviceSignPublicB64: string;
   deviceXWingSeedB64: string;
   deviceXWingPublicB64: string;
+  cacheKey: string;
 }
 
 export interface GuildDeviceEntry {
@@ -72,6 +72,10 @@ export interface GuildDeviceEntry {
 }
 
 export interface RosterDevice {
+  xwing_pubkey: string;
+  identity_sig: string;
+  ticket_id?: string | null;
+  ticket_proof?: string | null;
   user_id: string;
   device_id: string;
   sign_pubkey: string;
@@ -94,6 +98,8 @@ export interface DecryptedAttachmentMeta {
 
 export interface InnerMessagePayload {
   v: 1;
+  senderName?: string;
+  threadId?: string;
   text: string;
   attachment?: DecryptedAttachmentMeta | null;
   attachments?: DecryptedAttachmentMeta[];
@@ -101,6 +107,9 @@ export interface InnerMessagePayload {
 }
 
 export interface GroupKeyState {
+  guildId?: string;
+  commitHash: string;
+  rosters: Record<number, RosterDevice[]>;
   groupId: string;
   nodeId: string;
   scope: "text" | "voice" | "dm";
@@ -138,10 +147,9 @@ export interface E2eeSnapshot {
 
 const IDENTITY_LS_KEY = "tiscord.e2ee.identity.v1";
 const KEYCHAIN_ENTRY_ID = "master_identity_bundle_v1";
-const GROUPS_LS_KEY = "tiscord.e2ee.groups.v1";
 const PINNED_GUILDS_LS_KEY = "tiscord.e2ee.pinned_guilds.v1";
 const TRUST_LS_KEY = "tiscord.e2ee.trust.v1";
-const PQ_AUTO_ROTATE_INTERVAL = 50; // PQ3-style automatic X-Wing ratchet every 50 messages!
+const PQ_AUTO_ROTATE_INTERVAL = 50;
 
 function makeId(): string {
   if (typeof crypto !== "undefined" && typeof crypto.randomUUID === "function") {
@@ -160,24 +168,6 @@ function detectDeviceLabel(): string {
   return "Tiscord Web Browser";
 }
 
-function canonicalRosterJson(devices: RosterDevice[]): string {
-  const sorted = [...devices].sort((a, b) => a.device_id.localeCompare(b.device_id));
-  return JSON.stringify(
-    sorted.map((d) => ({
-      device_id: d.device_id,
-      identity_pubkey: d.identity_pubkey ?? null,
-      sign_pubkey: d.sign_pubkey,
-      user_id: d.user_id,
-    })),
-  );
-}
-
-function computeWrapsHash(wraps: Array<{ target_device_id: string; xwing_ct: string; wrapped_secret: string }>): string {
-  const sorted = [...wraps].sort((a, b) => a.target_device_id.localeCompare(b.target_device_id));
-  const canonical = sorted.map((w) => `${w.target_device_id}:${w.xwing_ct}:${w.wrapped_secret}`).join("\n");
-  return sha256Hex(canonical);
-}
-
 export function dmGroupIdFor(uidA: string, uidB: string): string {
   return uidA < uidB ? `dm:${uidA}:${uidB}` : `dm:${uidB}:${uidA}`;
 }
@@ -189,10 +179,12 @@ class E2eeManager {
   private peerTrust: Record<string, PeerTrustRecord> = {};
   private sendCounters = new Map<string, number>();
   private registeredNodes = new Set<string>();
-  private decryptedCache = new Map<string, InnerMessagePayload>(); // `${nodeId}:${msgId}` -> plaintext payload
+  private decryptedCache = new Map<string, {digest: string; payload: InnerMessagePayload}>(); // `${nodeId}:${msgId}` -> plaintext payload
   private listeners = new Set<() => void>();
   private epochListeners = new Set<(nodeId: string, groupId: string, state: GroupKeyState) => void>();
-  private initPromise: Promise<LocalIdentityBundle> | null = null;
+  private profiles = new Map<string, Promise<LocalIdentityBundle>>();
+  private registrations = new Map<string, Promise<void>>();
+  private syncs = new Map<string, Promise<GroupKeyState>>();
 
   private snap: E2eeSnapshot = {
     ready: false,
@@ -216,16 +208,18 @@ class E2eeManager {
       void this.syncGroup(nodeId, d.group_id, d.scope ?? "text", d.guild_id ?? undefined).catch(() => {});
     });
 
-    onAnyNode("e2ee.admission_updated", (d: { guild_id: string; device_id: string; status: string }, nodeId: string) => {
-      if (d?.status === "admitted" && this.bundle?.deviceId === d.device_id) {
-        // Re-sync any cached groups in this guild now that we were admitted.
-        for (const st of this.groups.values()) {
-          if (st.nodeId === nodeId && st.pendingAdmission) {
-            void this.syncGroup(nodeId, st.groupId, st.scope, d.guild_id).catch(() => {});
-          }
-        }
+    const refresh = (d: {guild_id?: string; id?: string}, nodeId: string) => {
+      for (const st of this.groups.values()) {
+        if (st.nodeId !== nodeId || (d.guild_id ? st.guildId !== d.guild_id : st.groupId !== "gdm:" + d.id)) continue;
+        void this.syncGroup(nodeId, st.groupId, st.scope, st.guildId).catch((err) => {
+          st.lastError = String(err);
+          this.emit();
+        });
       }
-    });
+    };
+    for (const event of ["e2ee.admission_updated", "e2ee.device_revoked", "guild.member_left", "guild.member_updated", "guild.roles_updated", "channel.updated", "group.updated"]) {
+      onAnyNode(event, refresh);
+    }
   }
 
   subscribe = (l: () => void) => (this.listeners.add(l), () => this.listeners.delete(l));
@@ -246,13 +240,8 @@ class E2eeManager {
 
   private loadCaches() {
     try {
-      const gRaw = localStorage.getItem(GROUPS_LS_KEY);
-      if (gRaw) {
-        const parsed = JSON.parse(gRaw) as Record<string, GroupKeyState>;
-        for (const [k, v] of Object.entries(parsed)) {
-          if (v && typeof v.groupId === "string") this.groups.set(k, v);
-        }
-      }
+      // Legacy cache lacks authenticated sender rosters and held plaintext keys.
+      // Never load the unauthenticated v1 data into an active session.
       const pRaw = localStorage.getItem(PINNED_GUILDS_LS_KEY);
       if (pRaw) this.pinnedEncryptedGuilds = JSON.parse(pRaw);
       const tRaw = localStorage.getItem(TRUST_LS_KEY);
@@ -262,14 +251,25 @@ class E2eeManager {
     }
   }
 
-  private saveGroups() {
-    try {
-      const obj: Record<string, GroupKeyState> = {};
-      for (const [k, v] of this.groups.entries()) obj[k] = v;
-      localStorage.setItem(GROUPS_LS_KEY, JSON.stringify(obj));
-    } catch {
-      /* ignore quota */
+  private account(nodeId: string): string {
+    return nodeId + ":" + (nodeManager.getNode(nodeId)?.user?.id ?? "signed-out");
+  }
+
+  private async cache(id: LocalIdentityBundle, key: string, value?: unknown) {
+    const raw = localStorage.getItem(key);
+    if (!raw && value === undefined) return null;
+    const aes = await crypto.subtle.importKey("raw", Uint8Array.from(b64uDecode(id.cacheKey)), "AES-GCM", false, ["encrypt","decrypt"]);
+    const enc = new TextEncoder();
+    const additionalData = enc.encode(key);
+    if (value !== undefined) {
+      const iv = Uint8Array.from(randomBytes(12));
+      const ct = await crypto.subtle.encrypt({ name: "AES-GCM", iv, additionalData }, aes, enc.encode(JSON.stringify(value)));
+      localStorage.setItem(key, b64uEncode(iv) + "." + b64uEncode(new Uint8Array(ct)));
+      return;
     }
+    const [iv, ct] = raw!.split(".");
+    const pt = await crypto.subtle.decrypt({ name: "AES-GCM", iv: Uint8Array.from(b64uDecode(iv)), additionalData }, aes, Uint8Array.from(b64uDecode(ct)));
+    return JSON.parse(new TextDecoder().decode(pt));
   }
 
   private savePins() {
@@ -281,129 +281,85 @@ class E2eeManager {
     }
   }
 
-  /** Load or generate local Master Identity + Device PQ keys (OS Keychain on Tauri Desktop). */
-  async ensureIdentity(): Promise<LocalIdentityBundle> {
-    if (this.bundle) return this.bundle;
-    if (this.initPromise) return this.initPromise;
-    this.initPromise = this._loadOrCreateIdentity();
-    try {
-      return await this.initPromise;
-    } finally {
-      this.initPromise = null;
+  private profile(nodeId: string, login = false) {
+    const prefix = "tiscord.e2ee.profile." + nodeId;
+    const uid = nodeManager.getNode(nodeId)?.user?.id;
+    if (login || !uid) {
+      const current = nodeManager.getActiveNodeId();
+      const shared = current && nodeManager.getNode(current)?.token ? localStorage.getItem("tiscord.e2ee.profile." + current) : null;
+      return localStorage.getItem(prefix) ?? shared ?? "default";
     }
+    const key = prefix + "." + uid;
+    let profile = localStorage.getItem(key);
+    if (!profile) {
+      // Password sessions are independent. Key login explicitly maps a shared master.
+      profile = sha256Hex(this.account(nodeId));
+      localStorage.setItem(key, profile);
+    }
+    localStorage.setItem(prefix, profile);
+    return profile;
   }
 
-  private async _loadOrCreateIdentity(): Promise<LocalIdentityBundle> {
-    let nativeCrypto = false;
-    let keychainBacked = false;
-    const t = tauri();
+  async ensureIdentity(nodeId = nodeManager.getActiveNodeId() ?? "", login = false): Promise<LocalIdentityBundle> {
+    const profile = this.profile(nodeId, login);
+    let task = this.profiles.get(profile);
+    if (!task) {
+      task = this.loadProfile(profile);
+      this.profiles.set(profile, task);
+      task.catch(() => this.profiles.delete(profile));
+    }
+    const id = await task;
+    if (nodeId === nodeManager.getActiveNodeId() && this.bundle !== id) this.activate(id);
+    return id;
+  }
 
+  private activate(id: LocalIdentityBundle) {
+    this.bundle = id;
+    this.emit({ ready: true, nativeCrypto: !!tauri(), keychainBacked: !!tauri(), identityPublicB64: id.identityPublicB64,
+      fingerprint: id.fingerprint, deviceId: id.deviceId, recoveryKeySaved: false });
+  }
+
+  private expand(saved: LocalIdentityBundle): LocalIdentityBundle {
+    const master = identityFromSeed(b64uDecode(saved.identitySecretB64));
+    return { ...saved, identityPublicB64: master.publicB64, fingerprint: master.fingerprint,
+      deviceSignPublicB64: identityFromSeed(b64uDecode(saved.deviceSignSecretB64)).publicB64,
+      deviceXWingPublicB64: xwingFromSeed(b64uDecode(saved.deviceXWingSeedB64)).publicB64,
+      cacheKey: saved.cacheKey || b64uEncode(randomBytes(32)), deviceLabel: detectDeviceLabel() };
+  }
+
+  private async loadProfile(profile: string) {
+    const suffix = profile === "default" ? "" : "." + profile;
+    const t = tauri();
+    const saved = (await t?.core.invoke<string | null>("crypto_keychain_get", { key: KEYCHAIN_ENTRY_ID + suffix }))
+      ?? localStorage.getItem(IDENTITY_LS_KEY + suffix);
+    const id = saved ? this.expand(JSON.parse(saved)) : this.expand({
+      identitySecretB64: generateIdentityKeypair().secretB64, recoveryKey: generateRecoveryKey(), deviceId: makeId(),
+      deviceSignSecretB64: generateIdentityKeypair().secretB64, deviceXWingSeedB64: generateXWingKeypair().seedB64,
+    } as LocalIdentityBundle);
+    await this.persistBundle(id, profile);
+    const legacy = profile === "default" && localStorage.getItem("tiscord.e2ee.groups.v1");
+    if (legacy && saved) {
+      // Archive legacy keys without treating the old roster format as authenticated.
+      await this.cache(id, "tiscord.e2ee.archive." + id.deviceId, legacy);
+      localStorage.removeItem("tiscord.e2ee.groups.v1");
+    }
+    return id;
+  }
+
+  private async persistBundle(id: LocalIdentityBundle, profile: string) {
+    // Public keys are derived. Only the compact seeds fit Windows Credential Manager.
+    const { identitySecretB64, recoveryKey, deviceId, deviceSignSecretB64, deviceXWingSeedB64, cacheKey } = id;
+    const serialized = JSON.stringify({ identitySecretB64, recoveryKey, deviceId, deviceSignSecretB64, deviceXWingSeedB64, cacheKey });
+    const suffix = profile === "default" ? "" : "." + profile;
+    const t = tauri();
     if (t) {
-      try {
-        const st = await t.core.invoke<{ native_crypto: boolean; keychain_available: boolean }>("crypto_native_status");
-        nativeCrypto = Boolean(st?.native_crypto);
-        keychainBacked = Boolean(st?.keychain_available);
-        if (keychainBacked) {
-          const saved = await t.core.invoke<string | null>("crypto_keychain_get", { key: KEYCHAIN_ENTRY_ID });
-          if (saved) {
-            const parsed = JSON.parse(saved) as LocalIdentityBundle;
-            if (parsed?.identitySecretB64 && parsed?.deviceXWingSeedB64) {
-              this.bundle = parsed;
-              this.emit({
-                ready: true,
-                nativeCrypto,
-                keychainBacked,
-                identityPublicB64: parsed.identityPublicB64,
-                fingerprint: parsed.fingerprint,
-                deviceId: parsed.deviceId,
-              });
-              return parsed;
-            }
-          }
-        }
-      } catch {
-        /* fallback to local storage if OS keychain unavailable */
-      }
-    }
-
-    try {
-      const raw = localStorage.getItem(IDENTITY_LS_KEY);
-      if (raw) {
-        const parsed = JSON.parse(raw) as LocalIdentityBundle;
-        if (parsed?.identitySecretB64 && parsed?.deviceXWingSeedB64) {
-          this.bundle = parsed;
-          this.emit({
-            ready: true,
-            nativeCrypto,
-            keychainBacked,
-            identityPublicB64: parsed.identityPublicB64,
-            fingerprint: parsed.fingerprint,
-            deviceId: parsed.deviceId,
-          });
-          return parsed;
-        }
-      }
-    } catch {
-      /* regenerate below */
-    }
-
-    // Generate brand-new Master Identity (Ed25519) + Device Signing Key + X-Wing PQ KEM keypair.
-    let master: { secretB64: string; publicB64: string; fingerprint: string };
-    let devSign: { secretB64: string; publicB64: string };
-    let devXWing: { seedB64: string; publicB64: string };
-
-    if (t && nativeCrypto) {
-      const m = await t.core.invoke<{ secret_b64: string; public_b64: string; fingerprint: string }>("crypto_generate_identity");
-      const ds = await t.core.invoke<{ secret_b64: string; public_b64: string }>("crypto_generate_identity");
-      const dx = await t.core.invoke<{ seed_b64: string; public_b64: string }>("crypto_generate_xwing");
-      master = { secretB64: m.secret_b64, publicB64: m.public_b64, fingerprint: m.fingerprint };
-      devSign = { secretB64: ds.secret_b64, publicB64: ds.public_b64 };
-      devXWing = { seedB64: dx.seed_b64, publicB64: dx.public_b64 };
+      const key = KEYCHAIN_ENTRY_ID + suffix;
+      await t.core.invoke("crypto_keychain_set", { key, value: serialized });
+      if (await t.core.invoke("crypto_keychain_get", { key }) !== serialized) throw new Error("Cannot verify OS key storage");
+      localStorage.removeItem(IDENTITY_LS_KEY + suffix);
     } else {
-      master = generateIdentityKeypair();
-      devSign = generateIdentityKeypair();
-      devXWing = generateXWingKeypair();
+      localStorage.setItem(IDENTITY_LS_KEY + suffix, serialized);
     }
-
-    const bundle: LocalIdentityBundle = {
-      identitySecretB64: master.secretB64,
-      identityPublicB64: master.publicB64,
-      fingerprint: master.fingerprint,
-      recoveryKey: generateRecoveryKey(),
-      deviceId: makeId(),
-      deviceLabel: detectDeviceLabel(),
-      deviceSignSecretB64: devSign.secretB64,
-      deviceSignPublicB64: devSign.publicB64,
-      deviceXWingSeedB64: devXWing.seedB64,
-      deviceXWingPublicB64: devXWing.publicB64,
-    };
-
-    await this.persistBundle(bundle, keychainBacked);
-    this.bundle = bundle;
-    this.emit({
-      ready: true,
-      nativeCrypto,
-      keychainBacked,
-      identityPublicB64: bundle.identityPublicB64,
-      fingerprint: bundle.fingerprint,
-      deviceId: bundle.deviceId,
-    });
-    return bundle;
-  }
-
-  private async persistBundle(bundle: LocalIdentityBundle, useKeychain: boolean) {
-    const serialized = JSON.stringify(bundle);
-    const t = tauri();
-    if (t && useKeychain) {
-      try {
-        await t.core.invoke("crypto_keychain_set", { key: KEYCHAIN_ENTRY_ID, value: serialized });
-        localStorage.removeItem(IDENTITY_LS_KEY);
-        return;
-      } catch {
-        /* fallback */
-      }
-    }
-    localStorage.setItem(IDENTITY_LS_KEY, serialized);
   }
 
   getRecoveryKey(): string | null {
@@ -428,48 +384,45 @@ class E2eeManager {
 
   // ---------- Unified Cryptographic Identity Auth (Zero-SPOF Multi-Node) ----------
 
-  async authenticateNodeWithKey(nodeId: string, preferredUsername?: string): Promise<AuthResult> {
-    const id = await this.ensureIdentity();
+  private async challenge(nodeId: string, id: LocalIdentityBundle, linkUser?: string) {
+    if (!nodeManager.getNode(nodeId)?.serverNodeId) await nodeManager.refreshNodeInfo(nodeId);
     const node = nodeManager.getNode(nodeId);
-    if (!node) throw new Error("Node not found");
-    const host = hostLabelOf(node.url);
-
+    if (!node?.serverNodeId) throw new Error("Verify the node before signing in");
+    const host = new URL(node.activeUrl || node.url).origin;
     const ch = await nodeApi<{ nonce: string; node_id: string; host: string; expires_at: number }>(
-      nodeId,
-      "/auth/key/challenge",
-      "POST",
-      { identity_pubkey: id.identityPublicB64, host },
-    );
-    const msg = authChallengeMessage(ch.node_id, ch.host, ch.nonce, ch.expires_at);
-    const signature = await this.signEd25519(id.identitySecretB64, msg);
+      nodeId, "/auth/key/challenge", "POST", { identity_pubkey: id.identityPublicB64, host });
+    const now = Math.floor(Date.now() / 1000);
+    if (ch.node_id !== node.serverNodeId || ch.host !== host || !/^[a-zA-Z0-9_-]{32}$/.test(ch.nonce)
+      || !Number.isSafeInteger(ch.expires_at) || ch.expires_at < now || ch.expires_at > now + 180) {
+      throw new Error("Key challenge does not match the selected node or origin");
+    }
+    const domain = linkUser ? host + "\nlink:" + linkUser : host;
+    const msg = authChallengeMessage(node.serverNodeId, domain, ch.nonce, ch.expires_at);
+    return { nonce: ch.nonce, signature: await this.signEd25519(id.identitySecretB64, msg) };
+  }
+
+  async authenticateNodeWithKey(nodeId: string, preferredUsername?: string): Promise<AuthResult> {
+    const id = await this.ensureIdentity(nodeId, true);
+    const { nonce, signature } = await this.challenge(nodeId, id);
     const res = await nodeApi<AuthResult>(nodeId, "/auth/key/verify", "POST", {
       identity_pubkey: id.identityPublicB64,
-      nonce: ch.nonce,
-      signature,
+      nonce, signature,
       preferred_username: preferredUsername?.trim() || undefined,
     });
+    localStorage.setItem("tiscord.e2ee.profile." + nodeId + "." + res.user.id, this.profile(nodeId, true));
     nodeManager.setNodeAuth(nodeId, res.token, res.user);
-    await this.ensureDeviceRegistered(nodeId, res.user.id).catch(() => {});
+    await this.ensureDeviceRegistered(nodeId, res.user.id);
     return res;
   }
 
   async linkIdentityToNode(nodeId: string): Promise<void> {
-    const id = await this.ensureIdentity();
+    const id = await this.ensureIdentity(nodeId);
     const node = nodeManager.getNode(nodeId);
-    if (!node?.token || !node.user) return;
-    const host = hostLabelOf(node.url);
-
-    const ch = await nodeApi<{ nonce: string; node_id: string; host: string; expires_at: number }>(
-      nodeId,
-      "/auth/key/challenge",
-      "POST",
-      { identity_pubkey: id.identityPublicB64, host },
-    );
-    const msg = authChallengeMessage(ch.node_id, ch.host, ch.nonce, ch.expires_at);
-    const signature = await this.signEd25519(id.identitySecretB64, msg);
+    if (!node?.token || !node.user) throw new Error("Sign in first");
+    const { nonce, signature } = await this.challenge(nodeId, id, node.user.id);
     await nodeApi(nodeId, "/auth/key/link", "POST", {
       identity_pubkey: id.identityPublicB64,
-      nonce: ch.nonce,
+      nonce,
       signature,
     });
   }
@@ -478,14 +431,29 @@ class E2eeManager {
   async ensureDeviceRegistered(nodeId: string, explicitUserId?: string): Promise<void> {
     const node = nodeManager.getNode(nodeId);
     const userId = explicitUserId ?? node?.user?.id;
-    if (!node?.token || !userId) return;
+    if (!node?.token || !userId || userId !== node.user?.id) throw new Error("Missing authenticated session");
     const regKey = `${nodeId}:${userId}`;
     if (this.registeredNodes.has(regKey)) return;
 
-    const id = await this.ensureIdentity();
-    // Try linking Master Identity silently if not already linked (ignore 409 if account already has another key).
-    await this.linkIdentityToNode(nodeId).catch(() => {});
+    const pending = this.registrations.get(regKey);
+    if (pending) return pending;
+    const task = this.register(nodeId, userId, regKey);
+    this.registrations.set(regKey, task);
+    try { await task; } finally { this.registrations.delete(regKey); }
+  }
 
+  private async register(nodeId: string, userId: string, regKey: string) {
+    let id = await this.ensureIdentity(nodeId);
+    const own = await nodeApi<{identity_pubkey: string | null}>(nodeId, "/e2ee/users/" + userId + "/devices");
+    if (!own.identity_pubkey) await this.linkIdentityToNode(nodeId);
+    else if (own.identity_pubkey !== id.identityPublicB64) {
+      // Migrate the original installation-wide identity only if the node has already linked it.
+      const legacy = await this.loadProfile("default");
+      if (legacy.identityPublicB64 !== own.identity_pubkey) throw new Error("Restore the identity already linked to this account");
+      localStorage.setItem("tiscord.e2ee.profile." + nodeId + "." + userId, "default");
+      id = await this.ensureIdentity(nodeId);
+    }
+    if (regKey !== this.account(nodeId)) throw new Error("Account changed");
     const bindMsg = deviceBindingMessage(userId, id.deviceId, id.deviceSignPublicB64, id.deviceXWingPublicB64);
     const identitySig = await this.signEd25519(id.identitySecretB64, bindMsg);
 
@@ -497,34 +465,36 @@ class E2eeManager {
       identity_sig: identitySig,
     });
 
-    // Upload a small pool of one-time signed X-Wing KeyPackages.
+    await this.replenish(nodeId, id, 8);
+    this.registeredNodes.add(regKey);
+  }
+
+  private async replenish(nodeId: string, id: LocalIdentityBundle, count: number) {
     const packages = [];
-    for (let i = 0; i < 5; i++) {
+    for (let i = 0; i < count; i++) {
       const kpId = makeId();
       const xw = generateXWingKeypair();
-      const sig = await this.signEd25519(
-        id.deviceSignSecretB64,
-        keyPackageMessage(kpId, id.deviceId, CIPHERSUITE_ID, xw.publicB64),
-      );
-      packages.push({ id: kpId, xwing_pubkey: xw.publicB64, signature: sig });
+      const signature = await this.signEd25519(id.deviceSignSecretB64, keyPackageMessage(kpId, id.deviceId, CIPHERSUITE_ID, xw.publicB64));
+      await this.cache(id, "tiscord.prekey." + kpId, xw.seedB64);
+      packages.push({ id: kpId, xwing_pubkey: xw.publicB64, signature });
     }
-    await nodeApi(nodeId, "/e2ee/key-packages", "POST", { device_id: id.deviceId, packages }).catch(() => {});
-    this.registeredNodes.add(regKey);
+    await nodeApi(nodeId, "/e2ee/key-packages", "POST", { device_id: id.deviceId, packages });
   }
 
   // ---------- Zero-Knowledge Encrypted Recovery Vault ----------
 
-  async backupVaultToNode(nodeId: string, customRecoveryKey?: string): Promise<void> {
-    const id = await this.ensureIdentity();
+  async exportVault(nodeId: string, customRecoveryKey?: string): Promise<EncryptedVault> {
+    const id = await this.ensureIdentity(nodeId);
     const rk = (customRecoveryKey ?? id.recoveryKey).trim();
     const payload = JSON.stringify({
-      v: 1,
+      v: 2,
       identitySecretB64: id.identitySecretB64,
-      deviceId: id.deviceId,
-      deviceSignSecretB64: id.deviceSignSecretB64,
-      deviceXWingSeedB64: id.deviceXWingSeedB64,
     });
-    const vault = await encryptRecoveryVault(rk, payload);
+    return encryptRecoveryVault(rk, payload);
+  }
+
+  async backupVaultToNode(nodeId: string, customRecoveryKey?: string): Promise<void> {
+    const vault = await this.exportVault(nodeId, customRecoveryKey);
     await nodeApi(nodeId, "/me/vault", "PUT", {
       kdf_params: JSON.stringify(vault.kdf),
       encrypted_vault: vault.ciphertext_b64,
@@ -544,30 +514,41 @@ class E2eeManager {
       kdf: JSON.parse(res.kdf_params),
       ciphertext_b64: res.encrypted_vault,
     };
+    await this.importVault(nodeId, vault, recoveryKey);
+  }
+
+  async importVault(nodeId: string, vault: EncryptedVault, recoveryKey: string) {
     const json = await decryptRecoveryVault(recoveryKey, vault);
-    const parsed = JSON.parse(json) as {
-      identitySecretB64: string;
-      deviceId: string;
-      deviceSignSecretB64: string;
-      deviceXWingSeedB64: string;
-    };
+    const parsed = JSON.parse(json) as { identitySecretB64: string };
     const master = identityFromSeed(b64uDecode(parsed.identitySecretB64));
-    const devSign = identityFromSeed(b64uDecode(parsed.deviceSignSecretB64));
-    const devXWing = xwingFromSeed(b64uDecode(parsed.deviceXWingSeedB64));
+    // A restore is a new device. Never reuse the old device's one-time package queue.
+    const devSign = generateIdentityKeypair();
+    const devXWing = generateXWingKeypair();
     const restored: LocalIdentityBundle = {
       identitySecretB64: master.secretB64,
       identityPublicB64: master.publicB64,
       fingerprint: master.fingerprint,
       recoveryKey: recoveryKey.trim(),
-      deviceId: parsed.deviceId,
+      cacheKey: b64uEncode(randomBytes(32)),
+      deviceId: makeId(),
       deviceLabel: detectDeviceLabel(),
       deviceSignSecretB64: devSign.secretB64,
       deviceSignPublicB64: devSign.publicB64,
       deviceXWingSeedB64: devXWing.seedB64,
       deviceXWingPublicB64: devXWing.publicB64,
     };
-    await this.persistBundle(restored, this.snap.keychainBacked);
-    this.bundle = restored;
+    const profile = sha256Hex("restored:" + restored.deviceId);
+    const node = nodeManager.getNode(nodeId);
+    if (node?.user) {
+      const own = await nodeApi<{identity_pubkey: string}>(nodeId, "/e2ee/users/" + node.user.id + "/devices");
+      if (own.identity_pubkey !== restored.identityPublicB64) throw new Error("Vault belongs to a different account");
+    }
+    await this.persistBundle(restored, profile);
+    this.profiles.set(profile, Promise.resolve(restored));
+    localStorage.setItem("tiscord.e2ee.profile." + nodeId, profile);
+    if (node?.user) localStorage.setItem("tiscord.e2ee.profile." + nodeId + "." + node.user.id, profile);
+    this.clearSession(nodeId);
+    this.activate(restored);
     this.registeredNodes.clear();
     this.emit({
       ready: true,
@@ -617,7 +598,7 @@ class E2eeManager {
 
   observePeerIdentity(nodeId: string, userId: string, identityPubkey: string | null, fingerprint: string | null) {
     if (!identityPubkey || !fingerprint) return;
-    const key = `${nodeId}:${userId}`;
+    const key = this.account(nodeId) + ":" + userId;
     const prev = this.peerTrust[key];
     if (!prev) {
       this.peerTrust[key] = {
@@ -648,7 +629,7 @@ class E2eeManager {
   }
 
   markPeerVerified(nodeId: string, userId: string) {
-    const key = `${nodeId}:${userId}`;
+    const key = this.account(nodeId) + ":" + userId;
     if (!this.peerTrust[key]) return;
     this.peerTrust[key] = { ...this.peerTrust[key], verified: true, changedWarning: false };
     const alerts = { ...this.snap.peerKeyAlerts };
@@ -658,7 +639,7 @@ class E2eeManager {
   }
 
   getPeerTrust(nodeId: string, userId: string): PeerTrustRecord | null {
-    return this.peerTrust[`${nodeId}:${userId}`] ?? null;
+    return this.peerTrust[this.account(nodeId) + ":" + userId] ?? null;
   }
 
   getSafetyNumberWith(peerIdentityPubkey: string): string | null {
@@ -668,362 +649,296 @@ class E2eeManager {
 
   // ---------- PQ-E2EE Group Epoch Synchronization & Rotation ----------
 
+  private groupKey(nodeId: string, groupId: string) {
+    return this.account(nodeId) + ":" + groupId;
+  }
+
   getGroupState(nodeId: string, groupId: string): GroupKeyState | null {
-    return this.groups.get(`${nodeId}:${groupId}`) ?? null;
+    return this.groups.get(this.groupKey(nodeId, groupId)) ?? null;
+  }
+
+  requiresEncryption(nodeId: string, guildId?: string) {
+    return !!guildId && !!this.pinnedEncryptedGuilds[nodeId + ":" + guildId];
   }
 
   async requestGuildAdmission(nodeId: string, guildId: string): Promise<string> {
     await this.ensureDeviceRegistered(nodeId);
-    const id = await this.ensureIdentity();
-    let ticket: string | null = null;
-    try {
-      ticket = sessionStorage.getItem(`tiscord.e2ee_ticket.${guildId}`);
-    } catch { /* ignore */ }
-    const res = await nodeApi<{ status: string }>(nodeId, `/guilds/${guildId}/e2ee/admission`, "POST", {
-      device_id: id.deviceId,
-      ticket_proof: ticket ?? undefined,
-    });
+    const id = await this.ensureIdentity(nodeId);
+    const res = await nodeApi<{status: string}>(nodeId, "/guilds/" + guildId + "/e2ee/admission", "POST", {device_id: id.deviceId});
+    const key = "tiscord.e2ee_ticket." + guildId;
+    const ticket = sessionStorage.getItem(key);
+    if (res.status === "pending" && ticket) {
+      sessionStorage.removeItem(key);
+      await this.redeemTicket(nodeId, guildId, ticket);
+      return "admitted";
+    }
     return res.status;
   }
 
-  async listGuildDevices(nodeId: string, guildId: string): Promise<GuildDeviceEntry[]> {
-    const rows = await nodeApi<GuildDeviceEntry[]>(nodeId, `/guilds/${guildId}/e2ee/devices`);
-    for (const r of rows) {
-      this.observePeerIdentity(nodeId, r.user_id, r.identity_pubkey, r.fingerprint);
+  async redeemTicket(nodeId: string, guildId: string, proof: string) {
+    const id = await this.ensureIdentity(nodeId);
+    await nodeApi(nodeId, "/guilds/" + guildId + "/e2ee/admissions/" + id.deviceId, "POST", { approve: true, proof });
+  }
+
+  private admissionMessage(guildId: string, d: RosterDevice) {
+    return ["tiscord-admit-v1", guildId, d.ticket_id, d.user_id, d.device_id, d.identity_pubkey, d.identity_sig].join("\n");
+  }
+
+  private checkIdentity(nodeId: string, uid: string, master: string | null, enforce = true) {
+    if (!master || b64uDecode(master).length !== 32) throw new Error("Missing master key");
+    const fp = sha256Hex(b64uDecode(master)).slice(0, 32);
+    this.observePeerIdentity(nodeId, uid, master, fp);
+    const trust = this.getPeerTrust(nodeId, uid);
+    if (enforce && (!trust || trust.changedWarning || trust.identityPubkey !== master)) {
+      throw new Error("Verify the changed identity before sending keys");
     }
+  }
+
+  private verifyDevice(nodeId: string, d: RosterDevice, enforce = true) {
+    const msg = deviceBindingMessage(d.user_id, d.device_id, d.sign_pubkey, d.xwing_pubkey);
+    if (!d.identity_pubkey || !ed25519Verify(d.identity_pubkey, msg, d.identity_sig)) throw new Error("Invalid device binding");
+    this.checkIdentity(nodeId, d.user_id, d.identity_pubkey, enforce);
+  }
+
+  private async owner(nodeId: string, guildId: string) {
+    const node = nodeManager.getNode(nodeId);
+    const uid = node?.cachedGuilds.find(g => g.id === guildId)?.owner_id;
+    if (!uid) throw new Error("Guild owner identity unavailable");
+    const key = "tiscord.owner." + nodeId + "." + guildId;
+    const known = localStorage.getItem(key);
+    if (known && known !== uid) throw new Error("Guild owner changed. Verify ownership before sharing keys");
+    const master = uid === node?.user?.id ? (await this.ensureIdentity(nodeId)).identityPublicB64
+      : (await nodeApi<{identity_pubkey: string}>(nodeId, "/e2ee/users/" + uid + "/devices")).identity_pubkey;
+    this.checkIdentity(nodeId, uid, master);
+    localStorage.setItem(key, uid);
+    return { uid, master };
+  }
+
+  private verifyRoster(nodeId: string, roster: RosterDevice[], guildId: string | undefined, owner: {uid: string; master: string} | null) {
+    if (!roster.length || new Set(roster.map(d => d.device_id)).size !== roster.length) throw new Error("Invalid epoch roster");
+    for (const d of roster) {
+      this.verifyDevice(nodeId, d);
+      if (guildId && (!owner || (d.user_id === owner.uid ? owner.master !== d.identity_pubkey :
+          !d.ticket_id || !d.ticket_proof || !ed25519Verify(owner.master, this.admissionMessage(guildId, d), d.ticket_proof)))) {
+        throw new Error("Missing or invalid guild owner admission");
+      }
+    }
+  }
+
+  async listGuildDevices(nodeId: string, guildId: string, groupId?: string): Promise<GuildDeviceEntry[]> {
+    const query = groupId ? "?group_id=" + encodeURIComponent(groupId) : "";
+    const rows = await nodeApi<GuildDeviceEntry[]>(nodeId, "/guilds/" + guildId + "/e2ee/devices" + query);
+    for (const r of rows) this.verifyDevice(nodeId, r, !!groupId);
     return rows;
   }
 
-  /** Sync all commits for `groupId`, verify Ed25519 signatures, and decapsulate X-Wing epoch secrets. */
-  async syncGroup(
-    nodeId: string,
-    groupId: string,
-    scope: "text" | "voice" | "dm",
-    guildId?: string,
-  ): Promise<GroupKeyState> {
-    await this.ensureDeviceRegistered(nodeId);
-    const id = await this.ensureIdentity();
-    const mapKey = `${nodeId}:${groupId}`;
-    let st: GroupKeyState = this.groups.get(mapKey) ?? {
-      groupId,
-      nodeId,
-      scope,
-      currentEpoch: 0,
-      rosterHash: "",
-      roster: [],
-      verificationCode: "",
-      epochs: {},
-      messagesSinceRotate: 0,
-      lastError: null,
-      pendingAdmission: false,
-    };
+  async signAdmission(nodeId: string, guildId: string, deviceId: string) {
+    const target = (await this.listGuildDevices(nodeId, guildId)).find(d => d.device_id === deviceId && d.admission_status === "pending");
+    if (!target?.ticket_id) throw new Error("No pending admission");
+    this.verifyDevice(nodeId, target);
+    const id = await this.ensureIdentity(nodeId);
+    return this.signEd25519(id.identitySecretB64, this.admissionMessage(guildId, target));
+  }
 
-    const res = await nodeApi<{
-      exists: boolean;
-      epoch: number;
-      roster_hash?: string;
-      commits: Array<{
-        id: string;
-        epoch: number;
-        committer_user_id: string;
-        committer_device_id: string;
-        prev_epoch_hash: string;
-        roster_json: string;
-        roster_hash: string;
-        wraps_hash: string;
-        signature: string;
-        xwing_ct: string | null;
-        wrapped_secret: string | null;
-      }>;
-    }>(nodeId, `/e2ee/groups/${encodeURIComponent(groupId)}/state?device_id=${encodeURIComponent(id.deviceId)}&since_epoch=${st.currentEpoch}`);
+  async syncGroup(nodeId: string, groupId: string, scope: GroupKeyState["scope"], guildId?: string) {
+    const key = this.groupKey(nodeId, groupId);
+    const pending = this.syncs.get(key);
+    if (pending) return pending;
+    const task = this.readGroup(nodeId, groupId, scope, guildId);
+    this.syncs.set(key, task);
+    try { return await task; } finally { this.syncs.delete(key); }
+  }
 
-    if (!res.exists) {
-      // Brand-new encrypted group! Try initializing Epoch 1 if we are admitted (e.g. Owner or DM peer).
-      if (scope === "dm" || (guildId && (await this.requestGuildAdmission(nodeId, guildId)) === "admitted")) {
-        return this.commitNewEpoch(nodeId, groupId, scope, guildId, false);
-      }
-      st = { ...st, pendingAdmission: true, lastError: "Waiting for an admin to verify and admit your device key." };
-      this.groups.set(mapKey, st);
+  private async publishState(id: LocalIdentityBundle, key: string, st: GroupKeyState) {
+    if (key !== this.groupKey(st.nodeId, st.groupId)) throw new Error("Account changed");
+    const old = this.groups.get(key);
+    if (old?.currentEpoch === st.currentEpoch && old.commitHash !== st.commitHash) throw new Error("Conflicting epoch");
+    if (old && old.currentEpoch > st.currentEpoch) throw new Error("Stale group state");
+    // Retain a bounded encrypted history. A restored device has no access to this cache.
+    for (const epoch of Object.keys(st.epochs).map(Number)) {
+      if (epoch <= st.currentEpoch - 64) { delete st.epochs[epoch]; delete st.rosters[epoch]; }
+    }
+    await this.cache(id, "tiscord.epochs." + id.deviceId + "." + key, st);
+    this.groups.set(key, st);
+    if (old?.currentEpoch !== st.currentEpoch || old.pendingAdmission !== st.pendingAdmission || old.verificationCode !== st.verificationCode) {
       this.emit();
+      if (!st.pendingAdmission) this.epochListeners.forEach(fn => fn(st.nodeId, st.groupId, st));
+    }
+  }
+
+  private async readGroup(
+    nodeId: string, groupId: string, scope: GroupKeyState["scope"], guildId?: string, retry = true,
+  ): Promise<GroupKeyState> {
+    const mapKey = this.groupKey(nodeId, groupId);
+    await this.ensureDeviceRegistered(nodeId);
+    const id = await this.ensureIdentity(nodeId);
+    const previous: GroupKeyState | undefined = this.groups.get(mapKey) ??
+      await this.cache(id, "tiscord.epochs." + id.deviceId + "." + mapKey);
+    let st: GroupKeyState = previous ?? {
+      groupId, nodeId, scope, guildId, currentEpoch: 0, rosterHash: "", commitHash: "", roster: [], rosters: {},
+      verificationCode: "", epochs: {}, messagesSinceRotate: 0, lastError: null, pendingAdmission: false,
+    };
+    if (scope !== "dm" && (!guildId || this.getDowngradeAlert(nodeId, guildId))) throw new Error("Cannot verify guild encryption");
+    if (scope !== "dm" && guildId && await this.requestGuildAdmission(nodeId, guildId) !== "admitted") {
+      st = { ...st, pendingAdmission: true, lastError: "Waiting for owner approval." };
+      await this.publishState(id, mapKey, st);
       return st;
     }
-
-    let updated = false;
+    const res = await nodeApi<{
+      exists: boolean; epoch: number; devices: string[];
+      commits: Array<{
+        epoch: number; committer_user_id: string; committer_device_id: string; prev_epoch_hash: string;
+        roster_json: string; roster_hash: string; wraps_hash: string; signature: string;
+        xwing_ct: string | null; wrapped_secret: string | null; package_id: string | null; wrap_proofs: string;
+      }>;
+    }>(nodeId, "/e2ee/groups/" + encodeURIComponent(groupId) + "/state?device_id=" + encodeURIComponent(id.deviceId) + "&since_epoch=" + st.currentEpoch);
+    if (res.epoch < st.currentEpoch || (!res.exists && st.currentEpoch)) throw new Error("Epoch rollback detected");
+    const owner = guildId && res.commits.length ? await this.owner(nodeId, guildId) : null;
+    const consumed: string[] = [];
     for (const c of res.commits) {
-      // 1. Verify roster integrity.
-      const computedRosterHash = sha256Hex(c.roster_json);
-      if (computedRosterHash !== c.roster_hash) {
-        st = { ...st, lastError: `Commit epoch ${c.epoch} failed roster integrity check` };
-        continue;
+      if (c.epoch !== st.currentEpoch + 1 || c.prev_epoch_hash !== st.commitHash ||
+          sha256Hex(c.roster_json) !== c.roster_hash || sha256Hex(c.wrap_proofs) !== c.wraps_hash) {
+        throw new Error("Invalid epoch chain or key manifest");
       }
-      let roster: RosterDevice[] = [];
-      try {
-        roster = JSON.parse(c.roster_json) as RosterDevice[];
-      } catch {
-        continue;
+      const roster = JSON.parse(c.roster_json) as RosterDevice[];
+      this.verifyRoster(nodeId, roster, guildId, owner);
+      const signer = roster.find(r => r.device_id === c.committer_device_id && r.user_id === c.committer_user_id);
+      const prior = st.roster.find(r => r.device_id === c.committer_device_id);
+      const hdr = commitHeaderMessage(groupId, c.epoch, c.prev_epoch_hash, c.roster_hash, c.wraps_hash, c.committer_user_id, c.committer_device_id);
+      if (!signer || (prior && prior.sign_pubkey !== signer.sign_pubkey) ||
+          (!prior && st.currentEpoch && !guildId && !st.roster.some(r => r.identity_pubkey === signer.identity_pubkey)) ||
+          !ed25519Verify(prior?.sign_pubkey ?? signer.sign_pubkey, hdr, c.signature)) {
+        throw new Error("Untrusted epoch signer");
       }
-
-      // 2. Verify committer's Ed25519 signature using their public key from the roster (or prior roster).
-      const committerDev =
-        roster.find((r) => r.device_id === c.committer_device_id) ??
-        st.roster.find((r) => r.device_id === c.committer_device_id);
-      if (committerDev) {
-        const hdr = commitHeaderMessage(
-          groupId,
-          c.epoch,
-          c.prev_epoch_hash,
-          c.roster_hash,
-          c.wraps_hash,
-          c.committer_user_id,
-          c.committer_device_id,
-        );
-        if (!ed25519Verify(committerDev.sign_pubkey, hdr, c.signature)) {
-          st = { ...st, lastError: `SECURITY ALERT: Epoch ${c.epoch} has an invalid Ed25519 commit signature!` };
-          continue;
+      if (groupId.startsWith("dm:") && roster.some(r => !groupId.split(":").slice(1).includes(r.user_id))) throw new Error("Invalid DM participant");
+      if (groupId.startsWith("saved:") && roster.some(r => groupId !== "saved:" + r.user_id)) throw new Error("Invalid saved-message participant");
+      const mine = roster.find(r => r.device_id === id.deviceId);
+      const proofs = c.wrap_proofs.split("\n");
+      if (proofs.length !== roster.length || proofs.some((p,i) => p.split(":")[0] !== roster[i].device_id)) throw new Error("Invalid wrap recipients");
+      let secret: Uint8Array | undefined;
+      if (mine !== undefined) {
+        if (mine.identity_pubkey !== id.identityPublicB64 || mine.user_id !== nodeManager.getNode(nodeId)?.user?.id ||
+            !c.xwing_ct || !c.wrapped_secret || !proofs.includes([id.deviceId, c.package_id ?? "", sha256Hex(c.xwing_ct + ":" + c.wrapped_secret)].join(":"))) {
+          throw new Error("Missing or modified device wrap");
+        }
+        const seed: string | null = c.package_id ? await this.cache(id, "tiscord.prekey." + c.package_id) : id.deviceXWingSeedB64;
+        if (seed) {
+          secret = await unwrapEpochSecret(groupId, c.epoch, id.deviceId, seed, c.xwing_ct, c.wrapped_secret);
+          if (c.package_id) consumed.push(c.package_id);
         }
       }
-
-      // 3. Unwrap our device's X-Wing (ML-KEM-768 + X25519) encrypted epoch secret!
-      if (c.xwing_ct && c.wrapped_secret) {
-        try {
-          const epochSecret = await unwrapEpochSecret(
-            groupId,
-            c.epoch,
-            id.deviceId,
-            id.deviceXWingSeedB64,
-            c.xwing_ct,
-            c.wrapped_secret,
-          );
-          const nextEpochs = { ...st.epochs, [c.epoch]: b64uEncode(epochSecret) };
-          const code = deriveEpochVerificationCode(epochSecret, groupId, c.epoch, c.roster_hash);
-          st = {
-            ...st,
-            currentEpoch: Math.max(st.currentEpoch, c.epoch),
-            rosterHash: c.roster_hash,
-            roster,
-            verificationCode: code,
-            epochs: nextEpochs,
-            pendingAdmission: false,
-            lastError: null,
-          };
-          updated = true;
-        } catch (e) {
-          st = { ...st, lastError: e instanceof Error ? e.message : "Failed to unwrap X-Wing epoch key" };
-        }
-      } else {
-        // Server has commits, none addressed to our device -> request Zero-Trust admission!
-        if (guildId) {
-          await this.requestGuildAdmission(nodeId, guildId).catch(() => {});
-        }
-        st = {
-          ...st,
-          pendingAdmission: true,
-          lastError: "Your device is awaiting key admission from an existing verified member/admin.",
-        };
+      st = { ...st, currentEpoch: c.epoch, commitHash: sha256Hex(c.signature), rosterHash: c.roster_hash, roster,
+        verificationCode: secret ? deriveEpochVerificationCode(secret, groupId, c.epoch, c.roster_hash) : "",
+        epochs: secret ? { ...st.epochs, [c.epoch]: b64uEncode(secret) } : st.epochs,
+        rosters: secret ? { ...st.rosters, [c.epoch]: roster } : st.rosters,
+        messagesSinceRotate: 0, pendingAdmission: !secret, lastError: null };
+    }
+    if (st.currentEpoch !== res.epoch || (res.exists && res.epoch < 1) || (!res.exists && res.commits.length > 0)) throw new Error("Incomplete epoch history");
+    if (previous !== st || !this.groups.has(mapKey)) await this.publishState(id, mapKey, st);
+    for (const kp of consumed) localStorage.removeItem("tiscord.prekey." + kp);
+    if (consumed.length) await this.replenish(nodeId, id, Math.min(8, consumed.length));
+    const rosterChanged = !res.exists || JSON.stringify(st.roster.map(d => d.device_id)) !== JSON.stringify(res.devices);
+    if (rosterChanged || !st.epochs[st.currentEpoch]) {
+      // A new group-DM participant waits for a member of the previous roster to rekey.
+      if (st.currentEpoch && !guildId && !st.roster.some(r => r.identity_pubkey === id.identityPublicB64)) return st;
+      try { return await this.createEpoch(nodeId, groupId, scope, guildId, true); }
+      catch (err) {
+        if (retry && (err as {status?: number}).status === 409) return this.readGroup(nodeId, groupId, scope, guildId, false);
+        throw err;
       }
     }
-
-    this.groups.set(mapKey, st);
-    if (updated) {
-      this.saveGroups();
-      this.epochListeners.forEach((fn) => fn(nodeId, groupId, st));
-    }
-    this.emit();
     return st;
   }
 
-  /**
-   * Create & sign the next PQ-E2EE Epoch Commit using X-Wing (`ML-KEM-768 + X25519`) encapsulation
-   * for every admitted device. Set `pcsReset = true` when removing/kicking/revoking a device!
-   */
-  async commitNewEpoch(
-    nodeId: string,
-    groupId: string,
-    scope: "text" | "voice" | "dm",
-    guildId?: string,
-    pcsReset = false,
-  ): Promise<GroupKeyState> {
-    await this.ensureDeviceRegistered(nodeId);
-    const id = await this.ensureIdentity();
-    const node = nodeManager.getNode(nodeId);
-    const me = node?.user?.id;
-    if (!me) throw new Error("Not authenticated on node");
+  async commitNewEpoch(nodeId: string, groupId: string, scope: GroupKeyState["scope"], guildId?: string, reset = false) {
+    const st = await this.syncGroup(nodeId, groupId, scope, guildId);
+    if (st.pendingAdmission) throw new Error("Device not admitted");
+    try { return await this.createEpoch(nodeId, groupId, scope, guildId, reset); }
+    catch (err) {
+      if ((err as {status?: number}).status === 409) return this.syncGroup(nodeId, groupId, scope, guildId);
+      throw err;
+    }
+  }
 
-    const mapKey = `${nodeId}:${groupId}`;
-    const existing = this.groups.get(mapKey);
-    const nextEpoch = (existing?.currentEpoch ?? 0) + 1;
-    const prevEpochSecret =
-      !pcsReset && existing && existing.currentEpoch > 0 && existing.epochs[existing.currentEpoch]
-        ? b64uDecode(existing.epochs[existing.currentEpoch])
-        : null;
-    const prevEpochHash = existing?.rosterHash ?? "";
-
-    // Gather authorized target devices (ONLY admitted devices for guilds, or both friends' devices for DM!).
-    type TargetDev = {
-      user_id: string;
-      device_id: string;
-      sign_pubkey: string;
-      xwing_pubkey: string;
-      identity_pubkey: string | null;
-    };
-    const targets: TargetDev[] = [];
-
+  private async createEpoch(nodeId: string, groupId: string, scope: GroupKeyState["scope"], guildId: string | undefined, reset: boolean): Promise<GroupKeyState> {
+    const key = this.groupKey(nodeId, groupId);
+    const id = await this.ensureIdentity(nodeId);
+    const me = nodeManager.getNode(nodeId)?.user?.id;
+    const existing = this.groups.get(key);
+    if (!existing || !me) throw new Error("Missing session");
+    const epoch = existing.currentEpoch + 1;
+    let roster: RosterDevice[] = [];
     if (scope === "dm") {
-      const seenDevIds = new Set<string>();
-      const pushUserDevices = async (uid: string) => {
-        const res = await nodeApi<{
-          identity_pubkey: string | null;
-          fingerprint?: string | null;
-          devices: Array<{ id: string; user_id: string; sign_pubkey: string; xwing_pubkey: string }>;
-        }>(nodeId, `/e2ee/users/${uid}/devices`);
-        if (uid !== me) {
-          this.observePeerIdentity(nodeId, uid, res.identity_pubkey, res.fingerprint ?? null);
-        }
+      const users = groupId.startsWith("saved:") ? [me] : groupId.startsWith("gdm:")
+        ? (await nodeApi<{members: {id:string}[]}>(nodeId, "/groups/" + groupId.slice(4))).members.map(m => m.id)
+        : groupId.split(":").slice(1);
+      if (!users.includes(me)) throw new Error("Not a participant");
+      for (const uid of users) {
+        const res = await nodeApi<{ identity_pubkey: string; devices: Array<RosterDevice & {id: string}> }>(
+          nodeId, "/e2ee/users/" + uid + "/devices");
         for (const d of res.devices) {
-          if (seenDevIds.has(d.id)) continue;
-          seenDevIds.add(d.id);
-          targets.push({
-            user_id: d.user_id,
-            device_id: d.id,
-            sign_pubkey: d.sign_pubkey,
-            xwing_pubkey: d.xwing_pubkey,
-            identity_pubkey: res.identity_pubkey,
-          });
-        }
-      };
-
-      if (groupId.startsWith("saved:")) {
-        await pushUserDevices(me);
-      } else if (groupId.startsWith("gdm:")) {
-        const gdmId = groupId.slice(4);
-        const grp = await nodeApi<{ members: Array<{ id: string }> }>(nodeId, `/groups/${gdmId}`);
-        const uids = Array.from(new Set([me, ...(grp.members ?? []).map((m) => m.id)]));
-        await Promise.all(uids.map((uid) => pushUserDevices(uid)));
-      } else {
-        const parts = groupId.split(":");
-        const peerId = parts[1] === me ? parts[2] : parts[1];
-        await pushUserDevices(me);
-        if (peerId && peerId !== me) {
-          await pushUserDevices(peerId);
+          if (d.user_id !== uid) throw new Error("Wrong device owner");
+          roster.push({ user_id: uid, device_id: d.id, identity_pubkey: res.identity_pubkey, sign_pubkey: d.sign_pubkey,
+            xwing_pubkey: d.xwing_pubkey, identity_sig: d.identity_sig });
         }
       }
     } else if (guildId) {
-      const dir = await this.listGuildDevices(nodeId, guildId);
-      for (const d of dir) {
-        if (d.admission_status === "admitted" || d.device_id === id.deviceId) {
-          targets.push({
-            user_id: d.user_id,
-            device_id: d.device_id,
-            sign_pubkey: d.sign_pubkey,
-            xwing_pubkey: d.xwing_pubkey,
-            identity_pubkey: d.identity_pubkey,
-          });
-        }
-      }
+      const dir = await this.listGuildDevices(nodeId, guildId, groupId);
+      roster = dir.filter(d => d.admission_status === "admitted").map(d => ({
+        user_id: d.user_id, device_id: d.device_id, identity_pubkey: d.identity_pubkey, sign_pubkey: d.sign_pubkey,
+        xwing_pubkey: d.xwing_pubkey, identity_sig: d.identity_sig, ticket_id: d.ticket_id, ticket_proof: d.ticket_proof,
+      }));
     }
-
-    // Always ensure our own current device is included.
-    if (!targets.some((t) => t.device_id === id.deviceId)) {
-      targets.push({
-        user_id: me,
-        device_id: id.deviceId,
-        sign_pubkey: id.deviceSignPublicB64,
-        xwing_pubkey: id.deviceXWingPublicB64,
-        identity_pubkey: id.identityPublicB64,
-      });
+    roster.sort((a,b) => a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0);
+    this.verifyRoster(nodeId, roster, guildId, guildId ? await this.owner(nodeId, guildId) : null);
+    if (!roster.some(d => d.device_id === id.deviceId && d.user_id === me && d.identity_pubkey === id.identityPublicB64)) {
+      throw new Error("This device is not authorized");
     }
-
-    const roster: RosterDevice[] = targets.map((t) => ({
-      user_id: t.user_id,
-      device_id: t.device_id,
-      sign_pubkey: t.sign_pubkey,
-      identity_pubkey: t.identity_pubkey,
+    const rosterJson = JSON.stringify(roster);
+    const hash = sha256Hex(rosterJson);
+    const prev = existing.epochs[existing.currentEpoch];
+    const secret = deriveEpochSecret(!reset && prev ? b64uDecode(prev) : null, randomBytes(32), groupId, epoch, hash, existing.commitHash);
+    const wraps = await Promise.all(roster.map(async d => {
+      const kp = await nodeApi<{one_time: boolean; id: string; device_id: string; xwing_pubkey: string; signature: string; ciphersuite: string}>(
+        nodeId, "/e2ee/key-packages/claim", "POST", {device_id: d.device_id});
+      if (kp.device_id !== d.device_id || kp.ciphersuite !== CIPHERSUITE_ID ||
+        (kp.one_time ? !ed25519Verify(d.sign_pubkey, keyPackageMessage(kp.id, d.device_id, kp.ciphersuite, kp.xwing_pubkey), kp.signature)
+                     : kp.xwing_pubkey !== d.xwing_pubkey)) throw new Error("Invalid recipient key package");
+      const w = await wrapEpochSecret(groupId, epoch, d.device_id, kp.xwing_pubkey, secret);
+      return { target_device_id: d.device_id, package_id: kp.one_time ? kp.id : null, xwing_ct: w.xwingCtB64, wrapped_secret: w.wrappedSecretB64 };
     }));
-    const rosterJson = canonicalRosterJson(roster);
-    const rosterHash = sha256Hex(rosterJson);
-    const freshEntropy = randomBytes(32);
-    const nextSecret = deriveEpochSecret(prevEpochSecret, freshEntropy, groupId, nextEpoch, rosterHash, prevEpochHash);
-
-    // X-Wing (ML-KEM-768 + X25519) wrap next epoch secret individually for every admitted device!
-    const wraps = await Promise.all(
-      targets.map(async (t) => {
-        const w = await wrapEpochSecret(groupId, nextEpoch, t.device_id, t.xwing_pubkey, nextSecret);
-        return {
-          target_device_id: t.device_id,
-          xwing_ct: w.xwingCtB64,
-          wrapped_secret: w.wrappedSecretB64,
-        };
-      }),
-    );
-    const wrapsHash = computeWrapsHash(wraps);
-    const headerMsg = commitHeaderMessage(groupId, nextEpoch, prevEpochHash, rosterHash, wrapsHash, me, id.deviceId);
-    const signature = await this.signEd25519(id.deviceSignSecretB64, headerMsg);
-
-    try {
-      await nodeApi(nodeId, `/e2ee/groups/${encodeURIComponent(groupId)}/commit`, "POST", {
-        guild_id: guildId ?? null,
-        scope,
-        epoch: nextEpoch,
-        prev_epoch_hash: prevEpochHash,
-        roster_json: rosterJson,
-        roster_hash: rosterHash,
-        wraps_hash: wrapsHash,
-        committer_device_id: id.deviceId,
-        signature,
-        wraps,
-      });
-    } catch (e) {
-      const status = (e as { status?: number })?.status;
-      if (status === 409) {
-        // Another member committed concurrently; sync latest and return.
-        return this.syncGroup(nodeId, groupId, scope, guildId);
-      }
-      throw e;
-    }
-
-    const verificationCode = deriveEpochVerificationCode(nextSecret, groupId, nextEpoch, rosterHash);
-    const nextState: GroupKeyState = {
-      groupId,
-      nodeId,
-      scope,
-      currentEpoch: nextEpoch,
-      rosterHash,
-      roster,
-      verificationCode,
-      epochs: { ...(existing?.epochs ?? {}), [nextEpoch]: b64uEncode(nextSecret) },
-      messagesSinceRotate: 0,
-      lastError: null,
-      pendingAdmission: false,
-    };
-    this.groups.set(mapKey, nextState);
-    this.saveGroups();
-    this.epochListeners.forEach((fn) => fn(nodeId, groupId, nextState));
-    this.emit();
-    return nextState;
-  }
-
-  /** Approve a pending member/device in an encrypted guild and rotate all active channel epochs so they receive keys! */
-  async admitDeviceAndRotate(
-    nodeId: string,
-    guildId: string,
-    targetDeviceId: string,
-    channelIds: string[],
-  ): Promise<void> {
-    await nodeApi(nodeId, `/guilds/${guildId}/e2ee/admissions/${encodeURIComponent(targetDeviceId)}`, "POST", {
-      approve: true,
+    const wrapsHash = sha256Hex(wraps.map(w => [w.target_device_id, w.package_id ?? "", sha256Hex(w.xwing_ct + ":" + w.wrapped_secret)].join(":")).join("\n"));
+    const header = commitHeaderMessage(groupId, epoch, existing.commitHash, hash, wrapsHash, me, id.deviceId);
+    const signature = await this.signEd25519(id.deviceSignSecretB64, header);
+    if (this.groupKey(nodeId, groupId) !== key) throw new Error("Account changed");
+    await nodeApi(nodeId, "/e2ee/groups/" + encodeURIComponent(groupId) + "/commit", "POST", {
+      guild_id: guildId ?? null, scope, epoch, prev_epoch_hash: existing.commitHash, roster_json: rosterJson, roster_hash: hash,
+      wraps_hash: wrapsHash, committer_device_id: id.deviceId, signature, wraps,
     });
-    for (const cid of channelIds) {
-      await this.syncGroup(nodeId, cid, "text", guildId).catch(() => {});
-      await this.commitNewEpoch(nodeId, cid, "text", guildId, false).catch(() => {});
+    const next: GroupKeyState = { ...existing, currentEpoch: epoch, rosterHash: hash, commitHash: sha256Hex(signature),
+      roster, rosters: {...existing.rosters, [epoch]: roster}, epochs: {...existing.epochs, [epoch]: b64uEncode(secret)},
+      verificationCode: deriveEpochVerificationCode(secret, groupId, epoch, hash), messagesSinceRotate: 0, pendingAdmission: false, lastError: null };
+    await this.publishState(id, key, next);
+    const used = wraps.find(w => w.target_device_id === id.deviceId)?.package_id;
+    if (used) {
+      localStorage.removeItem("tiscord.prekey." + used);
+      await this.replenish(nodeId, id, 1);
     }
+    return next;
   }
 
-  /** Reject or kick/ban PCS key rotation across all channels in an encrypted guild. */
-  async rotateGuildPcs(nodeId: string, guildId: string, channelIds: string[]): Promise<void> {
-    for (const cid of channelIds) {
-      await this.syncGroup(nodeId, cid, "text", guildId).catch(() => {});
-      await this.commitNewEpoch(nodeId, cid, "text", guildId, true).catch(() => {});
+  async admitDeviceAndRotate(nodeId: string, guildId: string, deviceId: string, channelIds: string[]) {
+    const proof = await this.signAdmission(nodeId, guildId, deviceId);
+    await nodeApi(nodeId, "/guilds/" + guildId + "/e2ee/admissions/" + deviceId, "POST", {approve:true, proof});
+    await this.rotateGuildPcs(nodeId, guildId, channelIds);
+  }
+
+  async rotateGuildPcs(nodeId: string, guildId: string, channelIds: string[]) {
+    const groups = new Set(channelIds);
+    for (const st of this.groups.values()) {
+      if (st.nodeId === nodeId && st.guildId === guildId) groups.add(st.groupId);
     }
+    for (const gid of groups) await this.syncGroup(nodeId, gid, gid.startsWith("voice:") ? "voice" : "text", guildId);
   }
 
   // ---------- Message & Attachment Encryption / Decryption ----------
@@ -1038,18 +953,18 @@ class E2eeManager {
     if (guildId && this.getDowngradeAlert(nodeId, guildId)) {
       throw new Error("Sending blocked due to E2EE downgrade security alert!");
     }
-    const id = await this.ensureIdentity();
-    let st = this.groups.get(`${nodeId}:${groupId}`);
-    if (!st || st.currentEpoch === 0 || !st.epochs[st.currentEpoch]) {
-      st = await this.syncGroup(nodeId, groupId, scope, guildId);
-    }
+    const id = await this.ensureIdentity(nodeId);
+    const account = this.account(nodeId);
+    let st: GroupKeyState = await this.syncGroup(nodeId, groupId, scope, guildId);
     if (st.pendingAdmission || st.currentEpoch === 0 || !st.epochs[st.currentEpoch]) {
       throw new Error("Waiting for device key admission into this encrypted channel");
     }
 
-    // PQ3-style continuous post-quantum rekeying every PQ_AUTO_ROTATE_INTERVAL messages!
+    // Refresh the epoch after this device sends 50 messages.
+    const [lastEpoch, sent] = JSON.parse(localStorage.getItem("tiscord.rotation." + id.deviceId + "." + this.groupKey(nodeId, groupId)) ?? "[]");
+    if (lastEpoch === st.currentEpoch) st.messagesSinceRotate = Math.max(st.messagesSinceRotate, sent);
     if (st.messagesSinceRotate >= PQ_AUTO_ROTATE_INTERVAL) {
-      st = await this.commitNewEpoch(nodeId, groupId, scope, guildId, false).catch(() => st!);
+      st = await this.commitNewEpoch(nodeId, groupId, scope, guildId, false);
     }
 
     const secret = b64uDecode(st.epochs[st.currentEpoch]);
@@ -1063,13 +978,16 @@ class E2eeManager {
       st.currentEpoch,
       id.deviceId,
       counter,
-      JSON.stringify(payload),
+      JSON.stringify({ ...payload, senderName: nodeManager.getNode(nodeId)?.user?.username }),
     );
+    if (account !== this.account(nodeId) || st !== this.getGroupState(nodeId, groupId)) throw new Error("Session or keys changed during send");
     st.messagesSinceRotate += 1;
-    this.groups.set(`${nodeId}:${groupId}`, st);
+    localStorage.setItem("tiscord.rotation." + id.deviceId + "." + this.groupKey(nodeId, groupId), JSON.stringify([st.currentEpoch, st.messagesSinceRotate]));
+    const author = nodeManager.getNode(nodeId)?.user?.id;
+    const sig = await this.signEd25519(id.deviceSignSecretB64, JSON.stringify(["tiscord-message-v1", groupId, author, env.e, env.d, env.c, env.salt, env.n, env.ct]));
 
     return {
-      content: JSON.stringify(env),
+      content: JSON.stringify({ ...env, sig }),
       encryption_version: 1,
       e2ee_epoch: st.currentEpoch,
       sender_device_id: id.deviceId,
@@ -1081,14 +999,20 @@ class E2eeManager {
     groupId: string,
     msgId: string,
     rawContent: string,
+    author: string,
+    device: string | null | undefined,
+    epoch: number | null | undefined,
     scope: "text" | "dm",
     guildId?: string,
+    threadId?: string,
   ): Promise<{ ok: true; payload: InnerMessagePayload } | { ok: false; reason: string }> {
-    const cacheKey = `${nodeId}:${msgId}:${rawContent.length}`;
+    const cacheKey = this.groupKey(nodeId, groupId) + ":" + msgId;
+    const digest = sha256Hex(JSON.stringify([rawContent, author, device, epoch, threadId]));
     const cached = this.decryptedCache.get(cacheKey);
-    if (cached) return { ok: true, payload: cached };
+    if (cached?.digest === digest) return { ok: true, payload: cached.payload };
+    this.decryptedCache.delete(cacheKey);
 
-    let env: EncryptedEnvelope;
+    let env: EncryptedEnvelope & {sig?: string};
     try {
       env = JSON.parse(rawContent) as EncryptedEnvelope;
       if (env.v !== 1 || env.s !== "XWING" || typeof env.e !== "number") {
@@ -1098,8 +1022,8 @@ class E2eeManager {
       return { ok: false, reason: "Malformed encrypted message" };
     }
 
-    let st = this.groups.get(`${nodeId}:${groupId}`);
-    if (!st || !st.epochs[env.e]) {
+    let st = this.getGroupState(nodeId, groupId);
+    if (!st || env.e > st.currentEpoch) {
       st = await this.syncGroup(nodeId, groupId, scope, guildId).catch(() => st);
     }
     const secretB64 = st?.epochs[env.e];
@@ -1108,25 +1032,39 @@ class E2eeManager {
         ok: false,
         reason: st?.pendingAdmission
           ? "Awaiting key approval from server admin"
-          : `Sent in Epoch #${env.e} (before this device joined — Forward Secret)`,
+          : `Sent in Epoch #${env.e} (key unavailable on this device)`,
       };
     }
 
     try {
+      const signer = st?.rosters[env.e]?.find(d => d.device_id === env.d && d.user_id === author);
+      const signed = JSON.stringify(["tiscord-message-v1", groupId, author, env.e, env.d, env.c, env.salt, env.n, env.ct]);
+      if (!signer || !env.sig || env.d !== device || env.e !== epoch || !ed25519Verify(signer.sign_pubkey, signed, env.sig)) {
+        return {ok:false, reason:"Unverified message author"};
+      }
       const pt = await decryptGroupMessage(b64uDecode(secretB64), groupId, env);
       const parsed = JSON.parse(pt) as InnerMessagePayload;
-      this.decryptedCache.set(cacheKey, parsed);
+      if (parsed.v !== 1 || typeof parsed.text !== "string" || parsed.threadId !== threadId) {
+        return {ok:false,reason:"Invalid message context"};
+      }
+      this.decryptedCache.set(cacheKey, { digest, payload: parsed });
       return { ok: true, payload: parsed };
     } catch {
       return { ok: false, reason: "Authentication tag mismatch — message tampered or wrong key" };
     }
   }
 
-  getCachedDecrypted(nodeId: string, msgId: string): InnerMessagePayload | null {
-    for (const [k, v] of this.decryptedCache.entries()) {
-      if (k.startsWith(`${nodeId}:${msgId}:`)) return v;
-    }
-    return null;
+  getCachedDecrypted(nodeId: string, groupId: string, msgId: string): InnerMessagePayload | null {
+    return this.decryptedCache.get(this.groupKey(nodeId, groupId) + ":" + msgId)?.payload ?? null;
+  }
+
+  clearSession(nodeId: string) {
+    for (const key of this.groups.keys()) if (key.startsWith(nodeId + ":")) this.groups.delete(key);
+    for (const key of this.decryptedCache.keys()) if (key.startsWith(nodeId + ":")) this.decryptedCache.delete(key);
+    for (const key of this.registeredNodes) if (key.startsWith(nodeId + ":")) this.registeredNodes.delete(key);
+    this.bundle = null;
+    this.profiles.clear();
+    this.emit({ ready: false, keychainBacked: false, recoveryKeySaved: false, identityPublicB64: null, deviceId: null, fingerprint: null });
   }
 
   async encryptFileForUpload(
@@ -1142,49 +1080,53 @@ class E2eeManager {
     let height: number | null = null;
     let thumbhashB64: string | null = null;
 
-    if (/^image\/(png|jpeg|webp|gif)$/i.test(mime) && typeof createImageBitmap === "function" && typeof document !== "undefined") {
+    const isGif = mime.toLowerCase() === "image/gif" && String.fromCharCode(...raw.subarray(0, 3)) === "GIF";
+    if (/^image\//i.test(mime) || /\.(jpe?g|png|webp|gif|heic|heif|avif|tiff?|bmp|svg)$/i.test(file.name)) {
+      if (!/^image\/(png|jpeg|webp|gif)$/i.test(mime) || typeof createImageBitmap !== "function" || typeof document === "undefined") {
+        throw new Error("Cannot safely strip image metadata in this browser");
+      }
       try {
         const bmp = await createImageBitmap(file);
-        width = bmp.width;
-        height = bmp.height;
+        try {
+          width = bmp.width;
+          height = bmp.height;
 
-        // Compute 28-byte ThumbHash locally before encrypting so recipients see instant blur placeholders!
-        const scale = Math.min(1, 100 / Math.max(width, height));
-        const tw = Math.max(1, Math.min(100, Math.round(width * scale)));
-        const th = Math.max(1, Math.min(100, Math.round(height * scale)));
-        const thumbCanvas = document.createElement("canvas");
-        thumbCanvas.width = tw;
-        thumbCanvas.height = th;
-        const tctx = thumbCanvas.getContext("2d");
-        if (tctx) {
-          tctx.drawImage(bmp, 0, 0, tw, th);
-          const imgData = tctx.getImageData(0, 0, tw, th);
-          const hashBytes = rgbaToThumbHash(tw, th, imgData.data);
-          let bin = "";
-          for (let i = 0; i < hashBytes.length; i++) bin += String.fromCharCode(hashBytes[i]);
-          thumbhashB64 = btoa(bin);
-        }
+          // Compute 28-byte ThumbHash locally before encrypting so recipients see instant blur placeholders!
+          const scale = Math.min(1, 100 / Math.max(width, height));
+          const tw = Math.max(1, Math.min(100, Math.round(width * scale)));
+          const th = Math.max(1, Math.min(100, Math.round(height * scale)));
+          const thumbCanvas = document.createElement("canvas");
+          thumbCanvas.width = tw;
+          thumbCanvas.height = th;
+          const tctx = thumbCanvas.getContext("2d");
+          if (tctx) {
+            tctx.drawImage(bmp, 0, 0, tw, th);
+            const imgData = tctx.getImageData(0, 0, tw, th);
+            const hashBytes = rgbaToThumbHash(tw, th, imgData.data);
+            let bin = "";
+            for (let i = 0; i < hashBytes.length; i++) bin += String.fromCharCode(hashBytes[i]);
+            thumbhashB64 = btoa(bin);
+          }
 
-        // Strip EXIF/GPS metadata client-side for static images (keep GIF raw bytes to preserve animation).
-        if (!/^image\/gif$/i.test(mime) && width <= 8192 && height <= 8192) {
-          const cleanCanvas = document.createElement("canvas");
-          cleanCanvas.width = width;
-          cleanCanvas.height = height;
-          const cctx = cleanCanvas.getContext("2d");
-          if (cctx) {
+          // Strip EXIF/GPS metadata client-side for static images (keep GIF raw bytes to preserve animation).
+          if (!isGif) {
+            if (width > 8192 || height > 8192) throw new Error("Image too large");
+            const cleanCanvas = document.createElement("canvas");
+            cleanCanvas.width = width;
+            cleanCanvas.height = height;
+            const cctx = cleanCanvas.getContext("2d");
+            if (!cctx) throw new Error("Image canvas unavailable");
             cctx.drawImage(bmp, 0, 0);
             const cleanBlob = await new Promise<Blob | null>((resolve) =>
               cleanCanvas.toBlob(resolve, mime, mime === "image/jpeg" ? 0.92 : undefined),
             );
-            if (cleanBlob && cleanBlob.size > 0) {
-              raw = new Uint8Array(await cleanBlob.arrayBuffer());
-              mime = cleanBlob.type || mime;
-            }
+            if (!cleanBlob?.size) throw new Error("Image re-encoding failed");
+            raw = new Uint8Array(await cleanBlob.arrayBuffer());
+            mime = cleanBlob.type || mime;
           }
-        }
-        bmp.close();
+        } finally { bmp.close(); }
       } catch {
-        /* fallback to raw file bytes if browser image decode fails */
+        throw new Error("Unable to remove image metadata. Upload cancelled.");
       }
     }
 
@@ -1226,15 +1168,12 @@ class E2eeManager {
     participantUserIds: string[],
   ): Promise<{ epoch: number; verificationCode: string; keys: Map<string, Uint8Array> } | null> {
     const groupId = `voice:${channelId}`;
-    let st = await this.syncGroup(nodeId, groupId, "voice", guildId).catch(() => null);
-    if (!st || st.currentEpoch === 0 || !st.epochs[st.currentEpoch]) {
-      st = await this.commitNewEpoch(nodeId, groupId, "voice", guildId, false).catch(() => null);
-    }
-    if (!st || st.currentEpoch === 0 || !st.epochs[st.currentEpoch]) return null;
-
+    const st = await this.syncGroup(nodeId, groupId, "voice", guildId);
+    if (st.pendingAdmission || !st.epochs[st.currentEpoch]) return null;
     const secret = b64uDecode(st.epochs[st.currentEpoch]);
     const keys = new Map<string, Uint8Array>();
-    const allIds = new Set<string>([...participantUserIds, ...st.roster.map((r) => r.user_id)]);
+    const allIds = new Set<string>(st.roster.map((r) => r.user_id));
+    if (participantUserIds.some(uid => !allIds.has(uid))) return null;
     for (const uid of allIds) {
       keys.set(uid, deriveVoiceSframeKey(secret, channelId, st.currentEpoch, uid));
     }

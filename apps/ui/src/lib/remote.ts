@@ -79,6 +79,11 @@ class RemoteEngine {
       this.set({ notice: e instanceof Error ? e.message : "Request failed" });
     }
   }
+  async dismissNode(nodeId: string) {
+    this.incomingQueue = this.incomingQueue.filter((inc) => inc.nodeId !== nodeId);
+    if (this.snap.incoming?.nodeId === nodeId) await this.respond(false);
+  }
+
   async cancelOutgoing() {
     const o = this.snap.outgoing;
     if (!o) return;
@@ -179,8 +184,9 @@ class RemoteEngine {
 
   async end() {
     const a = this.snap.active;
-    if (a) await this.remoteApi(a.nodeId, `/remote/${a.id}/end`, "POST").catch(() => {});
+    const notify = a ? this.remoteApi(a.nodeId, `/remote/${a.id}/end`, "POST").catch(() => {}) : undefined;
     await this.teardown();
+    await notify;
   }
 
   private async teardown(notice?: string) {

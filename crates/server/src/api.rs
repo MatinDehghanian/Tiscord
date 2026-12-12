@@ -139,6 +139,7 @@ struct MeRow {
 
 /// Roll the session forward so an active client never has to log in again.
 pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
     let r: MeRow = sqlx::query_as(
         "SELECT username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at FROM users WHERE id = ?",
     )
@@ -639,11 +640,24 @@ struct ManagedInviteRow {
     expires_at: Option<i64>,
 }
 
+pub(crate) async fn add_guild_member(s: &AppState, guild: &str, user: &str) -> ApiResult<bool> {
+    let cap = crate::governance::load_instance_settings(s).await?.max_members_per_guild;
+    let inserted = sqlx::query("INSERT OR IGNORE INTO guild_members (guild_id, user_id, role, joined_at)
+        SELECT ?1, ?2, 'member', ?3 WHERE (SELECT COUNT(*) FROM guild_members WHERE guild_id = ?1) < ?4
+        AND EXISTS (SELECT 1 FROM users WHERE id = ?2 AND (is_bot = 0 OR bot_token_hash IS NOT NULL))")
+        .bind(guild).bind(user).bind(now()).bind(cap).execute(&s.db).await?.rows_affected() > 0;
+    if !inserted && !is_member(s, guild, user).await? {
+        return Err(ApiError::Forbidden("server member limit reached or account unavailable"));
+    }
+    Ok(inserted)
+}
+
 pub async fn join_guild(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Json(b): Json<JoinBody>,
 ) -> ApiResult<Json<Guild>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
     let code = b.code.trim();
     let mut managed_code: Option<String> = None;
 
@@ -691,24 +705,7 @@ pub async fn join_guild(
         return Err(ApiError::Forbidden("you are banned from this server"));
     }
 
-    let already_member = is_member(&s, &g.id, &me).await?;
-    if !already_member {
-        let inst = crate::governance::load_instance_settings(&s).await?;
-        let (mem_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
-            .bind(&g.id)
-            .fetch_one(&s.db)
-            .await?;
-        if mem_count >= inst.max_members_per_guild {
-            return Err(ApiError::Forbidden("this server has reached its maximum member limit"));
-        }
-    }
-    let res = sqlx::query("INSERT OR IGNORE INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)")
-        .bind(&g.id)
-        .bind(&me)
-        .bind(now())
-        .execute(&s.db)
-        .await?;
-    if res.rows_affected() > 0 {
+    if add_guild_member(&s, &g.id, &me).await? {
         if let Some(ref mc) = managed_code {
             let _ = sqlx::query("UPDATE guild_invites SET uses = uses + 1 WHERE code = ?")
                 .bind(mc)
@@ -1488,6 +1485,8 @@ async fn guild_is_encrypted(s: &AppState, guild_id: &str) -> ApiResult<bool> {
 pub struct HistoryQuery {
     before: Option<i64>,
     after: Option<i64>,
+    before_id: Option<String>,
+    after_id: Option<String>,
     nearby: Option<String>,
     limit: Option<i64>,
     q: Option<String>,
@@ -1574,11 +1573,12 @@ pub async fn list_messages(
         }
         let mut r: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{CHANNEL_MSG_SELECT}
-             WHERE m.channel_id = ? AND m.created_at < ? AND m.content LIKE ? ESCAPE '\\'
+             WHERE m.channel_id = ? AND (m.created_at, m.rowid) < (?, COALESCE((SELECT rowid FROM messages WHERE id = ?), 0)) AND m.content LIKE ? ESCAPE '\\'
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
         )))
         .bind(&channel)
         .bind(q.before.unwrap_or(i64::MAX))
+        .bind(&q.before_id)
         .bind(crate::rich::escape_like(term))
         .bind(lim)
         .fetch_all(&s.db)
@@ -1588,22 +1588,24 @@ pub async fn list_messages(
     } else if let Some(after_ts) = q.after {
         sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{CHANNEL_MSG_SELECT}
-             WHERE m.channel_id = ? AND m.created_at > ?
+             WHERE m.channel_id = ? AND (m.created_at, m.rowid) > (?, COALESCE((SELECT rowid FROM messages WHERE id = ?), 9223372036854775807))
              ORDER BY m.created_at ASC, m.rowid ASC LIMIT ?"
         )))
         .bind(&channel)
         .bind(after_ts)
+        .bind(&q.after_id)
         .bind(lim)
         .fetch_all(&s.db)
         .await?
     } else {
         let mut r: Vec<MessageRow> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "{CHANNEL_MSG_SELECT}
-             WHERE m.channel_id = ? AND m.created_at < ?
+             WHERE m.channel_id = ? AND (m.created_at, m.rowid) < (?, COALESCE((SELECT rowid FROM messages WHERE id = ?), 0))
              ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
         )))
         .bind(&channel)
         .bind(q.before.unwrap_or(i64::MAX))
+        .bind(&q.before_id)
         .bind(lim)
         .fetch_all(&s.db)
         .await?;
@@ -1792,6 +1794,7 @@ async fn post_message_inner(
     let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
     let mentions_json =
         serde_json::to_string(&resolved_mentions.mentioned_user_ids).unwrap_or_else(|_| "[]".to_string());
+    let mut tx = crate::e2ee::message_write(s, me, &channel, enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
     sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id, mentions_json, mentions_everyone, masquerade_name, masquerade_avatar, masquerade_color)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -1811,9 +1814,10 @@ async fn post_message_inner(
     .bind(masquerade.as_ref().and_then(|m| m.name.as_deref()))
     .bind(masquerade.as_ref().and_then(|m| m.avatar.as_deref()))
     .bind(masquerade.as_ref().and_then(|m| m.color.as_deref()))
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
-    crate::uploads::link_message_attachments(s, "channel", &id, &attachments).await?;
+    crate::uploads::link_message_attachments(&mut tx, "channel", &id, &attachments).await?;
+    tx.commit().await?;
     let (raw_author, author_avatar_updated_at, author_is_bot): (String, Option<i64>, i64) =
         sqlx::query_as("SELECT username, avatar_updated_at, is_bot FROM users WHERE id = ?")
             .bind(me)
@@ -1846,17 +1850,7 @@ async fn post_message_inner(
         e2ee_epoch,
         sender_device_id,
     };
-    crate::unreads::bump_channel_unreads(
-        s,
-        &c.guild_id,
-        &msg.channel_id,
-        &msg.author_id,
-        &msg.id,
-        msg.created_at,
-        &resolved_mentions.mentioned_user_ids,
-        resolved_mentions.mentions_everyone,
-    )
-    .await;
+    crate::unreads::mark_sent(s, &msg.author_id, "channel", &msg.channel_id, &msg.id).await;
     crate::roles::broadcast_channel_viewers(s, &c.guild_id, &msg.channel_id, "message", &msg).await;
     Ok(msg)
 }
@@ -1929,14 +1923,16 @@ pub async fn edit_message(
     let edited_at = now();
     let next_epoch = if is_enc { b.e2ee_epoch.or(r.e2ee_epoch) } else { r.e2ee_epoch };
     let next_dev = if is_enc { b.sender_device_id.or(r.sender_device_id) } else { r.sender_device_id };
+    let mut tx = crate::e2ee::message_write(&s, &me, &channel, is_enc, next_epoch, next_dev.as_deref(), content).await?;
     sqlx::query("UPDATE messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?")
         .bind(content)
         .bind(edited_at)
         .bind(next_epoch)
         .bind(&next_dev)
         .bind(&msg_id)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
     let (raw_author, author_avatar_updated_at, author_is_bot): (String, Option<i64>, i64) =
         sqlx::query_as("SELECT username, avatar_updated_at, is_bot FROM users WHERE id = ?")
             .bind(&me)
@@ -2028,6 +2024,7 @@ pub async fn delete_message(
 #[derive(Deserialize, Default)]
 pub struct VoiceTokenBody {
     password: Option<String>,
+    device_id: Option<String>,
 }
 
 pub async fn voice_token(
@@ -2050,6 +2047,16 @@ pub async fn voice_token(
         "missing Connect to Voice permission",
     )
     .await?;
+
+    if guild_is_encrypted(&s, &c.guild_id).await? {
+        let admitted: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM e2ee_admission_requests a
+            JOIN user_devices d ON d.id = a.device_id AND d.user_id = a.user_id
+            WHERE a.guild_id = ? AND a.device_id = ? AND d.user_id = ? AND d.revoked_at IS NULL AND a.status = 'admitted')")
+            .bind(&c.guild_id).bind(&parsed_body.device_id).bind(&me).fetch_one(&s.db).await?;
+        if !admitted || !crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL) {
+            return Err(ApiError::Forbidden("device admission and channel access required for encrypted voice"));
+        }
+    }
 
     // Check voice channel password (Administrators bypass).
     if let Some(ref pw_hash) = c.password_hash

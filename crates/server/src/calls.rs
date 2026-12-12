@@ -253,15 +253,9 @@ async fn record_call_summary_dm(s: &AppState, row: &CallRow, ended_ts: i64, miss
     // Zero-Knowledge invariant: never insert server-generated plaintext into a PQ-E2EE DM conversation.
     let g1 = format!("dm:{}:{}", row.caller_id, row.callee_id);
     let g2 = format!("dm:{}:{}", row.callee_id, row.caller_id);
-    let is_enc: Option<(i64,)> =
-        sqlx::query_as("SELECT 1 FROM e2ee_groups WHERE id = ?1 OR id = ?2 LIMIT 1")
-            .bind(&g1)
-            .bind(&g2)
-            .fetch_optional(&s.db)
-            .await
-            .ok()
-            .flatten();
-    if is_enc.is_some() {
+    let encrypted = sqlx::query_scalar::<_, i64>("SELECT 1 FROM e2ee_groups WHERE group_id IN (?, ?) LIMIT 1")
+        .bind(&g1).bind(&g2).fetch_optional(&s.db).await;
+    if !matches!(encrypted, Ok(None)) {
         return;
     }
 

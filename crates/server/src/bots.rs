@@ -40,14 +40,14 @@ fn generate_bot_token(bot_id: &str) -> ApiResult<(String, String)> {
     Ok((raw, hash))
 }
 
-async fn ensure_human_caller(s: &AppState, user_id: &str) -> ApiResult<()> {
+pub(crate) async fn ensure_human_caller(s: &AppState, user_id: &str) -> ApiResult<()> {
     let is_bot: i64 = sqlx::query_scalar("SELECT is_bot FROM users WHERE id = ?")
         .bind(user_id)
         .fetch_optional(&s.db)
         .await?
         .ok_or(ApiError::Unauthorized)?;
     if is_bot != 0 {
-        return Err(ApiError::Forbidden("bot accounts cannot manage other bots"));
+        return Err(ApiError::Forbidden("this operation requires a human account"));
     }
     Ok(())
 }
@@ -166,12 +166,13 @@ pub async fn regenerate_bot_token(
     }
 
     let (raw_token, token_hash) = generate_bot_token(&bot_id)?;
-    sqlx::query("UPDATE users SET bot_token_hash = ? WHERE id = ?")
+    sqlx::query("UPDATE users SET bot_token_hash = ? WHERE id = ? AND bot_owner_id IS NOT NULL")
         .bind(&token_hash)
         .bind(&bot_id)
         .execute(&s.db)
         .await?;
 
+    s.hub.disconnect_user(&bot_id).await;
     Ok(Json(json!({ "id": bot_id, "token": raw_token })))
 }
 
@@ -197,10 +198,16 @@ pub async fn delete_bot(
             .fetch_all(&s.db)
             .await?;
 
-    sqlx::query("DELETE FROM users WHERE id = ? AND is_bot = 1")
-        .bind(&bot_id)
-        .execute(&s.db)
-        .await?;
+    // Retain a tombstone so message history and other author references stay valid.
+    let mut tx = s.db.begin().await?;
+    sqlx::query("UPDATE users SET username = ?, bot_token_hash = NULL, bot_owner_id = NULL,
+        avatar_updated_at = NULL, banner_updated_at = NULL, bio = '', status_text = ''
+        WHERE id = ? AND is_bot = 1")
+        .bind(format!("deleted_bot_{}", new_id())).bind(&bot_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM guild_members WHERE user_id = ?").bind(&bot_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM user_identities WHERE user_id = ?").bind(&bot_id).execute(&mut *tx).await?;
+    tx.commit().await?;
+    s.hub.disconnect_user(&bot_id).await;
 
     for (gid,) in guilds {
         crate::roles::broadcast_guild_event(
@@ -229,7 +236,7 @@ pub async fn invite_bot_to_guild(
     ensure_human_caller(&s, &me).await?;
 
     let bot_row: Option<(String,)> =
-        sqlx::query_as("SELECT username FROM users WHERE id = ? AND is_bot = 1")
+        sqlx::query_as("SELECT username FROM users WHERE id = ? AND is_bot = 1 AND bot_token_hash IS NOT NULL")
             .bind(&bot_id)
             .fetch_optional(&s.db)
             .await?;
@@ -267,16 +274,8 @@ pub async fn invite_bot_to_guild(
         return Err(ApiError::Forbidden("this bot is banned from the server"));
     }
 
-    let inserted = sqlx::query(
-        "INSERT OR IGNORE INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'member', ?)",
-    )
-    .bind(guild_id)
-    .bind(&bot_id)
-    .bind(now())
-    .execute(&s.db)
-    .await?;
-
-    if inserted.rows_affected() > 0 {
+    let inserted = crate::api::add_guild_member(&s, guild_id, &bot_id).await?;
+    if inserted {
         crate::roles::log_audit(&s, guild_id, &me, "bot.added", Some(&bot_id), &bot_name).await;
         crate::roles::broadcast_guild_event(
             &s,
@@ -291,6 +290,6 @@ pub async fn invite_bot_to_guild(
         "guild_id": guild_id,
         "bot_id": bot_id,
         "username": bot_name,
-        "added": inserted.rows_affected() > 0,
+        "added": inserted,
     })))
 }

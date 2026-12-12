@@ -580,7 +580,7 @@ interface TimelineProps {
   localSearchOnly?: boolean;
   sendBlockedReason?: string | null;
   reloadKey?: number;
-  loadPage: (before?: number) => Promise<TimelineMsg[]>;
+  loadPage: (before?: number, beforeId?: string) => Promise<TimelineMsg[]>;
   loadNearby?: (messageId: string) => Promise<TimelineMsg[]>;
   onSearch: (query: string) => Promise<TimelineMsg[]>;
   onSend: (
@@ -589,7 +589,7 @@ interface TimelineProps {
     replyToId?: string,
     encryptedAttachments?: DecryptedAttachmentMeta[],
   ) => Promise<unknown>;
-  onEdit: (id: string, content: string) => Promise<unknown>;
+  onEdit: (id: string, content: string, encrypted: boolean) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
   onReact: (id: string, emoji: string) => Promise<unknown>;
   onTyping: () => void;
@@ -705,9 +705,6 @@ function MessageTimeline({
   }, []);
 
   useEffect(() => {
-    let live = true;
-    setLoading(true);
-    setMessages([]);
     clearPending(true);
     setReplyingTo(null);
     setPickerMsgId(null);
@@ -719,7 +716,12 @@ function MessageTimeline({
     setDetachedSlice(false);
     detachedRef.current = false;
     stick.current = true;
+  }, [threadKey]);
 
+  useEffect(() => {
+    let live = true;
+    setLoading(true);
+    setMessages([]);
     loadPage()
       .then((page) => {
         if (!live) return;
@@ -869,7 +871,7 @@ function MessageTimeline({
     setLoadingOlder(true);
     preserveScroll.current = scrollRef.current?.scrollHeight ?? null;
     try {
-      const older = await loadPage(messages[0].createdAt);
+      const older = await loadPage(messages[0].createdAt, messages[0].id);
       setHasMore(older.length >= 50);
       setMessages((prev) => {
         const seen = new Set(prev.map((x) => x.id));
@@ -978,6 +980,7 @@ function MessageTimeline({
         toast(`"${file.name}" exceeds the 50 MB upload cap`, "error");
         continue;
       }
+      if (file.type === "image/gif" && !window.confirm("GIF files keep their original metadata, which may contain personal information. Share this GIF?")) continue;
       valid.push(file);
     }
     if (valid.length === 0) return;
@@ -1054,7 +1057,9 @@ function MessageTimeline({
     const id = editingId;
     setEditingId(null);
     try {
-      await onEdit(id, content);
+      const original = messages.find((m) => m.id === id);
+      if (!original || original.decryptError) throw new Error("Cannot edit an unavailable message");
+      await onEdit(id, content, !!original.encrypted);
     } catch (e) {
       toast((e as Error).message, "error");
     }
@@ -1833,22 +1838,20 @@ async function decodeChannelMsg(
 ): Promise<TimelineMsg> {
   const base = fromChannelMsg(m);
   const enc = (m.encryption_version ?? 0) > 0 || isEncryptedGuild;
-  if (!enc || !nodeId) return base;
-  if ((m.encryption_version ?? 0) === 0) {
-    return { ...base, encrypted: false };
-  }
-  const res = await e2eeManager.decryptMessageContent(nodeId, m.channel_id, m.id, m.content, "text", guildId);
+  if (!enc) return base;
+  if (!nodeId || !m.encryption_version) return { ...base, content: "", attachments: [], attachment: null, replyTo: null, encrypted: true, decryptError: "Unverified plaintext in encrypted channel" };
+  const res = await e2eeManager.decryptMessageContent(nodeId, m.channel_id, m.id, m.content, m.author_id, m.sender_device_id, m.e2ee_epoch, "text", guildId);
   const resolvedReply = m.reply_to
     ? {
         ...m.reply_to,
-        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+        content: e2eeManager.getCachedDecrypted(nodeId, m.channel_id, m.reply_to.id)?.text || "[Encrypted message]",
       }
     : null;
   if (!res.ok) {
     return {
       ...base,
       content: "",
-      replyTo: resolvedReply,
+      attachments: [], attachment: null, replyTo: null,
       encrypted: true,
       decryptError: res.reason,
     };
@@ -1861,6 +1864,7 @@ async function decodeChannelMsg(
         : [];
   return {
     ...base,
+    author: res.payload.senderName ?? base.authorId,
     content: res.payload.text,
     encryptedAttachment: encAtts[0] ?? null,
     encryptedAttachments: encAtts,
@@ -1873,15 +1877,15 @@ async function decodeChannelMsg(
 async function decodeDmMsg(m: DmMessage, nodeId: string | null, groupId: string): Promise<TimelineMsg> {
   const base = fromDmMsg(m);
   if ((m.encryption_version ?? 0) === 0 || !nodeId) return base;
-  const res = await e2eeManager.decryptMessageContent(nodeId, groupId, m.id, m.content, "dm");
+  const res = await e2eeManager.decryptMessageContent(nodeId, groupId, m.id, m.content, m.sender_id, m.sender_device_id, m.e2ee_epoch, "dm");
   const resolvedReply = m.reply_to
     ? {
         ...m.reply_to,
-        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+        content: e2eeManager.getCachedDecrypted(nodeId, groupId, m.reply_to.id)?.text || "[Encrypted message]",
       }
     : null;
   if (!res.ok) {
-    return { ...base, content: "", replyTo: resolvedReply, encrypted: true, decryptError: res.reason };
+    return { ...base, content: "", attachment: null, attachments: [], replyTo: null, encrypted: true, decryptError: res.reason };
   }
   const encAtts =
     res.payload.attachments && res.payload.attachments.length > 0
@@ -1891,6 +1895,7 @@ async function decodeDmMsg(m: DmMessage, nodeId: string | null, groupId: string)
         : [];
   return {
     ...base,
+    author: res.payload.senderName ?? base.authorId,
     content: res.payload.text,
     encryptedAttachment: encAtts[0] ?? null,
     encryptedAttachments: encAtts,
@@ -1939,9 +1944,9 @@ export function ChatView({
   onSetSearchOpen: (open: boolean) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
 }) {
-  const e2ee = useE2ee();
+  useE2ee();
   const effectiveNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? "";
-  const enc = Boolean(isEncrypted);
+  const enc = Boolean(isEncrypted) || e2eeManager.requiresEncryption(effectiveNodeId, guildId ?? channel.guild_id);
   const downgradeAlert = enc || guildId ? e2eeManager.getDowngradeAlert(effectiveNodeId, guildId ?? channel.guild_id) : null;
   const groupState = enc && effectiveNodeId ? e2eeManager.getGroupState(effectiveNodeId, channel.id) : null;
   const [e2eeReload, setE2eeReload] = useState(0);
@@ -1961,7 +1966,7 @@ export function ChatView({
   useEffect(() => {
     if (!enc) return;
     setE2eeReload((n) => n + 1);
-  }, [enc, groupState?.currentEpoch, e2ee.version]);
+  }, [enc, groupState?.currentEpoch, groupState?.verificationCode]);
 
   const sendBlockedReason = downgradeAlert
     ? downgradeAlert
@@ -2054,8 +2059,8 @@ export function ChatView({
             }
           : undefined
       }
-      loadPage={async (before) => {
-        const q = before ? `?before=${before}&limit=50` : "?limit=50";
+      loadPage={async (before, beforeId) => {
+        const q = before ? `?before=${before}&before_id=${encodeURIComponent(beforeId ?? "")}&limit=50` : "?limit=50";
         const rows = await api<Message[]>(`/channels/${channel.id}/messages${q}`);
         return Promise.all(rows.map((m) => decodeChannelMsg(m, effectiveNodeId, guildId ?? channel.guild_id, enc)));
       }}
@@ -2100,7 +2105,7 @@ export function ChatView({
       }}
       onEdit={async (id, content) => {
         if (enc) {
-          const prev = e2eeManager.getCachedDecrypted(effectiveNodeId, id);
+          const prev = e2eeManager.getCachedDecrypted(effectiveNodeId, channel.id, id);
           const wrapped = await e2eeManager.encryptPayloadForGroup(
             effectiveNodeId,
             channel.id,
@@ -2179,7 +2184,7 @@ export function DmView({
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   onOpenSecurity?: () => void;
 }) {
-  const e2ee = useE2ee();
+  useE2ee();
   const nodeId = nodeManager.getActiveNodeId() ?? "";
   const isSaved = peer.id === selfId;
   const groupId = isSaved ? `saved:${selfId}` : dmGroupIdFor(selfId, peer.id);
@@ -2204,7 +2209,7 @@ export function DmView({
 
   useEffect(() => {
     if (groupState?.currentEpoch) setDmReload((n) => n + 1);
-  }, [groupState?.currentEpoch, e2ee.version]);
+  }, [groupState?.currentEpoch, groupState?.verificationCode]);
 
   function toggleDmE2ee() {
     const next = !dmEncrypted;
@@ -2298,8 +2303,8 @@ export function DmView({
       disableLinkPreviews={dmEncrypted}
       localSearchOnly={dmEncrypted}
       reloadKey={dmReload}
-      loadPage={async (before) => {
-        const q = before ? `?before=${before}&limit=50` : "?limit=50";
+      loadPage={async (before, beforeId) => {
+        const q = before ? `?before=${before}&before_id=${encodeURIComponent(beforeId ?? "")}&limit=50` : "?limit=50";
         const rows = await api<DmMessage[]>(`/dms/${peer.id}/messages${q}`);
         return Promise.all(rows.map((m) => decodeDmMsg(m, nodeId, groupId)));
       }}
@@ -2336,9 +2341,9 @@ export function DmView({
           reply_to_id,
         });
       }}
-      onEdit={async (id, content) => {
-        if (dmEncrypted) {
-          const prev = e2eeManager.getCachedDecrypted(nodeId, id);
+      onEdit={async (id, content, wasEncrypted) => {
+        if (wasEncrypted) {
+          const prev = e2eeManager.getCachedDecrypted(nodeId, groupId, id);
           const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, groupId, "dm", {
             v: 1,
             text: content,
@@ -2406,17 +2411,18 @@ async function decodeGroupMsg(
   isEncryptedGroup: boolean,
 ): Promise<TimelineMsg> {
   const base = fromGroupMsg(m);
-  const enc = (m.encryption_version ?? 0) > 0 || (isEncryptedGroup && !m.system_event);
-  if (!enc || !nodeId || (m.encryption_version ?? 0) === 0) return base;
-  const res = await e2eeManager.decryptMessageContent(nodeId, e2eeGroupId, m.id, m.content, "dm");
+  const enc = (m.encryption_version ?? 0) > 0 || isEncryptedGroup;
+  if (!enc) return base;
+  if (!nodeId || !m.encryption_version) return { ...base, content: "", attachments: [], attachment: null, replyTo: null, encrypted: true, decryptError: "Unverified plaintext in encrypted group" };
+  const res = await e2eeManager.decryptMessageContent(nodeId, e2eeGroupId, m.id, m.content, m.author_id, m.sender_device_id, m.e2ee_epoch, "dm");
   const resolvedReply = m.reply_to
     ? {
         ...m.reply_to,
-        content: m.reply_to.content || e2eeManager.getCachedDecrypted(nodeId, m.reply_to.id)?.text || "[Encrypted message]",
+        content: e2eeManager.getCachedDecrypted(nodeId, e2eeGroupId, m.reply_to.id)?.text || "[Encrypted message]",
       }
     : null;
   if (!res.ok) {
-    return { ...base, content: "", replyTo: resolvedReply, encrypted: true, decryptError: res.reason };
+    return { ...base, content: "", attachment: null, attachments: [], replyTo: null, encrypted: true, decryptError: res.reason };
   }
   const encAtts =
     res.payload.attachments && res.payload.attachments.length > 0
@@ -2426,6 +2432,7 @@ async function decodeGroupMsg(
         : [];
   return {
     ...base,
+    author: res.payload.senderName ?? base.authorId,
     content: res.payload.text,
     encryptedAttachment: encAtts[0] ?? null,
     encryptedAttachments: encAtts,
@@ -2454,7 +2461,7 @@ export function GroupDmView({
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   onOpenSecurity?: () => void;
 }) {
-  const e2ee = useE2ee();
+  useE2ee();
   const nodeId = nodeManager.getActiveNodeId() ?? "";
   const enc = Boolean(group.is_encrypted);
   const e2eeGroupId = `gdm:${group.id}`;
@@ -2473,7 +2480,7 @@ export function GroupDmView({
 
   useEffect(() => {
     if (enc && groupState?.currentEpoch) setGdmReload((n) => n + 1);
-  }, [enc, groupState?.currentEpoch, e2ee.version]);
+  }, [enc, groupState?.currentEpoch, groupState?.verificationCode]);
 
   const topBanner = enc ? (
     <div className="e2ee-banner">
@@ -2525,8 +2532,8 @@ export function GroupDmView({
       disableLinkPreviews={enc}
       localSearchOnly={enc}
       reloadKey={enc ? gdmReload : 0}
-      loadPage={async (before) => {
-        const q = before ? `?before=${before}&limit=50` : "?limit=50";
+      loadPage={async (before, beforeId) => {
+        const q = before ? `?before=${before}&before_id=${encodeURIComponent(beforeId ?? "")}&limit=50` : "?limit=50";
         const rows = await api<GroupMessage[]>(`/groups/${group.id}/messages${q}`);
         return Promise.all(rows.map((m) => decodeGroupMsg(m, nodeId, e2eeGroupId, enc)));
       }}
@@ -2565,7 +2572,7 @@ export function GroupDmView({
       }}
       onEdit={async (id, content) => {
         if (enc) {
-          const prev = e2eeManager.getCachedDecrypted(nodeId, id);
+          const prev = e2eeManager.getCachedDecrypted(nodeId, e2eeGroupId, id);
           const wrapped = await e2eeManager.encryptPayloadForGroup(nodeId, e2eeGroupId, "dm", {
             v: 1,
             text: content,

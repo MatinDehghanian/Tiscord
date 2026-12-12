@@ -98,3 +98,15 @@ pub fn native_xwing_decapsulate(seed_b64: &str, ciphertext_b64: &str) -> Result<
 pub fn native_ed25519_sign(secret_b64: &str, message: &str) -> Result<String, String> {
     ed25519_sign(secret_b64, message.as_bytes()).map_err(|e| e.to_string())
 }
+
+#[cfg(all(test, target_os = "windows"))]
+#[test]
+fn compact_credential_round_trip() {
+    // Isolate the fixture from real account entries.
+    let key = format!("roundtrip-{}", b64u_encode(&tiscord_crypto::random_bytes::<16>().unwrap()));
+    let value = "x".repeat(1024);
+    keychain_set(&key, &value).unwrap();
+    let result = keychain_get(&key);
+    keychain_delete(&key).unwrap();
+    assert_eq!(result.unwrap(), Some(value));
+}

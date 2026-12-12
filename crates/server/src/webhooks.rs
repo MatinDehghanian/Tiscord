@@ -636,17 +636,7 @@ pub async fn execute_webhook(
         sender_device_id: None,
     };
 
-    crate::unreads::bump_channel_unreads(
-        &s,
-        &wh.guild_id,
-        &msg.channel_id,
-        &msg.author_id,
-        &msg.id,
-        msg.created_at,
-        &resolved_mentions.mentioned_user_ids,
-        false,
-    )
-    .await;
+    crate::unreads::mark_sent(&s, &msg.author_id, "channel", &msg.channel_id, &msg.id).await;
     crate::roles::broadcast_channel_viewers(&s, &wh.guild_id, &msg.channel_id, "message", &msg).await;
     Ok(Json(msg))
 }

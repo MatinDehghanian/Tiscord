@@ -84,6 +84,8 @@ export function AuthScreen({
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [busy, setBusy] = useState(false);
+  const [recovery, setRecovery] = useState("");
+  const [backup, setBackup] = useState<File | null>(null);
   const [keyBusy, setKeyBusy] = useState(false);
   const [error, setError] = useState("");
 
@@ -107,6 +109,10 @@ export function AuthScreen({
     setKeyBusy(true);
     setError("");
     try {
+      if (backup) {
+        if (!recovery.trim() || backup.size > 65536) throw new Error("Select an encrypted backup and enter the recovery key");
+        await e2eeManager.importVault(activeId, JSON.parse(await backup.text()), recovery.trim());
+      }
       const r = await e2eeManager.authenticateNodeWithKey(activeId, username.trim() || undefined);
       onAuthed(r);
     } catch (e) {
@@ -170,8 +176,14 @@ export function AuthScreen({
             onClick={() => void submitKeyAuth()}
             block
           >
-            Continue with Unified Cryptographic Key
+            {backup ? "Restore and sign in" : "Continue with Unified Cryptographic Key"}
           </Button>
+          <details>
+            <summary>Recover a key-only account</summary>
+            <label>Encrypted backup <input type="file" accept=".json" onChange={e => setBackup(e.target.files?.[0] ?? null)} /></label>
+            <input type="password" autoComplete="off" placeholder="Recovery key" value={recovery} onChange={e => setRecovery(e.target.value)} />
+            <p className="set-hint">Select your backup, enter the recovery key, then choose Restore and sign in.</p>
+          </details>
         </form>
         {canChangeServer && (
           <p className="auth-foot">

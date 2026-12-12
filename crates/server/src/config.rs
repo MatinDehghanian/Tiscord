@@ -3,6 +3,8 @@ use std::env;
 #[derive(Clone)]
 pub struct Config {
     pub bind: String,
+    /// Trusted origins for challenge signing, configured independently of request headers.
+    pub key_origins: Vec<String>,
     pub database_url: String,
     pub jwt_secret: String,
     pub livekit_url: String,
@@ -47,6 +49,10 @@ impl Config {
                 .filter(|v| !v.is_empty())
         };
         Self {
+            key_origins: opt("TISCORD_PUBLIC_URL")
+                .or_else(|| opt("TISCORD_DOMAIN").map(|host| format!("https://{host}")))
+                .unwrap_or_else(|| "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173".into())
+                .split(',').map(|s| s.trim().trim_end_matches('/').to_lowercase()).collect(),
             bind: get("TISCORD_BIND", "0.0.0.0:8080"),
             database_url: get("DATABASE_URL", "sqlite://tiscord.db?mode=rwc"),
             jwt_secret: get("TISCORD_JWT_SECRET", "dev-secret-change-me"),

@@ -73,8 +73,8 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 ### Post-Quantum End-to-End Encrypted Servers (iMessage PQ3 / Discord DAVE Grade)
 - **One-Click Encrypted Servers**: check **Enable Post-Quantum E2EE** when creating a server to permanently enable zero-knowledge encryption (immutable — cannot be downgraded)
 - **Hybrid Post-Quantum Cryptography (`X-Wing`)**: combines NIST FIPS 203 **ML-KEM-768** + **X25519** + **SHA3-256** (`crates/crypto` natively on Desktop / Server + byte-for-byte compatible `@noble/post-quantum` on Web) with **AES-256-GCM** and **Ed25519** signed epoch commits
-- **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with EXIF scrubbing, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
-- **Root-SSH Threat Defenses**: zero-trust member key admission (**Admin Approval** default or out-of-band signed tickets), continuous PQ3 rekeying every 50 messages, immediate Post-Compromise Security (PCS) rotation on kick/ban/revoke, client-side anti-downgrade pinning, 30-digit Epoch Verification Codes & Safety Numbers, disabled server link previews & server search (100% local client search), and OS Keychain key storage on Desktop
+- **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with JPEG, PNG and WebP metadata removal, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
+- **Key verification** uses signed device bindings, signed epoch transitions, owner-signed admission, safety numbers and local encryption pins. See [the security model](SECURITY.md) for key retention, trust assumptions and recovery limits.
 
 ### Sovereign Multi-Node Architecture (Zero-SPOF Regional Resilience)
 - **Connect Multiple Independent Nodes in One App**: link completely autonomous Tiscord nodes across countries (e.g., an **Iran** edge node for intranet/blackout resilience + a **Germany** node for European gaming / VPN routes)
@@ -100,7 +100,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 ### Discord-Grade Community, Media Pipeline & Realtime UX
 - **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** + **KaTeX** (full English, Persian/RTL & offline LaTeX math with zero external CDNs)
 - **Elixir-Style Hardened Gateway**: bounded per-socket queues with priority shedding, binary **MessagePack** WebSocket framing (`/ws?format=msgpack`), Write-Coalescing **Acker** cross-device unread/mention sync, and `Idempotency-Key` retry deduplication
-- **Autumn-Grade Media Engine**: up to **10 attachments per message** with per-file **Spoiler** toggles, magic-byte MIME verification, 40MP anti-bomb guard, automatic **EXIF/GPS stripping**, **SHA-256 CAS deduplication**, `1280px` **WebP** previews, instant **ThumbHash** placeholders, `HTTP Range (206)` video/audio streaming, and background orphan reaping
+- **Autumn-Grade Media Engine**: up to **10 attachments per message** with per-file **Spoiler** toggles, magic-byte MIME verification, 40MP anti-bomb guard, automatic **JPEG, PNG and WebP metadata removal**, **SHA-256 CAS deduplication**, `1280px` **WebP** previews, instant **ThumbHash** placeholders, `HTTP Range (206)` video/audio streaming, and background orphan reaping
 - **Drag & Drop Sorting** for servers in the rail, categories, channels (within & across categories), voice participants, and role hierarchy
 - **Rich Chat**: Markdown, **offline KaTeX math** (`$...$` & `$$...$$`), **multi-language code syntax highlighting**, DFA mention parser, replies, emoji reactions, pins, threads, `(created_at, rowid)`-exact `nearby` history jump, full-text search (`Ctrl+F`), slowmode, AutoMod, and **SSRF-safe Website Link Previews**
 - **Server Pro Tools**: Custom Server Icon & Banner with cropper, User Profile Banner/Bio/Status bubble, Custom Emojis & Stickers, Managed Invites (expiry & max uses), Bans with reasons + message purge, Audit Log, and Server Templates
@@ -159,7 +159,8 @@ docker compose --profile tls up -d --build
 | `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
 | `TISCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
 | `TISCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
-| `TISCORD_NODE_NAME` | `Tiscord Node` | Display label for this node in Multi-Node clients (editable in Security & Limits) |
+| `TISCORD_NODE_NAME` | *(unset)* | Optional override. Leave empty to retain the label saved in Security & Limits. |
+| `TISCORD_PUBLIC_URL` | *(see below)* | Comma-separated trusted origins for key sign-in and device linking, including the scheme and any non-default port. |
 | `TISCORD_NODE_REGION` | *(optional)* | Human-readable node location (e.g. `Tehran`, `Frankfurt`) |
 | `TISCORD_NODE_COUNTRY` | *(optional)* | 2-letter ISO country code badge shown in the server rail (e.g. `IR`, `DE`) |
 | `TISCORD_SEED_DEFAULT_GUILD` | `true` | Auto-seed the default **Squad** Main Hub Server on fresh installs |
@@ -167,6 +168,10 @@ docker compose --profile tls up -d --build
 | `TISCORD_ADMIN_PASS` | *(optional)* | Unattended first-boot owner password (8–128 chars) |
 | `TISCORD_INSTANCE_OWNER` | *(optional)* | Override/bootstrap instance owner by username or user ID |
 | `TISCORD_PRIMARY_GUILD` | *(optional)* | Override/bootstrap Primary Hub Server by name or guild ID |
+
+Set `TISCORD_PUBLIC_URL` to the origins users actually open, for example `https://chat.example.org,https://mirror.example.org`. Without it the server uses HTTPS on `TISCORD_DOMAIN` when configured. The local development fallback accepts HTTP on localhost and 127.0.0.1 at ports 8080 and 5173. Configure only trusted mirrors. Node IDs detect configuration mistakes and are public.
+
+For key-only sign-in, download an encrypted identity backup in Security and store its recovery key separately. The sign-in screen accepts both before authentication. Restoring creates a new device that needs a fresh admission. The server vault is available to authenticated sessions.
 
 ---
 
@@ -217,8 +222,9 @@ Enter your server URL on the login screen. On macOS, grant Screen Recording and 
 cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
 cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
 
-# Frontend typecheck & production build
-cd apps/ui && npm run build
+# Build the local server for the two-account client protocol test
+cargo build -p tiscord-server
+cd apps/ui && npm run build && npm run test:protocol
 ```
 
 ---

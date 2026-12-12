@@ -130,6 +130,7 @@ class VoiceEngine {
   private listeners = new Set<() => void>();
   private room: Room | null = null;
   private e2eeKeyProvider: PqVoiceKeyProvider | null = null;
+  private keyCheck?: number;
   private e2eeWorker: Worker | null = null;
   private e2eeEpochUnsub: (() => void) | null = null;
   private whisperSendRoom: Room | null = null;
@@ -216,7 +217,7 @@ class VoiceEngine {
         } else {
           this.set({ notice: `Moved to ${d.channel_name}` });
         }
-        void this.join(dest, undefined, nodeId);
+        void this.join(dest, undefined, nodeId, this.snap.e2eeActive);
       }
     });
 
@@ -242,6 +243,7 @@ class VoiceEngine {
       (d: { guild_id: string; from_id: string; from_username: string; url: string; token: string }, nodeId: string) => {
         if (this.snap.nodeId && this.snap.nodeId !== nodeId) return;
         if (this.snap.deafened || this.snap.serverDeafened) return;
+        if (this.snap.e2eeActive || e2eeManager.requiresEncryption(nodeId, d.guild_id)) return;
         void this.receiveWhisper(d);
       },
     );
@@ -327,6 +329,7 @@ class VoiceEngine {
   async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
     if (this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
+    encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);
     const preserveMuted = this.snap.muted;
     const preserveDeafened = this.snap.deafened;
     const preserveNotice = this.snap.notice;
@@ -341,11 +344,16 @@ class VoiceEngine {
       notice: preserveNotice,
     });
     try {
+      let deviceId: string | undefined;
+      if (encrypted && targetNodeId) {
+        if (await e2eeManager.requestGuildAdmission(targetNodeId, channel.guild_id) !== "admitted") throw new Error("Device awaiting admission");
+        deviceId = (await e2eeManager.ensureIdentity(targetNodeId)).deviceId;
+      }
       const t = await this.voiceApi<VoiceToken>(
         targetNodeId,
         `/channels/${channel.id}/voice-token`,
         "POST",
-        password ? { password } : {},
+        { password, device_id: deviceId },
       );
       const s = getSettings();
 
@@ -356,19 +364,29 @@ class VoiceEngine {
       let keyProvider: PqVoiceKeyProvider | null = null;
       let worker: Worker | null = null;
 
+      let derived: Awaited<ReturnType<typeof e2eeManager.deriveVoiceKeysForChannel>> = null;
+      if (encrypted && !targetNodeId) throw new Error("Missing encrypted voice session");
       if (encrypted && targetNodeId) {
+        if (e2eeManager.getDowngradeAlert(targetNodeId, channel.guild_id)) throw new Error("Encrypted voice policy changed");
         const selfId = nodeManager.getNode(targetNodeId)?.user?.id;
-        const derived = await e2eeManager.deriveVoiceKeysForChannel(
+        derived = await e2eeManager.deriveVoiceKeysForChannel(
           targetNodeId,
           channel.id,
           channel.guild_id,
           selfId ? [selfId] : [],
         );
-        if (!derived) {
+        if (!derived || !selfId || !derived.keys.has(selfId)) {
           throw new Error("Your device is awaiting E2EE key admission before joining encrypted voice");
         }
         worker = createLiveKitE2eeWorker();
-        if (worker) {
+        if (!worker) throw new Error("Encrypted media is unavailable on this device");
+        worker.addEventListener("error", () => {
+          if (worker === this.e2eeWorker) {
+            void this.leave();
+            this.set({ error: "Encrypted media worker stopped" });
+          }
+        });
+        {
           keyProvider = new PqVoiceKeyProvider();
           this.e2eeKeyProvider = keyProvider;
           this.e2eeWorker = worker;
@@ -378,16 +396,25 @@ class VoiceEngine {
 
           // Keep LiveKit SFrame keys synced live whenever the voice channel PQ epoch rotates!
           const voiceGroupId = `voice:${channel.id}`;
-          this.e2eeEpochUnsub = e2eeManager.onEpochChange((nid, gid, st) => {
-            if (nid !== targetNodeId || gid !== voiceGroupId || !this.e2eeKeyProvider) return;
-            void e2eeManager
-              .deriveVoiceKeysForChannel(nid, channel.id, channel.guild_id, st.roster.map((r) => r.user_id))
-              .then((res) => {
-                if (!res || !this.e2eeKeyProvider) return;
-                void this.e2eeKeyProvider.applyParticipantKeys(res.epoch, res.keys);
-                this.set({ e2eeEpoch: res.epoch, e2eeCode: res.verificationCode });
-              });
+          const refreshKeys = async () => {
+            try {
+              const res = await e2eeManager.deriveVoiceKeysForChannel(targetNodeId, channel.id, channel.guild_id, [selfId]);
+              if (this.e2eeKeyProvider !== keyProvider || !keyProvider) return;
+              if (!res || !res.keys.has(selfId)) throw new Error("Device access revoked");
+              if (res.epoch === this.snap.e2eeEpoch) return;
+              await keyProvider.applyParticipantKeys(res.epoch, res.keys);
+              this.set({ e2eeEpoch: res.epoch, e2eeCode: res.verificationCode });
+            } catch {
+              if (this.e2eeKeyProvider === keyProvider) {
+                await this.leave();
+                this.set({ error: "Could not verify encrypted voice membership" });
+              }
+            }
+          };
+          this.e2eeEpochUnsub = e2eeManager.onEpochChange((nid, gid) => {
+            if (nid === targetNodeId && gid === voiceGroupId) void refreshKeys();
           });
+          this.keyCheck = window.setInterval(() => void refreshKeys(), 15000);
         }
       }
 
@@ -403,23 +430,20 @@ class VoiceEngine {
       this.room = room;
       this.wire(room);
 
-      if (e2eeActive && keyProvider && targetNodeId) {
-        const selfId = nodeManager.getNode(targetNodeId)?.user?.id;
-        const derived = await e2eeManager.deriveVoiceKeysForChannel(
-          targetNodeId,
-          channel.id,
-          channel.guild_id,
-          selfId ? [selfId] : [],
-        );
-        if (derived) {
-          await keyProvider.applyParticipantKeys(derived.epoch, derived.keys);
-          await room.setE2EEEnabled(true);
-          e2eeEpoch = derived.epoch;
-          e2eeCode = derived.verificationCode;
-        }
+      if (encrypted) {
+        if (!keyProvider || !worker || !derived) throw new Error("Encrypted media setup incomplete");
+        await keyProvider.applyParticipantKeys(derived.epoch, derived.keys);
+        await room.setE2EEEnabled(true);
+        if (!room.localParticipant.isE2EEEnabled) throw new Error("Could not enable encrypted media");
+        if (this.room !== room || this.e2eeWorker !== worker) throw new Error("Encrypted voice cancelled");
       }
-
       await room.connect(t.url, t.token);
+      if (encrypted) {
+        for (let attempt = 0; !room.isE2EEEnabled && attempt < 50; attempt++) {
+          await new Promise(resolve => window.setTimeout(resolve, 100));
+        }
+        if (!room.isE2EEEnabled || this.room !== room) throw new Error("Encrypted media worker unavailable");
+      }
 
       const canSpeak = t.can_speak !== false;
       const serverMuted = Boolean(t.server_muted);
@@ -461,6 +485,8 @@ class VoiceEngine {
   }
 
   async leave() {
+    window.clearInterval(this.keyCheck);
+    await this.stopReceivingWhisper();
     if (this.afkTimer) {
       window.clearInterval(this.afkTimer);
       this.afkTimer = null;
@@ -496,6 +522,10 @@ class VoiceEngine {
 
   // ---- TeamSpeak-style Whisper Lists ----
   async startWhisper(guildId: string, label: string, targetUserIds: string[], targetChannelIds: string[]) {
+    if (this.snap.e2eeActive || (this.snap.nodeId && e2eeManager.requiresEncryption(this.snap.nodeId, guildId))) {
+      this.set({error: "Whispers are disabled in encrypted servers"});
+      return;
+    }
     if (this.snap.whispering) await this.stopWhisper();
     try {
       const res = await this.voiceApi<{ url: string; token: string; recipient_count: number }>(

@@ -439,6 +439,7 @@ async fn post_thread_message_inner(
     let enc_ver = if is_enc { 1 } else { b.encryption_version.clamp(0, 1) };
     let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
     let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
+    let mut tx = crate::e2ee::message_write(s, me, &channel_id, enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
     sqlx::query(
         "INSERT INTO thread_messages (id, thread_id, author_id, content, created_at, encryption_version, e2ee_epoch, sender_device_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -451,8 +452,9 @@ async fn post_thread_message_inner(
     .bind(enc_ver)
     .bind(e2ee_epoch)
     .bind(&sender_device_id)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     let (author, avatar_updated_at): (String, Option<i64>) =
         sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
@@ -1026,6 +1028,9 @@ pub async fn whisper_start(
     Path(guild): Path<String>,
     Json(b): Json<WhisperStartBody>,
 ) -> ApiResult<Json<Value>> {
+    if sqlx::query_scalar::<_, bool>("SELECT is_encrypted FROM guilds WHERE id = ?").bind(&guild).fetch_one(&s.db).await? {
+        return Err(ApiError::Forbidden("whispers are disabled in encrypted servers"));
+    }
     require_perm(&s, &guild, &me, PERM_VOICE_SPEAK, "missing Speak permission to whisper").await?;
     check_not_timed_out(&s, &guild, &me).await?;
 

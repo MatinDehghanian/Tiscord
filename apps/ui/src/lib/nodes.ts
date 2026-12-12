@@ -390,14 +390,14 @@ class NodeManager {
     const timer = window.setTimeout(() => ctrl.abort(), timeoutMs);
     const t0 = performance.now();
     try {
-      const res = await fetch(url + "/api/node/info", { signal: ctrl.signal });
+      const res = await fetch(url + "/api/node/info", { signal: ctrl.signal, redirect: "error" });
       const latencyMs = Math.max(1, Math.round(performance.now() - t0));
       if (res.ok) {
         const info = (await res.json()) as NodeInfo;
         return { url, info, latencyMs };
       }
       // Older server without /api/node/info: verify /api/me returns 401 or 200.
-      const fallbackRes = await fetch(url + "/api/me", { signal: ctrl.signal });
+      const fallbackRes = await fetch(url + "/api/me", { signal: ctrl.signal, redirect: "error" });
       const fbLatency = Math.max(1, Math.round(performance.now() - t0));
       if (fallbackRes.ok || fallbackRes.status === 401) {
         return { url, info: null, latencyMs: fbLatency };
@@ -423,6 +423,7 @@ class NodeManager {
       .filter((u) => Boolean(u) && u !== norm);
 
     if (existing) {
+      if (existing.serverNodeId && existing.serverNodeId !== probe.info?.node_id) throw new Error("Node identity changed");
       const patch: Partial<NodeState> = {
         activeUrl: norm,
         fallbackUrls: fallbacks.length > 0 ? fallbacks : existing.fallbackUrls,
@@ -481,7 +482,7 @@ class NodeManager {
       return;
     }
     const active = this.getActiveNode();
-    if (active && !active.token && this.snap.nodes.length === 1) {
+    if (active && !active.token && !active.serverNodeId && this.snap.nodes.length === 1) {
       this.updateNode(active.id, {
         url: norm,
         activeUrl: norm,
@@ -519,6 +520,7 @@ class NodeManager {
     const node = this.getNode(nodeId);
     if (!node) return;
     const nextUrl = patch.url ? normalizeNodeUrl(patch.url) : node.url;
+    if (nextUrl !== node.url && node.token) throw new Error("Sign out before changing the node URL");
     const nextFallbacks =
       patch.fallbackUrls !== undefined
         ? patch.fallbackUrls.map(normalizeNodeUrl).filter((u) => Boolean(u) && u !== nextUrl)
@@ -547,6 +549,7 @@ class NodeManager {
     this.updateNode(nodeId, {
       token,
       user,
+      ...(node.user?.id !== user?.id ? { cachedGuilds: [] } : {}),
       status: token ? "connecting" : "auth_required",
       lastError: null,
     });
@@ -574,9 +577,16 @@ class NodeManager {
     const candidates = [node.activeUrl, node.url, ...node.fallbackUrls].filter(
       (u, i, arr) => Boolean(u) && arr.indexOf(u) === i,
     );
+    let mismatch = false;
     for (const ep of candidates) {
       try {
         const res = await this.probeUrl(ep, 5000);
+        const current = this.getNode(nodeId);
+        if (!current || current.url !== node.url) return null;
+        if (current.serverNodeId ? res.info?.node_id !== current.serverNodeId : ep !== current.url) {
+          mismatch = true;
+          continue;
+        }
         const patch: Partial<NodeState> = {
           activeUrl: ep,
           latencyMs: res.latencyMs,
@@ -596,39 +606,38 @@ class NodeManager {
         /* try next fallback endpoint */
       }
     }
-    this.updateNode(nodeId, { latencyMs: null, lastError: "Unreachable" }, false);
+    this.updateNode(nodeId, { latencyMs: null, lastError: mismatch ? "Node identity mismatch" : "Unreachable" }, false);
     return null;
   }
 
   /** Refresh JWT and connect WebSocket for every saved node in parallel (isolated failures). */
-  async bootAllAuthenticatedNodes(): Promise<void> {
-    const targets = this.snap.nodes.filter((n) => Boolean(n.token));
-    await Promise.all(
-      targets.map(async (node) => {
-        await this.refreshNodeInfo(node.id).catch(() => {});
-        try {
-          const r = await this.request<{ token: string; user: User }>(node.id, "/auth/refresh", "POST");
-          this.setNodeAuth(node.id, r.token, r.user);
-        } catch (e) {
-          const status = (e as { status?: number })?.status;
-          if (status === 401) {
-            this.updateNode(node.id, { token: null, status: "auth_required", lastError: "Session expired" });
-          } else {
-            // Network/blackout failure: keep cached token + cachedGuilds and retry in background!
-            this.updateNode(node.id, { status: "offline", lastError: "Node unreachable" }, false);
-            this.connectSocket(node.id);
-          }
-        }
-      }),
-    );
+  async bootAllAuthenticatedNodes(): Promise<string | null> {
     this.startHealthLoop();
+    const targets = this.snap.nodes.filter((n) => Boolean(n.token));
+    return Promise.any(targets.map(async (node) => {
+      try {
+        const info = await this.refreshNodeInfo(node.id);
+        if (!info && node.serverNodeId) throw new Error("Could not verify node identity");
+        const r = await this.request<{ token: string; user: User }>(node.id, "/auth/refresh", "POST");
+        if (this.getNode(node.id)?.token !== node.token) throw new Error("Session changed");
+        this.setNodeAuth(node.id, r.token, r.user);
+        return node.id;
+      } catch (e) {
+        if (this.getNode(node.id)?.token === node.token) {
+          this.updateNode(node.id, { status: "offline", lastError: "Node unreachable" }, false);
+        }
+        throw e;
+      }
+    })).catch(() => null);
   }
 
   startHealthLoop() {
     if (this.healthTimer !== null) return;
     this.healthTimer = window.setInterval(() => {
       for (const n of this.snap.nodes) {
-        if (n.token) void this.refreshNodeInfo(n.id);
+        if (n.token) void this.refreshNodeInfo(n.id).then(info => {
+          if (info && n.status === "offline" && this.getNode(n.id)?.token === n.token) this.connectSocket(n.id);
+        });
       }
     }, 30_000);
   }
@@ -653,11 +662,24 @@ class NodeManager {
     const idempotencyKey = needsIdempotency ? makeLocalId() : null;
 
     let lastNetErr = false;
+    let mismatch = false;
     for (const base of endpoints) {
+      // Only a verified mirror of the pinned node may receive session credentials.
+      if (base !== node.url || base !== node.activeUrl || node.lastError === "Node identity mismatch") {
+        if (!node.serverNodeId) continue;
+        const mirror = await this.probeUrl(base, 3500).catch(() => null);
+        if (mirror?.info?.node_id !== node.serverNodeId) {
+          if (mirror) mismatch = true;
+          continue;
+        }
+      }
+      if (this.getNode(nodeId)?.token !== node.token) throw new Error("Session changed");
       let res: Response;
       try {
         res = await fetch(base + "/api" + path, {
           method,
+          redirect: "error",
+          signal: AbortSignal.timeout(path === "/auth/refresh" ? 6000 : 20000),
           headers: {
             "content-type": "application/json",
             ...(node.token ? { authorization: "Bearer " + node.token } : {}),
@@ -667,16 +689,17 @@ class NodeManager {
         });
       } catch {
         lastNetErr = true;
+        if (!idempotencyKey && !["GET", "HEAD"].includes(method.toUpperCase())) break;
         continue;
       }
       if (base !== node.activeUrl) {
         this.updateNode(nodeId, { activeUrl: base }, false);
       }
       const data = await res.json().catch(() => ({}));
-      if (res.status === 401 && node.token && !path.startsWith("/auth/login") && !path.startsWith("/auth/key")) {
+      if (res.status === 401 && node.token && this.getNode(nodeId)?.token === node.token && !path.startsWith("/auth/login") && !path.startsWith("/auth/key")) {
         this.updateNode(nodeId, { token: null, status: "auth_required", lastError: "Session expired" });
         this.disconnectSocket(nodeId);
-        if (nodeId === this.getActiveNodeId()) {
+        if (path !== "/auth/refresh" && nodeId === this.getActiveNodeId()) {
           this.onActiveUnauthorized?.();
         }
       }
@@ -687,6 +710,10 @@ class NodeManager {
         throw err;
       }
       return data as T;
+    }
+    if (mismatch) {
+      this.updateNode(nodeId, { status: "offline", lastError: "Node identity mismatch" }, false);
+      throw new Error("Node identity mismatch");
     }
     if (lastNetErr) {
       this.updateNode(nodeId, { status: "offline", lastError: "Can't reach node" }, false);

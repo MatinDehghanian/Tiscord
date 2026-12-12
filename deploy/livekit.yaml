@@ -30,4 +30,4 @@ keys:
 webhook:
   api_key: devkey
   urls:
-    - http://tiscord:8080/api/livekit/webhook
+    - http://127.0.0.1:8080/api/livekit/webhook

@@ -66,6 +66,11 @@ pub async fn handle_livekit_webhook(
 
     match event.event.as_str() {
         "participant_joined" => {
+            if let (Some(group), Some(p)) = (room_name.strip_prefix("group-"), event.participant.as_ref())
+                && !crate::groups::is_group_member(&s, group, &p.identity).await?
+            {
+                crate::livekit::remove_participant(&s.config, room_name, &p.identity).await;
+            }
             if let (Some(channel_id), Some(p)) =
                 (room_name.strip_prefix("voice-"), event.participant.as_ref())
             {
@@ -120,7 +125,7 @@ pub async fn handle_livekit_webhook(
                     &track.sid,
                     true,
                 )
-                .await;
+                .await?;
                 if !uid.is_empty() {
                     s.hub
                         .send(

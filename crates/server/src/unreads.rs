@@ -34,6 +34,7 @@ const IDEMPOTENCY_TTL_SECS: i64 = 300; // 5 minutes
 struct PendingAck {
     last_read_message_id: Option<String>,
     last_read_at: i64,
+    row: i64,
 }
 
 type AckKey = (String, String, String); // (user_id, scope, target_id)
@@ -44,65 +45,56 @@ pub struct AckerBuffer {
 }
 
 impl AckerBuffer {
-    pub async fn record(
-        &self,
-        user_id: &str,
-        scope: &str,
-        target_id: &str,
-        message_id: Option<String>,
-        ts: i64,
-    ) {
+    async fn record(
+        &self, db: &sqlx::SqlitePool, user: &str, scope: &str, target: &str, message: Option<&str>,
+    ) -> ApiResult<Option<PendingAck>> {
+        let (table, filter) = match scope {
+            "channel" => ("messages", "channel_id = ?2"),
+            "dm" => ("dm_messages", "((sender_id = ?1 AND recipient_id = ?2) OR (sender_id = ?2 AND recipient_id = ?1))"),
+            "group" => ("dm_group_messages", "group_id = ?2"),
+            _ => return Err(ApiError::BadRequest("invalid cursor scope")),
+        };
+        let row: Option<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
+            "SELECT id, created_at, rowid FROM {table} WHERE {filter} AND (?3 IS NULL OR id = ?3)
+             ORDER BY created_at DESC, rowid DESC LIMIT 1"
+        ))).bind(user).bind(target).bind(message).fetch_optional(db).await?;
+        let Some((id, ts, seq)) = row else {
+            if message.is_some() { return Err(ApiError::NotFound); }
+            return Ok(None);
+        };
+        let key = (user.to_string(), scope.to_string(), target.to_string());
         let mut guard = self.dirty.write().await;
-        let key = (user_id.to_string(), scope.to_string(), target_id.to_string());
-        match guard.get_mut(&key) {
-            Some(existing) => {
-                if ts >= existing.last_read_at {
-                    existing.last_read_at = ts;
-                    if message_id.is_some() {
-                        existing.last_read_message_id = message_id;
-                    }
-                }
-            }
-            None => {
-                guard.insert(
-                    key,
-                    PendingAck {
-                        last_read_message_id: message_id,
-                        last_read_at: ts,
-                    },
-                );
-            }
+        if guard.get(&key).is_some_and(|prev| (prev.last_read_at, prev.row) > (ts, seq)) {
+            return Ok(None);
         }
+        let stored: Option<(i64, i64)> = sqlx::query_as(
+            "SELECT last_read_at, last_read_row FROM read_states WHERE user_id = ? AND scope = ? AND target_id = ?"
+        ).bind(user).bind(scope).bind(target).fetch_optional(db).await?;
+        if stored.is_some_and(|prev| prev > (ts, seq)) { return Ok(None); }
+        let ack = PendingAck { last_read_message_id: Some(id), last_read_at: ts, row: seq };
+        guard.insert(key, ack.clone());
+        Ok(Some(ack))
     }
 
     pub async fn flush_to_db(&self, db: &sqlx::SqlitePool) -> ApiResult<usize> {
-        let batch: HashMap<AckKey, PendingAck> = {
-            let mut guard = self.dirty.write().await;
-            if guard.is_empty() {
-                return Ok(0);
-            }
-            std::mem::take(&mut *guard)
-        };
+        // Keep ownership until commit succeeds, even if the task is cancelled.
+        let mut batch = self.dirty.write().await;
         let count = batch.len();
+        if count == 0 { return Ok(0); }
         let mut tx = db.begin().await?;
-        for ((user_id, scope, target_id), ack) in batch {
+        for ((user_id, scope, target_id), ack) in batch.iter() {
             sqlx::query(
-                "INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, mention_count)
-                 VALUES (?1, ?2, ?3, ?4, ?5, 0)
+                "INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, last_read_row, mention_count)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, 0)
                  ON CONFLICT(user_id, scope, target_id) DO UPDATE SET
-                     last_read_message_id = COALESCE(excluded.last_read_message_id, read_states.last_read_message_id),
-                     last_read_at = MAX(read_states.last_read_at, excluded.last_read_at),
-                     mention_count = 0",
-            )
-            .bind(&user_id)
-            .bind(&scope)
-            .bind(&target_id)
-            .bind(&ack.last_read_message_id)
-            .bind(ack.last_read_at)
-            .execute(&mut *tx)
-            .await?;
+                     last_read_message_id = excluded.last_read_message_id,
+                     last_read_at = excluded.last_read_at, last_read_row = excluded.last_read_row, mention_count = 0
+                 WHERE (excluded.last_read_at, excluded.last_read_row) >= (read_states.last_read_at, read_states.last_read_row)",
+            ).bind(user_id).bind(scope).bind(target_id).bind(&ack.last_read_message_id)
+              .bind(ack.last_read_at).bind(ack.row).execute(&mut *tx).await?;
         }
         tx.commit().await?;
+        batch.clear();
         Ok(count)
     }
 }
@@ -244,156 +236,25 @@ impl IdempotencyStore {
     }
 }
 
-// ---------- Unread Bumping Helpers ----------
+// Derive unread counts from the same cursor as history. This also handles a late
+// acknowledgement racing an insert, and messages edited/deleted after delivery.
+pub async fn mark_sent(s: &AppState, user: &str, scope: &str, target: &str, id: &str) {
+    if let Err(e) = s.acker.record(&s.db, user, scope, target, Some(id)).await {
+        tracing::warn!("failed to advance sender cursor: {e:?}");
+    }
+}
 
-#[allow(clippy::too_many_arguments)]
-pub async fn bump_channel_unreads(
-    s: &AppState,
-    guild_id: &str,
-    channel_id: &str,
-    author_id: &str,
-    message_id: &str,
-    created_at: i64,
-    mentioned_user_ids: &[String],
-    mentions_everyone: bool,
-) {
-    // Advance sender's own read cursor so their other devices don't show their own message as unread.
-    s.acker
-        .record(
-            author_id,
-            "channel",
-            channel_id,
-            Some(message_id.to_string()),
-            created_at,
-        )
-        .await;
-
-    let targets: Vec<String> = if mentions_everyone {
-        let members: Vec<(String,)> =
-            sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-                .bind(guild_id)
-                .fetch_all(&s.db)
-                .await
-                .unwrap_or_default();
-        let mut list = Vec::new();
-        for (uid,) in members {
-            if uid == author_id {
-                continue;
-            }
-            if crate::roles::effective_channel_permissions(s, guild_id, channel_id, &uid)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
-            {
-                list.push(uid);
-            }
-        }
-        list
-    } else {
-        let mut list = Vec::new();
-        for uid in mentioned_user_ids {
-            if uid == author_id {
-                continue;
-            }
-            if crate::roles::effective_channel_permissions(s, guild_id, channel_id, uid)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
-            {
-                list.push(uid.clone());
-            }
-        }
-        list
+pub async fn acknowledge(s: &AppState, user: &str, scope: &str, target: &str, guild: Option<&str>, body: &str) -> ApiResult<Json<Value>> {
+    let parsed = if body.trim().is_empty() || body.trim() == "null" { AckBody::default() } else {
+        serde_json::from_str(body).map_err(|_| ApiError::BadRequest("invalid acknowledgement"))?
     };
-
-    if targets.is_empty() {
-        return;
-    }
-
-    // Flush any pending acks first so we don't clobber mention_count on the next periodic flush.
-    let _ = s.acker.flush_to_db(&s.db).await;
-
-    for uid in targets {
-        let _ = sqlx::query(
-            "INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, mention_count)
-             VALUES (?1, 'channel', ?2, NULL, 0, 1)
-             ON CONFLICT(user_id, scope, target_id) DO UPDATE SET
-                 mention_count = read_states.mention_count + 1",
-        )
-        .bind(&uid)
-        .bind(channel_id)
-        .execute(&s.db)
-        .await;
-    }
-}
-
-pub async fn bump_dm_unreads(
-    s: &AppState,
-    sender_id: &str,
-    recipient_id: &str,
-    message_id: &str,
-    created_at: i64,
-) {
-    s.acker
-        .record(
-            sender_id,
-            "dm",
-            recipient_id,
-            Some(message_id.to_string()),
-            created_at,
-        )
-        .await;
-    if sender_id == recipient_id {
-        return;
-    }
-    let _ = s.acker.flush_to_db(&s.db).await;
-    let _ = sqlx::query(
-        "INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, mention_count)
-         VALUES (?1, 'dm', ?2, NULL, 0, 1)
-         ON CONFLICT(user_id, scope, target_id) DO UPDATE SET
-             mention_count = read_states.mention_count + 1",
-    )
-    .bind(recipient_id)
-    .bind(sender_id)
-    .execute(&s.db)
-    .await;
-}
-
-pub async fn bump_group_unreads(
-    s: &AppState,
-    group_id: &str,
-    sender_id: &str,
-    member_ids: &[String],
-    message_id: &str,
-    created_at: i64,
-) {
-    s.acker
-        .record(
-            sender_id,
-            "group",
-            group_id,
-            Some(message_id.to_string()),
-            created_at,
-        )
-        .await;
-    let _ = s.acker.flush_to_db(&s.db).await;
-    for uid in member_ids {
-        if uid == sender_id {
-            continue;
-        }
-        let _ = sqlx::query(
-            "INSERT INTO read_states (user_id, scope, target_id, last_read_message_id, last_read_at, mention_count)
-             VALUES (?1, 'group', ?2, NULL, 0, 1)
-             ON CONFLICT(user_id, scope, target_id) DO UPDATE SET
-                 mention_count = read_states.mention_count + 1",
-        )
-        .bind(uid)
-        .bind(group_id)
-        .execute(&s.db)
-        .await;
-    }
+    let Some(ack) = s.acker.record(&s.db, user, scope, target, parsed.message_id.as_deref()).await? else {
+        return Ok(Json(json!({"advanced": false})));
+    };
+    let payload = json!({"scope": scope, "target_id": target, "guild_id": guild,
+        "last_read_message_id": ack.last_read_message_id, "last_read_at": ack.last_read_at});
+    s.hub.send(user, "unread.ack", &payload).await;
+    Ok(Json(payload))
 }
 
 // ---------- REST Endpoints ----------
@@ -415,7 +276,7 @@ pub struct UnreadsSnapshot {
 }
 
 pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<UnreadsSnapshot> {
-    let _ = s.acker.flush_to_db(&s.db).await;
+    s.acker.flush_to_db(&s.db).await?;
 
     #[derive(sqlx::FromRow)]
     struct ChanUnreadRow {
@@ -435,7 +296,22 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                     WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN rs.last_read_at
                     ELSE gm.joined_at
                 END AS last_read_at,
-                COALESCE(rs.mention_count, 0) AS mention_count,
+                (SELECT COUNT(*) FROM messages m
+                 WHERE m.channel_id = c.id
+                   AND m.author_id != ?1
+                   AND (m.mentions_everyone != 0 OR EXISTS (SELECT 1 FROM json_each(m.mentions_json) WHERE value = ?1))
+                   AND (
+                       CASE
+                           WHEN rs.last_read_message_id IS NOT NULL THEN
+                               (m.created_at > rs.last_read_at
+                                OR (m.created_at = rs.last_read_at
+                                    AND m.rowid > rs.last_read_row))
+                           WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN
+                               m.created_at >= rs.last_read_at
+                           ELSE
+                               m.created_at >= gm.joined_at
+                       END
+                   )) AS mention_count,
                 (SELECT COUNT(*) FROM messages m
                  WHERE m.channel_id = c.id
                    AND m.author_id != ?1
@@ -444,7 +320,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                            WHEN rs.last_read_message_id IS NOT NULL THEN
                                (m.created_at > rs.last_read_at
                                 OR (m.created_at = rs.last_read_at
-                                    AND m.rowid > COALESCE((SELECT m2.rowid FROM messages m2 WHERE m2.id = rs.last_read_message_id), 0)))
+                                    AND m.rowid > rs.last_read_row))
                            WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN
                                m.created_at >= rs.last_read_at
                            ELSE
@@ -493,7 +369,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
         "SELECT peers.peer_id,
                 rs.last_read_message_id,
                 COALESCE(rs.last_read_at, 0) AS last_read_at,
-                COALESCE(rs.mention_count, 0) AS mention_count,
+                0 AS mention_count,
                 (SELECT COUNT(*) FROM dm_messages m
                  WHERE m.sender_id = peers.peer_id
                    AND m.recipient_id = ?1
@@ -502,7 +378,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                            WHEN rs.last_read_message_id IS NOT NULL THEN
                                (m.created_at > rs.last_read_at
                                 OR (m.created_at = rs.last_read_at
-                                    AND m.rowid > COALESCE((SELECT m2.rowid FROM dm_messages m2 WHERE m2.id = rs.last_read_message_id), 0)))
+                                    AND m.rowid > rs.last_read_row))
                            WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN
                                m.created_at >= rs.last_read_at
                            ELSE
@@ -540,7 +416,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                     WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN rs.last_read_at
                     ELSE gm.joined_at
                 END AS last_read_at,
-                COALESCE(rs.mention_count, 0) AS mention_count,
+                0 AS mention_count,
                 (SELECT COUNT(*) FROM dm_group_messages m
                  WHERE m.group_id = gm.group_id
                    AND m.author_id != ?1
@@ -549,7 +425,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                            WHEN rs.last_read_message_id IS NOT NULL THEN
                                (m.created_at > rs.last_read_at
                                 OR (m.created_at = rs.last_read_at
-                                    AND m.rowid > COALESCE((SELECT m2.rowid FROM dm_group_messages m2 WHERE m2.id = rs.last_read_message_id), 0)))
+                                    AND m.rowid > rs.last_read_row))
                            WHEN rs.last_read_at IS NOT NULL AND rs.last_read_at > 0 THEN
                                m.created_at >= rs.last_read_at
                            ELSE
@@ -570,7 +446,7 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
                     r.peer_id,
                     UnreadEntry {
                         unread: r.unread_count.max(r.mention_count),
-                        mentions: r.mention_count,
+                        mentions: r.unread_count,
                         last_read_message_id: r.last_read_message_id,
                         last_read_at: r.last_read_at,
                     },
@@ -604,7 +480,6 @@ pub async fn ack_channel(
     Path(channel_id): Path<String>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    let parsed: AckBody = serde_json::from_str(&body).unwrap_or_default();
     let ch: Option<(String,)> = sqlx::query_as("SELECT guild_id FROM channels WHERE id = ?")
         .bind(&channel_id)
         .fetch_optional(&s.db)
@@ -620,42 +495,7 @@ pub async fn ack_channel(
     )
     .await?;
 
-    let mut ts = now();
-    let mut resolved_mid = parsed.message_id;
-    if let Some(ref mid) = resolved_mid {
-        if let Some((msg_ts,)) = sqlx::query_as::<_, (i64,)>(
-            "SELECT created_at FROM messages WHERE id = ? AND channel_id = ?",
-        )
-        .bind(mid)
-        .bind(&channel_id)
-        .fetch_optional(&s.db)
-        .await?
-        {
-            ts = ts.max(msg_ts);
-        }
-    } else if let Some((mid, msg_ts)) = sqlx::query_as::<_, (String, i64)>(
-        "SELECT id, created_at FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-    )
-    .bind(&channel_id)
-    .fetch_optional(&s.db)
-    .await?
-    {
-        resolved_mid = Some(mid);
-        ts = ts.max(msg_ts);
-    }
-
-    s.acker
-        .record(&me, "channel", &channel_id, resolved_mid.clone(), ts)
-        .await;
-    let payload = json!({
-        "scope": "channel",
-        "target_id": channel_id,
-        "guild_id": guild_id,
-        "last_read_message_id": resolved_mid,
-        "last_read_at": ts,
-    });
-    s.hub.send(&me, "unread.ack", &payload).await;
-    Ok(Json(payload))
+    acknowledge(&s, &me, "channel", &channel_id, Some(&guild_id), &body).await
 }
 
 pub async fn ack_dm(
@@ -664,35 +504,7 @@ pub async fn ack_dm(
     Path(peer_id): Path<String>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    let parsed: AckBody = serde_json::from_str(&body).unwrap_or_default();
-    let mut ts = now();
-    let mut resolved_mid = parsed.message_id;
-    if resolved_mid.is_none()
-        && let Some((mid, msg_ts)) = sqlx::query_as::<_, (String, i64)>(
-            "SELECT id, created_at FROM dm_messages
-             WHERE (sender_id = ?1 AND recipient_id = ?2) OR (sender_id = ?2 AND recipient_id = ?1)
-             ORDER BY created_at DESC, rowid DESC LIMIT 1",
-        )
-        .bind(&me)
-        .bind(&peer_id)
-        .fetch_optional(&s.db)
-        .await?
-    {
-        resolved_mid = Some(mid);
-        ts = ts.max(msg_ts);
-    }
-
-    s.acker
-        .record(&me, "dm", &peer_id, resolved_mid.clone(), ts)
-        .await;
-    let payload = json!({
-        "scope": "dm",
-        "target_id": peer_id,
-        "last_read_message_id": resolved_mid,
-        "last_read_at": ts,
-    });
-    s.hub.send(&me, "unread.ack", &payload).await;
-    Ok(Json(payload))
+    acknowledge(&s, &me, "dm", &peer_id, None, &body).await
 }
 
 pub async fn ack_guild(
@@ -717,17 +529,7 @@ pub async fn ack_guild(
             .await?
             .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
         {
-            let latest = sqlx::query_as::<_, (String, i64)>(
-                "SELECT id, created_at FROM messages WHERE channel_id = ? ORDER BY created_at DESC, rowid DESC LIMIT 1",
-            )
-            .bind(&cid)
-            .fetch_optional(&s.db)
-            .await?;
-            let (last_mid, chan_ts) = match latest {
-                Some((mid, msg_ts)) => (Some(mid), ts.max(msg_ts)),
-                None => (None, ts),
-            };
-            s.acker.record(&me, "channel", &cid, last_mid, chan_ts).await;
+            s.acker.record(&s.db, &me, "channel", &cid, None).await?;
             acked_ids.push(cid);
         }
     }

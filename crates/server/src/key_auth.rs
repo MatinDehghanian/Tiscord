@@ -104,7 +104,10 @@ pub async fn issue_challenge(
     s.auth_limiter.check(&ip)?;
     let (norm_pk, _) = validate_ed25519_pubkey(&b.identity_pubkey)?;
     let node = crate::node_info::load_node_info(&s).await?;
-    let host = b.host.trim().chars().take(128).collect::<String>();
+    let host = b.host.trim().to_ascii_lowercase();
+    if !s.config.key_origins.contains(&host) {
+        return Err(ApiError::Forbidden("unconfigured key origin; set TISCORD_PUBLIC_URL"));
+    }
     let (nonce, expires_at) = s.challenges.issue(norm_pk, node.node_id.clone(), host.clone())?;
     Ok(Json(ChallengeOut {
         nonce,
@@ -161,6 +164,7 @@ pub async fn verify_key_auth(
             .await?;
 
     let (user_id, created) = if let Some((uid,)) = existing {
+        crate::bots::ensure_human_caller(&s, &uid).await?;
         (uid, false)
     } else {
         let inst = crate::governance::load_instance_settings(&s).await?;
@@ -248,6 +252,7 @@ pub async fn link_identity(
     AuthUser(me): AuthUser,
     Json(b): Json<VerifyKeyAuthBody>,
 ) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
     let (norm_pk, fp) = validate_ed25519_pubkey(&b.identity_pubkey)?;
     let ch = s
         .challenges
@@ -256,7 +261,7 @@ pub async fn link_identity(
     if ch.expires_at < now() || ch.identity_pubkey != norm_pk {
         return Err(ApiError::BadRequest("challenge mismatch"));
     }
-    let msg = auth_challenge_message(&ch.node_id, &ch.host, b.nonce.trim(), ch.expires_at);
+    let msg = auth_challenge_message(&ch.node_id, &format!("{}\nlink:{me}", ch.host), b.nonce.trim(), ch.expires_at);
     ed25519_verify(&norm_pk, msg.as_bytes(), b.signature.trim())
         .map_err(|_| ApiError::Forbidden("invalid identity signature"))?;
 

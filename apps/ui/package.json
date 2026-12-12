@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test:protocol": "node --test tests/protocol.test.mjs"
   },
   "dependencies": {
     "@fontsource-variable/inter": "^5.3.1",

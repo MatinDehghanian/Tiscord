@@ -213,9 +213,12 @@ export function Shell({
   useEffect(() => {
     void e2eeManager.ensureIdentity().then(() => {
       for (const n of nodeManager.getSnapshot().nodes) {
-        if (n.token && n.user) void e2eeManager.ensureDeviceRegistered(n.id, n.user.id).catch(() => {});
+        if (n.token && n.user && n.status !== "offline" && n.status !== "idle")
+          void e2eeManager.ensureDeviceRegistered(n.id, n.user.id).catch(err => {
+            if (n.id === activeNodeId) toast(String(err), "error");
+          });
       }
-    });
+    }).catch((err) => toast(String(err), "error"));
   }, [nodes.length, activeNodeId]);
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
@@ -293,6 +296,7 @@ export function Shell({
 
     const perNode = await Promise.all(
       allNodes.map(async (n) => {
+        if (n.status === "offline" || n.status === "idle") return n.cachedGuilds.map(g => ({ ...g, _nodeId: n.id }));
         try {
           const gs = await nodeApi<Guild[]>(n.id, "/guilds");
           nodeManager.setCachedGuilds(n.id, gs);
@@ -453,55 +457,8 @@ export function Shell({
 
   useEffect(
     () =>
-      on(
-        "unread.ack",
-        (d: { scope: "channel" | "dm" | "guild" | "group"; target_id?: string; guild_id?: string; channel_ids?: string[] }) => {
-          if (d.scope === "channel" && d.target_id) {
-            const cid = d.target_id;
-            setUnreadChannels((prev) => {
-              if (!prev[cid]) return prev;
-              const next = { ...prev };
-              delete next[cid];
-              return next;
-            });
-            setMentionChannels((prev) => {
-              if (!prev[cid]) return prev;
-              const next = { ...prev };
-              delete next[cid];
-              return next;
-            });
-          } else if (d.scope === "dm" && d.target_id) {
-            const pid = d.target_id;
-            setUnreadDms((prev) => {
-              if (!prev[pid]) return prev;
-              const next = { ...prev };
-              delete next[pid];
-              return next;
-            });
-          } else if (d.scope === "group" && d.target_id) {
-            const gid = d.target_id;
-            setUnreadGroups((prev) => {
-              if (!prev[gid]) return prev;
-              const next = { ...prev };
-              delete next[gid];
-              return next;
-            });
-          } else if (d.scope === "guild" && Array.isArray(d.channel_ids)) {
-            const ids = new Set(d.channel_ids);
-            setUnreadChannels((prev) => {
-              const next = { ...prev };
-              for (const cid of ids) delete next[cid];
-              return next;
-            });
-            setMentionChannels((prev) => {
-              const next = { ...prev };
-              for (const cid of ids) delete next[cid];
-              return next;
-            });
-          }
-        },
-      ),
-    [],
+      on("unread.ack", () => { void loadUnreads(); }),
+    [loadUnreads],
   );
 
   useEffect(
@@ -3580,8 +3537,8 @@ export function Shell({
         nodeId={guild?._nodeId ?? activeNodeId ?? ""}
         guild={guild}
         channel={textChannel}
-        allTextChannelIds={channels.map((c) => c.id)}
-        canManage={Boolean(canManageServer || guild?.owner_id === user.id)}
+        allTextChannelIds={channels.flatMap((c) => c.kind === "voice" ? [c.id, "voice:" + c.id] : [c.id])}
+        canManage={guild?.owner_id === user.id}
         selfUserId={user.id}
         voiceEpochCode={v.e2eeActive ? v.e2eeCode : null}
       />
@@ -4125,7 +4082,7 @@ function GuildDialog({
     setTargetQuota(quota);
     setEncrypted(false);
     setAdmissionMode("admin_approve");
-  }, [open, activeNodeId, authedNodes, quota]);
+  }, [open]); // Initialize only when opened. effectiveNodeId handles a removed node.
 
   useEffect(() => {
     if (!open || !effectiveNodeId) return;
@@ -4338,8 +4295,8 @@ function GuildDialog({
                   value={admissionMode}
                   onValueChange={(v) => setAdmissionMode(v as "admin_approve" | "signed_ticket")}
                   items={[
-                    { value: "admin_approve", label: "Admin Approval Required (Maximum Security)" },
-                    { value: "signed_ticket", label: "Out-of-Band Signed Invite Ticket (#ticket)" },
+                    { value: "admin_approve", label: "Signed owner approval" },
+                    { value: "signed_ticket", label: "Owner approval or single-use device ticket" },
                   ]}
                 />
               </div>

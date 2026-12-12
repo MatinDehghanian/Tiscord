@@ -58,7 +58,7 @@ import {
   uploadGuildSticker,
 } from "../lib/api";
 import { type NodeInfo, nodeManager } from "../lib/nodes";
-import { hasPerm, PERM, PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
+import { hasPermBit, setPermBit, clearPermBit, hasPerm, PERM, PERMISSION_LIST, ROLE_COLORS } from "../lib/permissions";
 import { playSoundboardClip } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
@@ -1257,8 +1257,8 @@ export function ServerSettingsModal({
                               </div>
                               <Switch
                                 aria-label={p.label}
-                                checked={(rolePerms & p.bit) !== 0}
-                                onCheckedChange={(on) => setRolePerms((cur) => (on ? cur | p.bit : cur & ~p.bit))}
+                                checked={hasPermBit(rolePerms, p.bit)}
+                                onCheckedChange={(on) => setRolePerms((cur) => (on ? setPermBit(cur, p.bit) : clearPermBit(cur, p.bit)))}
                               />
                             </div>
                           ))}

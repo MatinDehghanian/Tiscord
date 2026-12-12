@@ -20,7 +20,7 @@ use crate::{
     auth::AuthUser,
     error::{ApiError, ApiResult},
     new_id, now,
-    roles::{PERM_MANAGE_SERVER, broadcast_guild_event, effective_permissions, has_perm},
+    roles::{PERM_VIEW_CHANNEL, PERM_VOICE_CONNECT, broadcast_guild_event, effective_channel_permissions, has_perm},
 };
 
 fn validate_len_b64(b64: &str, expected: usize, field: &'static str) -> ApiResult<()> {
@@ -63,7 +63,7 @@ pub async fn register_device(
     Json(b): Json<RegisterDeviceBody>,
 ) -> ApiResult<Json<DeviceOut>> {
     let device_id = b.device_id.trim();
-    if device_id.is_empty() || device_id.len() > 80 {
+    if device_id.is_empty() || device_id.len() > 80 || !device_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'_' | b'-')) {
         return Err(ApiError::BadRequest("invalid device_id"));
     }
     validate_len_b64(&b.sign_pubkey, 32, "sign_pubkey must be 32-byte Ed25519 key")?;
@@ -77,25 +77,27 @@ pub async fn register_device(
         .collect();
     let label = if label.is_empty() { "Tiscord Device".to_string() } else { label };
 
-    // If the user has linked a Master Cryptographic Identity, enforce that the device is signed by it!
+    // Every device needs a signature from its linked master identity.
     let master: Option<(String,)> =
         sqlx::query_as("SELECT identity_pubkey FROM user_identities WHERE user_id = ?")
             .bind(&me)
             .fetch_optional(&s.db)
             .await?;
-    if let Some((master_pk,)) = master {
+    {
+        let (master_pk,) = master.ok_or(ApiError::Forbidden("link a master identity before registering a device"))?;
         let bind_msg = device_binding_message(&me, device_id, b.sign_pubkey.trim(), b.xwing_pubkey.trim());
         ed25519_verify(&master_pk, bind_msg.as_bytes(), b.identity_sig.trim())
             .map_err(|_| ApiError::Forbidden("device binding signature does not match user master identity"))?;
     }
 
     // Reject hijacking another user's device_id.
-    let existing: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT user_id, revoked_at FROM user_devices WHERE id = ?")
+    let existing: Option<(String, Option<i64>, String, String)> =
+        sqlx::query_as("SELECT user_id, revoked_at, sign_pubkey, xwing_pubkey FROM user_devices WHERE id = ?")
             .bind(device_id)
             .fetch_optional(&s.db)
             .await?;
-    if let Some((owner_id, revoked_at)) = existing {
+    if let Some((owner_id, revoked_at, sign, kem)) = existing {
+        if sign != b.sign_pubkey || kem != b.xwing_pubkey { return Err(ApiError::Conflict("device keys are immutable")); }
         if owner_id != me {
             return Err(ApiError::Conflict("device_id already belongs to another user"));
         }
@@ -319,11 +321,11 @@ pub async fn claim_key_package(
     AuthUser(_me): AuthUser,
     Json(b): Json<ClaimKeyPackageBody>,
 ) -> ApiResult<Json<Value>> {
-    let mut tx = s.db.begin().await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let kp: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT id, ciphersuite, xwing_pubkey, signature
-         FROM pq_key_packages
-         WHERE device_id = ? AND consumed_at IS NULL
+         FROM pq_key_packages p
+         WHERE device_id = ? AND consumed_at IS NULL AND EXISTS (SELECT 1 FROM user_devices d WHERE d.id = p.device_id AND d.revoked_at IS NULL)
          ORDER BY created_at ASC LIMIT 1",
     )
     .bind(b.device_id.trim())
@@ -381,10 +383,6 @@ async fn is_guild_member(s: &AppState, guild_id: &str, user_id: &str) -> ApiResu
 #[derive(Deserialize)]
 pub struct RequestAdmissionBody {
     pub device_id: String,
-    #[serde(default)]
-    pub ticket_id: Option<String>,
-    #[serde(default)]
-    pub ticket_proof: Option<String>,
 }
 
 pub async fn request_admission(
@@ -420,21 +418,17 @@ pub async fn request_admission(
     let status = if owner_id == me { "admitted" } else { "pending" };
     let decided_by = if owner_id == me { Some(me.clone()) } else { None };
     let ts = now();
-    sqlx::query(
+    let created = sqlx::query(
         "INSERT INTO e2ee_admission_requests
          (guild_id, user_id, device_id, ticket_id, ticket_proof, status, decided_by, created_at, updated_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(guild_id, device_id) DO UPDATE SET
-           ticket_id = COALESCE(excluded.ticket_id, e2ee_admission_requests.ticket_id),
-           ticket_proof = COALESCE(excluded.ticket_proof, e2ee_admission_requests.ticket_proof),
-           status = CASE WHEN e2ee_admission_requests.status = 'admitted' THEN 'admitted' ELSE excluded.status END,
-           updated_at = excluded.updated_at",
+         ON CONFLICT(guild_id, device_id) DO NOTHING",
     )
     .bind(&guild_id)
     .bind(&me)
     .bind(b.device_id.trim())
-    .bind(b.ticket_id.as_deref())
-    .bind(b.ticket_proof.as_deref())
+    .bind(new_id())
+    .bind(Option::<String>::None)
     .bind(status)
     .bind(decided_by)
     .bind(ts)
@@ -450,7 +444,7 @@ pub async fn request_admission(
     .fetch_one(&s.db)
     .await?;
 
-    if actual_status == "pending" {
+    if created.rows_affected() != 0 && actual_status == "pending" {
         broadcast_guild_event(
             &s,
             &guild_id,
@@ -459,7 +453,7 @@ pub async fn request_admission(
                 "guild_id": guild_id,
                 "user_id": me,
                 "device_id": b.device_id.trim(),
-                "has_ticket_proof": b.ticket_proof.is_some(),
+                "has_ticket_proof": false,
             }),
         )
         .await;
@@ -485,10 +479,14 @@ pub struct GuildDeviceDirectoryRow {
     pub ticket_proof: Option<String>,
 }
 
+#[derive(Deserialize)]
+pub struct DirectoryQuery { group_id: Option<String> }
+
 pub async fn guild_e2ee_devices(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild_id): Path<String>,
+    Query(q): Query<DirectoryQuery>,
 ) -> ApiResult<Json<Vec<GuildDeviceDirectoryRow>>> {
     if !is_guild_member(&s, &guild_id, &me).await? {
         return Err(ApiError::Forbidden("not a member of this server"));
@@ -502,7 +500,7 @@ pub async fn guild_e2ee_devices(
          FROM guild_members m
          JOIN users u ON u.id = m.user_id
          JOIN user_devices d ON d.user_id = m.user_id AND d.revoked_at IS NULL
-         LEFT JOIN user_identities ui ON ui.user_id = m.user_id
+         JOIN user_identities ui ON ui.user_id = m.user_id
          LEFT JOIN e2ee_admission_requests ar ON ar.guild_id = m.guild_id AND ar.device_id = d.id
          WHERE m.guild_id = ?
          ORDER BY m.joined_at ASC, d.created_at ASC",
@@ -510,11 +508,17 @@ pub async fn guild_e2ee_devices(
     .bind(&guild_id)
     .fetch_all(&s.db)
     .await?;
+    if let Some(group) = q.group_id {
+        let scope = if group.starts_with("voice:") { "voice" } else { "text" };
+        let (_, allowed) = authorize_group_access(&s, &me, &group, scope, Some(&guild_id)).await?;
+        return Ok(Json(rows.into_iter().filter(|row| allowed.contains(&row.user_id)).collect()));
+    }
     Ok(Json(rows))
 }
 
 #[derive(Deserialize)]
 pub struct DecideAdmissionBody {
+    pub proof: Option<String>,
     pub approve: bool,
 }
 
@@ -531,39 +535,36 @@ pub async fn decide_admission(
             .await?;
     let (owner_id, mode) = g.ok_or(ApiError::NotFound)?;
 
-    let perms = effective_permissions(&s, &guild_id, &me).await?.unwrap_or(0);
-    let is_manager = owner_id == me || has_perm(perms, PERM_MANAGE_SERVER);
-    if !is_manager {
-        if mode == "signed_ticket" {
-            // In signed_ticket mode, any already-admitted guild member can admit after verifying ticket proof client-side.
-            let admitted_me: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM e2ee_admission_requests WHERE guild_id = ? AND user_id = ? AND status = 'admitted' LIMIT 1",
-            )
-            .bind(&guild_id)
-            .bind(&me)
-            .fetch_optional(&s.db)
-            .await?;
-            if admitted_me.is_none() {
-                return Err(ApiError::Forbidden("only admitted members or admins can decide key admission"));
-            }
-        } else {
-            return Err(ApiError::Forbidden("only server admins can approve key admission"));
-        }
+    // A ticket authorizes exactly one pending device. The owner can approve
+    // directly or give its signature to that device out of band.
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let request: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT a.user_id, a.ticket_id, i.identity_pubkey, d.identity_sig
+         FROM e2ee_admission_requests a JOIN user_devices d ON d.id = a.device_id AND d.user_id = a.user_id
+         JOIN user_identities i ON i.user_id = d.user_id
+         JOIN guild_members m ON m.guild_id = a.guild_id AND m.user_id = a.user_id
+         WHERE a.guild_id = ? AND a.device_id = ? AND a.status = 'pending' AND d.revoked_at IS NULL")
+        .bind(&guild_id).bind(&device_id).fetch_optional(&mut *tx).await?;
+    let (uid, nonce, master, binding) = request.ok_or(ApiError::NotFound)?;
+    if me != owner_id && !(b.approve && mode == "signed_ticket" && me == uid) {
+        return Err(ApiError::Forbidden("only the owner can issue an admission"));
     }
-
+    if b.approve {
+        let owner_key: String = sqlx::query_scalar("SELECT identity_pubkey FROM user_identities WHERE user_id = ?")
+            .bind(&owner_id).fetch_one(&mut *tx).await?;
+        let msg = format!("tiscord-admit-v1\n{guild_id}\n{nonce}\n{uid}\n{device_id}\n{master}\n{binding}");
+        ed25519_verify(&owner_key, msg.as_bytes(), b.proof.as_deref().unwrap_or_default())
+            .map_err(|_| ApiError::Forbidden("invalid signed admission"))?;
+    }
     let next_status = if b.approve { "admitted" } else { "rejected" };
     let r = sqlx::query(
         "UPDATE e2ee_admission_requests
-         SET status = ?, decided_by = ?, updated_at = ?
+         SET status = ?, decided_by = ?, updated_at = ?, ticket_proof = ?
          WHERE guild_id = ? AND device_id = ?",
     )
-    .bind(next_status)
-    .bind(&me)
-    .bind(now())
-    .bind(&guild_id)
-    .bind(&device_id)
-    .execute(&s.db)
-    .await?;
+    .bind(next_status).bind(&owner_id).bind(now()).bind(&b.proof)
+    .bind(&guild_id).bind(&device_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
@@ -587,6 +588,7 @@ pub async fn decide_admission(
 
 #[derive(Deserialize, Serialize, Clone)]
 pub struct EpochWrapInput {
+    pub package_id: Option<String>,
     pub target_device_id: String,
     pub xwing_ct: String,
     pub wrapped_secret: String,
@@ -616,26 +618,33 @@ async fn authorize_group_access(
 ) -> ApiResult<(Option<String>, Vec<String>)> {
     match scope {
         "text" | "voice" => {
-            let chan_id = group_id.strip_prefix("voice:").unwrap_or(group_id);
-            let ch: Option<(String,)> = sqlx::query_as("SELECT guild_id FROM channels WHERE id = ?")
-                .bind(chan_id)
-                .fetch_optional(&s.db)
-                .await?;
-            let gid = match ch {
-                Some((g,)) => g,
-                None => guild_id.ok_or(ApiError::NotFound)?.to_string(),
-            };
-            if !is_guild_member(s, &gid, me).await? {
-                return Err(ApiError::Forbidden("not a member of this server"));
+            if (scope == "voice") != group_id.starts_with("voice:") {
+                return Err(ApiError::BadRequest("invalid channel scope"));
             }
-            let members: Vec<(String,)> =
-                sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-                    .bind(&gid)
-                    .fetch_all(&s.db)
-                    .await?;
-            Ok((Some(gid), members.into_iter().map(|(u,)| u).collect()))
+            let chan_id = group_id.strip_prefix("voice:").unwrap_or(group_id);
+            let (gid, kind): (String, String) = sqlx::query_as(
+                "SELECT c.guild_id, c.kind FROM channels c JOIN guilds g ON g.id = c.guild_id
+                 WHERE c.id = ? AND g.is_encrypted = 1")
+                .bind(chan_id).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+            if guild_id.is_some_and(|g| g != gid) || (scope == "voice" && kind != "voice") {
+                return Err(ApiError::BadRequest("channel does not match encryption group"));
+            }
+            let members: Vec<String> = sqlx::query_scalar(
+                "SELECT DISTINCT a.user_id FROM e2ee_admission_requests a JOIN user_devices d ON d.id = a.device_id
+                 WHERE a.guild_id = ? AND a.status = 'admitted' AND d.revoked_at IS NULL")
+                .bind(&gid).fetch_all(&s.db).await?;
+            let mut allowed = Vec::new();
+            for uid in members {
+                if let Some(perms) = effective_channel_permissions(s, &gid, chan_id, &uid).await?
+                    && has_perm(perms, PERM_VIEW_CHANNEL)
+                    && (scope != "voice" || has_perm(perms, PERM_VOICE_CONNECT))
+                { allowed.push(uid); }
+            }
+            if !allowed.iter().any(|u| u == me) { return Err(ApiError::Forbidden("admission and channel access required")); }
+            Ok((Some(gid), allowed))
         }
         "dm" => {
+            if guild_id.is_some() { return Err(ApiError::BadRequest("DM groups have no guild")); }
             if let Some(saved_uid) = group_id.strip_prefix("saved:") {
                 if saved_uid != me {
                     return Err(ApiError::Forbidden("cannot access another user's Saved Messages E2EE key"));
@@ -646,12 +655,15 @@ async fn authorize_group_access(
                 if !crate::groups::is_group_member(s, gdm_id, me).await? {
                     return Err(ApiError::Forbidden("not a member of this group DM"));
                 }
+                if !sqlx::query_scalar::<_, bool>("SELECT is_encrypted FROM dm_groups WHERE id = ?").bind(gdm_id).fetch_one(&s.db).await? {
+                    return Err(ApiError::BadRequest("group DM is not encrypted"));
+                }
                 let members = crate::groups::group_member_ids(s, gdm_id).await?;
                 return Ok((None, members));
             }
             // Format: "dm:<uid_a>:<uid_b>"
             let parts: Vec<&str> = group_id.split(':').collect();
-            if parts.len() != 3 || parts[0] != "dm" || (parts[1] != me && parts[2] != me) {
+            if parts.len() != 3 || parts[0] != "dm" || parts[1] >= parts[2] || (parts[1] != me && parts[2] != me) {
                 return Err(ApiError::Forbidden("not a participant of this DM encryption group"));
             }
             let peer = if parts[1] == me { parts[2] } else { parts[1] };
@@ -668,6 +680,80 @@ async fn authorize_group_access(
     }
 }
 
+pub(crate) fn digest(value: &str) -> String {
+    crate::auth::sha256_hex(value)
+}
+
+async fn revision(s: &AppState) -> ApiResult<i64> {
+    Ok(sqlx::query_scalar("SELECT revision FROM e2ee_policy").fetch_one(&s.db).await?)
+}
+
+async fn recipients(s: &AppState, guild: Option<&str>, users: &[String]) -> ApiResult<Vec<String>> {
+    Ok(sqlx::query_scalar(
+        "SELECT d.id FROM user_devices d JOIN user_identities i ON i.user_id = d.user_id
+         WHERE d.revoked_at IS NULL AND d.user_id IN (SELECT value FROM json_each(?1))
+           AND (?2 IS NULL OR EXISTS (SELECT 1 FROM e2ee_admission_requests a WHERE a.guild_id = ?2
+                AND a.user_id = d.user_id AND a.device_id = d.id AND a.status = 'admitted'))
+         ORDER BY d.id")
+        .bind(json!(users).to_string()).bind(guild).fetch_all(&s.db).await?)
+}
+
+async fn checked_write(s: &AppState, expected: i64) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let actual: i64 = sqlx::query_scalar("SELECT revision FROM e2ee_policy").fetch_one(&mut *tx).await?;
+    if actual != expected { return Err(ApiError::Conflict("authorization changed; synchronize keys")); }
+    Ok(tx)
+}
+
+pub fn dm_group(me: &str, peer: &str) -> String {
+    match me.cmp(peer) {
+        std::cmp::Ordering::Equal => format!("saved:{me}"),
+        std::cmp::Ordering::Less => format!("dm:{me}:{peer}"),
+        std::cmp::Ordering::Greater => format!("dm:{peer}:{me}"),
+    }
+}
+
+// Hold the writer lock through the message insert/edit. When permissions change,
+// recompute the recipient set before accepting another message at this epoch.
+pub async fn message_write(
+    s: &AppState, me: &str, group: &str, encrypted: bool, epoch: Option<i64>, device: Option<&str>, content: &str,
+) -> ApiResult<sqlx::Transaction<'static, sqlx::Sqlite>> {
+    if !encrypted { return Ok(s.db.begin().await?); }
+    let epoch = epoch.ok_or(ApiError::BadRequest("missing epoch"))?;
+    let device = device.ok_or(ApiError::BadRequest("missing sender device"))?;
+    let env: Value = serde_json::from_str(content).map_err(|_| ApiError::BadRequest("invalid encrypted envelope"))?;
+    if env["v"] != 1 || env["e"] != epoch || env["d"] != device || env["s"] != "XWING" {
+        return Err(ApiError::BadRequest("encrypted envelope metadata mismatch"));
+    }
+    let rev = revision(s).await?;
+    let (scope, guild, checked): (String, Option<String>, i64) = sqlx::query_as(
+        "SELECT scope, guild_id, checked_revision FROM e2ee_groups WHERE group_id = ? AND epoch = ?")
+        .bind(group).bind(epoch).fetch_optional(&s.db).await?.ok_or(ApiError::Conflict("stale epoch"))?;
+    let expected = if rev != checked {
+        let (_, allowed) = authorize_group_access(s, me, group, &scope, guild.as_deref()).await?;
+        Some(recipients(s, guild.as_deref(), &allowed).await?)
+    } else { None };
+    let mut tx = checked_write(s, rev).await?;
+    let sign: String = sqlx::query_scalar(
+        "SELECT d.sign_pubkey FROM user_devices d JOIN e2ee_wraps w ON w.target_device_id = d.id
+         JOIN e2ee_groups g ON g.group_id = w.group_id AND g.epoch = w.epoch
+         WHERE d.id = ? AND d.user_id = ? AND d.revoked_at IS NULL AND g.group_id = ? AND g.epoch = ?")
+        .bind(device).bind(me).bind(group).bind(epoch).fetch_optional(&mut *tx).await?
+        .ok_or(ApiError::Forbidden("device has no active key for this epoch"))?;
+    let signature = env["sig"].as_str().ok_or(ApiError::BadRequest("unsigned message"))?;
+    let signed = json!(["tiscord-message-v1", group, me, epoch, device, env["c"], env["salt"], env["n"], env["ct"]]).to_string();
+    ed25519_verify(&sign, signed.as_bytes(), signature).map_err(|_| ApiError::Forbidden("invalid sender signature"))?;
+    if let Some(expected) = expected {
+        let actual: Vec<String> = sqlx::query_scalar(
+            "SELECT target_device_id FROM e2ee_wraps WHERE group_id = ? AND epoch = ? ORDER BY target_device_id")
+            .bind(group).bind(epoch).fetch_all(&mut *tx).await?;
+        if expected != actual { return Err(ApiError::Conflict("recipient list changed; rotate the epoch")); }
+        sqlx::query("UPDATE e2ee_groups SET checked_revision = ? WHERE group_id = ?")
+            .bind(rev).bind(group).execute(&mut *tx).await?;
+    }
+    Ok(tx)
+}
+
 pub async fn commit_epoch(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -677,6 +763,7 @@ pub async fn commit_epoch(
     if b.epoch < 1 || b.wraps.is_empty() || b.wraps.len() > 1000 {
         return Err(ApiError::BadRequest("invalid epoch or wraps count"));
     }
+    let rev = revision(&s).await?;
     let (resolved_guild_id, notify_users) =
         authorize_group_access(&s, &me, &group_id, &b.scope, b.guild_id.as_deref()).await?;
 
@@ -709,7 +796,39 @@ pub async fn commit_epoch(
         }
     }
 
-    let mut tx = s.db.begin().await?;
+    let expected = recipients(&s, resolved_guild_id.as_deref(), &notify_users).await?;
+    let mut wraps = b.wraps.clone();
+    wraps.sort_by(|a, b| a.target_device_id.cmp(&b.target_device_id));
+    let proofs = wraps.iter().map(|w| format!("{}:{}:{}", w.target_device_id,
+        w.package_id.as_deref().unwrap_or_default(), digest(&format!("{}:{}", w.xwing_ct, w.wrapped_secret))))
+        .collect::<Vec<_>>().join("\n");
+    let roster: Vec<Value> = serde_json::from_str(&b.roster_json).map_err(|_| ApiError::BadRequest("invalid roster"))?;
+    if b.roster_hash != digest(&b.roster_json) || b.wraps_hash != digest(&proofs) {
+        return Err(ApiError::BadRequest("roster or wrap digest mismatch"));
+    }
+    if !expected.contains(&b.committer_device_id)
+        || expected.iter().ne(wraps.iter().map(|w| &w.target_device_id))
+        || expected.iter().map(String::as_str).ne(roster.iter().filter_map(|r| r["device_id"].as_str()))
+        || roster.len() != expected.len() {
+        return Err(ApiError::Forbidden("epoch must cover exactly the authorized devices"));
+    }
+    let mut tx = checked_write(&s, rev).await?;
+    for (r, w) in roster.iter().zip(wraps.iter()) {
+        let active: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM user_devices d JOIN user_identities i ON i.user_id = d.user_id
+             WHERE d.id = ? AND d.user_id = ? AND d.sign_pubkey = ? AND i.identity_pubkey = ?
+             AND d.xwing_pubkey = ? AND d.identity_sig = ?)")
+            .bind(&w.target_device_id).bind(r["user_id"].as_str()).bind(r["sign_pubkey"].as_str())
+            .bind(r["identity_pubkey"].as_str()).bind(r["xwing_pubkey"].as_str()).bind(r["identity_sig"].as_str())
+            .fetch_one(&mut *tx).await?;
+        if !active { return Err(ApiError::Forbidden("unverified roster device")); }
+        if let Some(kp) = &w.package_id {
+            let claimed: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM pq_key_packages
+                WHERE id = ? AND device_id = ? AND consumed_at IS NOT NULL)")
+                .bind(kp).bind(&w.target_device_id).fetch_one(&mut *tx).await?;
+            if !claimed { return Err(ApiError::BadRequest("invalid key package")); }
+        }
+    }
     let current: Option<(i64,)> =
         sqlx::query_as("SELECT epoch FROM e2ee_groups WHERE group_id = ?")
             .bind(&group_id)
@@ -720,6 +839,11 @@ pub async fn commit_epoch(
         return Err(ApiError::Conflict("epoch mismatch; fetch latest commit and retry"));
     }
 
+    let previous: Option<String> = sqlx::query_scalar("SELECT signature FROM e2ee_commits WHERE group_id = ? AND epoch = ?")
+        .bind(&group_id).bind(b.epoch - 1).fetch_optional(&mut *tx).await?;
+    if b.prev_epoch_hash != previous.as_deref().map(digest).unwrap_or_default() {
+        return Err(ApiError::Conflict("invalid previous commit hash"));
+    }
     let ts = now();
     if current.is_none() {
         sqlx::query(
@@ -748,11 +872,13 @@ pub async fn commit_epoch(
         .await?;
     }
 
+    sqlx::query("UPDATE e2ee_groups SET checked_revision = ? WHERE group_id = ?")
+        .bind(rev).bind(&group_id).execute(&mut *tx).await?;
     let commit_id = new_id();
     sqlx::query(
         "INSERT INTO e2ee_commits
-         (id, group_id, epoch, committer_user_id, committer_device_id, prev_epoch_hash, roster_json, roster_hash, wraps_hash, signature, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+         (id, group_id, epoch, committer_user_id, committer_device_id, prev_epoch_hash, roster_json, roster_hash, wraps_hash, signature, created_at, wrap_proofs)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&commit_id)
     .bind(&group_id)
@@ -764,21 +890,21 @@ pub async fn commit_epoch(
     .bind(&b.roster_hash)
     .bind(&b.wraps_hash)
     .bind(b.signature.trim())
-    .bind(ts)
+    .bind(ts).bind(&proofs)
     .execute(&mut *tx)
     .await?;
 
     for w in &b.wraps {
         sqlx::query(
-            "INSERT INTO e2ee_wraps (commit_id, group_id, epoch, target_device_id, xwing_ct, wrapped_secret)
-             VALUES (?, ?, ?, ?, ?, ?)",
+            "INSERT INTO e2ee_wraps (commit_id, group_id, epoch, target_device_id, xwing_ct, wrapped_secret, package_id)
+             VALUES (?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&commit_id)
         .bind(&group_id)
         .bind(b.epoch)
         .bind(w.target_device_id.trim())
         .bind(w.xwing_ct.trim())
-        .bind(w.wrapped_secret.trim())
+        .bind(w.wrapped_secret.trim()).bind(&w.package_id)
         .execute(&mut *tx)
         .await?;
     }
@@ -820,6 +946,8 @@ struct CommitWithWrapRow {
     wraps_hash: String,
     signature: String,
     created_at: i64,
+    wrap_proofs: String,
+    package_id: Option<String>,
     xwing_ct: Option<String>,
     wrapped_secret: Option<String>,
 }
@@ -832,7 +960,7 @@ pub async fn get_group_state(
 ) -> ApiResult<Json<Value>> {
     // Verify caller owns the queried device_id.
     let owns_dev: Option<(i64,)> =
-        sqlx::query_as("SELECT 1 FROM user_devices WHERE id = ? AND user_id = ?")
+        sqlx::query_as("SELECT 1 FROM user_devices WHERE id = ? AND user_id = ? AND revoked_at IS NULL")
             .bind(q.device_id.trim())
             .bind(&me)
             .fetch_optional(&s.db)
@@ -842,7 +970,7 @@ pub async fn get_group_state(
     }
 
     let grp: Option<(Option<String>, String, String, i64, String)> = sqlx::query_as(
-        "SELECT guild_id, scope, ciphersuite, epoch, roster_hash FROM e2ee_groups WHERE group_id = ?",
+        "SELECT guild_id, scope, ciphersuite, epoch, roster_hash FROM e2ee_groups WHERE group_id = ? AND epoch > 0",
     )
     .bind(&group_id)
     .fetch_optional(&s.db)
@@ -857,12 +985,14 @@ pub async fn get_group_state(
         })));
     };
 
-    let _ = authorize_group_access(&s, &me, &group_id, &scope, guild_id.as_deref()).await?;
+    let (_, allowed) = authorize_group_access(&s, &me, &group_id, &scope, guild_id.as_deref()).await?;
 
+    let devices = recipients(&s, guild_id.as_deref(), &allowed).await?;
+    if !devices.contains(&q.device_id) { return Err(ApiError::Forbidden("device is not admitted")); }
     let commits: Vec<CommitWithWrapRow> = sqlx::query_as(
         "SELECT c.id, c.epoch, c.committer_user_id, c.committer_device_id, c.prev_epoch_hash,
                 c.roster_json, c.roster_hash, c.wraps_hash, c.signature, c.created_at,
-                w.xwing_ct, w.wrapped_secret
+                c.wrap_proofs, w.package_id, w.xwing_ct, w.wrapped_secret
          FROM e2ee_commits c
          LEFT JOIN e2ee_wraps w ON w.commit_id = c.id AND w.target_device_id = ?
          WHERE c.group_id = ? AND c.epoch > ?
@@ -876,6 +1006,7 @@ pub async fn get_group_state(
 
     Ok(Json(json!({
         "exists": true,
+        "devices": devices,
         "group_id": group_id,
         "guild_id": guild_id,
         "scope": scope,

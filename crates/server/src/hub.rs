@@ -148,6 +148,10 @@ impl Hub {
         (rx, went_online)
     }
 
+    pub async fn disconnect_user(&self, user_id: &str) {
+        self.inner.write().await.remove(user_id);
+    }
+
     /// Prunes closed sockets and returns true if the user is now offline.
     pub async fn prune(&self, user_id: &str) -> bool {
         let mut map = self.inner.write().await;

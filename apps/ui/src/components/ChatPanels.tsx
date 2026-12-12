@@ -25,14 +25,15 @@ async function decodePin(
   guildId?: string,
   isEncrypted?: boolean,
 ): Promise<PinnedMessage> {
-  const encrypted = (p.encryption_version ?? 0) === 1 || (isEncrypted && p.content.startsWith('{"v":1,"s":"XWING"'));
-  if (!encrypted || !nodeId) return p;
-  const res = await e2eeManager.decryptMessageContent(nodeId, channelId, p.id, p.content, "text", guildId);
+  if (!p.encryption_version && !isEncrypted && !e2eeManager.requiresEncryption(nodeId,guildId)) return p;
+  if (!nodeId || !p.encryption_version) return { ...p, content: "Unverified plaintext in encrypted channel" };
+  const res = await e2eeManager.decryptMessageContent(nodeId, channelId, p.id, p.content, p.author_id, p.sender_device_id, p.e2ee_epoch, "text", guildId);
   if (!res.ok) {
     return { ...p, content: `🔒 Locked message (${res.reason})` };
   }
   return {
     ...p,
+    author: res.payload.senderName ?? p.author_id,
     content: res.payload.text || (res.payload.attachment ? `[Encrypted Attachment: ${res.payload.attachment.filename}]` : ""),
   };
 }
@@ -43,20 +44,22 @@ async function decodeThreadMsg(
   nodeId: string,
   isEncrypted?: boolean,
 ): Promise<ThreadMessage> {
-  const encrypted = (m.encryption_version ?? 0) === 1 || (isEncrypted && m.content.startsWith('{"v":1,"s":"XWING"'));
-  if (!encrypted || !nodeId) return m;
+  if (!m.encryption_version && !isEncrypted && !e2eeManager.requiresEncryption(nodeId,thread.guild_id)) return m;
+  if (!nodeId || !m.encryption_version) return { ...m, content: "Unverified plaintext in encrypted thread" };
   const res = await e2eeManager.decryptMessageContent(
     nodeId,
     thread.channel_id,
     m.id,
     m.content,
+    m.author_id, m.sender_device_id, m.e2ee_epoch,
     "text",
     thread.guild_id,
+    thread.id,
   );
   if (!res.ok) {
     return { ...m, content: `🔒 Locked message (${res.reason})` };
   }
-  return { ...m, content: res.payload.text };
+  return { ...m, author: res.payload.senderName ?? m.author_id, content: res.payload.text };
 }
 
 export function PinsDrawer({
@@ -236,12 +239,12 @@ export function ThreadPanel({
     setSending(true);
     const content = draft.trim();
     try {
-      if (isEncrypted) {
+      if (isEncrypted || e2eeManager.requiresEncryption(effectiveNodeId, thread.guild_id)) {
         const wrapped = await e2eeManager.encryptPayloadForGroup(
           effectiveNodeId,
           thread.channel_id,
           "text",
-          { v: 1, text: content },
+          { v: 1, text: content, threadId: thread.id },
           thread.guild_id,
         );
         await api(`/threads/${thread.id}/messages`, "POST", {
