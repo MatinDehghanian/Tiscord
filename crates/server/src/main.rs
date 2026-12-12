@@ -157,6 +157,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/members", get(api::list_members))
         .route("/api/guilds/{id}/online", get(api::online_summary))
         .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
+        .route("/api/guilds/{id}/members/{uid}/nickname", put(api::set_nickname))
         .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
         .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
         .route("/api/guilds/{id}/members/{uid}/timeout", put(guild_extras::timeout_member))
@@ -863,6 +864,13 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         assert_eq!(prof["status_text"], "Playing GTA Online");
 
+        let (_, updated) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"bio": "About me"})).await;
+        assert_eq!(updated["status_text"], "Playing GTA Online");
+        let (_, cleared) = call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": ""})).await;
+        assert_eq!(cleared["bio"], "About me");
+        assert!(cleared["status_text"].is_null());
+        call(&app, "PATCH", "/api/me", Some(&ta), json!({"status_text": "Playing GTA Online"})).await;
+
         // Avatar upload rejects fake SVG and accepts real PNG header
         let boundary = "----avtest";
         let bad_body = format!(
@@ -1106,7 +1114,7 @@ mod tests {
         let state = test_state().await;
         let hub = state.hub.clone();
         let app = router(state.clone());
-        let (to, _ido) = register(&app, "suite_owner").await;
+        let (to, ido) = register(&app, "suite_owner").await;
         let (tu, idu) = register(&app, "suite_member").await;
         let (tb, idb) = register(&app, "suite_banned").await;
 
@@ -1220,16 +1228,36 @@ mod tests {
         let (_, tlist) = call(&app, "GET", &format!("/api/threads/{tid}/messages"), Some(&tu), Value::Null).await;
         assert_eq!(tlist.as_array().unwrap().len(), 1);
 
+        let nick_path = format!("/api/guilds/{gid}/members/{idu}/nickname");
+        let (st, _) = call(&app, "PUT", &nick_path, Some(&tu), json!({"nickname": "Test"})).await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+        let (st, _) = call(&app, "PUT", &nick_path, Some(&to), json!({"nickname": "Test"})).await;
+        assert_eq!(st, StatusCode::OK);
+
         // 6. Presence status (DND / Invisible)
         let (st, me_upd) = call(&app, "PATCH", "/api/me", Some(&tu), json!({"presence_status": "invisible"})).await;
         assert_eq!(st, StatusCode::OK, "{me_upd}");
         assert_eq!(me_upd["presence_status"], "invisible");
         let mut wsu = hub.register(&idu).await;
         hub.set_presence_pref(&idu, "invisible").await;
+        hub.set_activity(&idu, crate::hub::GameActivity {
+            game_id: "private".into(), name: "Private Game".into(), started_at: 1, socket: 0,
+        }).await;
         let (_, mems) = call(&app, "GET", &format!("/api/guilds/{gid}/members"), Some(&to), Value::Null).await;
         let mem_u = mems.as_array().unwrap().iter().find(|x| x["id"] == idu).unwrap();
         assert_eq!(mem_u["online"], false);
         assert_eq!(mem_u["presence_status"], "offline");
+        assert!(mem_u["activity"].is_null());
+        assert_eq!(mem_u["nickname"], "Test");
+        let mut owner_events = hub.register(&ido).await;
+        let activity = hub.get_activity(&idu).await;
+        crate::games::broadcast_activity(&state, &idu, activity.as_ref()).await;
+        assert!(owner_events.try_recv().is_err(), "invisible activity leaked to guild");
+        hub.set_presence_pref(&idu, "online").await;
+        crate::games::broadcast_activity(&state, &idu, activity.as_ref()).await;
+        assert!(owner_events.try_recv().unwrap().contains("Private Game"));
+        hub.set_presence_pref(&idu, "invisible").await;
+        drop(owner_events);
 
         // 7. TeamSpeak Poke & Soundboard & Whisper Lists
         let (st, _) = call(&app, "POST", &format!("/api/poke/{idu}"), Some(&to), json!({"message": "Jump in!", "guild_id": gid})).await;

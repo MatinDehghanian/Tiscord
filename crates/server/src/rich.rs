@@ -376,13 +376,9 @@ pub async fn update_profile(
     AuthUser(me): AuthUser,
     Json(b): Json<UpdateProfileBody>,
 ) -> ApiResult<Json<Value>> {
-    let existing: ProfileEditRow = sqlx::query_as(
-        "SELECT username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at FROM users WHERE id = ?",
-    )
-    .bind(&me)
-    .fetch_one(&s.db)
-    .await?;
-
+    let change_status = b.status_text.is_some();
+    let change_bio = b.bio.is_some();
+    let presence_changed = b.presence_status.is_some();
     let final_status = match b.status_text {
         Some(raw) => {
             let trimmed = raw.trim();
@@ -391,7 +387,7 @@ pub async fn update_profile(
             }
             if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
         }
-        None => existing.status_text,
+        None => None,
     };
 
     let final_bio = match b.bio {
@@ -402,44 +398,55 @@ pub async fn update_profile(
             }
             if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
         }
-        None => existing.bio,
+        None => None,
     };
 
-    let mut presence_changed = false;
     let final_presence = match b.presence_status {
         Some(raw) => {
             let st = raw.trim().to_ascii_lowercase();
             if !matches!(st.as_str(), "online" | "idle" | "dnd" | "invisible") {
                 return Err(ApiError::BadRequest("presence_status must be online, idle, dnd, or invisible"));
             }
-            presence_changed = st != existing.presence_status;
-            st
+            Some(st)
         }
-        None => existing.presence_status,
+        None => None,
     };
 
-    sqlx::query("UPDATE users SET status_text = ?, presence_status = ?, bio = ? WHERE id = ?")
-        .bind(&final_status)
-        .bind(&final_presence)
-        .bind(&final_bio)
-        .bind(&me)
-        .execute(&s.db)
-        .await?;
+    // Only write submitted fields. Concurrent bio/status edits must not restore stale presence.
+    let updated: ProfileEditRow = sqlx::query_as(
+        "UPDATE users SET status_text = CASE WHEN ? THEN ? ELSE status_text END,
+             presence_status = COALESCE(?, presence_status),
+             bio = CASE WHEN ? THEN ? ELSE bio END
+         WHERE id = ?
+         RETURNING username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at",
+    )
+    .bind(change_status)
+    .bind(final_status)
+    .bind(final_presence)
+    .bind(change_bio)
+    .bind(final_bio)
+    .bind(&me)
+    .fetch_one(&s.db)
+    .await?;
 
     if presence_changed {
-        s.hub.set_presence_pref(&me, &final_presence).await;
+        s.hub.set_presence_pref(&me, &updated.presence_status).await;
         crate::api::broadcast_presence_status(&s, &me).await;
+        if updated.presence_status != "invisible" {
+            let activity = s.hub.get_activity(&me).await;
+            crate::games::broadcast_activity(&s, &me, activity.as_ref()).await;
+        }
     }
 
     broadcast_user_profile(&s, &me).await;
     Ok(Json(json!({
         "id": me,
-        "username": existing.username,
-        "status_text": final_status,
-        "avatar_updated_at": existing.avatar_updated_at,
-        "presence_status": final_presence,
-        "bio": final_bio,
-        "banner_updated_at": existing.banner_updated_at,
+        "username": updated.username,
+        "status_text": updated.status_text,
+        "avatar_updated_at": updated.avatar_updated_at,
+        "presence_status": updated.presence_status,
+        "bio": updated.bio,
+        "banner_updated_at": updated.banner_updated_at,
     })))
 }
 

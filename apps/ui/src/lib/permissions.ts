@@ -31,6 +31,7 @@ export const PERM = {
   MANAGE_EXPRESSIONS: bit(23),
   MANAGE_WEBHOOKS: bit(24),
   MASQUERADE: bit(25),
+  MANAGE_NICKNAMES: bit(26),
 } as const;
 
 export const PERM_ALL = Number(0x000f_ffff_ffff_ffffn);
@@ -72,6 +73,7 @@ export const PERMISSION_LIST: PermSpec[] = [
   { bit: PERM.MANAGE_SERVER, label: "Manage Server", desc: "Edit server profile, security, AutoMod, bots, templates, and AFK settings.", group: "General" },
   { bit: PERM.MANAGE_ROLES, label: "Manage Roles", desc: "Create, edit, and assign roles ranked below your highest role.", group: "General" },
   { bit: PERM.MANAGE_CHANNELS, label: "Manage Channels", desc: "Create, rename, organize categories, slowmode, and channel overrides.", group: "General" },
+  { bit: PERM.MANAGE_NICKNAMES, label: "Manage Nicknames", desc: "Set server nicknames for yourself and lower-ranked members.", group: "General" },
   { bit: PERM.MANAGE_WEBHOOKS, label: "Manage Webhooks", desc: "Create, edit, and delete incoming channel webhooks (Discord & GitHub compatible).", group: "General" },
   { bit: PERM.MANAGE_EXPRESSIONS, label: "Manage Emojis, Stickers & Sounds", desc: "Upload and delete custom emojis, stickers, and soundboard clips.", group: "General" },
   { bit: PERM.CREATE_INVITES, label: "Create & Share Invites", desc: "View permanent invite code and create/revoke managed invite links.", group: "General" },

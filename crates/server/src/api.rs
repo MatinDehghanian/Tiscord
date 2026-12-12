@@ -1071,6 +1071,7 @@ pub async fn reorder_channels(
 
 #[derive(sqlx::FromRow)]
 struct MemberRow {
+    nickname: Option<String>,
     id: String,
     username: String,
     is_bot: i64,
@@ -1086,6 +1087,37 @@ struct MemberRow {
     timed_out_until: Option<i64>,
 }
 
+#[derive(serde::Deserialize)]
+pub struct NicknameBody {
+    nickname: String,
+}
+
+pub async fn set_nickname(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path((guild, target)): Path<(String, String)>,
+    Json(body): Json<NicknameBody>,
+) -> ApiResult<Json<Value>> {
+    use crate::roles;
+    roles::require_perm(&s, &guild, &me, roles::PERM_MANAGE_NICKNAMES, "missing Manage Nicknames permission").await?;
+    if me != target && !roles::can_act_on(&s, &guild, &me, &target).await? {
+        return Err(ApiError::Forbidden("cannot rename this member"));
+    }
+    let name = body.nickname.trim();
+    if name.chars().count() > 32 || name.chars().any(char::is_control) {
+        return Err(ApiError::BadRequest("invalid nickname"));
+    }
+    let nickname = (!name.is_empty()).then_some(name);
+    let result = sqlx::query("UPDATE guild_members SET nickname = ? WHERE guild_id = ? AND user_id = ?")
+        .bind(nickname).bind(&guild).bind(&target).execute(&s.db).await?;
+    if result.rows_affected() == 0 {
+        return Err(ApiError::BadRequest("unknown member"));
+    }
+    let event = json!({"guild_id": guild, "user_id": target, "nickname": nickname});
+    roles::broadcast_guild_event(&s, &guild, "guild.nickname", &event).await;
+    Ok(Json(event))
+}
+
 pub async fn list_members(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -1095,7 +1127,7 @@ pub async fn list_members(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
+        "SELECT u.id, u.username, m.nickname, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
                 u.presence_status, m.joined_at, m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
@@ -1108,7 +1140,6 @@ pub async fn list_members(
     let now_ts = now();
     let mut out = Vec::with_capacity(rows.len());
     for m in rows {
-        let activity = s.hub.get_activity(&m.id).await;
         let roles = role_tags.remove(&m.id).unwrap_or_default();
         let perms = if m.role == "owner" || m.role == "admin" {
             crate::roles::PERM_ALL
@@ -1126,10 +1157,12 @@ pub async fn list_members(
             s.hub.public_presence(&m.id, Some(&m.presence_status)).await
         };
         let online = pub_status != "offline";
+        let activity = if online { s.hub.get_activity(&m.id).await } else { None };
         let timed_out_until = m.timed_out_until.filter(|&u| u > now_ts);
         out.push(json!({
             "id": m.id,
             "username": m.username,
+            "nickname": m.nickname,
             "is_bot": m.is_bot != 0,
             "role": m.role,
             "roles": roles,

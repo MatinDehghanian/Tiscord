@@ -42,6 +42,7 @@ pub const PERM_VIEW_AUDIT_LOG: i64 = 1 << 22;
 pub const PERM_MANAGE_EXPRESSIONS: i64 = 1 << 23;
 pub const PERM_MANAGE_WEBHOOKS: i64 = 1 << 24;
 pub const PERM_MASQUERADE: i64 = 1 << 25;
+pub const PERM_MANAGE_NICKNAMES: i64 = 1 << 26;
 
 /// 52-bit permission ceiling (fits IEEE-754 `Number.MAX_SAFE_INTEGER` in browsers & 64-bit SQLite `INTEGER`).
 pub const PERM_ALL: i64 = 0x000F_FFFF_FFFF_FFFF;

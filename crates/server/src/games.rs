@@ -214,6 +214,9 @@ pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&G
         "activity": activity,
     });
     s.hub.send(user_id, "activity.update", &payload).await;
+    if !s.hub.is_online(user_id).await {
+        return;
+    }
     for (uid,) in peers {
         if uid != user_id {
             s.hub.send(&uid, "activity.update", &payload).await;

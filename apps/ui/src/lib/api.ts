@@ -530,6 +530,7 @@ export interface MemberRoleTag {
 }
 
 export interface Member {
+  nickname?: string | null;
   id: string;
   username: string;
   is_bot?: boolean;
