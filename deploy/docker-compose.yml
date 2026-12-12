@@ -8,6 +8,7 @@ services:
     restart: unless-stopped
 
   tiscord:
+    image: ${TISCORD_IMAGE:-ghcr.io/matindehghanian/tiscord:dev}
     build:
       context: ..
       dockerfile: deploy/Dockerfile

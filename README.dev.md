@@ -72,7 +72,7 @@ That's it. The installer will:
 6. Open the firewall ports (ufw or firewalld), then build and start **Tiscord + LiveKit + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
 7. Print your URL and owner login, and install a `tiscord` management command.
 
-The first build compiles Rust and the web UI, which takes **about 5–15 minutes**. Later updates are faster.
+The installer pulls the prebuilt multi-arch server image from GitHub Container Registry (`ghcr.io/matindehghanian/tiscord:dev`), so installation and updates take **seconds**. If the prebuilt image isn't reachable (or you pass `TISCORD_BUILD_LOCAL=1`), it automatically falls back to building from source (~5–15 minutes).
 
 ### Using your own domain
 
@@ -120,6 +120,8 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 | `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice |
 | `TISCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
 | `TISCORD_ADMIN_PASS` | *(random)* | Owner password (8+ characters) |
+| `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:<branch>` | Prebuilt server Docker image to pull |
+| `TISCORD_BUILD_LOCAL` | `0` | Set to `1` to build from source instead of pulling |
 | `DOCKER_MIRROR` | *(none)* | Docker Hub mirror, for example `https://docker.arvancloud.ir` |
 | `TISCORD_SKIP_SWAP` | `0` | Set to `1` to skip creating a swap file |
 | `TISCORD_YES` | `0` | Set to `1` to never ask and always use defaults |
@@ -144,8 +146,11 @@ tiscord info          # show the URL and owner login again
 tiscord uninstall     # remove everything (asks first)
 ```
 
-**Desktop app:** build it from source (see [below](#desktop-app)) and enter your server URL (`https://…`) on the login screen.
+**Desktop app:** download the latest prebuilt installer (Windows `.exe`/`.msi`, macOS Apple Silicon & Intel `.dmg`, Linux `.AppImage`/`.deb`/`.rpm`) from [GitHub Releases](https://github.com/MatinDehghanian/Tiscord/releases), or build from source [below](#desktop-app), and enter your server URL (`https://…`) on the login screen.
 **Mobile and web:** just open the URL in a browser.
+
+> [!TIP]
+> **Cutting a release (maintainers):** pushing any `v*` tag (e.g. `git tag v0.2.0-dev.1 && git push origin v0.2.0-dev.1`) automatically builds and publishes the multi-arch Docker image to GHCR and all Desktop installers to GitHub Releases. Tags containing `-` are marked as prereleases.
 
 ---
 

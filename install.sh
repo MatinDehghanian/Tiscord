@@ -22,6 +22,8 @@
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
 #    TISCORD_ADMIN_USER    first owner account                 (default: admin)
 #    TISCORD_ADMIN_PASS    owner password                      (default: random)
+#    TISCORD_IMAGE         prebuilt Docker image               (default: ghcr.io/matindehghanian/tiscord:<branch>)
+#    TISCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
 #    TISCORD_SKIP_SWAP=1   don't create a swap file on low-RAM machines
 #    TISCORD_YES=1         never ask, use defaults
@@ -36,6 +38,8 @@ TISCORD_DOMAIN="${TISCORD_DOMAIN:-}"
 LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
 TISCORD_ADMIN_USER="${TISCORD_ADMIN_USER:-}"
 TISCORD_ADMIN_PASS="${TISCORD_ADMIN_PASS:-}"
+TISCORD_IMAGE="${TISCORD_IMAGE:-ghcr.io/matindehghanian/tiscord:${TISCORD_BRANCH}}"
+TISCORD_BUILD_LOCAL="${TISCORD_BUILD_LOCAL:-0}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 TISCORD_SKIP_SWAP="${TISCORD_SKIP_SWAP:-0}"
 TISCORD_YES="${TISCORD_YES:-0}"
@@ -328,6 +332,7 @@ configure() {
 # After editing, apply with:  tiscord restart
 TISCORD_MODE=${TISCORD_MODE}
 COMPOSE_PROFILES=${profiles}
+TISCORD_IMAGE=${TISCORD_IMAGE}
 TISCORD_SERVER_IP=${PUBLIC_IP}
 
 TISCORD_JWT_SECRET=$(rand_hex 32)
@@ -388,7 +393,12 @@ EOF
 
 # ------------------------------------------------------------------ network
 check_ports() {
+  EXTERNAL_PROXY=0
   [ "$TISCORD_MODE" = tls ] || return 0
+  if [ -z "$(env_get COMPOSE_PROFILES)" ]; then
+    EXTERNAL_PROXY=1
+    return 0
+  fi
   have ss || return 0
   local p owner
   for p in 80 443; do
@@ -397,6 +407,11 @@ check_ports() {
       warn "Port $p is already used by '$owner'. Caddy needs ports 80 and 443 for HTTPS."
       if confirm "Stop and disable '$owner' now?" n; then
         systemctl disable --now "$owner" >/dev/null 2>&1 || warn "Could not stop $owner — stop it manually."
+      else
+        warn "Keeping '$owner'. Disabling bundled Caddy — point '$owner' to 127.0.0.1:8080 ($TISCORD_DOMAIN) and 127.0.0.1:7880 ($LIVEKIT_DOMAIN)."
+        sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$DEPLOY/.env"
+        EXTERNAL_PROXY=1
+        return 0
       fi
     fi
   done
@@ -468,11 +483,24 @@ EOF
 
 # --------------------------------------------------------------------- start
 start_stack() {
-  step "Building and starting Tiscord (first build takes ~5-15 minutes)"
   cd "$DEPLOY"
-  docker compose pull --quiet --ignore-buildable 2>/dev/null || docker compose pull --quiet 2>/dev/null || true
-  if ! docker compose up -d --build --remove-orphans; then
-    die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+  if [ "$TISCORD_BUILD_LOCAL" != "1" ]; then
+    step "Pulling prebuilt images (${TISCORD_IMAGE})"
+    if docker compose pull 2>/dev/null; then
+      ok "Prebuilt images downloaded"
+      docker compose up -d --no-build --remove-orphans \
+        || die "docker compose failed to start."
+    else
+      warn "Prebuilt image not available yet — falling back to building from source (~5-15 minutes)."
+      docker compose pull --quiet --ignore-buildable 2>/dev/null || true
+      docker compose up -d --build --remove-orphans \
+        || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+    fi
+  else
+    step "Building and starting Tiscord from source (~5-15 minutes)"
+    docker compose pull --quiet --ignore-buildable 2>/dev/null || true
+    docker compose up -d --build --remove-orphans \
+      || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
   fi
 
   info "Waiting for the server to come up…"
@@ -485,7 +513,7 @@ start_stack() {
   [ "$code" != 000 ] || die "Tiscord did not start. Check:  tiscord logs tiscord"
   ok "Tiscord is responding on :8080"
 
-  if [ "$TISCORD_MODE" = tls ]; then
+  if [ "$TISCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
     info "Waiting for the HTTPS certificate for $TISCORD_DOMAIN…"
     for _ in $(seq 1 30); do
       curl -fsS -o /dev/null --max-time 5 "https://$TISCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
