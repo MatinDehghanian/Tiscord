@@ -1,7 +1,10 @@
 import {
+  Maximize2,
+  Minimize2,
   ArrowRightLeft,
   HeadphoneOff,
   Lock,
+  Menu,
   MessageSquare,
   MicOff,
   Monitor,
@@ -16,16 +19,17 @@ import {
   Volume2,
   VolumeX,
 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import type { Track } from "livekit-client";
 
 import { type Channel, type Member, type VoiceMember } from "../lib/api";
 import { hasPerm, PERM } from "../lib/permissions";
-import { type Peer, useVoice, voice } from "../lib/voice";
+import { type Peer, useUserVolume, useVoice, voice } from "../lib/voice";
 import { LiveBadge } from "./LiveBadge";
 import { Avatar } from "./Avatar";
 import { type CtxItem, openContextMenu } from "./ContextMenu";
-import { Button, Slider } from "./ui";
+import { PeerVolume } from "./PeerVolume";
+import { Button } from "./ui";
 
 export interface VoiceModPayload {
   server_muted?: boolean;
@@ -58,6 +62,7 @@ export function TrackView({
 }
 
 function PeerTile({
+  enlarged, onExpand,
   peer,
   member,
   vstate,
@@ -67,6 +72,8 @@ function PeerTile({
   onModerate,
   onOpenProfile,
 }: {
+  enlarged: boolean;
+  onExpand: () => void;
   peer: Peer;
   member?: Member;
   vstate?: VoiceMember;
@@ -78,7 +85,7 @@ function PeerTile({
 }) {
   useVoice();
   const localMuted = voice.isUserMuted(peer.identity);
-  const vol = voice.getUserVolume(peer.identity);
+  const vol = useUserVolume(peer.identity);
   const serverMuted = Boolean(vstate?.server_muted ?? member?.server_muted);
   const serverDeafened = Boolean(vstate?.server_deafened ?? member?.server_deafened);
   const selfDeafened = Boolean(vstate?.self_deafened);
@@ -165,7 +172,7 @@ function PeerTile({
 
   return (
     <div
-      className={"v-tile" + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")}
+      className={"v-tile" + (enlarged ? " enlarged" : "") + (peer.speaking ? " speaking" : "") + (peer.camera ? " has-cam" : "")}
       onContextMenu={openMenu}
     >
       {peer.camera ? (
@@ -179,6 +186,10 @@ function PeerTile({
           speaking={peer.speaking}
         />
       )}
+      <button type="button" className="v-expand" aria-pressed={enlarged}
+        aria-label={(enlarged ? "Restore grid for " : "Enlarge ") + peer.name} onClick={onExpand}>
+        {enlarged ? <Minimize2 size={17} /> : <Maximize2 size={17} />}
+      </button>
       <div className="v-tile-footer">
         <div className="v-tile-name">
           {priority && (
@@ -196,7 +207,7 @@ function PeerTile({
           ) : selfDeafened ? (
             <span className="v-flag" title="Deafened"><HeadphoneOff size={13} strokeWidth={2} /></span>
           ) : null}
-          <span className="nav-label">{peer.name}</span>
+          <span className="nav-label">{member?.nickname || peer.name}</span>
           {peer.cameraOn && <Video size={14} aria-label="Camera on" />}
           {peer.sharing && <LiveBadge name={peer.name} watching={peer.watching}
             onWatch={peer.isLocal ? undefined : enabled => voice.watch(enabled ? peer.identity : null)} />}
@@ -214,17 +225,7 @@ function PeerTile({
             >
               {localMuted ? <VolumeX size={14} strokeWidth={1.8} /> : <Volume2 size={14} strokeWidth={1.8} />}
             </button>
-            <Slider
-              aria-label={`${peer.name} volume`}
-              min={0}
-              max={200}
-              value={localMuted ? 0 : vol}
-              onValueChange={(n) => {
-                if (localMuted && n > 0) voice.setUserMuted(peer.identity, false);
-                voice.setUserVolume(peer.identity, n);
-              }}
-            />
-            <span className="v-vol-pct">{localMuted ? "Muted" : `${vol}%`}</span>
+            <PeerVolume id={peer.identity} name={peer.name} value={localMuted ? 0 : vol} />
           </div>
         )}
       </div>
@@ -233,6 +234,7 @@ function PeerTile({
 }
 
 export function VoiceView({
+  onOpenMenu,
   voiceChannels,
   presence,
   members,
@@ -247,6 +249,7 @@ export function VoiceView({
   onOpenStreamPicker,
 }: {
   voiceChannels: Channel[];
+  onOpenMenu: () => void;
   presence: VoiceMember[];
   members: Member[];
   myPerms: number;
@@ -263,6 +266,26 @@ export function VoiceView({
   const [focus, setFocus] = useState<string | null>(null);
   const watchingId = v.peers.find(p => p.watching)?.identity;
   useEffect(() => setFocus(watchingId ?? null), [watchingId]);
+  const [expanded, setExpanded] = useState<string | null>(null);
+  const bodyRef = useRef<HTMLDivElement>(null);
+  const selected = v.peers.find(p => p.identity === expanded);
+  const expandedCamera = useRef<string | null>(null);
+  useLayoutEffect(() => {
+    if (expanded && bodyRef.current) bodyRef.current.scrollTop = 0;
+  }, [expanded]);
+  useEffect(() => setExpanded(null), [watchingId, v.channel?.id]);
+  useEffect(() => {
+    if (!selected || (expandedCamera.current === selected.identity && !selected.cameraOn)) setExpanded(null);
+    expandedCamera.current = selected?.cameraOn ? selected.identity : null;
+  }, [selected]);
+  useEffect(() => {
+    if (!expanded) return;
+    const escape = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector('[role="dialog"], [role="menu"], .thread-pane, .search-bar, .reply-bar')) setExpanded(null);
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [expanded]);
   const screens = v.peers.filter((p) => p.screen);
   const focused = screens.find((p) => p.identity === focus) ?? screens[0];
 
@@ -273,6 +296,9 @@ export function VoiceView({
     <section className="voice-view">
       <header className="view-head">
         <div className="head-title">
+          <button type="button" className="ico-btn mobile-only" aria-label="Menu" onClick={onOpenMenu}>
+            <Menu size={18} />
+          </button>
           <Volume2 size={18} strokeWidth={1.8} />
           <h2>{v.channel.name}</h2>
           <span className="head-meta">
@@ -308,6 +334,7 @@ export function VoiceView({
             size="sm"
             variant={v.whispering ? "danger" : "ghost"}
             icon={<Radio size={14} strokeWidth={1.8} />}
+            aria-label={v.whispering ? "Stop Whisper" : "Whisper"}
             title="TeamSpeak Whisper Lists"
             onClick={() => (v.whispering ? void voice.stopWhisper() : onOpenWhisper())}
           >
@@ -317,6 +344,7 @@ export function VoiceView({
             size="sm"
             variant="ghost"
             icon={<Music size={14} strokeWidth={1.8} />}
+            aria-label="Soundboard"
             title="Server Soundboard"
             onClick={onOpenSoundboard}
           >
@@ -325,6 +353,8 @@ export function VoiceView({
           <Button
             size="sm"
             variant={v.sharing ? "primary" : "secondary"}
+            title={v.sharing ? "Stop Stream" : "Stream"}
+            aria-label={v.sharing ? "Stop Stream" : "Stream"}
             icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
             onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
           >
@@ -345,7 +375,7 @@ export function VoiceView({
         </div>
       </header>
 
-      <div className="voice-body">
+      <div ref={bodyRef} className="voice-body">
         {v.incomingWhisper && (
           <div className="voice-live-banner whisper">
             <Radio size={15} strokeWidth={2} />
@@ -362,7 +392,7 @@ export function VoiceView({
           <span>Connecting to stream…</span>
           <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Cancel</Button>
         </div>}
-        {focused?.screen && (
+        {!selected && focused?.screen && (
           <div className="stage">
             <TrackView track={focused.screen} className="stage-video" />
             <div className="stage-label">
@@ -372,7 +402,7 @@ export function VoiceView({
             </div>
           </div>
         )}
-        {screens.length > 1 && (
+        {!selected && screens.length > 1 && (
           <div className="strip">
             {screens.map((p) => (
               <Button key={p.identity} size="sm" variant={p === focused ? "primary" : "secondary"} onClick={() => setFocus(p.identity)}>
@@ -381,10 +411,12 @@ export function VoiceView({
             ))}
           </div>
         )}
-        <div className={"v-grid" + (focused ? " compact" : "")}>
+        <div className={"v-grid" + (selected ? " expanded" : focused ? " compact" : "")}>
           {v.peers.map((p) => (
             <PeerTile
               key={p.identity}
+              enlarged={selected === p}
+              onExpand={() => setExpanded(selected === p ? null : p.identity)}
               peer={p}
               member={members.find((m) => m.id === p.identity)}
               vstate={presence.find((x) => x.user_id === p.identity)}

@@ -19,9 +19,15 @@ class ActivityTracker {
   private lastSentGameId: string | null | undefined = undefined;
   private pollTimer: number | null = null;
   private running = false;
+  private revision = 0;
 
   constructor() {
-    subscribeSettings(() => void this.syncNow());
+    subscribeSettings(previous => {
+      const current = getSettings();
+      if (previous.gameDetectionEnabled !== current.gameDetectionEnabled || previous.manualGameId !== current.manualGameId) {
+        void this.syncNow();
+      }
+    });
     onAnyNode("open", (_d, nodeId) => {
       if (this.running && this.lastSentGameId !== undefined) {
         sendToNode(nodeId, "activity.update", { game_id: this.lastSentGameId });
@@ -39,8 +45,10 @@ class ActivityTracker {
   async start() {
     if (this.running) return;
     this.running = true;
+    const revision = ++this.revision;
     try {
       const catalog = await api<GameInfo[]>("/games");
+      if (!this.running || revision !== this.revision) return;
       this.exeMap.clear();
       for (const g of catalog) {
         for (const exe of g.exe_names) {
@@ -51,7 +59,9 @@ class ActivityTracker {
     } catch {
       /* server might not support /games yet */
     }
+    if (!this.running || revision !== this.revision) return;
     await this.syncNow();
+    if (!this.running) return;
     if (isDesktop && this.pollTimer === null) {
       this.pollTimer = window.setInterval(() => void this.syncNow(), 8000);
     }
@@ -59,6 +69,7 @@ class ActivityTracker {
 
   stop() {
     this.running = false;
+    this.revision++;
     if (this.pollTimer !== null) {
       window.clearInterval(this.pollTimer);
       this.pollTimer = null;
@@ -69,6 +80,7 @@ class ActivityTracker {
 
   async syncNow() {
     if (!this.running) return;
+    const revision = this.revision;
     const s = getSettings();
     let detected: GameInfo | null = null;
 
@@ -95,8 +107,11 @@ class ActivityTracker {
       }
     }
 
+    const latest = getSettings();
+    if (revision !== this.revision || latest.gameDetectionEnabled !== s.gameDetectionEnabled ||
+        latest.manualGameId !== s.manualGameId) return;
     const manual = s.manualGameId ? this.snap.catalog.find((g) => g.id === s.manualGameId) ?? null : null;
-    const chosen = s.gameDetectionEnabled ? (detected ?? manual) : manual;
+    const chosen = s.gameDetectionEnabled ? (detected ?? manual) : null;
     const nextId = chosen?.id ?? null;
 
     const current: GameActivity | null = chosen

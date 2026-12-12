@@ -5,6 +5,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   type GuildEmoji,
+  type Member,
   type PinnedMessage,
   type ThreadInfo,
   type ThreadMessage,
@@ -63,6 +64,7 @@ async function decodeThreadMsg(
 }
 
 export function PinsDrawer({
+  nicknames,
   open,
   channelId,
   guildId,
@@ -74,6 +76,7 @@ export function PinsDrawer({
   onJump,
   onClose,
 }: {
+  nicknames: Map<string, string | null | undefined>;
   open: boolean;
   channelId: string;
   guildId?: string;
@@ -149,7 +152,7 @@ export function PinsDrawer({
             <div className="pin-card" key={p.id}>
               <div className="pin-meta">
                 <Avatar name={p.author} userId={p.author_id} avatarUpdatedAt={p.author_avatar_updated_at} size={22} />
-                <b>{p.author}</b>
+                <b>{nicknames.get(p.author_id) || p.author}</b>
                 <time>{timeOf(p.created_at)}</time>
                 <div className="pin-acts">
                   <button
@@ -181,6 +184,7 @@ export function PinsDrawer({
 }
 
 export function ThreadPanel({
+  members,
   thread,
   nodeId,
   isEncrypted,
@@ -193,10 +197,12 @@ export function ThreadPanel({
   nodeId?: string;
   isEncrypted?: boolean;
   selfName: string;
+  members: Member[];
   avatarVersions: Record<string, number | null>;
   guildEmojis?: GuildEmoji[];
   onClose: () => void;
 }) {
+  const nicknames = new Map(members.map(m => [m.id, m.nickname]));
   const [msgs, setMsgs] = useState<ThreadMessage[]>([]);
   const [loading, setLoading] = useState(false);
   const [draft, setDraft] = useState("");
@@ -213,7 +219,10 @@ export function ThreadPanel({
       .then((raw) => Promise.all(raw.map((m) => decodeThreadMsg(m, thread, effectiveNodeId, isEncrypted))))
       .then((list) => {
         if (!live) return;
-        setMsgs(list);
+        setMsgs(prev => {
+          const ids = new Set(list.map(m => m.id));
+          return [...list, ...prev.filter(m => !ids.has(m.id))];
+        });
         window.setTimeout(() => endRef.current?.scrollIntoView({ behavior: "instant" }), 20);
       })
       .catch((e) => toast((e as Error).message, "error"))
@@ -232,6 +241,15 @@ export function ThreadPanel({
     });
   }, [thread, effectiveNodeId, isEncrypted]);
 
+  useEffect(() => {
+    const escape = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented || document.querySelector('[role="dialog"], [role="menu"]')) return;
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", escape);
+    return () => window.removeEventListener("keydown", escape);
+  }, [onClose]);
   if (!thread) return null;
 
   async function submit() {
@@ -256,7 +274,7 @@ export function ThreadPanel({
       } else {
         await api(`/threads/${thread.id}/messages`, "POST", { content });
       }
-      setDraft("");
+      setDraft(current => current.trim() === content ? "" : current);
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -299,7 +317,7 @@ export function ThreadPanel({
                 <Avatar name={m.author} userId={m.author_id} avatarUpdatedAt={avVer} size={28} />
                 <div className="body">
                   <div className="meta">
-                    <b className={m.author === selfName ? "me" : ""}>{m.author}</b>
+                    <b className={m.author === selfName ? "me" : ""}>{nicknames.get(m.author_id) || m.author}</b>
                     <time>{timeOf(m.created_at)}</time>
                   </div>
                   <RichMessage content={m.content} selfName={selfName} guildEmojis={guildEmojis} />
@@ -317,6 +335,7 @@ export function ThreadPanel({
           placeholder={isEncrypted ? `Encrypted reply in ${thread.name}…` : `Reply in ${thread.name}…`}
           maxLength={4000}
           value={draft}
+          dir="auto"
           onChange={(e) => setDraft(e.target.value)}
         />
         <Button

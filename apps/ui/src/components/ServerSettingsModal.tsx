@@ -66,7 +66,7 @@ import { playSoundboardClip } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
-import { Button, Input, Modal, Segmented, Select, Spinner, Switch } from "./ui";
+import { Button, Input, LimitSlider, Modal, Segmented, Select, Spinner, Switch } from "./ui";
 
 export type ServerSettingsTab =
   | "overview"
@@ -167,6 +167,7 @@ export function ServerSettingsModal({
   sounds,
   myPerms,
   canActOnMember,
+  onSetNickname,
   onAssignRoles,
   onTimeoutMember,
   onKickMember,
@@ -189,6 +190,7 @@ export function ServerSettingsModal({
   sounds: SoundboardClip[];
   myPerms: number;
   canActOnMember: (m: Member) => boolean;
+  onSetNickname: (m: Member) => void;
   onAssignRoles: (m: Member) => void;
   onTimeoutMember: (m: Member, secs: number) => void;
   onKickMember: (m: Member) => void;
@@ -202,7 +204,8 @@ export function ServerSettingsModal({
   const canExpressions = canServer || hasPerm(myPerms, PERM.MANAGE_EXPRESSIONS);
   const canKick = hasPerm(myPerms, PERM.KICK_MEMBERS);
   const canBans = hasPerm(myPerms, PERM.BAN_MEMBERS);
-  const canMembers = canServer || canRoles || canKick || canBans;
+  const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
+  const canMembers = canNickname || canServer || canRoles || canKick || canBans;
   const canAudit = canServer || hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
   const isOwner = guild?.owner_id === selfId;
   const isPrimaryAdmin = Boolean(guild?.is_primary && instancePolicy?.quota.is_instance_admin);
@@ -412,7 +415,7 @@ export function ServerSettingsModal({
   const filteredMembers = useMemo(() => {
     const q = memberSearch.trim().toLowerCase();
     return members.filter((m) => {
-      if (q && !m.username.toLowerCase().includes(q)) return false;
+      if (q && !m.username.toLowerCase().includes(q) && !m.nickname?.toLowerCase().includes(q)) return false;
       if (memberRoleFilter === "__staff__") return m.role === "owner" || m.role === "admin";
       if (memberRoleFilter !== "__all__") return Boolean(m.roles?.some((r) => r.id === memberRoleFilter));
       return true;
@@ -1035,7 +1038,7 @@ export function ServerSettingsModal({
                     <Select aria-label="AFK timeout" value={afkSecs} onValueChange={setAfkSecs} items={AFK_TIMEOUTS} />
                   </div>
                 </div>
-                <div className="set-hint">Silent voice participants are automatically moved to the AFK channel and muted.</div>
+                <div className="set-hint">After the timeout, inactive participants are moved to AFK and muted. On Windows, input in other apps also counts as activity.</div>
               </div>
 
               <div className="ui-dialog-actions">
@@ -1285,7 +1288,7 @@ export function ServerSettingsModal({
                         <div className="audit-line">
                           <b style={topRole ? { color: topRole.color } : undefined}>
                             {topRole?.icon && <span className="role-ico-inline">{topRole.icon}</span>}
-                            {m.username}
+                            {m.nickname ? `${m.nickname} (@${m.username})` : m.username}
                           </b>
                           {m.role !== "member" && (
                             <span className={"role-pill " + m.role}>{m.role === "owner" ? "Owner" : "Admin"}</span>
@@ -1300,6 +1303,9 @@ export function ServerSettingsModal({
                         <small>Joined {fmtShortDate(m.joined_at)} · {m.online ? "Online" : "Offline"}</small>
                       </div>
                       <div className="members-admin-acts">
+                        {canNickname && canActOnMember(m) && (
+                          <Button size="sm" variant="secondary" onClick={() => onSetNickname(m)}>Set Nickname</Button>
+                        )}
                         {canRoles && canActOnMember(m) && (
                           <Button size="sm" variant="secondary" icon={<Shield size={13} />} onClick={() => onAssignRoles(m)}>
                             Roles
@@ -1418,23 +1424,23 @@ export function ServerSettingsModal({
                   <div className="set-grid-2">
                     <div className="field">
                       <label htmlFor="lim-ch">Max Channels / Server (5–200)</label>
-                      <Input id="lim-ch" type="number" min={5} max={200} value={maxChans} onValueChange={setMaxChans} />
+                      <LimitSlider id="lim-ch" min={5} max={200} value={maxChans} onValueChange={setMaxChans} />
                     </div>
                     <div className="field">
                       <label htmlFor="lim-cat">Max Categories / Server (2–50)</label>
-                      <Input id="lim-cat" type="number" min={2} max={50} value={maxCats} onValueChange={setMaxCats} />
+                      <LimitSlider id="lim-cat" min={2} max={50} value={maxCats} onValueChange={setMaxCats} />
                     </div>
                     <div className="field">
                       <label htmlFor="lim-role">Max Roles / Server (5–100)</label>
-                      <Input id="lim-role" type="number" min={5} max={100} value={maxRoles} onValueChange={setMaxRoles} />
+                      <LimitSlider id="lim-role" min={5} max={100} value={maxRoles} onValueChange={setMaxRoles} />
                     </div>
                     <div className="field">
                       <label htmlFor="lim-mem">Max Members / Server (10–10000)</label>
-                      <Input id="lim-mem" type="number" min={10} max={10000} value={maxMems} onValueChange={setMaxMems} />
+                      <LimitSlider id="lim-mem" min={10} max={10000} value={maxMems} onValueChange={setMaxMems} />
                     </div>
                     <div className="field">
                       <label htmlFor="lim-mb">Max File Upload Size (1–50 MB)</label>
-                      <Input id="lim-mb" type="number" min={1} max={50} value={maxUploadMb} onValueChange={setMaxUploadMb} />
+                      <LimitSlider id="lim-mb" min={1} max={50} value={maxUploadMb} onValueChange={setMaxUploadMb} />
                     </div>
                   </div>
 
@@ -1569,9 +1575,9 @@ export function ServerSettingsModal({
                   <div className="set-grid-2">
                     <div className="field">
                       <label htmlFor="am-mentions">Max @Mentions per Message (0 = off)</label>
-                      <Input
+                      <LimitSlider
                         id="am-mentions"
-                        type="number"
+                        zeroLabel="Off"
                         min={0}
                         max={50}
                         value={String(automod.max_mentions)}

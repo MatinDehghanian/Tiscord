@@ -138,6 +138,8 @@ type ConfirmState = {
 } | null;
 
 type RenameState = {
+  allowReset?: boolean;
+  maxLength?: number;
   title: string;
   initial: string;
   save: (name: string) => Promise<void>;
@@ -198,7 +200,16 @@ export function Shell({
   const [homeTab, setHomeTab] = useState<"friends" | "dm" | "group">("friends");
   const [guildView, setGuildView] = useState<"chat" | "voice">("chat");
   const [voiceChatOpen, setVoiceChatOpen] = useState(false);
-  const [showMembers, setShowMembers] = useState(true);
+  const [showMembers, setShowMembers] = useState(() => !window.matchMedia("(max-width: 960px)").matches);
+  useEffect(() => {
+    const narrow = window.matchMedia("(max-width: 960px)");
+    const change = () => setShowMembers(!narrow.matches);
+    narrow.addEventListener("change", change);
+    return () => narrow.removeEventListener("change", change);
+  }, []);
+  useEffect(() => {
+    if (window.matchMedia("(max-width: 960px)").matches) setShowMembers(false);
+  }, [textId, guildId]);
   const [searchOpen, setSearchOpen] = useState(false);
   const [pinsOpen, setPinsOpen] = useState(false);
   const [activeThread, setActiveThread] = useState<ThreadInfo | null>(null);
@@ -216,7 +227,7 @@ export function Shell({
   const [inviteInput, setInviteInput] = useState("");
   const [destination, setDestination] = useState<{ guildId: string; channelId: string } | null>(null);
   const [loadedGuild, setLoadedGuild] = useState<string | null>(null);
-  const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings" | "nodes" | "security" | "createGroup" | "addGroupMember">(null);
+  const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings" | "editProfile" | "nodes" | "security" | "createGroup" | "addGroupMember">(null);
   const { nodes, activeNodeId } = useNodes();
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? null;
 
@@ -250,6 +261,7 @@ export function Shell({
   const [channelDefaultCat, setChannelDefaultCat] = useState<string>("");
   const [confirm, setConfirm] = useState<ConfirmState>(null);
   const [rename, setRename] = useState<RenameState>(null);
+  useEffect(() => setRename(null), [guildId]);
   const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
   const [pokeTarget, setPokeTarget] = useState<{ id: string; username: string; guildId?: string | null } | null>(null);
   const [pwChannel, setPwChannel] = useState<{ channel: Channel; watch?: string } | null>(null);
@@ -258,6 +270,23 @@ export function Shell({
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
 
   const v = useVoice();
+  useEffect(() => {
+    function hotkey(e: KeyboardEvent) {
+      if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.repeat || e.isComposing || e.defaultPrevented) return;
+      const direct = callEngine.getSnapshot().active;
+      if ((!direct && !voice.getSnapshot().channel) || document.querySelector('.ui-backdrop, .lightbox, .mini-profile, [role="menu"]')) return;
+      switch (e.code) {
+        case "KeyM": void voice.toggleMute(); break;
+        case "KeyD": void voice.toggleDeafen(); break;
+        case "KeyE": void (direct ? callEngine.toggleCamera() : voice.toggleCamera()); break;
+        case "KeyH": void (direct ? callEngine.end() : voice.leave()); break;
+        default: return;
+      }
+      e.preventDefault();
+    }
+    window.addEventListener("keydown", hotkey);
+    return () => window.removeEventListener("keydown", hotkey);
+  }, []);
   const act = useActivity();
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
@@ -287,7 +316,9 @@ export function Shell({
       guild?.owner_id === user.id ||
       (guild?.is_primary && instancePolicy?.quota.is_instance_admin),
   );
+  const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
   const canOpenServerSettings =
+    canNickname ||
     canManageServer ||
     canManageRoles ||
     canBanPerm ||
@@ -651,7 +682,7 @@ export function Shell({
   useEffect(
     () =>
       on("activity.update", (d: { user_id: string; activity: GameActivity | null }) => {
-        setMembers((prev) => prev.map((m) => (m.id === d.user_id ? { ...m, activity: d.activity } : m)));
+        setMembers((prev) => prev.map((m) => (m.id === d.user_id && m.online ? { ...m, activity: d.activity } : m)));
         setFriends((prev) => ({
           ...prev,
           friends: prev.friends.map((f) => (f.id === d.user_id && f.online ? { ...f, activity: d.activity } : f)),
@@ -712,7 +743,7 @@ export function Shell({
         }));
         setMembers((prev) =>
           prev.map((m) =>
-            m.id === d.user_id ? { ...m, online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : m,
+            m.id === d.user_id ? { ...m, ...(!d.online && { activity: null }), online: d.online, presence_status: d.presence_status ?? (d.online ? "online" : "offline") } : m,
           ),
         );
       }),
@@ -782,6 +813,13 @@ export function Shell({
         if (d.guild_id === guildId) loadChannels(guildId).catch(() => {});
       }),
     [guildId, loadChannels],
+  );
+  useEffect(
+    () =>
+      on("guild.nickname", (d: { guild_id: string; user_id: string; nickname: string | null }) => {
+        if (d.guild_id === guildId) setMembers(prev => prev.map(m => m.id === d.user_id ? { ...m, nickname: d.nickname } : m));
+      }),
+    [guildId],
   );
   useEffect(
     () =>
@@ -1031,13 +1069,16 @@ export function Shell({
   );
 
   const updateCustomStatus = useCallback(
-    (statusText: string) => {
-      api<User>("/me", "PATCH", { status_text: statusText })
-        .then((res) => {
-          onUserUpdate({ status_text: res.status_text ?? null });
-          toast(res.status_text ? "Status updated" : "Status cleared");
-        })
-        .catch((e) => toast((e as Error).message, "error"));
+    async (statusText: string) => {
+      try {
+        const res = await api<User>("/me", "PATCH", { status_text: statusText });
+        onUserUpdate({ status_text: res.status_text ?? null });
+        toast(res.status_text ? "Status updated" : "Status cleared");
+        return true;
+      } catch (e) {
+        toast((e as Error).message, "error");
+        return false;
+      }
     },
     [onUserUpdate],
   );
@@ -1111,6 +1152,20 @@ export function Shell({
       setPwChannel({ channel: c, watch });
       return;
     }
+    const currentCall = callEngine.getSnapshot().active;
+    if (currentCall) {
+      setConfirm({
+        title: "Switch to voice channel?",
+        description: `End the call with ${currentCall.peerName} and join ${c.name}?`,
+        confirmLabel: "End Call & Join",
+        run: async () => {
+          if (callEngine.getSnapshot().active?.id === currentCall.id) await callEngine.end();
+          openVoice(c, password, watch);
+        },
+      });
+      return;
+    }
+    setActiveThread(null);
     setSection("guild");
     setGuildView("voice");
     setSearchOpen(false);
@@ -1262,7 +1317,7 @@ export function Shell({
                       ? "emojis"
                       : canBanPerm
                         ? "bans"
-                        : "audit",
+                        : canKickPerm || canNickname ? "members" : "audit",
           ),
       });
     }
@@ -1345,7 +1400,7 @@ export function Shell({
       });
     }
     return items;
-  }, [canBanPerm, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
+  }, [canBanPerm, canKickPerm, canNickname, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
@@ -1381,7 +1436,7 @@ export function Shell({
         avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
         bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
         bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
-        activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
+        activity: isSelf ? act.current : (mem ? mem.online && mem.activity || null : fr?.online ? fr.activity : null),
         isSelf,
         isFriend: Boolean(fr),
         isClose: Boolean(fr?.close),
@@ -1417,7 +1472,7 @@ export function Shell({
       avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
       bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
       bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
-      activity: isSelf ? act.current : (mem?.activity ?? fr?.activity),
+      activity: isSelf ? act.current : (mem ? mem.online && mem.activity || null : fr?.online ? fr.activity : null),
       isFriend: Boolean(fr),
       isClose: Boolean(fr?.close),
       isMutualClose: Boolean(fr && fr.close && fr.close_back),
@@ -1425,12 +1480,32 @@ export function Shell({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.banner_updated_at, user.bio, user.id, user.presence_status, user.status_text]);
 
+  function editNickname(m: Member) {
+    if (!guild || !canNickname || !canActOn(m)) return;
+    setRename({
+      title: `Set Nickname · @${m.username}`,
+      initial: m.nickname ?? "",
+      maxLength: 32,
+      allowReset: true,
+      save: async nickname => {
+        const result = await api<{ nickname: string | null }>(`/guilds/${guild.id}/members/${m.id}/nickname`, "PUT", { nickname });
+        setMembers(prev => prev.map(member => member.id === m.id ? { ...member, nickname: result.nickname } : member));
+      },
+    });
+  }
+
   const renderMember = (m: Member) => {
     const canTarget = canActOn(m);
     const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
     const inVoice = presence.find((p) => p.user_id === m.id);
     const isTimedOut = Boolean(m.timed_out_until && m.timed_out_until > Date.now() / 1000);
     const items: MenuItem[] = [];
+    if (guild && canTarget && canNickname) {
+      items.push({
+        label: "Set Nickname",
+        onSelect: () => editNickname(m),
+      });
+    }
     if (guild && canManageRoles && canTarget) {
       items.push({
         label: "Assign Roles",
@@ -1614,7 +1689,7 @@ export function Shell({
           <div className="mem-info">
             <b style={topRole ? { color: topRole.color } : undefined}>
               {topRole?.icon && <span className="role-ico-inline">{topRole.icon}</span>}
-              {m.username}
+              {m.nickname || m.username}
             </b>
             {m.is_bot && <span className="bot-tag">BOT</span>}
             {m.role !== "member" && (
@@ -1629,7 +1704,7 @@ export function Shell({
             {m.server_muted && <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>}
             {m.server_deafened && <span className="v-flag danger" title="Server Deafened"><HeadphoneOff size={12} strokeWidth={2} /></span>}
           </div>
-          {m.activity ? (
+          {m.online && m.activity ? (
             <small className="game-line">
               <img className="game-mini-ico" src={gameIconUrl(m.activity.game_id)} alt="" />
               <span>Playing <b>{m.activity.name}</b></span>
@@ -1954,6 +2029,9 @@ export function Shell({
     const isDraggingThis = dragging?.kind === "channel" && dragging.id === c.id;
     const hint = dropHint?.targetType === "channel" && dropHint.targetId === c.id ? dropHint.position : null;
     const openVoiceTextChat = () => {
+      setActiveThread(null);
+      setPinsOpen(false);
+      setSearchOpen(false);
       if (here) {
         setGuildView("voice");
         setVoiceChatOpen(true);
@@ -2152,6 +2230,9 @@ export function Shell({
                     onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
                   },
                 ];
+                if (mem && canNickname && canActOn(mem)) {
+                  ctx.push({ label: "Set Nickname", onSelect: () => editNickname(mem) });
+                }
                 if (!isSelf) {
                   if (canPokeGuild) {
                     ctx.push({
@@ -2226,7 +2307,7 @@ export function Shell({
             >
               <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} size={22} speaking={speaking} />
               <span className="nav-label" style={mem?.roles?.[0] ? { color: mem.roles[0].color } : undefined}>
-                {p.username}
+                {mem?.nickname || p.username}
               </span>
               <span className="vmember-flags">
                 {(peer?.cameraOn ?? p.camera_on) && <span className="v-flag" title="Camera on"><Video size={14} aria-label="Camera on" /></span>}
@@ -2924,7 +3005,7 @@ export function Shell({
                 size="sm"
                 variant={v.cameraOn ? "primary" : "ghost"}
                 icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
-                title={v.cameraOn ? "Turn off camera" : "Turn on camera"}
+                title={v.cameraOn ? "Turn off camera (Ctrl+Shift+E)" : "Turn on camera (Ctrl+Shift+E)"}
                 aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
                 onClick={() => void voice.toggleCamera()}
               />
@@ -2956,7 +3037,7 @@ export function Shell({
                 size="sm"
                 variant="danger"
                 icon={<PhoneOff size={15} strokeWidth={1.8} />}
-                title="Disconnect"
+                title="Disconnect (Ctrl+Shift+H)"
                 aria-label="Disconnect from voice"
                 onClick={() => void voice.leave()}
               />
@@ -3047,7 +3128,7 @@ export function Shell({
             <button
               type="button"
               className={"ico-btn" + (v.muted || v.serverMuted || v.serverDeafened ? " danger" : "")}
-              title={v.serverMuted || v.serverDeafened ? "Server Muted (by moderator)" : v.muted ? "Unmute" : "Mute"}
+              title={v.serverMuted || v.serverDeafened ? "Server Muted (by moderator)" : v.muted ? "Unmute (Ctrl+Shift+M)" : "Mute (Ctrl+Shift+M)"}
               aria-label={v.muted || v.serverMuted ? "Unmute" : "Mute"}
               onClick={() => void voice.toggleMute()}
             >
@@ -3056,7 +3137,7 @@ export function Shell({
             <button
               type="button"
               className={"ico-btn" + (v.deafened || v.serverDeafened ? " danger" : "")}
-              title={v.serverDeafened ? "Server Deafened (by moderator)" : v.deafened ? "Undeafen" : "Deafen"}
+              title={v.serverDeafened ? "Server Deafened (by moderator)" : v.deafened ? "Undeafen (Ctrl+Shift+D)" : "Deafen (Ctrl+Shift+D)"}
               aria-label={v.deafened || v.serverDeafened ? "Undeafen" : "Deafen"}
               onClick={() => void voice.toggleDeafen()}
             >
@@ -3267,13 +3348,14 @@ export function Shell({
         ) : guildView === "voice" && v.channel ? (
           <div className="voice-split">
             <VoiceView
+              onOpenMenu={() => setMobileNav(true)}
               voiceChannels={voiceChannels}
               presence={presence}
               members={members}
               myPerms={myPerms}
               chatOpen={voiceChatOpen}
               chatUnread={(mentionChannels[v.channel.id] ?? 0) || (unreadChannels[v.channel.id] ?? 0)}
-              onToggleChat={() => setVoiceChatOpen((o) => !o)}
+              onToggleChat={() => { setVoiceChatOpen(o => !o); setSearchOpen(false); setActiveThread(null); }}
               onModerate={moderateVoice}
               onOpenProfile={openProfileFor}
               onOpenSoundboard={() => setSoundboardOpen(true)}
@@ -3293,16 +3375,20 @@ export function Shell({
                     variant="ghost"
                     title="Close Voice Chat"
                     aria-label="Close Voice Chat"
-                    onClick={() => setVoiceChatOpen(false)}
+                    onClick={() => { setVoiceChatOpen(false); setSearchOpen(false); setActiveThread(null); }}
                   >
                     ✕
                   </Button>
                 </header>
-                <ChatView
+                {activeThread?.channel_id === v.channel.id ? (
+                  <ThreadPanel key={activeThread.id} members={members} thread={activeThread} nodeId={v.nodeId ?? undefined}
+                    isEncrypted={v.e2eeActive} selfName={user.username} avatarVersions={avatarVersions}
+                    guildEmojis={emojis} onClose={() => setActiveThread(null)} />
+                ) : <ChatView
                   channel={v.channel}
-                  guildId={guild?.id}
-                  nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
-                  isEncrypted={Boolean(guild?.is_encrypted)}
+                  guildId={v.channel.guild_id}
+                  nodeId={v.nodeId ?? activeNodeId ?? undefined}
+                  isEncrypted={v.e2eeActive || Boolean(guild?.is_encrypted)}
                   onOpenSecurity={() => setDialog("security")}
                   selfId={user.id}
                   selfName={user.username}
@@ -3314,10 +3400,10 @@ export function Shell({
                   pinsOpen={false}
                   onClosePins={() => {}}
                   onOpenThread={setActiveThread}
-                  searchOpen={false}
-                  onSetSearchOpen={() => {}}
+                  searchOpen={searchOpen}
+                  onSetSearchOpen={setSearchOpen}
                   onOpenProfile={openProfileFor}
-                />
+                />}
               </aside>
             )}
           </div>
@@ -3397,7 +3483,9 @@ export function Shell({
                   size="sm"
                   variant={showMembers ? "secondary" : "ghost"}
                   icon={<Users size={15} strokeWidth={1.8} />}
-                  onClick={() => setShowMembers((s) => !s)}
+                  aria-label="Server members"
+                  aria-expanded={showMembers && !activeThread}
+                  onClick={() => { setActiveThread(null); setShowMembers(activeThread ? true : !showMembers); }}
                 >
                   {members.length}
                 </Button>
@@ -3424,8 +3512,10 @@ export function Shell({
                 onSetSearchOpen={setSearchOpen}
                 onOpenProfile={openProfileFor}
               />
-              {activeThread ? (
+              {activeThread?.channel_id === textChannel.id ? (
                 <ThreadPanel
+                  members={members}
+                  key={activeThread.id}
                   thread={activeThread}
                   nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
                   isEncrypted={Boolean(guild?.is_encrypted)}
@@ -3437,6 +3527,8 @@ export function Shell({
               ) : (
                 showMembers && (
                   <aside className="members-pane" aria-label="Server members">
+                    <button type="button" className="ui-close members-dismiss" aria-label="Close members"
+                      onClick={() => setShowMembers(false)}>✕</button>
                     {hoistedGroups.map((grp) => (
                       <div key={grp.id}>
                         <div className="sec-head">
@@ -3539,7 +3631,7 @@ export function Shell({
         }}
         onClose={() => setDialog(null)}
       />
-      <SettingsModal open={dialog === "settings"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
+      <SettingsModal editProfile={dialog === "editProfile"} open={dialog === "settings" || dialog === "editProfile"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
       <ServerSettingsModal
         open={!!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}
@@ -3556,6 +3648,7 @@ export function Shell({
         sounds={sounds}
         myPerms={myPerms}
         canActOnMember={canActOn}
+        onSetNickname={editNickname}
         onAssignRoles={(m) => setAssignRolesFor(m)}
         onTimeoutMember={(m, secs) => timeoutMember(m.id, m.username, secs)}
         onKickMember={(m) => {
@@ -3715,7 +3808,7 @@ export function Shell({
         }}
         onChangePresence={changePresence}
         onUpdateStatus={updateCustomStatus}
-        onOpenSettings={() => setDialog("settings")}
+        onOpenSettings={() => setDialog("editProfile")}
       />
       <CreateGroupDmModal
         open={dialog === "createGroup"}
@@ -3915,7 +4008,7 @@ function RenameDialog({ state, onClose }: { state: RenameState; onClose: () => v
     if (state) setName(state.initial);
   }, [state]);
   async function submit() {
-    if (!state || !name.trim()) return;
+    if (!state || (!state.allowReset && !name.trim())) return;
     try {
       await state.save(name.trim());
       onClose();
@@ -3926,10 +4019,11 @@ function RenameDialog({ state, onClose }: { state: RenameState; onClose: () => v
   return (
     <Modal open={!!state} onClose={onClose} title={state?.title ?? "Rename"} size="sm">
       <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-        <Input aria-label="New name" placeholder="Name" value={name} onValueChange={setName} autoFocus />
+        <Input aria-label="New name" placeholder={state?.allowReset ? "Use account name" : "Name"} maxLength={state?.maxLength} value={name} onValueChange={setName} autoFocus />
         <div className="ui-dialog-actions">
+          {state?.allowReset && <Button variant="ghost" onClick={() => setName("")}>Reset</Button>}
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
-          <Button type="submit" variant="primary" disabled={!name.trim()}>Save</Button>
+          <Button type="submit" variant="primary" disabled={!state?.allowReset && !name.trim()}>Save</Button>
         </div>
       </form>
     </Modal>

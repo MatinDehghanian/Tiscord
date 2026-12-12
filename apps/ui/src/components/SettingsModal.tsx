@@ -116,6 +116,7 @@ function ToggleRow({ title, hint, checked, onChange }: { title: string; hint?: s
 }
 
 export function SettingsModal({
+  editProfile,
   open,
   onClose,
   user,
@@ -123,6 +124,7 @@ export function SettingsModal({
   onLogout,
   onChangeServer,
 }: {
+  editProfile: boolean;
   open: boolean;
   onClose: () => void;
   user: User;
@@ -133,7 +135,9 @@ export function SettingsModal({
   const s = useSettings();
   const act = useActivity();
   const upd = useUpdater();
-  const [tab, setTab] = useState<"account" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
+  const [settingsTab, setTab] = useState<"account" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
+
+  const tab = editProfile ? "account" : settingsTab;
   const [binding, setBinding] = useState(false);
 
   // Developer Bots state
@@ -156,11 +160,11 @@ export function SettingsModal({
   const { inputs, outputs } = useDevices(open && tab === "voice");
 
   useEffect(() => {
-    if (open) {
-      setStatusDraft(user.status_text ?? "");
-      setBioDraft(user.bio ?? "");
-    }
-  }, [open, user.bio, user.status_text]);
+    if (open) setStatusDraft(user.status_text ?? "");
+  }, [open, user.status_text]);
+  useEffect(() => {
+    if (open) setBioDraft(user.bio ?? "");
+  }, [open, user.bio]);
 
   useEffect(() => {
     if (!open || tab !== "bots") return;
@@ -236,6 +240,7 @@ export function SettingsModal({
     setSavingStatus(true);
     try {
       const res = await api<User>("/me", "PATCH", { status_text: nextText.trim() });
+      setStatusDraft(res.status_text ?? "");
       onUserUpdate({ status_text: res.status_text ?? null });
       toast(res.status_text ? "Status updated" : "Status cleared");
     } catch (e) {
@@ -249,6 +254,7 @@ export function SettingsModal({
     setSavingBio(true);
     try {
       const res = await api<User>("/me", "PATCH", { bio: nextBio.trim() });
+      setBioDraft(res.bio ?? "");
       onUserUpdate({ bio: res.bio ?? null });
       toast(res.bio ? "About Me updated" : "About Me cleared");
     } catch (e) {
@@ -335,11 +341,11 @@ export function SettingsModal({
   }, [binding]);
 
   return (
-    <Modal open={open} onClose={onClose} title="Settings" size="lg">
-      <div className="set-layout">
-        <nav className="set-nav" aria-label="Settings categories">
+    <Modal open={open} onClose={onClose} title={editProfile ? "Edit Profile & Activity" : "Settings"} size={editProfile ? "md" : "lg"}>
+      <div className={editProfile ? "profile-layout" : "set-layout"}>
+        {!editProfile && <nav className="set-nav" aria-label="Settings categories">
           <button type="button" className={"set-nav-item" + (tab === "account" ? " active" : "")} onClick={() => setTab("account")}>
-            <UserIcon size={16} strokeWidth={1.8} /> My Account
+            <UserIcon size={16} strokeWidth={1.8} /> Edit Profile
           </button>
           <button type="button" className={"set-nav-item" + (tab === "password" ? " active" : "")} onClick={() => setTab("password")}>
             <KeyRound size={16} strokeWidth={1.8} /> Password
@@ -374,9 +380,9 @@ export function SettingsModal({
           <button type="button" className="set-nav-item danger" onClick={onLogout}>
             <LogOut size={16} strokeWidth={1.8} /> Log out
           </button>
-        </nav>
+        </nav>}
 
-        <div className="set-pane">
+        <div className="set-pane" key={editProfile ? "profile" : tab}>
           {tab === "account" && (
             <div className="set-section">
               <div className="profile-banner-card">
@@ -452,7 +458,7 @@ export function SettingsModal({
                         onClick={() => void removeAvatar()}
                       />
                     )}
-                    {isDesktop && (
+                    {!editProfile && isDesktop && (
                       <Button size="sm" onClick={onChangeServer}>Change server</Button>
                     )}
                   </div>
@@ -465,6 +471,7 @@ export function SettingsModal({
                     aria-label="Custom status"
                     placeholder="What are you up to?"
                     maxLength={100}
+                    disabled={savingStatus}
                     value={statusDraft}
                     onValueChange={setStatusDraft}
                   />
@@ -472,7 +479,7 @@ export function SettingsModal({
                     Save
                   </Button>
                   {user.status_text && (
-                    <Button type="button" size="md" variant="ghost" disabled={savingStatus} onClick={() => { setStatusDraft(""); void saveStatus(""); }}>
+                    <Button type="button" size="md" variant="ghost" disabled={savingStatus} onClick={() => { void saveStatus(""); }}>
                       Clear
                     </Button>
                   )}
@@ -487,6 +494,7 @@ export function SettingsModal({
                     placeholder="Tell people about yourself, favorite games, links…"
                     maxLength={300}
                     rows={3}
+                    disabled={savingBio}
                     value={bioDraft}
                     onChange={(e) => setBioDraft(e.target.value)}
                   />
@@ -494,7 +502,7 @@ export function SettingsModal({
                     <small className="set-hint">{bioDraft.length}/300</small>
                     <div>
                       {user.bio && (
-                        <Button type="button" size="sm" variant="ghost" disabled={savingBio} onClick={() => { setBioDraft(""); void saveBio(""); }}>
+                        <Button type="button" size="sm" variant="ghost" disabled={savingBio} onClick={() => { void saveBio(""); }}>
                           Clear
                         </Button>
                       )}
@@ -505,7 +513,7 @@ export function SettingsModal({
                   </div>
                 </form>
               </SettingRow>
-              <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>
+              {!editProfile && <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>}
             </div>
           )}
 
@@ -567,8 +575,9 @@ export function SettingsModal({
             </div>
           )}
 
-          {tab === "activity" && (
+          {(editProfile || tab === "activity") && (
             <div className="set-section">
+              {editProfile && <h3>Game Activity</h3>}
               <ToggleRow
                 title="Share running game activity"
                 hint={
@@ -599,7 +608,7 @@ export function SettingsModal({
 
               <SettingRow
                 title="Manual game override"
-                hint={`Choose from ${act.catalog.length} games stored on this Tiscord server (used when no game is auto-detected).`}
+                hint={s.gameDetectionEnabled ? "Used when no game is auto-detected." : "Activity sharing is off. Your selection stays private."}
               >
                 <Select
                   aria-label="Manual game activity"
@@ -614,6 +623,9 @@ export function SettingsModal({
             </div>
           )}
 
+          {tab === "voice" && <p className="voice-keys">
+            In-app voice shortcuts · Ctrl + Shift + <kbd>M</kbd> mute · <kbd>D</kbd> deafen · <kbd>E</kbd> camera · <kbd>H</kbd> leave
+          </p>}
           {tab === "voice" && (
             <div className="set-section">
               <div className="set-grid-2">

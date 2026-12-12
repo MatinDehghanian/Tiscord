@@ -72,9 +72,11 @@ import { nodeManager } from "../lib/nodes";
 import { isDesktop } from "../lib/session";
 import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
+import { AnchoredPopup } from "./AnchoredPopup";
 import { Avatar } from "./Avatar";
 import { PinsDrawer } from "./ChatPanels";
 import { type CtxItem, openContextMenu } from "./ContextMenu";
+import { ChatAudio, VoiceRecorder } from "./ChatAudio";
 import { EmojiPicker, ReactionIcon } from "./EmojiPicker";
 import { Button, Spinner } from "./ui";
 
@@ -122,6 +124,7 @@ interface PendingFile {
 }
 
 export interface MentionCandidate {
+  nickname?: string | null;
   id: string;
   username: string;
   avatar_updated_at?: number | null;
@@ -295,7 +298,7 @@ function LinkPreviewCard({ url }: { url: string }) {
 function classifyMime(mime: string): PendingFile["kind"] {
   if (/^image\/(png|jpeg|gif|webp)$/i.test(mime)) return "image";
   if (/^video\/(mp4|webm)$/i.test(mime)) return "video";
-  if (/^audio\/(mpeg|ogg|wav)$/i.test(mime)) return "audio";
+  if (/^audio\/(mpeg|ogg|wav|webm|mp4)$/i.test(mime)) return "audio";
   return "file";
 }
 
@@ -329,7 +332,7 @@ function AttachmentView({
   att: Attachment;
   encryptedMeta?: DecryptedAttachmentMeta | null;
   inGrid?: boolean;
-  onZoomImage: (src: string, filename: string) => void;
+  onZoomImage: (src: string, filename: string, replaces?: string) => void;
 }) {
   const effectiveName = encryptedMeta?.filename || att.filename;
   const effectiveMime = encryptedMeta?.mime || att.mime;
@@ -343,8 +346,10 @@ function AttachmentView({
   const isSpoiler = Boolean(encryptedMeta?.spoiler ?? att.spoiler);
   const [revealed, setRevealed] = useState(() => !isSpoiler);
 
-  const kind = classifyMime(effectiveMime);
-  const needsBlob = kind !== "file";
+  // WebM and MP4 magic bytes identify the container, even for audio-only recordings.
+  const kind = /^voice-\d+\.(webm|mp4|ogg)$/i.test(effectiveName) ? "audio" : classifyMime(effectiveMime);
+  const needsBlob = kind !== "file" && (revealed || kind === "image");
+  const [loadFailed, setLoadFailed] = useState(false);
   const usePreviewEndpoint = kind === "image" && !encryptedMeta && Boolean(att.has_preview);
   const fullCacheKey = encryptedMeta ? `enc:${att.id}` : att.id;
   const displayCacheKey = usePreviewEndpoint ? `prev:${att.id}` : fullCacheKey;
@@ -361,20 +366,21 @@ function AttachmentView({
   }, [att.id, encryptedMeta]);
 
   useEffect(() => {
-    if (!needsBlob || url) return;
+    if (!needsBlob || url || loadFailed) return;
     let live = true;
-    const loader = usePreviewEndpoint ? () => fetchAttachmentPreviewBlob(att.id) : resolveFullBlob;
+    const loader = usePreviewEndpoint ? () => fetchAttachmentPreviewBlob(att.id).catch(resolveFullBlob) : resolveFullBlob;
     loader()
       .then((blob) => {
+        if (!live) return;
         const obj = URL.createObjectURL(blob);
         blobCache.set(displayCacheKey, obj);
-        if (live) setUrl(obj);
+        setUrl(obj);
       })
-      .catch(() => {});
+      .catch(() => { if (live) setLoadFailed(true); });
     return () => {
       live = false;
     };
-  }, [att.id, displayCacheKey, needsBlob, resolveFullBlob, url, usePreviewEndpoint]);
+  }, [att.id, displayCacheKey, needsBlob, resolveFullBlob, url, usePreviewEndpoint, loadFailed]);
 
   async function download() {
     try {
@@ -405,13 +411,21 @@ function AttachmentView({
         .then((blob) => {
           const fullObj = URL.createObjectURL(blob);
           blobCache.set(fullCacheKey, fullObj);
-          onZoomImage(fullObj, effectiveName);
+          onZoomImage(fullObj, effectiveName, url);
         })
         .catch(() => {});
       return;
     }
     onZoomImage(blobCache.get(fullCacheKey) ?? url, effectiveName);
   }
+
+  if (loadFailed) return (
+    <div className="att-file" role="status">
+      <span>Could not load attachment</span>
+      <Button size="sm" onClick={() => setLoadFailed(false)}>Retry</Button>
+      <Button size="sm" onClick={() => void download()}>Download</Button>
+    </div>
+  );
 
   if (kind === "image") {
     const ratioStyle =
@@ -467,16 +481,9 @@ function AttachmentView({
   }
 
   if (kind === "audio") {
-    return (
-      <div className="att-audio-card">
-        <div className="att-audio-head">
-          <Music size={15} strokeWidth={1.8} />
-          <b>{effectiveName}</b>
-          <small>{formatBytes(effectiveSize)}</small>
-        </div>
-        {url ? <audio className="att-audio" src={url} controls preload="metadata" /> : <div className="att-loading">Loading…</div>}
-      </div>
-    );
+    if (!revealed) return <Button size="sm" onClick={() => setRevealed(true)}>Reveal audio spoiler</Button>;
+    return url ? <ChatAudio key={url} url={url} name={effectiveName} size={formatBytes(effectiveSize)} download={download} />
+      : <div className="att-loading">Loading…</div>;
   }
 
   return (
@@ -508,7 +515,7 @@ function MessageAttachments({
 }: {
   attachments: Attachment[];
   encryptedAttachments?: DecryptedAttachmentMeta[];
-  onZoomImage: (src: string, filename: string) => void;
+  onZoomImage: (src: string, filename: string, replaces?: string) => void;
 }) {
   if (attachments.length === 0) return null;
   const metaById = new Map<string, DecryptedAttachmentMeta>();
@@ -591,7 +598,7 @@ interface TimelineProps {
   ) => Promise<unknown>;
   onEdit: (id: string, content: string, encrypted: boolean) => Promise<unknown>;
   onDelete: (id: string) => Promise<unknown>;
-  onReact: (id: string, emoji: string) => Promise<unknown>;
+  onReact: (id: string, emoji: string) => Promise<{ added: boolean; count: number }>;
   onTyping: () => void;
   subscribe: (handlers: {
     onAdd: (m: TimelineMsg) => void;
@@ -604,7 +611,17 @@ interface TimelineProps {
   }) => () => void;
 }
 
-function MessageTimeline({
+function MessageTimeline(props: TimelineProps) {
+  // A new conversation owns its requests, pending uploads, editor and search state.
+  // Keep draft text in memory only, scoped to this signed-in view.
+  const drafts = useRef(new Map<string, string>());
+  const id = JSON.stringify([props.selfId, props.threadKey]);
+  return <Conversation key={id} {...props} drafts={drafts.current} draftId={id} />;
+}
+
+function Conversation({
+  drafts,
+  draftId,
   threadKey,
   uploadScope,
   uploadScopeId,
@@ -646,13 +663,21 @@ function MessageTimeline({
   onReact,
   onTyping,
   subscribe,
-}: TimelineProps) {
+}: TimelineProps & { drafts: Map<string, string>; draftId: string }) {
   const [messages, setMessages] = useState<TimelineMsg[]>([]);
-  const [draft, setDraft] = useState("");
+  const [draft, setDraft] = useState(() => drafts.get(draftId) ?? "");
+  useLayoutEffect(() => {
+    if (draft) drafts.set(draftId, draft);
+    else drafts.delete(draftId);
+  }, [draft, draftId, drafts]);
   const [pendingFiles, setPendingFiles] = useState<PendingFile[]>([]);
   const [replyingTo, setReplyingTo] = useState<TimelineMsg | null>(null);
-  const [pickerMsgId, setPickerMsgId] = useState<string | null>(null);
-  const [composerEmojiOpen, setComposerEmojiOpen] = useState(false);
+  const [picker, setPicker] = useState<{ id: string | null; anchor: HTMLElement } | null>(null);
+  const pickerMsgId = picker?.id;
+  const composerEmojiOpen = picker?.id === null;
+  function togglePicker(id: string | null, anchor: HTMLElement) {
+    setPicker(prev => prev?.anchor === anchor ? null : { id, anchor });
+  }
   const [flashId, setFlashId] = useState<string | null>(null);
   const [sending, setSending] = useState(false);
   const [dragging, setDragging] = useState(false);
@@ -683,40 +708,23 @@ function MessageTimeline({
   const lastTypingSent = useRef(0);
   const preserveScroll = useRef<number | null>(null);
 
-  const clearPending = useCallback((revoke = true) => {
-    setPendingFiles((prev) => {
-      if (revoke) {
-        for (const p of prev) URL.revokeObjectURL(p.previewUrl);
-      }
-      return [];
-    });
+  const previews = useRef(new Set<string>());
+  useEffect(() => {
+    const urls = previews.current;
+    return () => {
+      for (const url of urls) URL.revokeObjectURL(url);
+      urls.clear();
+    };
   }, []);
 
   const removePendingFile = useCallback((id: string) => {
-    setPendingFiles((prev) => {
-      const target = prev.find((p) => p.id === id);
-      if (target) URL.revokeObjectURL(target.previewUrl);
-      return prev.filter((p) => p.id !== id);
-    });
+    if (previews.current.delete(id)) URL.revokeObjectURL(id);
+    setPendingFiles(prev => prev.filter(p => p.id !== id));
   }, []);
 
   const togglePendingSpoiler = useCallback((id: string) => {
     setPendingFiles((prev) => prev.map((p) => (p.id === id ? { ...p, spoiler: !p.spoiler } : p)));
   }, []);
-
-  useEffect(() => {
-    clearPending(true);
-    setReplyingTo(null);
-    setPickerMsgId(null);
-    setHasMore(false);
-    setEditingId(null);
-    setTypers({});
-    setSearchTerm("");
-    setSearchResults(null);
-    setDetachedSlice(false);
-    detachedRef.current = false;
-    stick.current = true;
-  }, [threadKey]);
 
   useEffect(() => {
     let live = true;
@@ -774,20 +782,22 @@ function MessageTimeline({
   // Ctrl+F / Cmd+F opens in-thread search; Escape closes picker or search.
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || document.querySelector('.ui-backdrop, .lightbox, .mini-profile, .call-overlay, [role="menu"]')) return;
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "f") {
         e.preventDefault();
         onSetSearchOpen(true);
         window.setTimeout(() => searchInputRef.current?.focus(), 0);
       } else if (e.key === "Escape") {
-        if (pickerMsgId) setPickerMsgId(null);
-        else if (composerEmojiOpen) setComposerEmojiOpen(false);
-        else if (searchOpen) onSetSearchOpen(false);
+        if (searchOpen) onSetSearchOpen(false);
+        else if (pinsOpen) onClosePins?.();
         else if (replyingTo) setReplyingTo(null);
+        else return;
+        e.preventDefault();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [onSetSearchOpen, pickerMsgId, replyingTo, searchOpen]);
+  }, [onSetSearchOpen, replyingTo, searchOpen, pinsOpen, onClosePins]);
 
   useEffect(() => {
     if (searchOpen) window.setTimeout(() => searchInputRef.current?.focus(), 0);
@@ -797,15 +807,9 @@ function MessageTimeline({
     }
   }, [searchOpen]);
 
-  useEffect(() => {
-    if (!pickerMsgId) return;
-    const onDown = (e: MouseEvent) => {
-      if (!(e.target as HTMLElement | null)?.closest(".emoji-pop, .msg-act")) setPickerMsgId(null);
-    };
-    document.addEventListener("mousedown", onDown);
-    return () => document.removeEventListener("mousedown", onDown);
-  }, [pickerMsgId]);
-
+  const search = useRef(onSearch);
+  useLayoutEffect(() => { search.current = onSearch; });
+  const searchable = localSearchOnly ? messages : null;
   useEffect(() => {
     const q = searchTerm.trim();
     if (!searchOpen || !q) {
@@ -816,9 +820,9 @@ function MessageTimeline({
     setSearching(true);
     let live = true;
     const t = window.setTimeout(() => {
-      if (localSearchOnly) {
+      if (searchable) {
         const lower = q.toLowerCase();
-        const hits = messages.filter(
+        const hits = searchable.filter(
           (m) =>
             m.content.toLowerCase().includes(lower) ||
             m.author.toLowerCase().includes(lower) ||
@@ -832,12 +836,12 @@ function MessageTimeline({
         }
         return;
       }
-      onSearch(q)
+      search.current(q)
         .then((res) => { if (live) { setSearchResults(res); setSearching(false); } })
-        .catch(() => { if (live) setSearching(false); });
+        .catch(e => { if (live) { setSearching(false); setSearchResults(null); toast(e.message || "Search failed", "error"); } });
     }, 220);
     return () => { live = false; window.clearTimeout(t); };
-  }, [localSearchOnly, messages, onSearch, searchOpen, searchTerm]);
+  }, [searchable, searchOpen, searchTerm]);
 
   useEffect(() => {
     if (Object.keys(typers).length === 0) return;
@@ -888,7 +892,7 @@ function MessageTimeline({
 
   useEffect(() => {
     if (!lightbox) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape") setLightbox(null); };
+    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); setLightbox(null); } };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
   }, [lightbox]);
@@ -953,7 +957,7 @@ function MessageTimeline({
     if (!m) return null;
     const query = m[1].toLowerCase();
     const list = mentionUsers
-      .filter((u) => u.username.toLowerCase().includes(query))
+      .filter((u) => u.username.toLowerCase().includes(query) || u.nickname?.toLowerCase().includes(query))
       .slice(0, 6);
     if (list.length === 0) return null;
     if (list.length === 1 && list[0].username.toLowerCase() === query) return null;
@@ -985,24 +989,18 @@ function MessageTimeline({
     }
     if (valid.length === 0) return;
 
-    setPendingFiles((prev) => {
-      const slots = MAX_ATTACHMENTS - prev.length;
-      if (slots <= 0) {
-        toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, "error");
-        return prev;
-      }
-      if (valid.length > slots) {
-        toast(`Attached the first ${slots} file(s) (max ${MAX_ATTACHMENTS} per message)`);
-      }
-      const added: PendingFile[] = valid.slice(0, slots).map((file) => ({
-        id: `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
-        file,
-        previewUrl: URL.createObjectURL(file),
-        kind: classifyMime(file.type),
-        spoiler: false,
-      }));
-      return [...prev, ...added];
+    const slots = MAX_ATTACHMENTS - pendingFiles.length;
+    if (slots <= 0) {
+      toast(`You can attach up to ${MAX_ATTACHMENTS} files per message`, "error");
+      return;
+    }
+    if (valid.length > slots) toast(`Attached the first ${slots} file(s) (max ${MAX_ATTACHMENTS} per message)`);
+    const added = valid.slice(0, slots).map(file => {
+      const previewUrl = URL.createObjectURL(file);
+      previews.current.add(previewUrl);
+      return { id: previewUrl, file, previewUrl, kind: classifyMime(file.type), spoiler: false };
     });
+    setPendingFiles(prev => [...prev, ...added]);
     if (fileRef.current) fileRef.current.value = "";
     composerRef.current?.focus();
   }
@@ -1026,23 +1024,27 @@ function MessageTimeline({
           const uploaded = await uploadFile(uploadScope, uploadScopeId, enc.encryptedFile, item.spoiler);
           attachmentIds.push(uploaded.id);
           encryptedMetas.push({ id: uploaded.id, ...enc.meta });
-          blobCache.set(`enc:${uploaded.id}`, item.previewUrl);
         } else {
           const uploaded = await uploadFile(uploadScope, uploadScopeId, item.file, item.spoiler);
           attachmentIds.push(uploaded.id);
-          blobCache.set(uploaded.id, item.previewUrl);
         }
       }
-      setDraft("");
-      clearPending(false);
-      setReplyingTo(null);
-      if (composerRef.current) composerRef.current.style.height = "";
       await onSend(
         content,
         attachmentIds.length > 0 ? attachmentIds : undefined,
         replyId,
         encryptedMetas.length > 0 ? encryptedMetas : undefined,
       );
+      staged.forEach((item, index) => {
+        if (previews.current.delete(item.previewUrl)) {
+          blobCache.set((encryptUploads ? "enc:" : "") + attachmentIds[index], item.previewUrl);
+        }
+      });
+      setPendingFiles(prev => prev.filter(item => !staged.includes(item)));
+      if (drafts.get(draftId) === draft) drafts.delete(draftId);
+      setDraft(current => current === draft ? "" : current);
+      setReplyingTo(current => current?.id === replyId ? null : current);
+      if (composerRef.current?.value === draft) composerRef.current.style.height = "";
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -1055,11 +1057,11 @@ function MessageTimeline({
     const content = normalizeLinksInText(editDraft.trim());
     if (!content) return;
     const id = editingId;
-    setEditingId(null);
     try {
       const original = messages.find((m) => m.id === id);
       if (!original || original.decryptError) throw new Error("Cannot edit an unavailable message");
       await onEdit(id, content, !!original.encrypted);
+      setEditingId(current => current === id ? null : current);
     } catch (e) {
       toast((e as Error).message, "error");
     }
@@ -1079,10 +1081,15 @@ function MessageTimeline({
   }
 
   function triggerReact(msgId: string, emoji: string) {
-    setPickerMsgId(null);
-    void onReact(msgId, emoji).catch((e) => toast((e as Error).message, "error"));
+    setPicker(null);
+    void onReact(msgId, emoji).then(({ added, count }) => {
+      const event = { messageId: msgId, emoji, userId: selfId, added, count };
+      setMessages(prev => prev.map(m => m.id === msgId
+        ? { ...m, reactions: applyReactionEvent(m.reactions, event, selfId) } : m));
+    }).catch(e => toast(e instanceof Error ? e.message : "Could not update reaction", "error"));
   }
 
+  const nicknames = useMemo(() => new Map(mentionUsers.map(m => [m.id, m.nickname])), [mentionUsers]);
   const typingList = Object.keys(typers);
   let lastDay = "";
 
@@ -1100,6 +1107,7 @@ function MessageTimeline({
       {topBanner}
       {pinsChannelId && pinsOpen && onClosePins && (
         <PinsDrawer
+          nicknames={nicknames}
           open={pinsOpen}
           channelId={pinsChannelId}
           guildId={pinsGuildId}
@@ -1332,7 +1340,7 @@ function MessageTimeline({
                           onOpenProfile(m.authorId, m.author, { x: r.left, y: r.bottom + 6 });
                         }}
                       >
-                        {m.author}
+                        {(!m.webhookId && !m.authorIsBot && nicknames.get(m.authorId)) || m.author}
                       </button>
                       {m.webhookId ? (
                         <span className="bot-tag webhook" title="Incoming Channel Webhook">WEBHOOK</span>
@@ -1359,13 +1367,15 @@ function MessageTimeline({
                       <textarea
                         className="composer-input edit-input"
                         value={editDraft}
+                        dir="auto"
                         rows={2}
                         maxLength={4000}
                         autoFocus
                         onChange={(e) => setEditDraft(e.target.value)}
                         onKeyDown={(e) => {
+                          if (e.nativeEvent.isComposing) return;
                           if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); void saveEdit(); }
-                          if (e.key === "Escape") setEditingId(null);
+                          if (e.key === "Escape") { e.preventDefault(); setEditingId(null); }
                         }}
                       />
                       <div className="edit-actions">
@@ -1405,7 +1415,8 @@ function MessageTimeline({
                                 ? [m.encryptedAttachment]
                                 : undefined
                           }
-                          onZoomImage={(src, filename) => setLightbox({ src, filename })}
+                          onZoomImage={(src, filename, replaces) =>
+                            setLightbox(prev => replaces && prev?.src !== replaces ? prev : { src, filename })}
                         />
                       ) : null}
                       {m.reactions.length > 0 && (
@@ -1426,7 +1437,7 @@ function MessageTimeline({
                             className="reaction-pill add"
                             aria-label="Add reaction"
                             title="Add reaction"
-                            onClick={() => setPickerMsgId((cur) => (cur === m.id ? null : m.id))}
+                            onClick={e => togglePicker(m.id, e.currentTarget)}
                           >
                             <SmilePlus size={13} strokeWidth={1.8} />
                           </button>
@@ -1453,7 +1464,7 @@ function MessageTimeline({
                       className="msg-act"
                       aria-label="Add reaction"
                       title="React"
-                      onClick={() => setPickerMsgId((cur) => (cur === m.id ? null : m.id))}
+                      onClick={e => togglePicker(m.id, e.currentTarget)}
                     >
                       <SmilePlus size={14} strokeWidth={1.8} />
                     </button>
@@ -1513,14 +1524,14 @@ function MessageTimeline({
                         <Trash2 size={14} strokeWidth={1.8} />
                       </button>
                     )}
-                    {pickerMsgId === m.id && (
-                      <div className="emoji-pop-rich" role="menu" aria-label="Pick reaction">
+                    {picker && pickerMsgId === m.id && (
+                      <AnchoredPopup anchor={picker.anchor} className="emoji-pop-rich" label="Pick reaction" dismiss={() => setPicker(null)}>
                         <EmojiPicker
                           guildEmojis={guildEmojis}
                           mode="reaction"
                           onPick={(em) => triggerReact(m.id, em)}
                         />
-                      </div>
+                      </AnchoredPopup>
                     )}
                   </div>
                 )}
@@ -1636,7 +1647,7 @@ function MessageTimeline({
                 }}
               >
                 <Avatar name={u.username} userId={u.id} avatarUpdatedAt={u.avatar_updated_at} size={22} />
-                <span>@{u.username}</span>
+                <span className="nav-label">{u.nickname ? `${u.nickname} · @${u.username}` : `@${u.username}`}</span>
               </button>
             ))}
           </div>
@@ -1656,26 +1667,25 @@ function MessageTimeline({
         )}
 
         {composerEmojiOpen && (
-          <div className="composer-emoji-pop">
+          <AnchoredPopup anchor={picker.anchor} className="composer-emoji-pop" label="Insert emoji" dismiss={() => setPicker(null)}>
             <EmojiPicker
               guildEmojis={guildEmojis}
               guildStickers={guildStickers}
               mode="text"
               onPick={(txt) => {
                 setDraft((d) => d + txt);
-                setComposerEmojiOpen(false);
+                setPicker(null);
                 composerRef.current?.focus();
               }}
               onPickSticker={(st) => {
-                setComposerEmojiOpen(false);
+                setPicker(null);
                 const replyId = replyingTo?.id;
-                setReplyingTo(null);
-                void onSend(`[sticker:${st.id}:${st.name}]`, undefined, replyId).catch((err) =>
+                void onSend(`[sticker:${st.id}:${st.name}]`, undefined, replyId).then(() => setReplyingTo(current => current?.id === replyId ? null : current)).catch((err) =>
                   toast((err as Error).message, "error"),
                 );
               }}
             />
-          </div>
+          </AnchoredPopup>
         )}
 
         <form className="composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
@@ -1689,12 +1699,15 @@ function MessageTimeline({
             title="Attach up to 10 files or paste images"
             onClick={() => fileRef.current?.click()}
           />
+          <VoiceRecorder key={threadKey} onFile={file => handleFiles([file])}
+            disabled={sending || pendingFiles.length >= MAX_ATTACHMENTS} />
           <textarea
             ref={composerRef}
             className="composer-input"
             aria-label={placeholder}
             placeholder={placeholder}
             value={draft}
+            dir="auto"
             rows={1}
             maxLength={4000}
             onChange={(e) => onDraftChange(e.target.value)}
@@ -1709,6 +1722,7 @@ function MessageTimeline({
               }
             }}
             onKeyDown={(e) => {
+              if (e.nativeEvent.isComposing) return;
               if (activeMention) {
                 if (e.key === "ArrowDown") {
                   e.preventDefault();
@@ -1738,7 +1752,7 @@ function MessageTimeline({
             icon={<Smile size={17} strokeWidth={1.8} />}
             aria-label="Insert emoji"
             title="Emoji picker"
-            onClick={() => setComposerEmojiOpen((o) => !o)}
+            onClick={e => togglePicker(null, e.currentTarget)}
           />
           <Button
             type="submit"
@@ -2189,13 +2203,11 @@ export function DmView({
   const isSaved = peer.id === selfId;
   const groupId = isSaved ? `saved:${selfId}` : dmGroupIdFor(selfId, peer.id);
   const prefKey = `tiscord.dm_e2ee.${nodeId}.${groupId}`;
-  const [dmEncrypted, setDmEncrypted] = useState<boolean>(() => localStorage.getItem(prefKey) === "1");
+  const [dmPreference, setDmPreference] = useState(() => ({ key: prefKey, enabled: localStorage.getItem(prefKey) === "1" }));
+  const dmEncrypted = dmPreference.key === prefKey ? dmPreference.enabled : localStorage.getItem(prefKey) === "1";
   const [dmReload, setDmReload] = useState(0);
   const groupState = nodeId ? e2eeManager.getGroupState(nodeId, groupId) : null;
 
-  useEffect(() => {
-    setDmEncrypted(localStorage.getItem(prefKey) === "1");
-  }, [prefKey]);
 
   useEffect(() => {
     if (!dmEncrypted || !nodeId) return;
@@ -2213,7 +2225,7 @@ export function DmView({
 
   function toggleDmE2ee() {
     const next = !dmEncrypted;
-    setDmEncrypted(next);
+    setDmPreference({ key: prefKey, enabled: next });
     localStorage.setItem(prefKey, next ? "1" : "0");
     if (next && nodeId) {
       void e2eeManager

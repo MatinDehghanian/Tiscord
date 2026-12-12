@@ -9,6 +9,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { AnchoredPopup } from "./AnchoredPopup";
 import { createPortal } from "react-dom";
 
 export function Spinner({ size = 16 }: { size?: number }) {
@@ -106,6 +107,22 @@ export function Switch({
   );
 }
 
+export function LimitSlider({ id, min, max, value, onValueChange, zeroLabel }: {
+  id: string; min: number; max: number; value: string;
+  onValueChange: (value: string) => void; zeroLabel?: string;
+}) {
+  const n = Math.min(max, Math.max(min, Number(value) || 0));
+  const label = n === 0 && zeroLabel ? zeroLabel : String(n);
+  return (
+    <div className="limit-slider">
+      <input id={id} type="range" className="ui-slider" min={min} max={max} value={n}
+        aria-valuetext={label} onChange={e => onValueChange(e.target.value)}
+        style={{ "--pct": (n - min) * 100 / (max - min) + "%" } as React.CSSProperties} />
+      <output htmlFor={id}>{label}</output>
+    </div>
+  );
+}
+
 export function Slider({
   value,
   min = 0,
@@ -182,8 +199,8 @@ export function Select({
     const spaceAbove = rect.top - pad;
     const estHeight = Math.min(264, Math.max(48, items.length * 38 + 12));
     const flipped = spaceBelow < Math.min(180, estHeight) && spaceAbove > spaceBelow;
-    const maxHeight = Math.max(100, Math.min(264, (flipped ? spaceAbove : spaceBelow) - 6));
-    const width = Math.max(rect.width, 160);
+    const maxHeight = Math.max(0, Math.min(264, (flipped ? spaceAbove : spaceBelow) - 6));
+    const width = Math.min(Math.max(rect.width, 160), window.innerWidth - pad * 2);
     const left = Math.min(Math.max(pad, rect.left), Math.max(pad, window.innerWidth - width - pad));
     setCoords(
       flipped
@@ -391,10 +408,15 @@ export function Modal({
   dismissible?: boolean;
   children: ReactNode;
 }) {
+  const backdrop = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!open || !dismissible) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !e.defaultPrevented) onClose();
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      const dialogs = document.querySelectorAll(".ui-backdrop, .lightbox, .mini-profile");
+      if (dialogs[dialogs.length - 1] !== backdrop.current) return;
+      e.preventDefault();
+      onClose();
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -403,6 +425,7 @@ export function Modal({
   if (!open) return null;
   return (
     <div
+      ref={backdrop}
       className="ui-backdrop"
       role="dialog"
       aria-modal="true"
@@ -464,33 +487,16 @@ export function DropdownMenu({
   items: MenuItem[];
   align?: "start" | "end";
 }) {
-  const [open, setOpen] = useState(false);
-  const root = useRef<HTMLDivElement>(null);
-
-  useEffect(() => {
-    if (!open) return;
-    const onDown = (e: MouseEvent) => {
-      if (root.current && !root.current.contains(e.target as Node)) setOpen(false);
-    };
-    const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
-        e.preventDefault();
-        setOpen(false);
-      }
-    };
-    document.addEventListener("mousedown", onDown);
-    document.addEventListener("keydown", onKey);
-    return () => {
-      document.removeEventListener("mousedown", onDown);
-      document.removeEventListener("keydown", onKey);
-    };
-  }, [open]);
+  const [anchor, setAnchor] = useState<HTMLElement | null>(null);
 
   return (
-    <div className="ui-menu-root" ref={root}>
-      <span className="ui-menu-trigger" onClick={(e) => { e.stopPropagation(); setOpen((o) => !o); }}>{trigger}</span>
-      {open && (
-        <div className={`ui-menu ui-menu-${align}`} role="menu">
+    <div className={"ui-menu-root" + (anchor ? " open" : "")}>
+      <span className="ui-menu-trigger" onClick={e => {
+        e.stopPropagation();
+        setAnchor(anchor ? null : e.currentTarget.querySelector("button") ?? e.currentTarget);
+      }}>{trigger}</span>
+      {anchor && (
+        <AnchoredPopup anchor={anchor} align={align} className="ui-menu" dismiss={() => setAnchor(null)}>
           {items.map((it, idx) =>
             it === "separator" ? (
               <div key={idx} className="ui-menu-sep" role="separator" />
@@ -502,7 +508,7 @@ export function DropdownMenu({
                 className={"ui-menu-item" + (it.destructive ? " danger" : "")}
                 onClick={(e) => {
                   e.stopPropagation();
-                  setOpen(false);
+                  setAnchor(null);
                   it.onSelect();
                 }}
               >
@@ -511,7 +517,7 @@ export function DropdownMenu({
               </button>
             ),
           )}
-        </div>
+        </AnchoredPopup>
       )}
     </div>
   );

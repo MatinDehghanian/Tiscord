@@ -46,7 +46,15 @@ const DEFAULTS: Settings = {
 
 const KEY = "tiscord.settings";
 let current: Settings = { ...DEFAULTS, ...safeParse(localStorage.getItem(KEY)) };
-const listeners = new Set<() => void>();
+type Listener = (previous: Settings) => void;
+const listeners = new Set<Listener>();
+let pendingSave: ReturnType<typeof setTimeout> | undefined;
+function save() {
+  clearTimeout(pendingSave);
+  pendingSave = undefined;
+  try { localStorage.setItem(KEY, JSON.stringify(current)); } catch { /* storage unavailable */ }
+}
+window.addEventListener("pagehide", () => { if (pendingSave) save(); });
 
 function safeParse(s: string | null): Partial<Settings> {
   try { return s ? JSON.parse(s) : {}; } catch { return {}; }
@@ -54,9 +62,16 @@ function safeParse(s: string | null): Partial<Settings> {
 
 export const getSettings = () => current;
 export function updateSettings(patch: Partial<Settings>) {
-  current = { ...current, ...patch };
-  localStorage.setItem(KEY, JSON.stringify(current));
-  listeners.forEach((l) => l());
+  const keys = Object.keys(patch) as (keyof Settings)[];
+  const previous = current;
+  if (!keys.some(key => previous[key] !== patch[key])) return;
+  current = { ...previous, ...patch };
+  if (keys.every(key => key === "inputVolume" || key === "outputVolume" || key === "sensitivity")) {
+    clearTimeout(pendingSave);
+    pendingSave = setTimeout(save, 180);
+  } else save();
+  listeners.forEach(l => l(previous));
 }
-export const subscribeSettings = (l: () => void) => (listeners.add(l), () => listeners.delete(l));
+export const subscribeSettings = (l: Listener) => (listeners.add(l), () => listeners.delete(l));
+export const useTheme = () => useSyncExternalStore(subscribeSettings, () => current.theme);
 export const useSettings = () => useSyncExternalStore(subscribeSettings, getSettings);

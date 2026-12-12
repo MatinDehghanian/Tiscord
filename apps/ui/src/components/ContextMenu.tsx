@@ -204,9 +204,11 @@ export function ContextMenuHost() {
       if (ref.current && !ref.current.contains(e.target as Node)) closeContextMenu();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") closeContextMenu();
+      if (e.key === "Escape") { e.preventDefault(); closeContextMenu(); }
     };
-    const onScroll = () => closeContextMenu();
+    const onScroll = (e: Event) => {
+      if (!(e.target instanceof Node && ref.current?.contains(e.target))) closeContextMenu();
+    };
     document.addEventListener("mousedown", onDown, true);
     document.addEventListener("keydown", onKey);
     window.addEventListener("resize", onScroll);
@@ -221,6 +223,7 @@ export function ContextMenuHost() {
 
   useLayoutEffect(() => {
     if (!menu || !ref.current) return;
+    ref.current.scrollTop = 0;
     const rect = ref.current.getBoundingClientRect();
     const pad = 8;
     const left = Math.max(pad, Math.min(menu.x, window.innerWidth - rect.width - pad));

@@ -12,7 +12,7 @@ import { callEngine } from "./lib/call";
 import * as events from "./lib/events";
 import { nodeManager, useNodes } from "./lib/nodes";
 import { remote } from "./lib/remote";
-import { useSettings } from "./lib/settings";
+import { useTheme } from "./lib/settings";
 import { voice } from "./lib/voice";
 import { isDesktop, needsServer } from "./lib/session";
 
@@ -21,7 +21,7 @@ type Phase = "boot" | "connect" | "auth" | "offline" | "app";
 export default function App() {
   const [phase, setPhase] = useState<Phase>(needsServer() ? "connect" : "boot");
   const [user, setUser] = useState<User | null>(null);
-  const { theme } = useSettings();
+  const theme = useTheme();
   const { nodes, activeNodeId } = useNodes();
 
   useEffect(() => {

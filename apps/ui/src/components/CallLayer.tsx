@@ -13,7 +13,7 @@ import {
   Video,
   VideoOff,
 } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
 import { formatElapsed } from "../lib/activity";
 import { callEngine, useCall } from "../lib/call";
@@ -23,13 +23,19 @@ import { NetworkStatus } from "./NetworkStatus";
 import { StreamPickerModal } from "./VoiceExtras";
 import { Avatar } from "./Avatar";
 import { TrackView } from "./VoiceView";
+import { PeerVolume } from "./PeerVolume";
+import { useUserVolume, voice } from "../lib/voice";
 import { Button } from "./ui";
 
 export function CallLayer() {
   const c = useCall();
   const [picker, setPicker] = useState(false);
   useEffect(() => setPicker(false), [c.active?.id]);
-  const [tick, setTick] = useState(0);
+  const [, setTick] = useState(0);
+  const volume = useUserVolume(c.active?.peerId ?? "");
+  const localMuted = useSyncExternalStore(voice.subscribe, () => voice.isUserMuted(c.active?.peerId ?? ""));
+  const [expanded, setExpanded] = useState(false);
+  useEffect(() => setExpanded(false), [c.active?.id, c.active?.minimized]);
 
   useEffect(() => {
     if (c.notice) {
@@ -42,9 +48,9 @@ export function CallLayer() {
     if (!c.active) return;
     const t = window.setInterval(() => setTick((n) => n + 1), 1000);
     return () => window.clearInterval(t);
-  }, [c.active]);
+  }, [c.active?.id]);
 
-  const elapsed = c.active ? formatElapsed(c.active.startedAt, Date.now() + tick * 0) : "";
+  const elapsed = c.active ? formatElapsed(c.active.startedAt) : "";
 
   return (
     <>
@@ -142,7 +148,7 @@ export function CallLayer() {
       {c.active && !c.active.minimized && (
         <div className="call-overlay" role="dialog" aria-label={`Call with ${c.active.peerName}`}>
           <StreamPickerModal open={picker} onClose={() => setPicker(false)} onStart={opts => void callEngine.toggleShare(opts)} />
-          <div className="call-card">
+          <div className={"call-card" + (expanded ? " expanded" : "")}>
             <div className="call-top">
               <div className="call-top-title">
                 <NetworkStatus nodeId={c.active.nodeId} room={callEngine.getRoom()} />
@@ -151,6 +157,10 @@ export function CallLayer() {
                 {c.active.remoteSharing && <LiveBadge name={c.active.peerName} watching={c.active.watching} onWatch={enabled => callEngine.watch(enabled)} />}
                 <span className="head-meta">{elapsed}</span>
               </div>
+              <button type="button" className="ui-close" aria-label={expanded ? "Restore call size" : "Enlarge call"}
+                title={expanded ? "Restore call size" : "Enlarge call"} onClick={() => setExpanded(!expanded)}>
+                {expanded ? <Minimize2 size={16} /> : <Maximize2 size={16} />}
+              </button>
               <button
                 type="button"
                 className="ui-close"
@@ -189,6 +199,8 @@ export function CallLayer() {
             </div>
 
             <div className="call-controls">
+              <PeerVolume id={c.active.peerId} name={c.active.peerName}
+                value={localMuted ? 0 : volume} />
               <Button
                 variant={c.active.muted ? "danger" : "secondary"}
                 icon={c.active.muted ? <MicOff size={17} strokeWidth={1.8} /> : <Mic size={17} strokeWidth={1.8} />}

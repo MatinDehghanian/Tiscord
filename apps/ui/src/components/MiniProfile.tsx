@@ -16,16 +16,16 @@ import {
   Video,
   Volume2,
   VolumeX,
-  X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
 import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus, userBannerUrl } from "../lib/api";
 import { hueFor } from "../lib/util";
-import { useVoice, voice } from "../lib/voice";
+import { useUserVolume, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
-import { Button, Slider } from "./ui";
+import { PeerVolume } from "./PeerVolume";
+import { Button } from "./ui";
 
 export interface MiniProfileData {
   id: string;
@@ -120,16 +120,27 @@ export function MiniProfile({
   onToggleServerDeafen?: () => void;
   onPoke?: () => void;
   onChangePresence?: (status: PresenceStatus) => void;
-  onUpdateStatus?: (statusText: string) => void;
+  onUpdateStatus?: (statusText: string) => Promise<boolean>;
   onOpenSettings: () => void;
 }) {
   useVoice();
+  const userVol = useUserVolume(profile?.id ?? "");
+  const trigger = useRef<HTMLButtonElement>(null);
+  const menu = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const [tick, setTick] = useState(0);
   const [presMenuOpen, setPresMenuOpen] = useState(false);
   const [editingStatus, setEditingStatus] = useState(false);
   const [statusDraft, setStatusDraft] = useState("");
+  const [saving, setSaving] = useState(false);
+  async function saveStatus(value: string) {
+    if (!onUpdateStatus || saving) return;
+    setSaving(true);
+    try {
+      if (await onUpdateStatus(value)) setEditingStatus(false);
+    } finally { setSaving(false); }
+  }
 
   useEffect(() => {
     setPresMenuOpen(false);
@@ -143,7 +154,8 @@ export function MiniProfile({
       if (ref.current && !ref.current.contains(e.target as Node)) onClose();
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") {
+      if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".ctx-menu")) {
+        e.preventDefault();
         if (editingStatus) {
           setEditingStatus(false);
         } else if (presMenuOpen) {
@@ -169,20 +181,35 @@ export function MiniProfile({
 
   useLayoutEffect(() => {
     if (!profile || !ref.current) return;
-    const rect = ref.current.getBoundingClientRect();
-    const pad = 12;
-    let left = profile.anchor.x;
-    let top = profile.anchor.y;
-    if (left + rect.width > window.innerWidth - pad) {
-      left = Math.max(pad, window.innerWidth - rect.width - pad);
+    const card = ref.current;
+    const { anchor } = profile;
+    if (editingStatus) card.querySelector(".status-editor")?.scrollIntoView({ block: "nearest" });
+    function place() {
+      const pad = 12;
+      const left = Math.max(pad, Math.min(anchor.x, innerWidth - card.offsetWidth - pad));
+      const top = Math.max(pad, Math.min(anchor.y, innerHeight - card.offsetHeight - pad));
+      setPos(old => old.left === left && old.top === top ? old : { left, top });
+      const el = menu.current;
+      if (!el || !trigger.current) return;
+      const rect = trigger.current.getBoundingClientRect();
+      const above = rect.top - pad - 6;
+      const below = innerHeight - rect.bottom - pad - 6;
+      const up = below < el.scrollHeight + 2 && above > below;
+      el.style.maxHeight = Math.max(0, up ? above : below) + "px";
+      el.style.top = (up ? rect.top - el.offsetHeight - 6 : rect.bottom + 6) + "px";
+      el.style.left = Math.max(pad, Math.min(rect.left, innerWidth - pad - el.offsetWidth)) + "px";
     }
-    if (top + rect.height > window.innerHeight - pad) {
-      top = Math.max(pad, window.innerHeight - rect.height - pad);
-    }
-    if (left < pad) left = pad;
-    if (top < pad) top = pad;
-    setPos({ left, top });
-  }, [profile]);
+    place();
+    const observer = new ResizeObserver(place);
+    observer.observe(card);
+    window.addEventListener("resize", place);
+    card.addEventListener("scroll", place);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", place);
+      card.removeEventListener("scroll", place);
+    };
+  }, [profile, presMenuOpen, editingStatus, pos]);
 
   if (!profile) return null;
 
@@ -193,7 +220,6 @@ export function MiniProfile({
   const elapsed = profile.activity ? formatElapsed(profile.activity.started_at) : "";
   void tick;
   const localMuted = !profile.isSelf && voice.isUserMuted(profile.id);
-  const userVol = voice.getUserVolume(profile.id);
   const timedOutMins =
     profile.timedOutUntil && profile.timedOutUntil > Date.now() / 1000
       ? Math.max(1, Math.ceil((profile.timedOutUntil - Date.now() / 1000) / 60))
@@ -231,62 +257,6 @@ export function MiniProfile({
           />
         </div>
 
-        {(profile.statusText || (profile.isSelf && onUpdateStatus)) && (
-          <div className="mp-thought-anchor">
-            {editingStatus ? (
-              <form
-                className="mp-thought-bubble editing"
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  onUpdateStatus?.(statusDraft.trim());
-                  setEditingStatus(false);
-                }}
-              >
-                <input
-                  type="text"
-                  maxLength={100}
-                  placeholder="Set a custom status…"
-                  value={statusDraft}
-                  onChange={(e) => setStatusDraft(e.target.value)}
-                  autoFocus
-                />
-                <button type="submit" className="mp-thought-act ok" title="Save status" aria-label="Save status">
-                  <Check size={12} strokeWidth={2.4} />
-                </button>
-                <button
-                  type="button"
-                  className="mp-thought-act"
-                  title="Clear status"
-                  aria-label="Clear status"
-                  onClick={() => {
-                    setStatusDraft("");
-                    onUpdateStatus?.("");
-                    setEditingStatus(false);
-                  }}
-                >
-                  <X size={12} strokeWidth={2.2} />
-                </button>
-              </form>
-            ) : profile.isSelf && onUpdateStatus ? (
-              <button
-                type="button"
-                className={"mp-thought-bubble clickable" + (!profile.statusText ? " empty" : "")}
-                title="Click to edit custom status"
-                onClick={() => {
-                  setStatusDraft(profile.statusText ?? "");
-                  setEditingStatus(true);
-                }}
-              >
-                <span dir="auto">{profile.statusText || "+ Add a status…"}</span>
-                {profile.statusText && <Pencil size={11} strokeWidth={2} className="mp-thought-edit-ico" />}
-              </button>
-            ) : (
-              <div className="mp-thought-bubble" dir="auto">
-                <span>{profile.statusText}</span>
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
       <div className="mp-body">
@@ -301,6 +271,7 @@ export function MiniProfile({
                 <button
                   type="button"
                   className={"mp-pres-trigger" + (presMenuOpen ? " open" : "")}
+                  ref={trigger}
                   aria-haspopup="menu"
                   aria-expanded={presMenuOpen}
                   onClick={() => setPresMenuOpen((o) => !o)}
@@ -310,7 +281,7 @@ export function MiniProfile({
                   <ChevronDown size={12} strokeWidth={2.2} className="mp-pres-chev" />
                 </button>
                 {presMenuOpen && (
-                  <div className="mp-pres-menu" role="menu" aria-label="Change online status">
+                  <div ref={menu} className="mp-pres-menu" role="menu" aria-label="Change online status">
                     {PRESENCE_OPTS.map((opt) => {
                       const active = (profile.presenceStatus ?? "online") === opt.value;
                       return (
@@ -358,6 +329,36 @@ export function MiniProfile({
           </div>
         </div>
 
+        {editingStatus ? (
+          <form className="status-editor" onSubmit={e => {
+            e.preventDefault();
+            void saveStatus(statusDraft.trim());
+          }}>
+            <label htmlFor="custom-status">Custom status <small>{statusDraft.length}/100</small></label>
+            <textarea autoFocus disabled={saving} id="custom-status" dir="auto" rows={2} maxLength={100}
+              placeholder="What are you up to?" value={statusDraft}
+              onChange={e => setStatusDraft(e.target.value)}
+              onKeyDown={e => {
+                if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) {
+                  e.preventDefault();
+                  e.currentTarget.form?.requestSubmit();
+                }
+              }} />
+            <div>
+              {profile.statusText && <Button size="sm" disabled={saving} variant="ghost" onClick={() => void saveStatus("")}>Clear</Button>}
+              <Button size="sm" variant="secondary" onClick={() => setEditingStatus(false)}>Cancel</Button>
+              <Button size="sm" loading={saving} type="submit" variant="primary">Save</Button>
+            </div>
+          </form>
+        ) : profile.isSelf && onUpdateStatus ? (
+          <button type="button" className="profile-status" onClick={() => {
+            setStatusDraft(profile.statusText ?? "");
+            setEditingStatus(true);
+            setPresMenuOpen(false);
+          }}>
+            <span dir="auto">{profile.statusText || "Set a custom status"}</span><Pencil size={14} />
+          </button>
+        ) : profile.statusText ? <div className="profile-status" dir="auto">{profile.statusText}</div> : null}
         {timedOutMins > 0 && (
           <div className="mp-timeout-badge">
             <Clock size={12} strokeWidth={2} />
@@ -403,7 +404,7 @@ export function MiniProfile({
           <div className="mp-audio">
             <div className="mp-audio-head">
               <span>User Volume</span>
-              <b>{localMuted ? "Muted for me" : `${userVol}%`}</b>
+              <b>{localMuted ? "Muted for me" : `${Math.round(userVol / 5) * 5}%`}</b>
             </div>
             <div className="mp-audio-ctl">
               <button
@@ -415,16 +416,7 @@ export function MiniProfile({
               >
                 {localMuted ? <VolumeX size={15} strokeWidth={1.8} /> : <Volume2 size={15} strokeWidth={1.8} />}
               </button>
-              <Slider
-                aria-label={`Volume for ${profile.username}`}
-                min={0}
-                max={200}
-                value={localMuted ? 0 : userVol}
-                onValueChange={(n) => {
-                  if (localMuted && n > 0) voice.setUserMuted(profile.id, false);
-                  voice.setUserVolume(profile.id, n);
-                }}
-              />
+              <PeerVolume id={profile.id} name={profile.username} value={localMuted ? 0 : userVol} />
             </div>
             {(profile.canVoiceMute || profile.canVoiceDeafen) && (
               <div className="mp-mod-row">

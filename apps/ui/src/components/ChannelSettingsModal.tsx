@@ -1,6 +1,6 @@
 // Channel Settings (name, category, voice user_limit/bitrate/password, per-role permission overrides)
 // + Channel Category create/rename dialog.
-import { Check, Copy, Link2, Lock, Minus, Plus, Shield, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { Check, Copy, Eye, EyeOff, Link2, Lock, Minus, Plus, Shield, SlidersHorizontal, Trash2, X } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import {
@@ -15,7 +15,7 @@ import {
 import { CHANNEL_OVERRIDE_PERMS, clearPermBit, hasPermBit, setPermBit } from "../lib/permissions";
 import { getServer } from "../lib/session";
 import { toast } from "../lib/toast";
-import { Button, Input, Modal, Select } from "./ui";
+import { Button, Input, LimitSlider, Modal, Select } from "./ui";
 
 const BITRATE_OPTIONS = [
   { value: "32000", label: "32 kbps (Low / Data Saver)" },
@@ -59,6 +59,7 @@ export function ChannelSettingsModal({
   const [userLimit, setUserLimit] = useState("0");
   const [bitrate, setBitrate] = useState("64000");
   const [slowmodeSecs, setSlowmodeSecs] = useState("0");
+  const [showPassword, setShowPassword] = useState(false);
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -83,6 +84,7 @@ export function ChannelSettingsModal({
     setUserLimit(String(channel.user_limit ?? 0));
     setBitrate(String(channel.bitrate ?? 64000));
     setSlowmodeSecs(String(channel.slowmode_secs ?? 0));
+    setShowPassword(false);
     setPassword("");
     setClearPassword(false);
     setWhName("");
@@ -253,10 +255,10 @@ export function ChannelSettingsModal({
                   <>
                     <div className="set-grid-2">
                       <div className="field">
-                        <label htmlFor="ch-user-limit">User Limit (0 = Unlimited)</label>
-                        <Input
+                        <label htmlFor="ch-user-limit">User Limit</label>
+                        <LimitSlider
                           id="ch-user-limit"
-                          type="number"
+                          zeroLabel="Unlimited"
                           min={0}
                           max={99}
                           value={userLimit}
@@ -269,21 +271,21 @@ export function ChannelSettingsModal({
                       </div>
                     </div>
 
-                    <div className="field">
+                    <div className="field channel-password">
                       <label htmlFor="ch-pw">
-                        <Lock size={12} style={{ marginRight: 5, verticalAlign: -1 }} />
-                        Channel Password {channel.has_password ? "(Currently Protected)" : "(Optional — TeamSpeak Style)"}
+                        <Lock size={15} /> Channel Password
+                        <small>{clearPassword ? "Removing" : password || channel.has_password ? "Protected" : "Open"}</small>
                       </label>
-                      <Input
-                        id="ch-pw"
-                        type="password"
-                        placeholder={channel.has_password ? "Enter new password to replace…" : "Leave blank for open access"}
-                        value={password}
-                        onValueChange={(v) => {
-                          setPassword(v);
-                          if (v) setClearPassword(false);
-                        }}
-                      />
+                      <div className="password-entry">
+                        <Input id="ch-pw" type={showPassword ? "text" : "password"}
+                          placeholder={channel.has_password ? "Leave blank to keep current password" : "Set a password to restrict access"}
+                          value={password}
+                          onValueChange={v => { setPassword(v); if (v) setClearPassword(false); }}
+                        />
+                        <Button size="sm" variant="ghost" aria-label={showPassword ? "Hide password" : "Show password"}
+                          icon={showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
+                          onClick={() => setShowPassword(!showPassword)} />
+                      </div>
                       {channel.has_password && (
                         <Button
                           size="sm"
