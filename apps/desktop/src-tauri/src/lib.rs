@@ -197,6 +197,25 @@ fn crypto_ed25519_sign(secret_b64: String, message: String) -> Result<String, St
     crypto_store::native_ed25519_sign(&secret_b64, &message)
 }
 
+#[tauri::command]
+fn system_idle_ms() -> Option<u32> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::{
+            System::SystemInformation::GetTickCount,
+            UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO},
+        };
+        let mut info = LASTINPUTINFO { cbSize: size_of::<LASTINPUTINFO>() as u32, dwTime: 0 };
+        // SAFETY: info is writable and its size matches the Win32 structure.
+        unsafe {
+            if GetLastInputInfo(&mut info) != 0 {
+                return Some(GetTickCount().wrapping_sub(info.dwTime));
+            }
+        }
+    }
+    None
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -207,6 +226,7 @@ fn show_main_window(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main_window(app)))
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
         .plugin(tauri_plugin_notification::init())
@@ -222,6 +242,7 @@ pub fn run() {
             remote_input,
             remote_set_display,
             ptt_set,
+            system_idle_ms,
             list_running_processes,
             crypto_native_status,
             crypto_keychain_get,
