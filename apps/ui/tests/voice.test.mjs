@@ -37,6 +37,141 @@ after(() => vite.close());
 const { Streams, startScreenShare } = await vite.ssrLoadModule("/src/lib/streams.ts");
 const { SpeechActivity, SpeakingMonitor } = await vite.ssrLoadModule("/src/lib/speaking.ts");
 
+test("leaving during voice token fetch ignores a late failure", async () => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  const request = Promise.withResolvers();
+  const started = Promise.withResolvers();
+  engine.voiceApi = () => { started.resolve(); return request.promise; };
+  const join = engine.join({ guild_id: "g", id: "room" }, undefined, "test-node");
+  await started.promise;
+  await engine.leave();
+  request.reject(new Error("stale request"));
+  await join;
+  assert.equal(engine.getSnapshot().status, "idle");
+  assert.equal(engine.getSnapshot().error, null);
+});
+
+test("sharing off hides manual activity and audio sliders do not restart game detection", async t => {
+  const { activityTracker } = await vite.ssrLoadModule("/src/lib/activity.ts");
+  const { getSettings, updateSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const before = getSettings();
+  const tracker = new activityTracker.constructor();
+  tracker.snap.catalog = [{ id: "game", name: "Game" }];
+  tracker.running = true;
+  const sync = t.mock.method(tracker, "syncNow");
+  try {
+    updateSettings({ manualGameId: "game" });
+    assert.equal(tracker.getSnapshot().current.name, "Game");
+    updateSettings({ gameDetectionEnabled: false });
+    assert.equal(tracker.getSnapshot().current, null);
+    updateSettings({ outputVolume: 40 });
+    updateSettings({ inputVolume: 75 });
+    assert.equal(sync.mock.callCount(), 2);
+  } finally {
+    tracker.stop();
+    updateSettings(before);
+  }
+});
+
+test("direct calls apply peer mute, live volume and push-to-talk", async () => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const { callEngine } = await vite.ssrLoadModule("/src/lib/call.ts");
+  const { getSettings, updateSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const before = getSettings();
+  const el = { dataset: { identity: "peer" } };
+  const gain = { gain: { value: 0 } };
+  callEngine.outputs.set("track", { el, gain });
+  callEngine.set({ active: { muted: false, deafened: false } });
+  try {
+    voice.setUserVolume("peer", 150);
+    assert.equal(gain.gain.value, 1.5);
+    voice.setUserMuted("peer", true);
+    assert.equal(gain.gain.value, 0);
+    voice.setUserMuted("peer", false);
+    updateSettings({ pttEnabled: true });
+    assert.equal(callEngine.micEnabled(), false);
+    voice.setPtt(true);
+    assert.equal(callEngine.micEnabled(), true);
+  } finally {
+    voice.setPtt(false);
+    updateSettings(before);
+    voice.setUserVolume("peer", 100);
+    voice.setUserMuted("peer", false);
+    callEngine.outputs.clear();
+    callEngine.set({ active: null });
+  }
+});
+
+test("disabled camera discards the retained LiveKit publication", async () => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  const track = {};
+  const localParticipant = {
+    identity: "me", isLocal: true, isCameraEnabled: true,
+    getTrackPublication: source => source === Track.Source.Camera ? { track } : undefined,
+  };
+  engine.room = { localParticipant, remoteParticipants: new Map() };
+  engine.speaking.sync = () => new Set();
+  engine.refresh();
+  assert.equal(engine.getSnapshot().peers[0].camera, track);
+  localParticipant.isCameraEnabled = false;
+  engine.refresh();
+  assert.equal(engine.getSnapshot().peers[0].camera, undefined);
+  engine.room = null;
+});
+
+test("personal volume updates one peer immediately and coalesces preference writes", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  const calls = [];
+  engine.remoteNodes = new Map([["a", [{}]], ["b", [{}]]]);
+  engine.applyNodeOutput = id => calls.push(id);
+  const save = t.mock.method(engine, "savePrefs", () => {});
+  engine.setUserVolume("a", 105);
+  engine.setUserVolume("a", 110);
+  assert.deepEqual(calls, ["a", "a"]);
+  assert.equal(engine.getUserVolume("a"), 110);
+  assert.equal(save.mock.callCount(), 0);
+  await new Promise(resolve => setTimeout(resolve, 210));
+  assert.equal(save.mock.callCount(), 1);
+});
+
+test("AFK respects recent system activity outside the app", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  engine.set({ status: "connected", channel: { guild_id: "g", id: "voice" } });
+  let tick;
+  t.mock.method(window, "setInterval", fn => { tick = fn; return 123; });
+  let idle = 800;
+  t.mock.method(window.__TAURI__.core, "invoke", async name => {
+    assert.equal(name, "system_idle_ms");
+    return idle;
+  });
+  const move = t.mock.method(engine, "voiceApi", async () => {});
+  engine.configureAfk("g", "afk", 60);
+  engine.lastActivityAt = Date.now() - 70000;
+  await tick();
+  assert.equal(move.mock.callCount(), 0);
+  idle = 70000;
+  await tick();
+  assert.equal(move.mock.callCount(), 1);
+});
+
+test("embedded MP3 art respects frame boundaries and rejects malformed tags", async () => {
+  const { mp3Cover } = await vite.ssrLoadModule("/src/lib/mp3Cover.ts");
+  const tag = Uint8Array.from([
+    73, 68, 51, 3, 0, 0, 0, 0, 0, 18,
+    65, 80, 73, 67, 0, 0, 0, 8, 0, 0,
+    0, 0, 3, 0, 255, 216, 255, 217,
+  ]);
+  assert.equal(mp3Cover(tag).type, "image/jpeg");
+  assert.equal(mp3Cover(tag).size, 4);
+  assert.equal(mp3Cover(tag.subarray(0, 27)), undefined);
+  tag[24] = 0;
+  assert.equal(mp3Cover(tag), undefined);
+});
+
 test("speaking indicator rejects clicks, adapts to background and bridges short pauses", () => {
   const activity = new SpeechActivity();
   let now = 0;

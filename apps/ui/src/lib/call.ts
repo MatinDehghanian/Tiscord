@@ -1,5 +1,6 @@
 // 1-on-1 Direct Message voice & video call engine powered by LiveKit.
 import {
+  type LocalAudioTrack,
   type Participant,
   type RemoteTrack,
   Room,
@@ -13,7 +14,7 @@ import { api, nodeApi, type CallToken } from "./api";
 import { onAnyNode } from "./events";
 import { nodeManager } from "./nodes";
 import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
-import { getSettings } from "./settings";
+import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
@@ -72,8 +73,11 @@ class CallEngine {
   private audioHost: HTMLDivElement;
   private streams?: Streams;
   private micQueue = Promise.resolve();
+  private processor?: MicProcessor;
+  private outputs = new Map<RemoteTrack, ReturnType<typeof voice.createOutput>>();
   private speaking = new SpeakingMonitor(() => this.refresh());
   private connected = false;
+  private connectingId?: string;
   getRoom = () => this.room;
   watch(enabled: boolean) {
     this.streams?.watch(enabled ? this.snap.active?.peerId ?? null : null);
@@ -84,14 +88,21 @@ class CallEngine {
     this.audioHost.style.display = "none";
     document.body.append(this.audioHost);
 
+    let pttDown = voice.getSnapshot().pttDown;
     voice.subscribe(() => {
       const active = this.snap.active;
-      const { muted, deafened } = voice.getSnapshot();
-      if (!active || (active.muted === muted && active.deafened === deafened)) return;
+      const snapshot = voice.getSnapshot();
+      const pttChanged = pttDown !== snapshot.pttDown;
+      pttDown = snapshot.pttDown;
+      if (!active) return;
+      this.updateOutputs();
+      const { muted, deafened } = snapshot;
+      if (!pttChanged && active.muted === muted && active.deafened === deafened) return;
       this.set({ active: { ...active, muted, deafened, localSpeaking: !muted && active.localSpeaking } });
-      this.audioHost.querySelectorAll("audio").forEach(el => { el.muted = deafened; });
       void this.syncMic();
     });
+    subscribeSettings(previous => void this.applySettings(previous).catch(e =>
+      this.set({ notice: e instanceof Error ? e.message : "Could not apply call settings" })));
 
     onAnyNode("call.incoming", (d: IncomingCall, nodeId: string) => {
       if (this.snap.active) return; // busy in another call
@@ -130,7 +141,7 @@ class CallEngine {
         stopRingtone();
         this.set({ incoming: null });
       }
-      if (this.snap.outgoing?.id === d.id || this.snap.active?.id === d.id) {
+      if (this.connectingId === d.id || this.snap.outgoing?.id === d.id || this.snap.active?.id === d.id) {
         void this.teardown("Call ended");
       }
     });
@@ -165,6 +176,7 @@ class CallEngine {
   async cancelOutgoing() {
     const out = this.snap.outgoing;
     if (!out) return;
+    this.connectingId = undefined;
     stopRingtone();
     this.set({ outgoing: null });
     await this.callApi(out.nodeId, `/calls/${out.id}/end`, "POST").catch(() => {});
@@ -193,11 +205,14 @@ class CallEngine {
     startVideo: boolean,
     nodeId?: string,
   ) {
+    this.connectingId = id;
     try {
       // Leave guild voice channel first so mics don't collide.
       if (voice.getSnapshot().status !== "idle") await voice.leave();
 
+      if (this.connectingId !== id) return;
       const t = await this.callApi<CallToken>(nodeId, `/calls/${id}/token`, "POST");
+      if (this.connectingId !== id) return;
       const s = getSettings();
       const room = new Room({
         adaptiveStream: true,
@@ -224,6 +239,7 @@ class CallEngine {
         localSpeaking: false,
       };
       this.set({ outgoing: null, active });
+      voice.setDirectCall(true);
 
       const refresh = () => this.refresh();
       this.streams = new Streams(room, refresh, () => voice.getSnapshot().deafened);
@@ -240,16 +256,16 @@ class CallEngine {
         .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: TrackPublication, p: Participant) => {
           if (this.room !== room) return;
           if (track.kind === Track.Kind.Audio) {
-            const el = track.attach();
-            el.dataset.identity = p.identity;
-            el.muted = Boolean(this.snap.active?.deafened);
-            el.volume = getSettings().outputVolume / 100;
-            this.audioHost.append(el);
+            this.removeOutput(track);
+            const node = voice.createOutput(track, p.identity);
+            this.outputs.set(track, node);
+            voice.applyNodeOutput(p.identity, node);
+            this.audioHost.append(node.el);
           }
           refresh();
         })
         .on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
-          track.detach().forEach((el) => el.remove());
+          this.removeOutput(track);
           refresh();
         })
         .on(RoomEvent.Disconnected, () => {
@@ -261,15 +277,60 @@ class CallEngine {
       this.connected = true;
       this.streams.connected();
       await this.syncMic();
+      if (this.room !== room) return;
       if (startVideo) {
-        await room.localParticipant.setCameraEnabled(true).catch(() => {});
+        await room.localParticipant.setCameraEnabled(true).catch(e => {
+          if (this.room === room) this.set({ notice: e instanceof Error ? e.message : "Camera unavailable" });
+        });
       }
+      if (this.room !== room) return;
       playVoiceJoinSound();
       this.refresh();
     } catch (e) {
-      await this.callApi(nodeId, `/calls/${id}/end`, "POST").catch(() => {});
+      if (this.connectingId !== id) return;
+      void this.callApi(nodeId, `/calls/${id}/end`, "POST").catch(() => {});
       await this.teardown(e instanceof Error ? e.message : "Could not connect call");
+    } finally {
+      if (this.connectingId === id) this.connectingId = undefined;
     }
+  }
+
+  private removeOutput(track: RemoteTrack) {
+    const node = this.outputs.get(track);
+    if (!node) return;
+    this.outputs.delete(track);
+    node.src?.disconnect();
+    node.gain?.disconnect();
+    track.detach(node.el);
+    node.el.remove();
+  }
+  private updateOutputs() {
+    for (const node of this.outputs.values()) voice.applyNodeOutput(node.el.dataset.identity ?? "", node);
+  }
+
+  private async applySettings(previous: Settings) {
+    const room = this.room;
+    if (!room) return;
+    const s = getSettings();
+    if (s.outputVolume !== previous.outputVolume) this.updateOutputs();
+    if (s.pttEnabled !== previous.pttEnabled || s.pttKey !== previous.pttKey) void this.syncMic();
+    if (s.outputDeviceId !== previous.outputDeviceId) await room.switchActiveDevice("audiooutput", s.outputDeviceId);
+    if (room !== this.room) return;
+    if (s.inputVolume !== previous.inputVolume || s.sensitivity !== previous.sensitivity ||
+        s.noiseSuppression !== previous.noiseSuppression) {
+      await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
+    }
+    if (room === this.room && (s.inputDeviceId !== previous.inputDeviceId ||
+        s.echoCancellation !== previous.echoCancellation || s.autoGainControl !== previous.autoGainControl ||
+        (s.noiseSuppression === "standard") !== (previous.noiseSuppression === "standard"))) {
+      const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
+      await track?.restartTrack(voice.captureOptions());
+    }
+  }
+
+  private micEnabled() {
+    const active = this.snap.active;
+    return !!active && !active.muted && !active.deafened && (!getSettings().pttEnabled || voice.getSnapshot().pttDown);
   }
 
   private refresh() {
@@ -278,7 +339,7 @@ class CallEngine {
     if (!room || !cur) return;
     const lp = room.localParticipant;
     const rp = [...room.remoteParticipants.values()][0];
-    const speakers = this.speaking.sync(room, !cur.muted && !cur.deafened);
+    const speakers = this.speaking.sync(room, this.micEnabled());
     this.set({
       active: {
         ...cur,
@@ -286,8 +347,8 @@ class CallEngine {
         sharing: lp.isScreenShareEnabled,
         localSpeaking: speakers.has(lp),
         remoteSpeaking: speakers.has(rp),
-        localVideo: lp.getTrackPublication(Track.Source.Camera)?.track,
-        remoteVideo: rp?.getTrackPublication(Track.Source.Camera)?.track,
+        localVideo: lp.isCameraEnabled ? lp.getTrackPublication(Track.Source.Camera)?.track : undefined,
+        remoteVideo: rp?.isCameraEnabled ? rp.getTrackPublication(Track.Source.Camera)?.track : undefined,
         remoteSharing: !!rp?.isScreenShareEnabled,
         watching: !!rp && !!this.streams?.watching(rp),
         remoteScreen: rp && this.streams?.watching(rp) ? rp.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
@@ -300,18 +361,13 @@ class CallEngine {
     this.micQueue = this.micQueue.then(async () => {
       if (!room || room !== this.room || !this.connected || !this.snap.active) return;
       const lp = room.localParticipant;
-      const on = !this.snap.active.muted;
+      const on = this.micEnabled();
       if (lp.isMicrophoneEnabled === on) return;
       if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
         const s = getSettings();
         const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-        await publishProcessedMicrophone(lp, {
-          deviceId: s.inputDeviceId,
-          echoCancellation: s.echoCancellation,
-          autoGainControl: s.autoGainControl,
-          noiseSuppression: s.noiseSuppression === "standard",
-          channelCount: 1,
-        }, processor, () => this.room === room && this.snap.active?.muted === false);
+        this.processor = processor;
+        await publishProcessedMicrophone(lp, voice.captureOptions(), processor, () => this.room === room && this.micEnabled());
       } else {
         await lp.setMicrophoneEnabled(on);
       }
@@ -357,6 +413,7 @@ class CallEngine {
   }
 
   private async teardown(notice?: string) {
+    this.connectingId = undefined;
     stopRingtone();
     const hadActive = Boolean(this.snap.active);
     const room = this.room;
@@ -364,9 +421,14 @@ class CallEngine {
     this.speaking.clear();
     this.streams = undefined;
     this.connected = false;
+    for (const track of this.outputs.keys()) this.removeOutput(track);
+    this.processor = undefined;
     this.audioHost.replaceChildren();
     this.set({ active: null, outgoing: null, notice: notice ?? this.snap.notice });
-    if (hadActive) playVoiceLeaveSound();
+    if (hadActive) {
+      voice.setDirectCall(false);
+      playVoiceLeaveSound();
+    }
     await room?.disconnect().catch(() => {});
   }
 }

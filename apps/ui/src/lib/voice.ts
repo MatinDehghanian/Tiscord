@@ -17,7 +17,7 @@ import { createLiveKitE2eeWorker, PqVoiceKeyProvider } from "./crypto/voiceE2ee"
 import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
 import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
-import { getSettings, subscribeSettings } from "./settings";
+import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
 export type { StreamShareOptions } from "./streams";
@@ -162,7 +162,7 @@ class VoiceEngine {
 
   // AFK auto-move state
   private afkConfig: { guildId: string; channelId: string | null; timeoutSecs: number } | null = null;
-  private lastSpokeAt = Date.now();
+  private lastActivityAt = Date.now();
   private afkTimer: number | null = null;
 
   constructor() {
@@ -180,10 +180,18 @@ class VoiceEngine {
     this.whisperHost.style.display = "none";
     document.body.append(this.whisperHost);
 
-    subscribeSettings(() => void this.applySettings());
+    subscribeSettings(previous => void this.applySettings(previous).catch(e =>
+      this.set({ error: e instanceof Error ? e.message : "Could not apply voice settings" })));
     window.addEventListener("keydown", (e) => this.key(e, true));
     window.addEventListener("keyup", (e) => this.key(e, false));
     window.addEventListener("blur", () => this.setPtt(false));
+    window.addEventListener("pagehide", () => {
+      if (this.volumeTimer) this.savePrefs();
+    });
+    const markActive = () => { this.lastActivityAt = Date.now(); };
+    for (const event of ["pointermove", "pointerdown", "keydown", "wheel"]) {
+      window.addEventListener(event, markActive, { passive: true });
+    }
     void tauri()?.event.listen("ptt", (e) => this.setPtt(Boolean(e.payload)));
     void tauri()?.event.listen("tray-toggle-mute", () => void this.toggleMute());
     void tauri()?.event.listen("tray-toggle-deafen", () => void this.toggleDeafen());
@@ -260,7 +268,7 @@ class VoiceEngine {
     onAnyNode(
       "voice.whisper_start",
       (d: { guild_id: string; from_id: string; from_username: string; url: string; token: string }, nodeId: string) => {
-        if (this.snap.nodeId && this.snap.nodeId !== nodeId) return;
+        if (this.snap.channel?.guild_id !== d.guild_id || this.snap.nodeId !== nodeId) return;
         if (this.snap.deafened || this.snap.serverDeafened) return;
         if (this.snap.e2eeActive || e2eeManager.requiresEncryption(nodeId, d.guild_id)) return;
         void this.receiveWhisper(d);
@@ -315,13 +323,17 @@ class VoiceEngine {
     if (this.snap.status !== "connected" || !this.snap.channel) return;
     if (this.snap.channel.guild_id !== cfg.guildId || this.snap.channel.id === cfg.channelId) return;
 
-    this.lastSpokeAt = Date.now();
-    this.afkTimer = window.setInterval(() => {
+    this.lastActivityAt = Date.now();
+    this.afkTimer = window.setInterval(async () => {
       if (!this.afkConfig || !this.snap.channel || this.snap.status !== "connected") return;
       if (this.snap.channel.id === this.afkConfig.channelId) return;
-      const elapsedSec = (Date.now() - this.lastSpokeAt) / 1000;
+      const elapsedSec = (Date.now() - this.lastActivityAt) / 1000;
       if (elapsedSec >= this.afkConfig.timeoutSecs) {
-        this.lastSpokeAt = Date.now();
+        const channel = this.snap.channel;
+        const idle = await tauri()?.core.invoke<number | null>("system_idle_ms").catch(() => null);
+        if (this.afkConfig !== cfg || this.snap.channel !== channel || this.snap.status !== "connected") return;
+        if (Math.min(idle ?? Infinity, Date.now() - this.lastActivityAt) < cfg.timeoutSecs * 1000) return;
+        this.lastActivityAt = Date.now();
         void this.voiceApi(this.snap.nodeId, `/guilds/${this.afkConfig.guildId}/voice/afk`, "POST").catch(() => {});
       }
     }, 5000);
@@ -338,6 +350,7 @@ class VoiceEngine {
         const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) return null;
         this.outCtx = new Ctor();
+        void this.routeOutput(getSettings().outputDeviceId);
       }
       if (this.outCtx.state === "suspended") void this.outCtx.resume();
       return this.outCtx;
@@ -346,12 +359,30 @@ class VoiceEngine {
     }
   }
 
+  private async routeOutput(deviceId: string) {
+    const ctx = this.outCtx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+    if (ctx?.setSinkId) {
+      try { await ctx.setSinkId(deviceId === "default" ? "" : deviceId); }
+      catch { this.set({ error: "Could not switch audio output" }); }
+    }
+  }
+
+  // A cancelled token request must never replace a newer room or restart the mic.
+  private connectionId = 0;
+  private closing?: Promise<void>;
+  private disconnectOnce() {
+    this.closing ??= this.disconnect().finally(() => { this.closing = undefined; });
+    return this.closing;
+  }
+
   // ---- connection ----
   async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
-    if (this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
+    if (!this.closing && this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
     encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);
-    await this.leave();
+    const request = ++this.connectionId;
+    await this.disconnectOnce();
+    if (request !== this.connectionId) return;
     this.set({
       ...IDLE,
       status: "connecting",
@@ -367,12 +398,14 @@ class VoiceEngine {
         if (await e2eeManager.requestGuildAdmission(targetNodeId, channel.guild_id) !== "admitted") throw new Error("Device awaiting admission");
         deviceId = (await e2eeManager.ensureIdentity(targetNodeId)).deviceId;
       }
+      if (request !== this.connectionId) return;
       const t = await this.voiceApi<VoiceToken>(
         targetNodeId,
         `/channels/${channel.id}/voice-token`,
         "POST",
         { password, device_id: deviceId },
       );
+      if (request !== this.connectionId) return;
       const s = getSettings();
 
       // Post-Quantum E2EE Voice/Video/Screen Share via LiveKit SFrame 256-bit AES-GCM!
@@ -393,6 +426,7 @@ class VoiceEngine {
           channel.guild_id,
           selfId ? [selfId] : [],
         );
+        if (request !== this.connectionId) return;
         if (!derived || !selfId || !derived.keys.has(selfId)) {
           throw new Error("Your device is awaiting E2EE key admission before joining encrypted voice");
         }
@@ -452,17 +486,20 @@ class VoiceEngine {
       if (encrypted) {
         if (!keyProvider || !worker || !derived) throw new Error("Encrypted media setup incomplete");
         await keyProvider.applyParticipantKeys(derived.epoch, derived.keys);
+        if (request !== this.connectionId) return;
         await room.setE2EEEnabled(true);
+        if (request !== this.connectionId) return;
         if (!room.localParticipant.isE2EEEnabled) throw new Error("Could not enable encrypted media");
         if (this.room !== room || this.e2eeWorker !== worker) throw new Error("Encrypted voice cancelled");
       }
       this.set({ canSpeak: t.can_speak !== false, serverMuted: !!t.server_muted, serverDeafened: !!t.server_deafened });
       await room.connect(t.url, t.token, { autoSubscribe: false });
-      if (this.room !== room) return;
+      if (request !== this.connectionId || this.room !== room) return;
       this.streams.connected();
       if (encrypted) {
         for (let attempt = 0; !room.isE2EEEnabled && attempt < 50; attempt++) {
           await new Promise(resolve => window.setTimeout(resolve, 100));
+          if (request !== this.connectionId) return;
         }
         if (!room.isE2EEEnabled || this.room !== room) throw new Error("Encrypted media worker unavailable");
       }
@@ -473,7 +510,7 @@ class VoiceEngine {
         e2eeEpoch,
         e2eeCode,
       });
-      this.lastSpokeAt = Date.now();
+      this.lastActivityAt = Date.now();
       this.restartAfkTimer();
       playVoiceJoinSound();
       sendToNode(targetNodeId, "voice.join", {
@@ -486,19 +523,25 @@ class VoiceEngine {
       this.applyAllOutputs();
       await this.syncMic();
     } catch (e) {
-      await this.leave();
-      this.set({ error: e instanceof Error ? e.message : "Could not join voice" });
+      if (request !== this.connectionId) return;
+      await this.disconnectOnce();
+      if (request === this.connectionId) this.set({ error: e instanceof Error ? e.message : "Could not join voice" });
     }
   }
 
-  async leave() {
+  leave() {
+    this.connectionId++;
+    return this.disconnectOnce();
+  }
+
+  private async disconnect() {
     window.clearInterval(this.keyCheck);
     await this.stopReceivingWhisper();
     if (this.afkTimer) {
       window.clearInterval(this.afkTimer);
       this.afkTimer = null;
     }
-    if (this.snap.whispering) await this.stopWhisper();
+    if (this.whisperSendRoom || this.snap.whispering) await this.stopWhisper(false);
     const wasConnected = this.snap.status === "connected";
     if (this.snap.channel) sendToNode(this.snap.nodeId, "voice.leave");
     const room = this.room;
@@ -533,6 +576,7 @@ class VoiceEngine {
 
   // ---- TeamSpeak-style Whisper Lists ----
   async startWhisper(guildId: string, label: string, targetUserIds: string[], targetChannelIds: string[]) {
+    if (this.snap.status !== "connected" || this.snap.channel?.guild_id !== guildId || this.closing) return;
     if (this.snap.e2eeActive || (this.snap.nodeId && e2eeManager.requiresEncryption(this.snap.nodeId, guildId))) {
       this.set({error: "Whispers are disabled in encrypted servers"});
       return;
@@ -541,6 +585,7 @@ class VoiceEngine {
       this.set({ notice: "Unmute before whispering" });
       return;
     }
+    const request = this.connectionId;
     if (this.snap.whispering) await this.stopWhisper();
     try {
       const res = await this.voiceApi<{ url: string; token: string; recipient_count: number }>(
@@ -549,25 +594,30 @@ class VoiceEngine {
         "POST",
         { target_user_ids: targetUserIds, target_channel_ids: targetChannelIds },
       );
+      if (request !== this.connectionId || this.snap.status !== "connected") return;
       const wRoom = new Room({ adaptiveStream: false, dynacast: false });
       this.whisperSendRoom = wRoom;
       this.whisperSendGuildId = guildId;
       await wRoom.connect(res.url, res.token);
-      if (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened || this.whisperSendRoom !== wRoom) {
+      if (this.whisperSendRoom !== wRoom || request !== this.connectionId) return;
+      if (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened) {
         await this.stopWhisper();
         return;
       }
-      await wRoom.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
       this.set({ whispering: true, whisperLabel: `${label} (${res.recipient_count})` });
-      // Mute main channel mic while whispering so you only transmit to whisper targets!
+      // Silence the main room before enabling the whisper microphone.
       await this.syncMic();
+      if (this.whisperSendRoom !== wRoom || request !== this.connectionId) return;
+      if (this.room?.localParticipant.isMicrophoneEnabled) throw new Error("Could not mute channel microphone");
+      await wRoom.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
     } catch (e) {
+      if (request !== this.connectionId) return;
       await this.stopWhisper();
       this.set({ error: e instanceof Error ? e.message : "Could not start whisper" });
     }
   }
 
-  async stopWhisper() {
+  async stopWhisper(resumeMic = true) {
     const wRoom = this.whisperSendRoom;
     const gid = this.whisperSendGuildId;
     this.whisperSendRoom = null;
@@ -575,30 +625,35 @@ class VoiceEngine {
     if (wRoom) await wRoom.disconnect().catch(() => {});
     if (gid) void this.voiceApi(this.snap.nodeId, `/guilds/${gid}/voice/whisper/stop`, "POST").catch(() => {});
     this.set({ whispering: false, whisperLabel: null });
-    await this.syncMic();
+    if (resumeMic) await this.syncMic();
   }
 
   private async receiveWhisper(d: { guild_id: string; from_id: string; from_username: string; url: string; token: string }) {
+    const request = this.connectionId;
     await this.stopReceivingWhisper();
+    if (request !== this.connectionId || this.closing) return;
+    let pending: Room | undefined;
     try {
-      const s = getSettings();
-      const r = new Room({ adaptiveStream: false, dynacast: false, audioOutput: { deviceId: s.outputDeviceId } });
+      const r = new Room({ adaptiveStream: false, dynacast: false, audioOutput: { deviceId: getSettings().outputDeviceId } });
+      pending = r;
       this.whisperRecvRoom = r;
       r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
-        if (track.kind === Track.Kind.Audio) {
+        if (this.whisperRecvRoom === r && track.kind === Track.Kind.Audio) {
           const el = track.attach();
-          el.muted = this.snap.deafened || this.snap.serverDeafened;
-          el.volume = Math.min(1, s.outputVolume / 100);
+          el.dataset.identity = d.from_id;
+          this.applyNodeOutput(d.from_id, { el }, true);
           this.whisperHost.append(el);
         }
       }).on(RoomEvent.Disconnected, () => {
         if (this.whisperRecvRoom === r) void this.stopReceivingWhisper();
       });
       await r.connect(d.url, d.token);
+      if (this.whisperRecvRoom !== r) return;
       this.set({ incomingWhisper: { fromId: d.from_id, fromUsername: d.from_username, guildId: d.guild_id } });
       this.applyAllOutputs();
     } catch {
-      await this.stopReceivingWhisper();
+      if (this.whisperRecvRoom === pending) await this.stopReceivingWhisper();
+      if (request === this.connectionId) this.set({ notice: "Could not receive whisper" });
     }
   }
 
@@ -606,18 +661,40 @@ class VoiceEngine {
     const r = this.whisperRecvRoom;
     this.whisperRecvRoom = null;
     this.whisperHost.replaceChildren();
-    if (r) await r.disconnect().catch(() => {});
     if (this.snap.incomingWhisper) {
       this.set({ incomingWhisper: null });
       this.applyAllOutputs();
     }
+    if (r) await r.disconnect().catch(() => {});
+  }
+
+  createOutput(track: RemoteTrack, identity: string): RemoteAudioNode {
+    const el = track.attach();
+    el.dataset.identity = identity;
+    const node: RemoteAudioNode = { el };
+    const ctx = this.ensureOutCtx();
+    if (ctx && track.mediaStream) {
+      try {
+        const src = ctx.createMediaStreamSource(track.mediaStream);
+        const gain = ctx.createGain();
+        gain.gain.value = 0;
+        src.connect(gain);
+        gain.connect(ctx.destination);
+        el.muted = true;
+        node.src = src;
+        node.gain = gain;
+      } catch {
+        // Fall back to the attached audio element.
+      }
+    }
+    return node;
   }
 
   private wire(room: Room) {
     const refresh = () => {
       if (this.room !== room) return;
       if (room.localParticipant.isSpeaking) {
-        this.lastSpokeAt = Date.now();
+        this.lastActivityAt = Date.now();
       }
       this.refresh();
       this.applyAllOutputs();
@@ -632,24 +709,8 @@ class VoiceEngine {
       .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: TrackPublication, p: Participant) => {
         if (room !== this.room) return;
         if (track.kind === Track.Kind.Audio) {
-          const el = track.attach();
-          el.dataset.identity = p.identity;
-          const node: RemoteAudioNode = { el };
-          const ctx = this.ensureOutCtx();
-          if (ctx && track.mediaStream) {
-            try {
-              const src = ctx.createMediaStreamSource(track.mediaStream);
-              const gain = ctx.createGain();
-              src.connect(gain);
-              gain.connect(ctx.destination);
-              el.muted = true;
-              node.src = src;
-              node.gain = gain;
-            } catch {
-              /* fallback to <audio> volume */
-            }
-          }
-          this.audioHost.append(el);
+          const node = this.createOutput(track, p.identity);
+          this.audioHost.append(node.el);
           const list = this.remoteNodes.get(p.identity) ?? [];
           list.push(node);
           this.remoteNodes.set(p.identity, list);
@@ -694,7 +755,7 @@ class VoiceEngine {
       watching: !!this.streams?.watching(p),
       cameraOn: p.isCameraEnabled,
       screen: p.isLocal || this.streams?.watching(p) ? p.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
-      camera: p.getTrackPublication(Track.Source.Camera)?.track,
+      camera: p.isCameraEnabled ? p.getTrackPublication(Track.Source.Camera)?.track : undefined,
     }));
     const sharing = room.localParticipant.isScreenShareEnabled;
     const cameraOn = room.localParticipant.isCameraEnabled;
@@ -754,7 +815,7 @@ class VoiceEngine {
     this.selfMuted = selfMuted;
     this.set({ muted, deafened });
     this.savePrefs();
-    if (!muted) this.lastSpokeAt = Date.now();
+    if (!muted) this.lastActivityAt = Date.now();
     if (this.snap.status === "connected") {
       sendToNode(this.snap.nodeId, "voice.self_state", { self_muted: muted, self_deafened: deafened });
     }
@@ -763,7 +824,7 @@ class VoiceEngine {
   }
   setPtt(down: boolean) {
     if (!getSettings().pttEnabled || this.snap.pttDown === down) return;
-    if (down) this.lastSpokeAt = Date.now();
+    if (down) this.lastActivityAt = Date.now();
     this.set({ pttDown: down });
     void this.syncMic();
   }
@@ -774,11 +835,17 @@ class VoiceEngine {
     if (down && t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
     this.setPtt(down);
   }
+  private directCall = false;
+  setDirectCall(active: boolean) {
+    this.directCall = active;
+    if (!active && this.snap.pttDown) this.set({ pttDown: false });
+    void this.syncGlobalPtt();
+  }
   async syncGlobalPtt() {
     const t = tauri();
     if (!t) return;
     const s = getSettings();
-    const active = s.pttEnabled && this.snap.status !== "idle";
+    const active = s.pttEnabled && (this.directCall || this.snap.status !== "idle");
     try {
       await t.core.invoke("ptt_set", { code: active ? s.pttKey : null });
     } catch (e) {
@@ -787,7 +854,7 @@ class VoiceEngine {
   }
 
   // ---- devices / processing ----
-  private captureOptions() {
+  captureOptions() {
     const s = getSettings();
     return {
       deviceId: s.inputDeviceId,
@@ -797,22 +864,35 @@ class VoiceEngine {
       channelCount: 1,
     };
   }
-  async applySettings() {
+  async applySettings(previous: Settings) {
     const s = getSettings();
-    void this.syncGlobalPtt();
-    this.applyAllOutputs();
-    if (!this.room) return;
-    if (s.pttEnabled === false && this.snap.pttDown) this.set({ pttDown: false });
-    await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-    const pub = this.room.localParticipant.getTrackPublication(Track.Source.Microphone);
-    const track = pub?.track as LocalAudioTrack | undefined;
-    const capture = JSON.stringify(this.captureOptions());
-    if (track && capture !== this.appliedCapture) {
-      this.appliedCapture = capture;
-      await track.restartTrack(this.captureOptions()).catch(() => {});
+    const ptt = previous.pttKey !== s.pttKey || previous.pttEnabled !== s.pttEnabled;
+    if (ptt) {
+      if (this.snap.pttDown) this.set({ pttDown: false });
+      void this.syncGlobalPtt();
     }
-    if (s.outputDeviceId) await this.room.switchActiveDevice("audiooutput", s.outputDeviceId).catch(() => {});
-    await this.syncMic();
+    if (previous.outputVolume !== s.outputVolume) this.applyAllOutputs();
+    if (previous.outputDeviceId !== s.outputDeviceId) {
+      void this.routeOutput(s.outputDeviceId);
+      await Promise.all([this.room, this.whisperRecvRoom].map(room => room?.switchActiveDevice("audiooutput", s.outputDeviceId)));
+    }
+    const room = this.room;
+    if (!room) return;
+    if (ptt) void this.syncMic();
+    if (s.noiseSuppression !== previous.noiseSuppression || s.inputVolume !== previous.inputVolume ||
+        s.sensitivity !== previous.sensitivity) {
+      await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
+    }
+    if (room !== this.room || (previous.inputDeviceId === s.inputDeviceId &&
+        previous.echoCancellation === s.echoCancellation && previous.autoGainControl === s.autoGainControl &&
+        previous.noiseSuppression === s.noiseSuppression)) return;
+    const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
+    const options = this.captureOptions();
+    const capture = JSON.stringify(options);
+    if (track && capture !== this.appliedCapture) {
+      await track.restartTrack(options);
+      if (this.room === room) this.appliedCapture = capture;
+    }
   }
 
   // ---- personal output controls (0-200% boost + personal mute + Priority Speaker & Whisper ducking) ----
@@ -820,19 +900,29 @@ class VoiceEngine {
     if (muted) this.locallyMuted.add(identity);
     else this.locallyMuted.delete(identity);
     this.savePrefs();
-    this.applyAllOutputs();
-    this.listeners.forEach((l) => l());
+    this.applyPeerOutputs(identity);
+    this.set({});
   }
   isUserMuted = (identity: string) => this.locallyMuted.has(identity);
   setUserVolume(identity: string, pct: number) {
     const clamped = Math.min(200, Math.max(0, Math.round(pct)));
+    if (clamped === this.getUserVolume(identity)) return;
     if (clamped === 100) this.userVolume.delete(identity);
     else this.userVolume.set(identity, clamped);
-    this.savePrefs();
-    this.applyAllOutputs();
-    this.listeners.forEach((l) => l());
+    this.applyPeerOutputs(identity);
+    this.listeners.forEach(l => l());
+    clearTimeout(this.volumeTimer);
+    this.volumeTimer = setTimeout(() => { this.volumeTimer = undefined; this.savePrefs(); }, 180);
   }
+  private volumeTimer?: ReturnType<typeof setTimeout>;
   getUserVolume = (identity: string) => this.userVolume.get(identity) ?? 100;
+
+  private applyPeerOutputs(identity: string) {
+    this.remoteNodes.get(identity)?.forEach(node => this.applyNodeOutput(identity, node));
+    if (this.snap.incomingWhisper?.fromId === identity) {
+      this.whisperHost.querySelectorAll("audio").forEach(el => this.applyNodeOutput(identity, { el }, true));
+    }
+  }
 
   private isPrioritySpeaking(): boolean {
     // Keep priority ducking tied to LiveKit, independent of the visual indicator.
@@ -842,13 +932,13 @@ class VoiceEngine {
     return false;
   }
 
-  private applyNodeOutput(identity: string, node: RemoteAudioNode) {
+  applyNodeOutput(identity: string, node: RemoteAudioNode, whisper = false) {
     const muted = this.snap.deafened || this.snap.serverDeafened || this.locallyMuted.has(identity);
     const userGain = (this.userVolume.get(identity) ?? 100) / 100;
     const master = getSettings().outputVolume / 100;
     const prioDuck = this.isPrioritySpeaking() && !this.priorityIds.has(identity) ? 0.25 : 1.0;
     const whisperDuck = this.snap.incomingWhisper ? 0.3 : 1.0;
-    const targetGain = muted ? 0 : master * userGain * Math.min(prioDuck, whisperDuck);
+    const targetGain = muted ? 0 : master * userGain * (whisper ? 1 : Math.min(prioDuck, whisperDuck));
 
     if (node.gain) {
       node.el.muted = true;
@@ -860,7 +950,7 @@ class VoiceEngine {
   }
 
   private applyAllOutputs() {
-    this.whisperHost.querySelectorAll("audio").forEach(el => { el.muted = this.snap.deafened || this.snap.serverDeafened; });
+    this.whisperHost.querySelectorAll("audio").forEach(el => this.applyNodeOutput(el.dataset.identity ?? "", { el }, true));
     for (const [id, list] of this.remoteNodes.entries()) {
       for (const n of list) this.applyNodeOutput(id, n);
     }
@@ -901,4 +991,5 @@ class VoiceEngine {
 }
 
 export const voice = new VoiceEngine();
+export const useUserVolume = (id: string) => useSyncExternalStore(voice.subscribe, () => voice.getUserVolume(id));
 export const useVoice = () => useSyncExternalStore(voice.subscribe, voice.getSnapshot);
