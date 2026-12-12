@@ -1,6 +1,6 @@
 {
   "name": "tiscord-desktop",
   "private": true,
-  "scripts": { "dev": "tauri dev", "build": "tauri build" },
+  "scripts": { "tauri": "tauri", "dev": "tauri dev", "build": "tauri build" },
   "devDependencies": { "@tauri-apps/cli": "^2" }
 }
