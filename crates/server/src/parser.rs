@@ -53,16 +53,16 @@ enum Token<'a> {
     #[token("@here", priority = 20)]
     Here,
 
-    #[regex(r"<@&[0-9a-zA-Z_-]{4,64}>", priority = 19)]
+    #[regex(r"<@&[0-9a-zA-Z_-]+>", priority = 19)]
     RoleRef(&'a str),
 
-    #[regex(r"<@!?[0-9a-zA-Z_-]{4,64}>", priority = 18)]
+    #[regex(r"<@!?[0-9a-zA-Z_-]+>", priority = 18)]
     UserRef(&'a str),
 
-    #[regex(r"<#[0-9a-zA-Z_-]{4,64}>", priority = 18)]
+    #[regex(r"<#[0-9a-zA-Z_-]+>", priority = 18)]
     ChannelRef(&'a str),
 
-    #[regex(r"@[a-zA-Z0-9_.-]{2,32}", priority = 10)]
+    #[regex(r"@[a-zA-Z0-9_.-]+", priority = 10)]
     UsernameRef(&'a str),
 
     #[regex(r"[^\\`<@]+", priority = 1)]
@@ -122,19 +122,19 @@ pub fn parse_mentions(content: &str) -> ParsedMentions {
                     .trim_start_matches("<@!")
                     .trim_start_matches("<@")
                     .trim_end_matches('>');
-                if !inner.is_empty() && seen_uids.insert(inner.to_string()) {
+                if (4..=64).contains(&inner.len()) && seen_uids.insert(inner.to_string()) {
                     out.user_ids.push(inner.to_string());
                 }
             }
             Ok(Token::RoleRef(s)) => {
                 let inner = s.trim_start_matches("<@&").trim_end_matches('>');
-                if !inner.is_empty() && seen_roles.insert(inner.to_string()) {
+                if (4..=64).contains(&inner.len()) && seen_roles.insert(inner.to_string()) {
                     out.role_ids.push(inner.to_string());
                 }
             }
             Ok(Token::ChannelRef(s)) => {
                 let inner = s.trim_start_matches("<#").trim_end_matches('>');
-                if !inner.is_empty() && seen_chans.insert(inner.to_string()) {
+                if (4..=64).contains(&inner.len()) && seen_chans.insert(inner.to_string()) {
                     out.channel_ids.push(inner.to_string());
                 }
             }
@@ -144,7 +144,7 @@ pub fn parse_mentions(content: &str) -> ParsedMentions {
                         .trim_start_matches('@')
                         .trim_end_matches(['.', ',', ':', ';', '!', '?'])
                         .to_ascii_lowercase();
-                    if name.len() >= 2
+                    if (2..=32).contains(&name.len())
                         && name != "everyone"
                         && name != "here"
                         && seen_names.insert(name.clone())
