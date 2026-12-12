@@ -1,11 +1,11 @@
-import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, LogOut, Mic, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, KeyRound, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
 import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
-import { getServer, isDesktop } from "../lib/session";
+import { getServer, isDesktop, tauri } from "../lib/session";
 import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
-import { playMessageSound, requestNotificationPermission } from "../lib/sound";
+import { playMessageSound, requestNotificationPermission, showNotification } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { desktopUpdater, useUpdater } from "../lib/updater";
 import { keyLabel } from "../lib/util";
@@ -133,7 +133,7 @@ export function SettingsModal({
   const s = useSettings();
   const act = useActivity();
   const upd = useUpdater();
-  const [tab, setTab] = useState<"account" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
+  const [tab, setTab] = useState<"account" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
   const [binding, setBinding] = useState(false);
 
   // Developer Bots state
@@ -151,9 +151,6 @@ export function SettingsModal({
   const [cropFile, setCropFile] = useState<File | null>(null);
   const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
   const [uploadingMedia, setUploadingMedia] = useState(false);
-  const [curPw, setCurPw] = useState("");
-  const [newPw, setNewPw] = useState("");
-  const [savingPw, setSavingPw] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
@@ -324,19 +321,6 @@ export function SettingsModal({
     }
   }
 
-  async function changePassword() {
-    setSavingPw(true);
-    try {
-      await api("/me/password", "POST", { current_password: curPw, new_password: newPw });
-      setCurPw("");
-      setNewPw("");
-      toast("Password updated");
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setSavingPw(false);
-    }
-  }
 
   useEffect(() => {
     if (!binding) return;
@@ -357,6 +341,12 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "account" ? " active" : "")} onClick={() => setTab("account")}>
             <UserIcon size={16} strokeWidth={1.8} /> My Account
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "password" ? " active" : "")} onClick={() => setTab("password")}>
+            <KeyRound size={16} strokeWidth={1.8} /> Password
+          </button>
+          {isDesktop && <button type="button" className={"set-nav-item" + (tab === "startup" ? " active" : "")} onClick={() => setTab("startup")}>
+            <Power size={16} strokeWidth={1.8} /> Startup
+          </button>}
           <button type="button" className={"set-nav-item" + (tab === "appearance" ? " active" : "")} onClick={() => setTab("appearance")}>
             <Palette size={16} strokeWidth={1.8} /> Appearance
           </button>
@@ -515,21 +505,12 @@ export function SettingsModal({
                   </div>
                 </form>
               </SettingRow>
-
-              <SettingRow title="Change password" hint="Passwords must be at least 8 characters.">
-                <form className="pw-form" onSubmit={(e) => { e.preventDefault(); void changePassword(); }}>
-                  <Input type="password" aria-label="Current password" placeholder="Current password" value={curPw} onValueChange={setCurPw} autoComplete="current-password" />
-                  <Input type="password" aria-label="New password" placeholder="New password (8+ chars)" value={newPw} onValueChange={setNewPw} autoComplete="new-password" />
-                  <div>
-                    <Button type="submit" variant="primary" loading={savingPw} disabled={!curPw || newPw.length < 8}>
-                      Update password
-                    </Button>
-                  </div>
-                </form>
-              </SettingRow>
+              <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>
             </div>
           )}
 
+          {open && tab === "password" && <PasswordSettings key={user.id} />}
+          {open && isDesktop && tab === "startup" && <StartupSettings />}
           {tab === "appearance" && (
             <div className="set-section">
               <SettingRow title="Theme" hint="Choose a crisp dark or light interface.">
@@ -550,7 +531,7 @@ export function SettingsModal({
             <div className="set-section">
               <ToggleRow
                 title="UI & message sounds"
-                hint="Play subtle chimes for direct messages, @mentions, and joining or leaving voice."
+                hint="Play chimes for messages, mentions, voice connections and new screen shares."
                 checked={s.soundsEnabled}
                 onChange={(v) => updateSettings({ soundsEnabled: v })}
               />
@@ -561,7 +542,7 @@ export function SettingsModal({
               </div>
               <ToggleRow
                 title="Desktop notifications"
-                hint="Show OS notifications for DMs, @mentions, and friend requests when Tiscord is in the background."
+                hint="Show OS notifications for DMs, group messages, @mentions, calls and friend requests when Tiscord is in the background."
                 checked={s.desktopNotifications}
                 onChange={async (v) => {
                   if (!v) {
@@ -577,6 +558,12 @@ export function SettingsModal({
                   }
                 }}
               />
+              {s.desktopNotifications && <div>
+                <Button size="sm" variant="secondary" onClick={() => {
+                  void showNotification("Tiscord", "Desktop notifications are working.").catch(() =>
+                    toast("Could not send notification. Check system permissions.", "error"));
+                }}>Send test notification</Button>
+              </div>}
             </div>
           )}
 
@@ -880,4 +867,87 @@ export function SettingsModal({
       />
     </Modal>
   );
+}
+
+function StartupSettings() {
+  const [enabled, setEnabled] = useState<boolean | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState(false);
+
+  async function sync(value?: boolean) {
+    const bridge = tauri();
+    if (!bridge) return;
+    setBusy(true);
+    setError(false);
+    try {
+      if (value !== undefined) await bridge.core.invoke(value ? "plugin:autostart|enable" : "plugin:autostart|disable");
+      setEnabled(await bridge.core.invoke<boolean>("plugin:autostart|is_enabled"));
+    } catch {
+      setError(true);
+    } finally { setBusy(false); }
+  }
+
+  useEffect(() => { void sync(); }, []);
+  return <div className="set-section">
+    <div className="set-toggle">
+      <div>
+        <div className="set-title">Launch Tiscord at startup</div>
+        <div className="set-hint">Open Tiscord when you sign in to this computer.</div>
+      </div>
+      <Switch aria-label="Launch Tiscord at startup" checked={enabled ?? false} disabled={busy || enabled === null}
+        onCheckedChange={v => void sync(v)} />
+    </div>
+    {error && <p role="alert" className="err-msg">Could not access startup settings. <button className="link-btn" onClick={() => void sync()}>Retry</button></p>}
+  </div>;
+}
+
+function PasswordSettings() {
+  const [current, setCurrent] = useState("");
+  const [next, setNext] = useState("");
+  const [confirm, setConfirm] = useState("");
+  const [verify, setVerify] = useState("");
+  const [code, setCode] = useState("");
+  const [busy, setBusy] = useState(false);
+
+  async function save(generate: boolean) {
+    if (busy) return;
+    setBusy(true);
+    try {
+      if (generate) {
+        const r = await api<{ code: string }>("/me/recovery-code", "POST", { current_password: verify });
+        setVerify("");
+        setCode(r.code);
+      } else {
+        await api("/me/password", "POST", { current_password: current, new_password: next });
+        setCurrent("");
+        setNext("");
+        setConfirm("");
+        toast("Password updated");
+      }
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally { setBusy(false); }
+  }
+
+  return <div className="set-section">
+    <SettingRow title="Change password" hint="Use at least 8 characters. This changes your password on this server.">
+      <form className="pw-form" onSubmit={e => { e.preventDefault(); void save(false); }}>
+        <Input type="password" aria-label="Current password" placeholder="Current password" value={current} onValueChange={setCurrent} autoComplete="current-password" />
+        <Input type="password" aria-label="New password" placeholder="New password" value={next} onValueChange={setNext} autoComplete="new-password" />
+        <Input type="password" aria-label="Confirm new password" placeholder="Confirm new password" value={confirm} onValueChange={setConfirm} autoComplete="new-password" />
+        {confirm && next !== confirm && <small className="err-msg">Passwords do not match</small>}
+        <Button type="submit" variant="primary" disabled={busy || !current || next.length < 8 || next !== confirm}>Update password</Button>
+      </form>
+    </SettingRow>
+    <SettingRow title="Password recovery" hint="Create a single-use code for Forgot password. It lasts one year and replaces your previous code. Key-only accounts use their encrypted backup instead.">
+      {code ? <div className="pw-form">
+        <p role="status">Save this code in a password manager. It is shown only once.</p>
+        <code style={{ userSelect: "all", overflowWrap: "anywhere" }}>{code}</code>
+        <Button variant="secondary" onClick={() => setCode("")}>I saved my code</Button>
+      </div> : <form className="pw-form" onSubmit={e => { e.preventDefault(); void save(true); }}>
+        <Input type="password" aria-label="Verify password for recovery" placeholder="Current password" value={verify} onValueChange={setVerify} autoComplete="current-password" />
+        <Button type="submit" variant="secondary" disabled={busy || !verify}>Generate recovery code</Button>
+      </form>}
+    </SettingRow>
+  </div>;
 }

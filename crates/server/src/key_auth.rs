@@ -128,6 +128,7 @@ pub struct VerifyKeyAuthBody {
 
 #[derive(sqlx::FromRow)]
 struct UserProfileRow {
+    session_version: i64,
     id: String,
     username: String,
     status_text: Option<String>,
@@ -221,14 +222,14 @@ pub async fn verify_key_auth(
     };
 
     let r: UserProfileRow = sqlx::query_as(
-        "SELECT id, username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at
+        "SELECT id, username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at, session_version
          FROM users WHERE id = ?",
     )
     .bind(&user_id)
     .fetch_one(&s.db)
     .await?;
 
-    let token = issue_token(&s.config.jwt_secret, &r.id)?;
+    let token = issue_token(&s.config.jwt_secret, &r.id, r.session_version)?;
     Ok(Json(json!({
         "token": token,
         "created": created,

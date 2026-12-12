@@ -1,6 +1,5 @@
 // 1-on-1 Direct Message voice & video call engine powered by LiveKit.
 import {
-  type LocalAudioTrack,
   type Participant,
   type RemoteTrack,
   Room,
@@ -15,7 +14,8 @@ import { onAnyNode } from "./events";
 import { nodeManager } from "./nodes";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings } from "./settings";
-import { notifyDesktop, playMuteSound, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
+import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
+import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
 
 export interface IncomingCall {
@@ -51,6 +51,8 @@ export interface ActiveCall {
   localVideo?: Track;
   remoteVideo?: Track;
   remoteScreen?: Track;
+  remoteSharing: boolean;
+  watching: boolean;
   remoteSpeaking: boolean;
   localSpeaking: boolean;
 }
@@ -67,11 +69,27 @@ class CallEngine {
   private listeners = new Set<() => void>();
   private room: Room | null = null;
   private audioHost: HTMLDivElement;
+  private streams?: Streams;
+  private micQueue = Promise.resolve();
+  private connected = false;
+  getRoom = () => this.room;
+  watch(enabled: boolean) {
+    this.streams?.watch(enabled ? this.snap.active?.peerId ?? null : null);
+  }
 
   constructor() {
     this.audioHost = document.createElement("div");
     this.audioHost.style.display = "none";
     document.body.append(this.audioHost);
+
+    voice.subscribe(() => {
+      const active = this.snap.active;
+      const { muted, deafened } = voice.getSnapshot();
+      if (!active || (active.muted === muted && active.deafened === deafened)) return;
+      this.set({ active: { ...active, muted, deafened } });
+      this.audioHost.querySelectorAll("audio").forEach(el => { el.muted = deafened; });
+      void this.syncMic();
+    });
 
     onAnyNode("call.incoming", (d: IncomingCall, nodeId: string) => {
       if (this.snap.active) return; // busy in another call
@@ -193,8 +211,10 @@ class CallEngine {
         peerAvatarUpdatedAt,
         nodeId,
         startedAt: Math.floor(Date.now() / 1000),
-        muted: false,
-        deafened: false,
+        muted: voice.getSnapshot().muted,
+        deafened: voice.getSnapshot().deafened,
+        remoteSharing: false,
+        watching: false,
         cameraOn: false,
         sharing: false,
         minimized: false,
@@ -204,8 +224,8 @@ class CallEngine {
       this.set({ outgoing: null, active });
 
       const refresh = () => this.refresh();
+      this.streams = new Streams(room, refresh, () => voice.getSnapshot().deafened);
       room
-        .on(RoomEvent.ParticipantConnected, refresh)
         .on(RoomEvent.ParticipantDisconnected, () => {
           if (this.room === room && room.remoteParticipants.size === 0) void this.end();
         })
@@ -213,6 +233,7 @@ class CallEngine {
         .on(RoomEvent.LocalTrackPublished, refresh)
         .on(RoomEvent.LocalTrackUnpublished, refresh)
         .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: TrackPublication, p: Participant) => {
+          if (this.room !== room) return;
           if (track.kind === Track.Kind.Audio) {
             const el = track.attach();
             el.dataset.identity = p.identity;
@@ -230,16 +251,11 @@ class CallEngine {
           if (this.room === room) void this.teardown();
         });
 
-      await room.connect(t.url, t.token);
-      const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-      const pub = await room.localParticipant.setMicrophoneEnabled(true, {
-        deviceId: s.inputDeviceId,
-        echoCancellation: s.echoCancellation,
-        autoGainControl: s.autoGainControl,
-        noiseSuppression: s.noiseSuppression === "standard",
-        channelCount: 1,
-      });
-      if (pub?.track) await (pub.track as LocalAudioTrack).setProcessor(processor);
+      await room.connect(t.url, t.token, { autoSubscribe: false });
+      if (this.room !== room) return;
+      this.connected = true;
+      this.streams.connected();
+      await this.syncMic();
       if (startVideo) {
         await room.localParticipant.setCameraEnabled(true).catch(() => {});
       }
@@ -266,31 +282,37 @@ class CallEngine {
         remoteSpeaking: Boolean(rp?.isSpeaking),
         localVideo: lp.getTrackPublication(Track.Source.Camera)?.track,
         remoteVideo: rp?.getTrackPublication(Track.Source.Camera)?.track,
-        remoteScreen: rp?.getTrackPublication(Track.Source.ScreenShare)?.track,
+        remoteSharing: !!rp?.isScreenShareEnabled,
+        watching: !!rp && !!this.streams?.watching(rp),
+        remoteScreen: rp && this.streams?.watching(rp) ? rp.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
       },
     });
   }
 
-  async toggleMute() {
-    const cur = this.snap.active;
-    if (!cur || !this.room) return;
-    const muted = !cur.muted;
-    this.set({ active: { ...cur, muted, deafened: muted ? cur.deafened : false } });
-    playMuteSound(muted);
-    await this.room.localParticipant.setMicrophoneEnabled(!muted).catch(() => {});
-    this.refresh();
+  private syncMic() {
+    const room = this.room;
+    this.micQueue = this.micQueue.then(async () => {
+      if (!room || room !== this.room || !this.connected || !this.snap.active) return;
+      const lp = room.localParticipant;
+      const on = !this.snap.active.muted;
+      if (lp.isMicrophoneEnabled === on) return;
+      const s = getSettings();
+      await lp.setMicrophoneEnabled(on, {
+        deviceId: s.inputDeviceId,
+        echoCancellation: s.echoCancellation,
+        autoGainControl: s.autoGainControl,
+        noiseSuppression: s.noiseSuppression === "standard",
+        channelCount: 1,
+        processor: on && !lp.getTrackPublication(Track.Source.Microphone)
+          ? new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity)) : undefined,
+      });
+      this.refresh();
+    }).catch(e => this.set({ notice: e instanceof Error ? e.message : "Could not update microphone" }));
+    return this.micQueue;
   }
 
-  async toggleDeafen() {
-    const cur = this.snap.active;
-    if (!cur || !this.room) return;
-    const deafened = !cur.deafened;
-    this.set({ active: { ...cur, deafened, muted: deafened } });
-    playMuteSound(deafened);
-    this.audioHost.querySelectorAll<HTMLMediaElement>("audio").forEach((el) => { el.muted = deafened; });
-    await this.room.localParticipant.setMicrophoneEnabled(!deafened).catch(() => {});
-    this.refresh();
-  }
+  toggleMute() { return voice.toggleMute(); }
+  toggleDeafen() { return voice.toggleDeafen(); }
 
   async toggleCamera() {
     const cur = this.snap.active;
@@ -301,10 +323,11 @@ class CallEngine {
     this.refresh();
   }
 
-  async toggleShare() {
+  async toggleShare(opts?: StreamShareOptions) {
     const cur = this.snap.active;
     if (!cur || !this.room) return;
-    await this.room.localParticipant.setScreenShareEnabled(!cur.sharing).catch((e) => {
+    const lp = this.room.localParticipant;
+    await (cur.sharing ? lp.setScreenShareEnabled(false) : startScreenShare(lp, opts)).catch((e) => {
       this.set({ notice: e instanceof Error ? e.message : "Screen share cancelled" });
     });
     this.refresh();
@@ -327,6 +350,8 @@ class CallEngine {
     const hadActive = Boolean(this.snap.active);
     const room = this.room;
     this.room = null;
+    this.streams = undefined;
+    this.connected = false;
     this.audioHost.replaceChildren();
     this.set({ active: null, outgoing: null, notice: notice ?? this.snap.notice });
     if (hadActive) playVoiceLeaveSound();

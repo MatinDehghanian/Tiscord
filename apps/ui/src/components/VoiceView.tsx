@@ -12,6 +12,7 @@ import {
   ShieldAlert,
   Star,
   User as UserIcon,
+  Video,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -21,6 +22,7 @@ import type { Track } from "livekit-client";
 import { type Channel, type Member, type VoiceMember } from "../lib/api";
 import { hasPerm, PERM } from "../lib/permissions";
 import { type Peer, useVoice, voice } from "../lib/voice";
+import { LiveBadge } from "./LiveBadge";
 import { Avatar } from "./Avatar";
 import { type CtxItem, openContextMenu } from "./ContextMenu";
 import { Button, Slider } from "./ui";
@@ -195,6 +197,9 @@ function PeerTile({
             <span className="v-flag" title="Deafened"><HeadphoneOff size={13} strokeWidth={2} /></span>
           ) : null}
           <span className="nav-label">{peer.name}</span>
+          {peer.cameraOn && <Video size={14} aria-label="Camera on" />}
+          {peer.sharing && <LiveBadge name={peer.name} watching={peer.watching}
+            onWatch={peer.isLocal ? undefined : enabled => voice.watch(enabled ? peer.identity : null)} />}
           {peer.isLocal && <span className="you-tag">You</span>}
           {!peer.isLocal && localMuted && <span className="v-flag danger" title="Muted for you"><VolumeX size={13} strokeWidth={2} /></span>}
         </div>
@@ -256,6 +261,8 @@ export function VoiceView({
 }) {
   const v = useVoice();
   const [focus, setFocus] = useState<string | null>(null);
+  const watchingId = v.peers.find(p => p.watching)?.identity;
+  useEffect(() => setFocus(watchingId ?? null), [watchingId]);
   const screens = v.peers.filter((p) => p.screen);
   const focused = screens.find((p) => p.identity === focus) ?? screens[0];
 
@@ -351,12 +358,17 @@ export function VoiceView({
             <span><b>{v.lastSound.byUsername}</b> played <b>{v.lastSound.name}</b></span>
           </div>
         )}
+        {watchingId && !screens.some(p => p.identity === watchingId) && <div className="strip">
+          <span>Connecting to stream…</span>
+          <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Cancel</Button>
+        </div>}
         {focused?.screen && (
           <div className="stage">
             <TrackView track={focused.screen} className="stage-video" />
             <div className="stage-label">
               <Monitor size={14} strokeWidth={1.8} />
               <span>{focused.name}'s screen</span>
+              {focused.watching && <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Stop watching</Button>}
             </div>
           </div>
         )}

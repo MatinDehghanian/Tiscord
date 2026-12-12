@@ -28,7 +28,8 @@ Before exposing a self-hosted Tiscord server to the internet:
 
 ## Built-In Security Controls
 
-- **Passwords & Auth**: Argon2id password hashing with password length bounds (8–128 chars to prevent Argon2 CPU DoS), signed JWTs, and per-IP auth rate limiting.
+- **Passwords & Auth** use Argon2id, an 8–128 byte password limit, signed JWTs, and per-IP auth rate limiting.
+- **Password recovery** requires a code created in Settings → Password while you still know the current password. Save it privately. The server stores its SHA-256 digest. The code expires after one year or when replaced or used. A successful reset invalidates existing session tokens and disconnects the account's gateway sockets. Password recovery does not restore encryption keys or revoke linked cryptographic identities.
 - **Role Hierarchy & Anti-Escalation**: 24-bit RBAC permissions enforced server-side; non-admin role managers cannot grant permissions they lack, edit/delete/assign roles at or above their own rank, or modify Primary Hub server-creation quotas.
 - **Channel & Upload Isolation**: Channel attachment uploads require `VIEW_CHANNEL | SEND_MESSAGES | ATTACH_FILES` and non-timed-out status; attachment downloads enforce channel `VIEW_CHANNEL` visibility and respect dynamic `max_upload_mb` limits.
 - **SSRF Protection**: Link preview unfurling validates URL schemes, blocks private/loopback/link-local/metadata IP ranges, caps redirects and body size, and proxies only validated raster images.

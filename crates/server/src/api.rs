@@ -65,7 +65,7 @@ pub async fn register(
         Err(e) => return Err(e.into()),
     }
     crate::governance::on_user_registered(&s, &id, &c.username).await;
-    let token = issue_token(&s.config.jwt_secret, &id)?;
+    let token = issue_token(&s.config.jwt_secret, &id, 0)?;
     Ok(Json(json!({
         "token": token,
         "user": {
@@ -82,6 +82,7 @@ pub async fn register(
 
 #[derive(sqlx::FromRow)]
 struct LoginRow {
+    session_version: i64,
     id: String,
     username: String,
     password_hash: String,
@@ -102,7 +103,7 @@ pub async fn login(
         return Err(ApiError::Unauthorized);
     }
     let row: Option<LoginRow> = sqlx::query_as(
-        "SELECT id, username, password_hash, status_text, avatar_updated_at, presence_status, bio, banner_updated_at
+        "SELECT id, username, session_version, password_hash, status_text, avatar_updated_at, presence_status, bio, banner_updated_at
          FROM users WHERE username = ?",
     )
     .bind(&c.username)
@@ -112,7 +113,7 @@ pub async fn login(
     if !verify_password(c.password, r.password_hash).await {
         return Err(ApiError::Unauthorized);
     }
-    let token = issue_token(&s.config.jwt_secret, &r.id)?;
+    let token = issue_token(&s.config.jwt_secret, &r.id, r.session_version)?;
     Ok(Json(json!({
         "token": token,
         "user": {
@@ -138,7 +139,7 @@ struct MeRow {
 }
 
 /// Roll the session forward so an active client never has to log in again.
-pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser, headers: HeaderMap) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
     let r: MeRow = sqlx::query_as(
         "SELECT username, status_text, avatar_updated_at, presence_status, bio, banner_updated_at FROM users WHERE id = ?",
@@ -147,7 +148,11 @@ pub async fn refresh(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiRe
     .fetch_optional(&s.db)
     .await?
     .ok_or(ApiError::Unauthorized)?;
-    let token = issue_token(&s.config.jwt_secret, &me)?;
+    // Preserve the authenticated generation even if a reset races this request.
+    let raw = headers["authorization"].to_str().map_err(|_| ApiError::Unauthorized)?;
+    let jwt = raw.split_whitespace().nth(1).ok_or(ApiError::Unauthorized)?;
+    let (_, version) = crate::auth::verify_token(&s.config.jwt_secret, jwt).ok_or(ApiError::Unauthorized)?;
+    let token = issue_token(&s.config.jwt_secret, &me, version)?;
     Ok(Json(json!({
         "token": token,
         "user": {
@@ -200,15 +205,19 @@ pub async fn change_password(
         .fetch_optional(&s.db)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    if !verify_password(b.current_password, hash).await {
+    if !verify_password(b.current_password, hash.clone()).await {
         return Err(ApiError::Forbidden("current password is incorrect"));
     }
     let new_hash = hash_password(b.new_password).await?;
-    sqlx::query("UPDATE users SET password_hash = ? WHERE id = ?")
+    let result = sqlx::query("UPDATE users SET password_hash = ? WHERE id = ? AND password_hash = ?")
         .bind(&new_hash)
         .bind(&me)
+        .bind(hash)
         .execute(&s.db)
         .await?;
+    if result.rows_affected() != 1 {
+        return Err(ApiError::Unauthorized);
+    }
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -2391,6 +2400,8 @@ pub(crate) async fn broadcast_voice_state(s: &AppState, guild_id: &str, v: &crat
         "username": v.username,
         "guild_id": v.guild_id,
         "channel_id": v.channel_id,
+        "camera_on": v.camera_on,
+        "sharing": v.sharing,
         "self_muted": v.self_muted,
         "self_deafened": v.self_deafened,
         "server_muted": v.server_muted,
@@ -2497,6 +2508,8 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
                 username,
                 guild_id: c.guild_id.clone(),
                 channel_id: c.id,
+                camera_on: msg.d.get("camera_on").and_then(Value::as_bool).unwrap_or(false),
+                sharing: msg.d.get("sharing").and_then(Value::as_bool).unwrap_or(false),
                 self_muted,
                 self_deafened,
                 server_muted: server_muted != 0,
@@ -2513,6 +2526,13 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
             if let Some(updated) = s
                 .hub
                 .voice_update(user, |v| {
+                    if v.socket != socket_id { return; }
+                    if let Some(camera) = msg.d.get("camera_on").and_then(Value::as_bool) {
+                        v.camera_on = camera;
+                    }
+                    if let Some(sharing) = msg.d.get("sharing").and_then(Value::as_bool) {
+                        v.sharing = sharing;
+                    }
                     if let Some(m) = self_muted {
                         v.self_muted = m;
                     }

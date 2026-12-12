@@ -34,6 +34,8 @@ pub struct VoiceState {
     pub username: String,
     pub guild_id: String,
     pub channel_id: String,
+    pub camera_on: bool,
+    pub sharing: bool,
     pub self_muted: bool,
     pub self_deafened: bool,
     pub server_muted: bool,

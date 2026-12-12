@@ -16,6 +16,7 @@ mod key_auth;
 mod livekit;
 mod node_info;
 mod parser;
+mod recovery;
 mod remote;
 mod rich;
 mod roles;
@@ -73,6 +74,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
+        .route("/api/auth/reset-password", post(recovery::reset))
+        .route("/api/me/recovery-code", post(recovery::generate))
         .route("/api/auth/refresh", post(api::refresh))
         .route("/api/auth/key/challenge", post(key_auth::issue_challenge))
         .route("/api/auth/key/verify", post(key_auth::verify_key_auth))
@@ -493,6 +496,20 @@ mod tests {
         assert_eq!(evt["d"]["joined"], true);
         let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
         assert_eq!(snap[0]["username"], "erin");
+        assert_eq!(snap[0]["sharing"], false);
+        api::handle_client_msg(&state, &ida, 1, &json!({
+            "t": "voice.self_state", "d": {"sharing": true, "camera_on": true}
+        }).to_string()).await;
+        let evt: Value = serde_json::from_str(&watcher.recv().await.unwrap()).unwrap();
+        assert_eq!(evt["d"]["sharing"], true);
+        assert_eq!(evt["d"]["camera_on"], true);
+        api::handle_client_msg(&state, &ida, 1, &json!({
+            "t": "voice.self_state", "d": {"self_muted": true}
+        }).to_string()).await;
+        let (_, snap) = call(&app, "GET", &format!("/api/guilds/{gid}/voice"), Some(&tb), Value::Null).await;
+        assert_eq!(snap[0]["camera_on"], true);
+        assert_eq!(snap[0]["sharing"], true);
+        assert_eq!(snap[0]["self_muted"], true);
 
         // an older socket closing must not drop the newer connection's state
         api::handle_client_msg(&state, &ida, 0, &json!({"t":"voice.leave"}).to_string()).await;
@@ -700,6 +717,35 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = call(&app, "POST", "/api/auth/login", None, json!({"username": "dm_alice", "password": "newpassword123"})).await;
         assert_eq!(st, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn password_recovery_rotates_codes_and_invalidates_sessions() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (token, id) = register(&app, "recover_me").await;
+        let generate = |password: &str| call(&app, "POST", "/api/me/recovery-code", Some(&token),
+            json!({"current_password": password}));
+        assert_eq!(generate("wrong").await.0, StatusCode::FORBIDDEN);
+        let (_, first) = generate("password123").await;
+        let (_, second) = generate("password123").await;
+        let reset = |code: &Value| call(&app, "POST", "/api/auth/reset-password", None,
+            json!({"username": "recover_me", "code": code, "new_password": "updated_password"}));
+        assert_eq!(reset(&first["code"]).await.0, StatusCode::BAD_REQUEST);
+        sqlx::query("UPDATE users SET recovery_expires_at = 0 WHERE id = ?").bind(&id).execute(&state.db).await.unwrap();
+        assert_eq!(reset(&second["code"]).await.0, StatusCode::BAD_REQUEST);
+        let (_, third) = generate("password123").await;
+        let mut rx = state.hub.register(&id).await;
+        assert_eq!(reset(&third["code"]).await.0, StatusCode::OK);
+        assert!(rx.recv().await.is_none());
+        assert_eq!(reset(&third["code"]).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "POST", "/api/auth/refresh", Some(&token), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        let login = |password: &str| call(&app, "POST", "/api/auth/login", None,
+            json!({"username": "recover_me", "password": password}));
+        assert_eq!(login("password123").await.0, StatusCode::UNAUTHORIZED);
+        let (status, data) = login("updated_password").await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(call(&app, "POST", "/api/auth/refresh", data["token"].as_str(), Value::Null).await.0, StatusCode::OK);
     }
 
     #[tokio::test]

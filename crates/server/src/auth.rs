@@ -23,6 +23,8 @@ use crate::{AppState, error::ApiError};
 struct Claims {
     sub: String,
     exp: usize,
+    #[serde(default)]
+    version: i64,
 }
 
 /// Hash password on the blocking pool so Argon2 CPU work never stalls async workers.
@@ -48,16 +50,16 @@ pub async fn verify_password(pw: String, hash: String) -> bool {
     .unwrap_or(false)
 }
 
-pub fn issue_token(secret: &str, user_id: &str) -> Result<String, ApiError> {
+pub fn issue_token(secret: &str, user_id: &str, version: i64) -> Result<String, ApiError> {
     let exp = (crate::now() + 60 * 60 * 24 * 30) as usize;
     let key = EncodingKey::from_secret(secret.as_bytes()).map_err(|e| ApiError::Internal(e.to_string()))?;
-    encode(&Header::default(), &Claims { sub: user_id.to_string(), exp }, &key)
+    encode(&Header::default(), &Claims { sub: user_id.to_string(), exp, version }, &key)
         .map_err(|e| ApiError::Internal(e.to_string()))
 }
 
-pub fn verify_token(secret: &str, token: &str) -> Option<String> {
+pub fn verify_token(secret: &str, token: &str) -> Option<(String, i64)> {
     let key = DecodingKey::from_secret(secret.as_bytes()).ok()?;
-    decode::<Claims>(token, &key, &Validation::default()).ok().map(|d| d.claims.sub)
+    decode::<Claims>(token, &key, &Validation::default()).ok().map(|d| (d.claims.sub, d.claims.version))
 }
 
 /// SHA-256 hex digest for Bot tokens (`Authorization: Bot tbot_...`) and Webhook execution tokens.
@@ -105,9 +107,9 @@ pub async fn resolve_auth_credential(
         return verify_bot_token(db, t).await;
     }
     let jwt = t.strip_prefix("Bearer ").or_else(|| t.strip_prefix("bearer ")).unwrap_or(t);
-    let id = verify_token(jwt_secret, jwt.trim())?;
-    sqlx::query_scalar("SELECT id FROM users WHERE id = ? AND is_bot = 0")
-        .bind(id).fetch_optional(db).await.ok().flatten()
+    let (id, version) = verify_token(jwt_secret, jwt.trim())?;
+    sqlx::query_scalar("SELECT id FROM users WHERE id = ? AND is_bot = 0 AND session_version = ?")
+        .bind(id).bind(version).fetch_optional(db).await.ok().flatten()
 }
 
 /// Per-key fixed-window rate limiter for authentication endpoints.

@@ -18,6 +18,8 @@ import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
 import { MicProcessor, chainFor } from "./noise";
 import { getSettings, subscribeSettings } from "./settings";
+import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
+export type { StreamShareOptions } from "./streams";
 import { tauri } from "./session";
 import { playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 
@@ -27,14 +29,11 @@ export interface Peer {
   speaking: boolean;
   micMuted: boolean;
   isLocal: boolean;
+  sharing: boolean;
+  watching: boolean;
+  cameraOn: boolean;
   screen?: Track;
   camera?: Track;
-}
-
-export interface StreamShareOptions {
-  resolution: "720p" | "1080p" | "source";
-  fps: 15 | 30 | 60;
-  audio: boolean;
 }
 
 export interface SoundboardBanner {
@@ -101,6 +100,8 @@ const IDLE: VoiceSnapshot = {
 interface SavedVoicePrefs {
   volumes: Record<string, number>;
   muted: string[];
+  selfMuted?: boolean;
+  deafened?: boolean;
 }
 
 const PREFS_KEY = "tiscord.voice.prefs";
@@ -112,6 +113,8 @@ function loadPrefs(): SavedVoicePrefs {
     const parsed = JSON.parse(raw) as Partial<SavedVoicePrefs>;
     return {
       volumes: parsed.volumes && typeof parsed.volumes === "object" ? parsed.volumes : {},
+      selfMuted: parsed.selfMuted === true,
+      deafened: parsed.deafened === true,
       muted: Array.isArray(parsed.muted) ? parsed.muted : [],
     };
   } catch {
@@ -129,6 +132,14 @@ class VoiceEngine {
   private snap: VoiceSnapshot = IDLE;
   private listeners = new Set<() => void>();
   private room: Room | null = null;
+  private streams?: Streams;
+  private selfMuted = false;
+  private micQueue = Promise.resolve();
+  getRoom = () => this.room;
+  watch(identity: string | null) {
+    const watching = this.streams?.watch(identity);
+    if (identity && !watching) this.set({ notice: "This stream has ended" });
+  }
   private e2eeKeyProvider: PqVoiceKeyProvider | null = null;
   private keyCheck?: number;
   private e2eeWorker: Worker | null = null;
@@ -154,6 +165,8 @@ class VoiceEngine {
 
   constructor() {
     const prefs = loadPrefs();
+    this.selfMuted = Boolean(prefs.selfMuted);
+    this.snap = { ...IDLE, muted: this.selfMuted || !!prefs.deafened, deafened: !!prefs.deafened };
     this.locallyMuted = new Set(prefs.muted);
     this.userVolume = new Map(Object.entries(prefs.volumes));
 
@@ -178,6 +191,8 @@ class VoiceEngine {
       if (this.snap.status === "connected" && this.snap.channel && this.snap.nodeId === nodeId) {
         sendToNode(nodeId, "voice.join", {
           channel_id: this.snap.channel.id,
+          camera_on: this.snap.cameraOn,
+          sharing: this.snap.sharing,
           self_muted: this.snap.muted,
           self_deafened: this.snap.deafened,
         });
@@ -213,6 +228,8 @@ class VoiceEngine {
       if (this.snap.channel?.guild_id === d.guild_id && this.snap.status !== "idle" && (!this.snap.nodeId || this.snap.nodeId === nodeId)) {
         const dest: Channel = { id: d.channel_id, guild_id: d.guild_id, name: d.channel_name, kind: "voice" };
         if (d.afk) {
+          this.selfMuted = true;
+          this.savePrefs();
           this.set({ muted: true, notice: `Moved to ${d.channel_name} due to inactivity` });
         } else {
           this.set({ notice: `Moved to ${d.channel_name}` });
@@ -271,6 +288,8 @@ class VoiceEngine {
       const data: SavedVoicePrefs = {
         volumes: Object.fromEntries(this.userVolume.entries()),
         muted: [...this.locallyMuted],
+        selfMuted: this.selfMuted,
+        deafened: this.snap.deafened,
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(data));
     } catch {
@@ -330,18 +349,15 @@ class VoiceEngine {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
     if (this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
     encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);
-    const preserveMuted = this.snap.muted;
-    const preserveDeafened = this.snap.deafened;
-    const preserveNotice = this.snap.notice;
     await this.leave();
     this.set({
       ...IDLE,
       status: "connecting",
       channel,
       nodeId: targetNodeId,
-      muted: preserveMuted,
-      deafened: preserveDeafened,
-      notice: preserveNotice,
+      muted: this.snap.muted,
+      deafened: this.snap.deafened,
+      notice: this.snap.notice,
     });
     try {
       let deviceId: string | undefined;
@@ -428,6 +444,7 @@ class VoiceEngine {
         ...(e2eeActive && keyProvider && worker ? { encryption: { keyProvider, worker } } : {}),
       });
       this.room = room;
+      this.streams = new Streams(room, () => this.refresh(), () => this.snap.deafened || this.snap.serverDeafened);
       this.wire(room);
 
       if (encrypted) {
@@ -437,7 +454,10 @@ class VoiceEngine {
         if (!room.localParticipant.isE2EEEnabled) throw new Error("Could not enable encrypted media");
         if (this.room !== room || this.e2eeWorker !== worker) throw new Error("Encrypted voice cancelled");
       }
-      await room.connect(t.url, t.token);
+      this.set({ canSpeak: t.can_speak !== false, serverMuted: !!t.server_muted, serverDeafened: !!t.server_deafened });
+      await room.connect(t.url, t.token, { autoSubscribe: false });
+      if (this.room !== room) return;
+      this.streams.connected();
       if (encrypted) {
         for (let attempt = 0; !room.isE2EEEnabled && attempt < 50; attempt++) {
           await new Promise(resolve => window.setTimeout(resolve, 100));
@@ -445,23 +465,8 @@ class VoiceEngine {
         if (!room.isE2EEEnabled || this.room !== room) throw new Error("Encrypted media worker unavailable");
       }
 
-      const canSpeak = t.can_speak !== false;
-      const serverMuted = Boolean(t.server_muted);
-      const serverDeafened = Boolean(t.server_deafened);
-
-      if (canSpeak) {
-        const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-        this.processor = processor;
-        this.appliedCapture = JSON.stringify(this.captureOptions());
-        const pub = await room.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
-        if (pub?.track) await (pub.track as LocalAudioTrack).setProcessor(processor);
-      }
-
       this.set({
         status: "connected",
-        canSpeak,
-        serverMuted,
-        serverDeafened,
         e2eeActive,
         e2eeEpoch,
         e2eeCode,
@@ -496,6 +501,7 @@ class VoiceEngine {
     if (this.snap.channel) sendToNode(this.snap.nodeId, "voice.leave");
     const room = this.room;
     this.room = null;
+    this.streams = undefined;
     this.processor = null;
     this.e2eeEpochUnsub?.();
     this.e2eeEpochUnsub = null;
@@ -512,6 +518,8 @@ class VoiceEngine {
     if (room) await room.disconnect().catch(() => {});
     this.set({
       ...IDLE,
+      muted: this.snap.muted,
+      deafened: this.snap.deafened,
       incomingWhisper: this.snap.incomingWhisper,
       error: this.snap.error,
       notice: this.snap.notice,
@@ -526,6 +534,10 @@ class VoiceEngine {
       this.set({error: "Whispers are disabled in encrypted servers"});
       return;
     }
+    if (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened || !this.snap.canSpeak) {
+      this.set({ notice: "Unmute before whispering" });
+      return;
+    }
     if (this.snap.whispering) await this.stopWhisper();
     try {
       const res = await this.voiceApi<{ url: string; token: string; recipient_count: number }>(
@@ -538,6 +550,10 @@ class VoiceEngine {
       this.whisperSendRoom = wRoom;
       this.whisperSendGuildId = guildId;
       await wRoom.connect(res.url, res.token);
+      if (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened || this.whisperSendRoom !== wRoom) {
+        await this.stopWhisper();
+        return;
+      }
       await wRoom.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
       this.set({ whispering: true, whisperLabel: `${label} (${res.recipient_count})` });
       // Mute main channel mic while whispering so you only transmit to whisper targets!
@@ -568,6 +584,7 @@ class VoiceEngine {
       r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
         if (track.kind === Track.Kind.Audio) {
           const el = track.attach();
+          el.muted = this.snap.deafened || this.snap.serverDeafened;
           el.volume = Math.min(1, s.outputVolume / 100);
           this.whisperHost.append(el);
         }
@@ -602,14 +619,13 @@ class VoiceEngine {
       this.applyAllOutputs();
     };
     room
-      .on(RoomEvent.ParticipantConnected, refresh)
-      .on(RoomEvent.ParticipantDisconnected, refresh)
       .on(RoomEvent.ActiveSpeakersChanged, refresh)
       .on(RoomEvent.TrackMuted, refresh)
       .on(RoomEvent.TrackUnmuted, refresh)
       .on(RoomEvent.LocalTrackPublished, refresh)
       .on(RoomEvent.LocalTrackUnpublished, refresh)
       .on(RoomEvent.TrackSubscribed, (track: RemoteTrack, _pub: TrackPublication, p: Participant) => {
+        if (room !== this.room) return;
         if (track.kind === Track.Kind.Audio) {
           const el = track.attach();
           el.dataset.identity = p.identity;
@@ -668,14 +684,18 @@ class VoiceEngine {
       speaking: p.isSpeaking,
       micMuted: !p.isMicrophoneEnabled,
       isLocal: p === room.localParticipant,
-      screen: p.getTrackPublication(Track.Source.ScreenShare)?.track,
+      sharing: p.isScreenShareEnabled,
+      watching: !!this.streams?.watching(p),
+      cameraOn: p.isCameraEnabled,
+      screen: p.isLocal || this.streams?.watching(p) ? p.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
       camera: p.getTrackPublication(Track.Source.Camera)?.track,
     }));
-    this.set({
-      peers,
-      sharing: room.localParticipant.isScreenShareEnabled,
-      cameraOn: room.localParticipant.isCameraEnabled,
-    });
+    const sharing = room.localParticipant.isScreenShareEnabled;
+    const cameraOn = room.localParticipant.isCameraEnabled;
+    if (this.snap.status === "connected" && (sharing !== this.snap.sharing || cameraOn !== this.snap.cameraOn)) {
+      sendToNode(this.snap.nodeId, "voice.self_state", { sharing, camera_on: cameraOn });
+    }
+    this.set({ peers, sharing, cameraOn });
   }
 
   // ---- mic state ----
@@ -684,43 +704,45 @@ class VoiceEngine {
     const { muted, deafened, serverMuted, serverDeafened, canSpeak, pttDown, whispering } = this.snap;
     return !whispering && canSpeak && !serverMuted && !serverDeafened && !muted && !deafened && (!s.pttEnabled || pttDown);
   }
-  private async syncMic() {
-    const lp = this.room?.localParticipant;
-    if (!lp) return;
-    const on = this.effectiveMicOn();
-    if (lp.isMicrophoneEnabled !== on) await lp.setMicrophoneEnabled(on, this.captureOptions()).catch(() => {});
-    this.refresh();
-  }
-  async toggleMute() {
-    if (this.snap.serverMuted || this.snap.serverDeafened) {
-      this.set({ notice: "You are muted by a server moderator" });
-      return;
+  private syncMic() {
+    if (this.whisperSendRoom && (this.snap.muted || this.snap.serverMuted || this.snap.serverDeafened)) {
+      void this.stopWhisper();
     }
-    const unmuting = this.snap.muted || this.snap.deafened;
-    const nextMuted = !unmuting;
-    const nextDeafened = unmuting ? false : this.snap.deafened;
-    this.set({ muted: nextMuted, deafened: nextDeafened });
-    if (!nextMuted) this.lastSpokeAt = Date.now();
-    playMuteSound(nextMuted);
+    const room = this.room;
+    this.micQueue = this.micQueue.then(async () => {
+      if (!room || room !== this.room || this.snap.status !== "connected") return;
+      const lp = room.localParticipant;
+      const on = this.effectiveMicOn();
+      if (lp.isMicrophoneEnabled === on) return;
+      const s = getSettings();
+      if (on && !this.processor) {
+        this.processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
+        this.appliedCapture = JSON.stringify(this.captureOptions());
+      }
+      await lp.setMicrophoneEnabled(on, { ...this.captureOptions(), processor: this.processor ?? undefined });
+      this.refresh();
+    }).catch(e => this.set({ error: e instanceof Error ? e.message : "Could not update microphone" }));
+    return this.micQueue;
+  }
+
+  toggleMute() {
+    return this.setAudioState(!this.snap.muted, false);
+  }
+  toggleDeafen() {
+    return this.setAudioState(this.selfMuted, !this.snap.deafened);
+  }
+  private setAudioState(selfMuted: boolean, deafened: boolean) {
+    const muted = selfMuted || deafened;
+    playMuteSound(deafened !== this.snap.deafened ? deafened : muted);
+    this.selfMuted = selfMuted;
+    this.set({ muted, deafened });
+    this.savePrefs();
+    if (!muted) this.lastSpokeAt = Date.now();
     if (this.snap.status === "connected") {
-      sendToNode(this.snap.nodeId, "voice.self_state", { self_muted: nextMuted, self_deafened: nextDeafened });
+      sendToNode(this.snap.nodeId, "voice.self_state", { self_muted: muted, self_deafened: deafened });
     }
     this.applyAllOutputs();
-    await this.syncMic();
-  }
-  async toggleDeafen() {
-    if (this.snap.serverDeafened) {
-      this.set({ notice: "You are deafened by a server moderator" });
-      return;
-    }
-    const deafened = !this.snap.deafened;
-    this.set({ deafened, muted: deafened });
-    playMuteSound(deafened);
-    if (this.snap.status === "connected") {
-      sendToNode(this.snap.nodeId, "voice.self_state", { self_muted: deafened, self_deafened: deafened });
-    }
-    this.applyAllOutputs();
-    await this.syncMic();
+    return this.syncMic();
   }
   setPtt(down: boolean) {
     if (!getSettings().pttEnabled || this.snap.pttDown === down) return;
@@ -817,6 +839,7 @@ class VoiceEngine {
   }
 
   private applyAllOutputs() {
+    this.whisperHost.querySelectorAll("audio").forEach(el => { el.muted = this.snap.deafened || this.snap.serverDeafened; });
     for (const [id, list] of this.remoteNodes.entries()) {
       for (const n of list) this.applyNodeOutput(id, n);
     }
@@ -830,16 +853,7 @@ class VoiceEngine {
       if (lp.isScreenShareEnabled) {
         await lp.setScreenShareEnabled(false);
       } else {
-        const res = opts?.resolution ?? "1080p";
-        const fps = opts?.fps ?? 30;
-        const audio = opts?.audio ?? true;
-        const dims =
-          res === "720p"
-            ? { width: 1280, height: 720, frameRate: fps }
-            : res === "1080p"
-              ? { width: 1920, height: 1080, frameRate: fps }
-              : { width: 2560, height: 1440, frameRate: fps };
-        await lp.setScreenShareEnabled(true, { audio, resolution: dims });
+        await startScreenShare(lp, opts);
       }
     } catch (e) {
       this.set({ error: e instanceof Error ? e.message : "Screen share failed" });

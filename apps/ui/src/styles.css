@@ -477,6 +477,7 @@ a { color: var(--acc); }
 /* ---------- auth screens ---------- */
 .auth-page {
   height: 100%;
+  overflow-y: auto;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -766,6 +767,32 @@ a { color: var(--acc); }
   color: var(--txt-2);
   cursor: pointer;
 }
+.live-badge {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  padding: 3px 5px;
+  border: 0;
+  border-radius: 4px;
+  line-height: 1.1;
+  font-family: inherit;
+  font-size: 10px;
+  font-weight: 750;
+  letter-spacing: .04em;
+  color: #fff;
+  background: #c83345;
+}
+button.live-badge { cursor: pointer; }
+button.live-badge:hover { background: #e04051; }
+.ui-backdrop:has(.live-dialog, .network-title) { z-index: 76; }
+.dock-connection, .network-title { display: flex; gap: 6px; align-items: center; }
+.dock-connection .dock-info { min-width: 0; flex: 1; }
+.network-btn { flex: none; }
+.network-title { font-weight: 600; text-transform: capitalize; }
+.network-chart { width: 100%; background: var(--bg-input); border-radius: 8px; padding: 8px; }
+.network-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 12px; font-size: 13px; }
+.network-details dt { color: var(--txt-2); }
+.network-details dd { margin: 0; text-align: right; overflow-wrap: anywhere; font-variant-numeric: tabular-nums; }
 .vmember:hover { background: var(--bg-hover); color: var(--txt); }
 .vmember.speaking { color: var(--txt); font-weight: 500; }
 .vmember-flags { display: inline-flex; align-items: center; gap: 4px; margin-left: auto; flex: none; }

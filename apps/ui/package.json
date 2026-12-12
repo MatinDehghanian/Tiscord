@@ -7,6 +7,7 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "test:voice": "node --test tests/voice.test.mjs",
     "test:protocol": "node --test tests/protocol.test.mjs"
   },
   "dependencies": {

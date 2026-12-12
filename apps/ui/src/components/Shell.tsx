@@ -119,6 +119,8 @@ import {
   StreamPickerModal,
   WhisperModal,
 } from "./VoiceExtras";
+import { LiveBadge } from "./LiveBadge";
+import { NetworkStatus } from "./NetworkStatus";
 import { type VoiceModPayload, VoiceView } from "./VoiceView";
 import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select, Switch } from "./ui";
 
@@ -230,7 +232,7 @@ export function Shell({
   const [rename, setRename] = useState<RenameState>(null);
   const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
   const [pokeTarget, setPokeTarget] = useState<{ id: string; username: string; guildId?: string | null } | null>(null);
-  const [pwChannel, setPwChannel] = useState<Channel | null>(null);
+  const [pwChannel, setPwChannel] = useState<{ channel: Channel; watch?: string } | null>(null);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [whisperOpen, setWhisperOpen] = useState(false);
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
@@ -455,6 +457,30 @@ export function Shell({
     [guildId, loadFriends, loadGroups, loadInstancePolicy, loadGuilds, loadChannels, loadUnreads],
   );
 
+  // Inactive nodes stay connected, but their events never reach the active view's handlers.
+  useEffect(() => {
+    function notifyOtherNode(nodeId: string, from: string | null, title: string, body: string) {
+      if (nodeId === nodeManager.getActiveNodeId()) return;
+      const node = nodeManager.getNode(nodeId);
+      if (!node?.user || node.user.id === from || node.user.presence_status === "dnd") return;
+      if (!voice.getSnapshot().deafened) playMessageSound();
+      notifyDesktop(nodeManager.nodeDisplayName(node) + " · " + title, body);
+    }
+    const off = [
+      onAnyNode("friend.request", (_, id) => notifyOtherNode(id, null, "Friend request", "You received a new friend request")),
+      onAnyNode("dm.message", (m: DmMessage, id) => notifyOtherNode(id, m.sender_id, "Message from " + m.sender,
+        m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment")),
+      onAnyNode("group.message", (m: GroupMessage, id) => notifyOtherNode(id, m.author_id, "Group message from " + m.author,
+        m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment")),
+      onAnyNode("message", (m: Message, id) => {
+        if (id === nodeManager.getActiveNodeId() || m.encryption_version === 1) return;
+        const me = nodeManager.getNode(id)?.user;
+        if (me && mentionsUser(m.content, me.username)) notifyOtherNode(id, m.author_id, m.author + " mentioned you", m.content);
+      }),
+    ];
+    return () => off.forEach(unsubscribe => unsubscribe());
+  }, []);
+
   useEffect(
     () =>
       on("unread.ack", () => { void loadUnreads(); }),
@@ -494,7 +520,7 @@ export function Shell({
           prev.map((g) => (g.id === m.group_id ? { ...g, last_message_at: Math.max(g.last_message_at, m.created_at) } : g)),
         );
         if (m.author_id === user.id) return;
-        const viewing = section === "home" && homeTab === "group" && activeGroupId === m.group_id;
+        const viewing = !document.hidden && document.hasFocus() && section === "home" && homeTab === "group" && activeGroupId === m.group_id;
         if (viewing) {
           void ackGroup(m.group_id, m.id).catch(() => {});
           return;
@@ -1018,16 +1044,20 @@ export function Shell({
     void ackChannel(c.id).catch(() => {});
   }
 
-  function openVoice(c: Channel, password?: string) {
+  function openVoice(c: Channel, password?: string, watch?: string) {
     if (c.has_password && !password && !hasPerm(myPerms, PERM.ADMINISTRATOR)) {
-      setPwChannel(c);
+      setPwChannel({ channel: c, watch });
       return;
     }
     setSection("guild");
     setGuildView("voice");
     setSearchOpen(false);
     setMobileNav(false);
-    void voice.join(c, password, guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined, Boolean(guild?.is_encrypted));
+    const nodeId = guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
+    void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted)).then(() => {
+      const current = voice.getSnapshot();
+      if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch);
+    });
   }
 
   function openDm(peer: User) {
@@ -1840,7 +1870,7 @@ export function Shell({
 
   const renderVoiceChannel = (c: Channel) => {
     const inside = byChannel.get(c.id) ?? [];
-    const here = v.channel?.id === c.id && v.status !== "idle";
+    const here = v.channel?.id === c.id && v.nodeId === (guild?._nodeId ?? activeNodeId) && v.status !== "idle";
     const isAfk = guild?.afk_channel_id === c.id;
     const unread = unreadChannels[c.id] ?? 0;
     const mentions = mentionChannels[c.id] ?? 0;
@@ -2058,7 +2088,8 @@ export function Shell({
           </div>
         </div>
         {inside.map((p) => {
-          const speaking = v.peers.find((x) => x.identity === p.user_id)?.speaking;
+          const peer = here ? v.peers.find(x => x.identity === p.user_id) : undefined;
+          const speaking = peer?.speaking;
           const mem = members.find((x) => x.id === p.user_id);
           const isSelf = p.user_id === user.id;
           const localMuted = !isSelf && voice.isUserMuted(p.user_id);
@@ -2176,6 +2207,13 @@ export function Shell({
                 {p.username}
               </span>
               <span className="vmember-flags">
+                {(peer?.cameraOn ?? p.camera_on) && <span className="v-flag" title="Camera on"><Video size={14} aria-label="Camera on" /></span>}
+                {(peer?.sharing ?? p.sharing) && <LiveBadge name={p.username} watching={peer?.watching} join={here ? undefined : c.name}
+                  onWatch={isSelf ? undefined : enabled => {
+                    if (!here) return openVoice(c, undefined, p.user_id);
+                    voice.watch(enabled ? p.user_id : null);
+                    if (enabled) { setSection("guild"); setGuildView("voice"); setMobileNav(false); }
+                  }} />}
                 {p.priority && <Star size={11} className="v-badge-prio" fill="currentColor" />}
                 {srvMuted ? (
                   <span className="v-flag danger" title="Server Muted"><MicOff size={12} strokeWidth={2} /></span>
@@ -2400,6 +2438,7 @@ export function Shell({
         </div>
 
         <div className="rail-foot">
+          {v.status === "idle" && <NetworkStatus />}
           <div className="rail-sep" />
           <div className="rail-item">
             <button
@@ -2938,26 +2977,31 @@ export function Shell({
 
         {v.status !== "idle" && v.channel && (
           <div className="voice-dock">
-            <button type="button" className="dock-info" onClick={() => { setSection("guild"); setGuildView("voice"); }}>
-              <span className={"status-dot" + (v.status === "connected" ? " ok" : "")} />
-              <div className="dock-text">
-                <b>
-                  {v.serverDeafened
-                    ? "Server Deafened"
-                    : v.serverMuted
-                      ? "Server Muted"
-                      : v.status === "connected"
-                        ? v.e2eeActive
-                          ? "Voice Connected (PQ-E2EE)"
-                          : "Voice Connected"
-                        : "Connecting…"}
-                </b>
-                <small>
-                  {v.channel.name}
-                  {v.e2eeActive && v.e2eeEpoch ? ` · Epoch #${v.e2eeEpoch}` : ""}
-                </small>
-              </div>
-            </button>
+            <div className="dock-connection">
+              <NetworkStatus nodeId={v.nodeId} room={voice.getRoom()} />
+              <button type="button" className="dock-info" onClick={() => {
+                if (v.channel) selectGuild(v.channel.guild_id, v.nodeId ?? undefined);
+                setGuildView("voice");
+              }}>
+                <div className="dock-text">
+                  <b>
+                    {v.serverDeafened
+                      ? "Server Deafened"
+                      : v.serverMuted
+                        ? "Server Muted"
+                        : v.status === "connected"
+                          ? v.e2eeActive
+                            ? "Voice Connected (PQ-E2EE)"
+                            : "Voice Connected"
+                          : "Connecting…"}
+                  </b>
+                  <small>
+                    {v.channel.name}
+                    {v.e2eeActive && v.e2eeEpoch ? ` · Epoch #${v.e2eeEpoch}` : ""}
+                  </small>
+                </div>
+              </button>
+            </div>
             <div className="dock-btns">
               <Button
                 size="sm"
@@ -3661,9 +3705,9 @@ export function Shell({
         onClose={() => setWhisperOpen(false)}
       />
       <ChannelPasswordModal
-        channel={pwChannel}
+        channel={pwChannel?.channel ?? null}
         onClose={() => setPwChannel(null)}
-        onSubmit={(ch, pw) => openVoice(ch, pw)}
+        onSubmit={(ch, pw) => openVoice(ch, pw, pwChannel?.watch)}
       />
       <PokeSendModal target={pokeTarget} onClose={() => setPokeTarget(null)} />
       <PokeLayer

@@ -220,6 +220,8 @@ async fn reconcile_voice_join(s: &AppState, room_name: &str, channel_id: &str, u
         username,
         guild_id: guild_id.clone(),
         channel_id: channel_id.to_string(),
+        camera_on: false,
+        sharing: false,
         self_muted: false,
         self_deafened: false,
         server_muted: server_muted != 0,

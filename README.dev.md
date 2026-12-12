@@ -212,7 +212,7 @@ On Windows you also need the Visual Studio **C++ Build Tools** (MSVC linker).
 ```sh
 cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
 cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
-cd apps/ui && npm run build && npm run test:protocol
+cd apps/ui && npm run build && npm run test:voice && npm run test:protocol
 ```
 
 ---
@@ -226,6 +226,10 @@ These are the areas where feedback helps most:
 - [ ] **Key identity.** Download an encrypted identity backup, sign in on a new device with it, and complete device admission.
 - [ ] **Multi-node.** Add a second node in the Node Manager, use a cross-node invite (`CODE@host`), and take one node offline.
 - [ ] **Voice.** Push-to-talk, noise suppression, per-user volume, moving users by drag and drop, screen share, AFK move.
+- [ ] **Voice preferences.** Mute, deafen, restart and join another server or a direct call. Undeafening should preserve the earlier mute. Click the signal icon to inspect connection quality.
+- [ ] **Screen sharing.** Start a 5 FPS share with audio. Check that another participant hears one chime and sees LIVE beside the name. Picture and shared audio should start only after LIVE → Watch and stop together when viewing ends.
+- [ ] **Desktop settings.** Check Settings → Startup on an installed build. In Notifications, send a test alert and verify background DMs with the window hidden.
+- [ ] **Password recovery.** On a test account, save a code from Settings → Password. Log out and use Forgot password. Confirm the old password and used code no longer work.
 - [ ] **Group DMs and calls.** Create a group, add and remove members, start a group call.
 - [ ] **Bots and webhooks.** Post with a Discord-style webhook and with a GitHub webhook; use a bot token over REST and the gateway.
 - [ ] **Uploads.** 10 files at once, spoilers, large videos (seeking), and checking that EXIF/GPS metadata is stripped.

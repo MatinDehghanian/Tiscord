@@ -627,6 +627,8 @@ export interface VoiceMember {
   username: string;
   guild_id: string;
   channel_id: string;
+  camera_on?: boolean;
+  sharing?: boolean;
   self_muted?: boolean;
   self_deafened?: boolean;
   server_muted?: boolean;
