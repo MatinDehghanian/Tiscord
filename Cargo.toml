@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/server", "crates/remote", "crates/crypto", "apps/desktop/src-tauri"]
+members = ["crates/server", "crates/crypto"]
+exclude = ["apps/desktop"]
 
 [workspace.package]
 license = "AGPL-3.0-or-later"

@@ -390,10 +390,12 @@ mod tests {
         assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&alice), Value::Null).await.1, json!([]));
 
         let avatar_path = format!("/api/guilds/{guild_id}/me/avatar");
-        let png = include_bytes!("../../../apps/ui/public/favicon-32x32.png");
+        let mut png = Vec::new();
+        image::DynamicImage::new_rgb8(32, 32)
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png).unwrap();
         let upload = |token: &str| {
             let mut body = b"--avatar\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n".to_vec();
-            body.extend_from_slice(png);
+            body.extend_from_slice(&png);
             body.extend_from_slice(b"\r\n--avatar--\r\n");
             Request::builder().method("POST").uri(&avatar_path)
                 .header("authorization", format!("Bearer {token}"))

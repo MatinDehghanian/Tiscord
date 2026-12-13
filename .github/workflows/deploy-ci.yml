@@ -1,0 +1,22 @@
+name: Deployment checks
+on:
+  push:
+    branches: ["**"]
+    paths: &deployment
+      - install.sh
+      - deploy/docker-compose.yml
+      - deploy/.env.example
+      - apps/ui/publish-web.sh
+      - scripts/test-deploy.sh
+      - .github/workflows/deploy-ci.yml
+  pull_request:
+    paths: *deployment
+
+jobs:
+  deployment:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: bash scripts/test-deploy.sh
+      - working-directory: deploy
+        run: docker compose --env-file .env.example --profile tls config --quiet

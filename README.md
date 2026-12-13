@@ -14,20 +14,50 @@
   <p>
     <a href="#screenshots">Screenshots</a> &bull;
     <a href="#key-features">Key Features</a> &bull;
-    <a href="#quick-start-docker-compose">Quick Start</a> &bull;
+    <a href="#install-the-stable-release">Install</a> &bull;
+    <a href="#updates">Updates</a> &bull;
+    <a href="#quick-start-docker-compose">Manual Compose</a> &bull;
     <a href="#desktop-app-tauri-2">Desktop App</a> &bull;
     <a href="#ask-to-remote-desktop-security-rules">Remote Desktop</a> &bull;
     <a href="SECURITY.md">Security</a>
   </p>
 </div>
 
-> [!TIP]
-> **Want to test the newest features?** The `dev` branch has its own guide and a one-command installer:
-> see **[README.dev.md](README.dev.md)**.
->
-> ```sh
-> curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
-> ```
+## Install the stable release
+
+Use the **`main` branch** for a regular installation. For preview builds, follow the [`dev` guide](README.dev.md).
+
+1. **Prepare a Linux server.** Use an x86_64 or arm64 host with root or sudo access, Bash and curl. Allow TCP ports **80, 443 and 7881** and UDP ports **50000–50100** in your provider's firewall. The installer sets up Docker Compose, Tiscord, LiveKit and Caddy.
+2. **Connect over SSH** and run the stable installer on the server.
+
+   ```sh
+   curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/main/install.sh | sudo TISCORD_BRANCH=main bash
+   ```
+
+3. **Choose how to connect.** Press Enter for automatic HTTPS with an `sslip.io` address. For your own domain, first point two DNS A records such as `chat.example.com` and `lk.chat.example.com` at the server's public IPv4 address, then choose option 2. Use DNS-only records if you use Cloudflare.
+4. **Create the owner account.** Enter a username and password, or leave the password blank to generate one. Save the login and URL printed at the end. The installer stores the configuration in `/opt/tiscord/deploy/.env`.
+5. **Sign in.** Open the HTTPS URL in a browser or enter it in the [desktop client](https://github.com/MatinDehghanian/Tiscord/releases/latest). Run `sudo tiscord status` to check the services or `sudo tiscord logs tiscord` to investigate startup errors.
+
+## Updates
+
+**Already running the combined image?** Run `sudo tiscord backup` and then `sudo tiscord update` once. This installs the new commands and mounts the web volume while keeping your database, uploads and configuration. Manual Compose users can follow the [migration steps](#independent-client-and-server-updates).
+
+To update the server and its hosted web client together, run this on the server.
+
+```sh
+sudo tiscord update both
+```
+
+The installer pulls both images in parallel, prepares any necessary source builds, then checks the updated API before switching the web files. LiveKit and Caddy keep running. A server restart can briefly interrupt connections. Refresh the browser to load the new client.
+
+| Command | Scope |
+|---|---|
+| `sudo tiscord update both` | Server and hosted web client |
+| `sudo tiscord update web` | Web client only, leaving the server running |
+| `sudo tiscord update server` | API and WebSocket server only |
+| `sudo tiscord update` or `sudo tiscord update all` | Full installation, including LiveKit, Caddy when enabled, and the management command |
+
+Updates follow the installed branch. Each desktop user can update separately through **Settings → Updates**.
 
 <p align="center">
   <img src="docs/screenshots/dark-workspace.png" alt="Tiscord Dark Theme — Default Squad Hub Server" width="100%" />
@@ -133,22 +163,47 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 ## Quick Start (Docker Compose)
 
+For a manual installation on Linux, clone the stable branch and prepare the configuration.
+
 ```sh
-cd deploy
+git clone --branch main --depth 1 https://github.com/MatinDehghanian/Tiscord.git
+cd Tiscord/deploy
 cp .env.example .env
-# Edit deploy/.env and set TISCORD_JWT_SECRET and LIVEKIT_API_SECRET
-# (Update matching key/secret in deploy/livekit.yaml)
-docker compose up -d --build
-# Open http://localhost:8080
 ```
+
+Generate two different secrets by running `openssl rand -hex 32` twice. Set `TISCORD_JWT_SECRET` and `LIVEKIT_API_SECRET` in `.env`. In `livekit.yaml`, set the value under `keys.devkey` to the same LiveKit secret. If you change `LIVEKIT_API_KEY`, also change the key name and `webhook.api_key`. For a public installation, configure [HTTPS](#production-https--wss-automatic-lets-encrypt-via-caddy) before starting.
+
+```sh
+docker compose up -d --build
+docker compose ps
+```
+
+For local testing, open `http://localhost:8080`. The first registered account becomes the owner unless you configured an owner account in advance.
+
+### Independent client and server updates
+
+The desktop app and web client share a client version. The Rust API and WebSocket server has its own version. Open **Network Nodes** to see the client version and the version reported by each server.
+
+Compose runs the `web` container once to publish a complete UI bundle to a shared volume. The `tiscord` server reads that volume at `/srv/web/current`. The website, API and WebSocket keep the same public address. The server image alone provides the API and WebSocket. A standalone server can also serve a separately built UI through `TISCORD_WEB_DIR`.
+
+**Manual migration from the combined image** — back up your data, update the existing checkout and run `docker compose up -d --build` once in the same `deploy/` directory. Keep the existing Compose project name so the database and uploads stay on the same volume. Include `--profile tls` if you use bundled Caddy.
+
+| What to update | Installer command | Manual Compose with prebuilt images, from `deploy/` |
+|---|---|---|
+| Server and hosted web client | `sudo tiscord update both` | `docker compose pull tiscord web && docker compose up -d --no-deps tiscord && docker compose run --rm --no-deps web` |
+| Web client, keeping voice and chat connected | `sudo tiscord update web` | `docker compose pull web && docker compose run --rm --no-deps web` |
+| API and WebSocket server | `sudo tiscord update server` | `docker compose pull tiscord && docker compose up -d --no-deps tiscord` |
+| Desktop client | Settings → Updates | Download the desktop installer from GitHub Releases |
+
+Use `docker compose build web` or `docker compose build tiscord` in place of the corresponding pull for source builds. Refresh the browser to load a new web client. See [Independent releases](CONTRIBUTING.md#independent-releases) for tags and version management.
 
 ### Production HTTPS / WSS (Automatic Let's Encrypt via Caddy)
 Browsers only expose microphone and screen capture over `https://` or `localhost`. For real servers:
-1. Set `TISCORD_DOMAIN`, `LIVEKIT_DOMAIN`, `LIVEKIT_URL=wss://<LIVEKIT_DOMAIN>`, and strong secrets in `deploy/.env`.
-2. Start with the TLS profile:
+1. Point both DNS records at the host and allow the [installation ports](#install-the-stable-release).
+2. Set `TISCORD_DOMAIN=chat.example.com`, `LIVEKIT_DOMAIN=lk.chat.example.com` and `LIVEKIT_URL=wss://lk.chat.example.com` in `deploy/.env`, substituting your actual domains.
+3. Start with the TLS profile from the `deploy/` directory.
 
 ```sh
-cd deploy
 docker compose --profile tls up -d --build
 ```
 
@@ -172,6 +227,8 @@ The node creates and stores its VAPID key in SQLite. Keep that database when upd
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key (must match `livekit.yaml`) |
 | `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
 | `TISCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
+| `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:main` | Compose server image |
+| `TISCORD_WEB_IMAGE` | `ghcr.io/matindehghanian/tiscord-web:main` | Compose web client image |
 | `TISCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
 | `TISCORD_NODE_NAME` | *(unset)* | Optional override. Leave empty to retain the label saved in Security & Limits. |
 | `TISCORD_PUBLIC_URL` | *(see below)* | Comma-separated trusted origins for key sign-in and device linking, including the scheme and any non-default port. |
@@ -233,8 +290,10 @@ Enter your server URL on the login screen. On macOS, grant Screen Recording and 
 
 ```sh
 # Backend, PQ-E2EE crypto core, remote policy & desktop tests + strict Clippy
-cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
-cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
+cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-remote --all-targets -- -D warnings
 
 # Build the local server for the two-account client protocol test
 cargo build -p tiscord-server

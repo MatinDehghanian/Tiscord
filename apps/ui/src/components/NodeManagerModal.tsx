@@ -14,6 +14,7 @@ import {
 } from "lucide-react";
 import { useState } from "react";
 
+import { version as clientVersion } from "../../package.json";
 import { type AuthResult, nodeApi } from "../lib/api";
 import {
   countryDisplayName,
@@ -186,10 +187,10 @@ export function NodeManagerModal({
   return (
     <Modal open={open} onClose={onClose} title="Network Nodes (Multi-Region)" size="md">
       <div className="modal-stack">
-        <p className="set-hint">
-          Connect multiple independent Tiscord nodes (e.g. Iran + Germany). Each node operates autonomously with zero
-          single point of failure — if one region goes offline, your other nodes keep working seamlessly.
-        </p>
+        <div className="node-card-title">
+          <strong>Client v{clientVersion}</strong>
+          <span className="set-hint">Each node runs its own server version.</span>
+        </div>
 
         <Segmented
           block
@@ -223,7 +224,7 @@ export function NodeManagerModal({
                       <span className={`node-dot ${n.status}`} title={n.status} />
                       {n.countryCode && <span className="node-cc-pill">{n.countryCode}</span>}
                       <strong>{nodeManager.nodeDisplayName(n)}</strong>
-                      <span className="node-tag" title="Server version">{nodeManager.nodeVersionLabel(n)}</span>
+                      <span className="node-tag">Server {nodeManager.nodeVersionLabel(n)}</span>
                       {isActive && <span className="node-tag primary">Active</span>}
                       {supportsPq && (
                         <span className="node-tag pq" title="Supports Post-Quantum E2EE (X-Wing ML-KEM-768)">

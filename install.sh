@@ -23,7 +23,8 @@
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
 #    TISCORD_ADMIN_USER    first owner account                 (default: admin)
 #    TISCORD_ADMIN_PASS    owner password                      (default: random)
-#    TISCORD_IMAGE         prebuilt Docker image               (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
+#    TISCORD_IMAGE         server image                        (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
+#    TISCORD_WEB_IMAGE     web client image                    (default: <GHCR_MIRROR>/matindehghanian/tiscord-web:<branch>)
 #    GHCR_MIRROR           GitHub registry host or mirror      (default: ghcr.io; Iran: ghcr-mirror.liara.ir or focker.ir/ghcr.io)
 #    TISCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
@@ -42,8 +43,7 @@ LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
 TISCORD_ADMIN_USER="${TISCORD_ADMIN_USER:-}"
 TISCORD_ADMIN_PASS="${TISCORD_ADMIN_PASS:-}"
 GHCR_MIRROR="${GHCR_MIRROR:-}"; GHCR_MIRROR="${GHCR_MIRROR#https://}"; GHCR_MIRROR="${GHCR_MIRROR#http://}"; GHCR_MIRROR="${GHCR_MIRROR%/}"
-TISCORD_IMAGE_EXPLICIT=0; [ -n "${TISCORD_IMAGE:-}" ] && TISCORD_IMAGE_EXPLICIT=1
-TISCORD_IMAGE="${TISCORD_IMAGE:-${GHCR_MIRROR:-ghcr.io}/matindehghanian/tiscord:${TISCORD_BRANCH}}"
+TISCORD_UPDATE="${TISCORD_UPDATE:-all}"
 TISCORD_BUILD_LOCAL="${TISCORD_BUILD_LOCAL:-0}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 TISCORD_SKIP_SWAP="${TISCORD_SKIP_SWAP:-0}"
@@ -261,6 +261,37 @@ resolve_ip() { (getent ahostsv4 "$1" 2>/dev/null || true) | awk 'NR==1 {print $1
 
 env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
 
+# Follow the deployment branch for managed tags. Preserve custom images and version pins.
+configure_images() {
+  local registry="${GHCR_MIRROR:-ghcr.io}" saved key repo image
+  saved="$(env_get TISCORD_IMAGE)"
+  if [ -z "$GHCR_MIRROR" ] && [[ "$saved" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
+    registry="${BASH_REMATCH[1]}"
+  fi
+  for key in TISCORD_IMAGE TISCORD_WEB_IMAGE; do
+    repo=matindehghanian/tiscord
+    if [ "$key" = TISCORD_WEB_IMAGE ]; then repo=matindehghanian/tiscord-web; fi
+    saved="$(env_get "$key")"
+    image="${!key:-}"
+    if [ -z "$image" ]; then
+      case "$saved" in
+        "") image="$registry/$repo:$TISCORD_BRANCH" ;;
+        */"$repo":main|*/"$repo":dev) image="${GHCR_MIRROR:-${saved%/$repo:*}}/$repo:$TISCORD_BRANCH" ;;
+        *) image="$saved" ;;
+      esac
+    fi
+    printf -v "$key" '%s' "$image"
+    if [ "$FRESH" = 0 ] && [ "$saved" != "$image" ]; then
+      if grep -q "^$key=" "$DEPLOY/.env"; then
+        sed -i "s|^$key=.*|$key=$image|" "$DEPLOY/.env"
+      else
+        printf '\n%s=%s\n' "$key" "$image" >> "$DEPLOY/.env"
+      fi
+      ok "$key set to $image"
+    fi
+  done
+}
+
 configure_port() {
   local saved_port="${1:-8080}"
   TISCORD_PORT="${TISCORD_PORT:-$saved_port}"
@@ -280,26 +311,8 @@ configure() {
     TISCORD_ADMIN_USER="$(env_get TISCORD_ADMIN_USER)"
     TISCORD_ADMIN_PASS="$(env_get TISCORD_ADMIN_PASS)"
     PUBLIC_IP="$(env_get TISCORD_SERVER_IP)"
-    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main),
-    # preserving a previously chosen GHCR mirror unless a new one / an explicit image is given.
-    local saved_image
-    saved_image="$(env_get TISCORD_IMAGE)"
-    if [ "$TISCORD_IMAGE_EXPLICIT" != 1 ] && [ -z "$GHCR_MIRROR" ] &&
-      [[ "$saved_image" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
-      TISCORD_IMAGE="${BASH_REMATCH[1]}/matindehghanian/tiscord:${TISCORD_BRANCH}"
-    fi
-    if [ -z "$saved_image" ]; then
-      printf '\nTISCORD_IMAGE=%s\n' "$TISCORD_IMAGE" >> "$DEPLOY/.env"
-      ok "Image set to ${TISCORD_IMAGE}"
-    elif [ "$saved_image" != "$TISCORD_IMAGE" ]; then
-      if [[ "$saved_image" =~ /matindehghanian/tiscord:[^:/]+$ ]] || [ "$TISCORD_IMAGE_EXPLICIT" = 1 ] || [ -n "$GHCR_MIRROR" ]; then
-        sed -i "s|^TISCORD_IMAGE=.*|TISCORD_IMAGE=${TISCORD_IMAGE}|" "$DEPLOY/.env"
-        ok "Switched image ${saved_image} → ${TISCORD_IMAGE}"
-      else
-        TISCORD_IMAGE="$saved_image"
-        ok "Keeping custom image ${TISCORD_IMAGE}"
-      fi
-    fi
+    FRESH=0
+    configure_images
     local saved_port
     saved_port="$(env_get TISCORD_PORT)"
     configure_port "$saved_port"
@@ -314,10 +327,10 @@ configure() {
         sed -i "s|^TISCORD_PUBLIC_URL=.*|TISCORD_PUBLIC_URL=http://${PUBLIC_IP}:${TISCORD_PORT}|" "$DEPLOY/.env"
       fi
     fi
-    FRESH=0
     return 0
   fi
   FRESH=1
+  configure_images
   configure_port
 
   PUBLIC_IP="$(public_ip)"
@@ -384,6 +397,7 @@ TISCORD_MODE=${TISCORD_MODE}
 TISCORD_PORT=${TISCORD_PORT}
 COMPOSE_PROFILES=${profiles}
 TISCORD_IMAGE=${TISCORD_IMAGE}
+TISCORD_WEB_IMAGE=${TISCORD_WEB_IMAGE}
 TISCORD_SERVER_IP=${PUBLIC_IP}
 
 TISCORD_JWT_SECRET=$(rand_hex 32)
@@ -488,8 +502,8 @@ open_firewall() {
 }
 
 # ---------------------------------------------------------------- management
-install_cli() {
-  cat > /usr/local/bin/tiscord <<EOF
+render_cli() {
+  cat <<EOF
 #!/usr/bin/env bash
 # Tiscord management helper (installed by install.sh)
 set -euo pipefail
@@ -502,7 +516,7 @@ case "\${1:-help}" in
   stop)     docker compose stop ;;
   start)    docker compose up -d ;;
   update)   curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)/install.sh" \\
-              | TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" TISCORD_YES=1 bash ;;
+              | TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" TISCORD_UPDATE="\${2:-all}" TISCORD_YES=1 bash ;;
   backup)   out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
             docker compose stop tiscord
             docker run --rm -v deploy_tiscord-data:/data -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
@@ -517,10 +531,13 @@ case "\${1:-help}" in
   *) cat <<'H'
 Usage: tiscord <command>
   status      show containers
-  logs [svc]  follow logs (svc: tiscord | livekit | caddy)
+  logs [svc]  follow logs (svc: tiscord | web | livekit | caddy)
   restart     apply .env changes / restart everything
   start|stop  start or stop the stack
-  update      pull the latest code from the same branch and rebuild
+  update         refresh the full stack and installer (same as update all)
+  update both    update the server and web client together, keeping LiveKit and Caddy running
+  update web     replace the web client without restarting the server
+  update server  update only the API and WebSocket server
   backup      archive the database + uploads
   info        print URL and owner login
   uninstall   remove everything (asks first)
@@ -528,32 +545,84 @@ H
   ;;
 esac
 EOF
+}
+
+install_cli() {
+  render_cli > /usr/local/bin/tiscord
   chmod 755 /usr/local/bin/tiscord
   ok "Installed the 'tiscord' command (try: tiscord help)"
 }
 
 # --------------------------------------------------------------------- start
+prepare_images() {
+  local service key image i
+  local -a services=("$@") pulls=() builds=()
+  if [ "$TISCORD_BUILD_LOCAL" != 1 ]; then
+    # Fetch both images in parallel. Keep local builds sequential on small hosts.
+    for service in "${services[@]}"; do
+      docker compose pull "$service" &
+      pulls+=("$!")
+    done
+    for i in "${!pulls[@]}"; do
+      if ! wait "${pulls[$i]}"; then builds+=("${services[$i]}"); fi
+    done
+  else
+    builds=("${services[@]}")
+  fi
+  for service in "${builds[@]}"; do
+    key=TISCORD_IMAGE
+    if [ "$service" = web ]; then key=TISCORD_WEB_IMAGE; fi
+    image="${!key:-$(env_get "$key")}"
+    if [ -n "$image" ] && [[ "$image" != *":$TISCORD_BRANCH" ]]; then
+      die "Refusing to replace a pinned image ($image) with a branch build."
+    fi
+    step "Building $service from source"
+    docker compose build "$service" || die "Could not build $service."
+  done
+}
+
+update_component() {
+  cd "$DEPLOY"
+  local -a services=()
+  if [ "$TISCORD_UPDATE" != web ]; then
+    configure_port "$(env_get TISCORD_PORT)"
+    services+=(tiscord)
+  fi
+  if [ "$TISCORD_UPDATE" != server ]; then services+=(web); fi
+  prepare_images "${services[@]}"
+
+  # Keep the existing web bundle live until the updated API is ready.
+  if [ "$TISCORD_UPDATE" != web ]; then
+    docker compose up -d --no-build --no-deps tiscord
+    wait_for_server
+    ok "Server updated"
+  fi
+  if [ "$TISCORD_UPDATE" != server ]; then
+    docker compose run --rm --no-deps web
+    ok "Web client updated"
+  fi
+}
+
 start_stack() {
   cd "$DEPLOY"
-  if [ "$TISCORD_BUILD_LOCAL" != "1" ]; then
-    step "Pulling prebuilt images (${TISCORD_IMAGE})"
-    if docker compose pull 2>/dev/null; then
-      ok "Prebuilt images downloaded"
-      docker compose up -d --no-build --remove-orphans \
-        || die "docker compose failed to start."
-    else
-      warn "Prebuilt image not available yet — falling back to building from source (~5-15 minutes)."
-      docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-      docker compose up -d --build --remove-orphans \
-        || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
-    fi
-  else
-    step "Building and starting Tiscord from source (~5-15 minutes)"
-    docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-    docker compose up -d --build --remove-orphans \
-      || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
-  fi
+  step "Preparing server ($TISCORD_IMAGE) and web client ($TISCORD_WEB_IMAGE)"
+  prepare_images tiscord web
+  docker compose pull --quiet --ignore-buildable 2>/dev/null || true
+  docker compose up -d --no-build --remove-orphans || die "docker compose failed to start."
 
+  wait_for_server
+  if [ "$TISCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
+    info "Waiting for the HTTPS certificate for $TISCORD_DOMAIN…"
+    local attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+      curl -fsS -o /dev/null --max-time 5 "https://$TISCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
+      sleep 4
+    done
+    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  tiscord logs caddy"
+  fi
+}
+
+wait_for_server() {
   info "Waiting for the server to come up…"
   local attempt
   for ((attempt = 1; attempt <= 90; attempt++)); do
@@ -564,15 +633,6 @@ start_stack() {
   done
   (( attempt <= 90 )) || die "Tiscord did not start on :${TISCORD_PORT}. Check:  tiscord logs tiscord"
   ok "Tiscord is responding on :${TISCORD_PORT}"
-
-  if [ "$TISCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
-    info "Waiting for the HTTPS certificate for $TISCORD_DOMAIN…"
-    for ((attempt = 1; attempt <= 30; attempt++)); do
-      curl -fsS -o /dev/null --max-time 5 "https://$TISCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
-      sleep 4
-    done
-    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  tiscord logs caddy"
-  fi
 }
 
 summary() {
@@ -591,11 +651,20 @@ summary() {
   fi
   printf '    Desktop app: enter %s as the server URL on the login screen\n' "$url"
   [ "$TISCORD_MODE" = http ] && warn "HTTP mode: voice/screen-share only work from http://localhost. Re-run with TISCORD_MODE=tls for real use."
-  printf '\n    Manage:  tiscord status | logs | update | backup | restart | uninstall\n\n'
+  printf '\n    Manage:  tiscord status | logs | update [both|web|server|all] | backup | restart | uninstall\n\n'
 }
 
 main() {
   printf '%s%s  Tiscord ez-mode installer  %s(branch: %s)\n' "$C_BOLD" "$C_C" "$C_0" "$TISCORD_BRANCH"
+  case "$TISCORD_UPDATE" in
+    web|server|both)
+      [ -f "$TISCORD_DIR/deploy/.env" ] || die "Run the full installer first."
+      fetch_code
+      update_component
+      return ;;
+    all) ;;
+    *) die "Use tiscord update [both|web|server|all]" ;;
+  esac
   preflight
   install_base
   ensure_swap
