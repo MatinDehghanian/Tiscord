@@ -341,11 +341,8 @@ class CallEngine {
     if (s.pttEnabled !== previous.pttEnabled || s.pttKey !== previous.pttKey) void this.syncMic();
     if (s.outputDeviceId !== previous.outputDeviceId) await room.switchActiveDevice("audiooutput", s.outputDeviceId);
     if (!micSettingsChanged(s, previous)) return;
-    const applying = this.micQueue.then(async () => {
-      if (room === this.room) await applyMicSettings(room.localParticipant, getSettings());
-    });
-    this.micQueue = applying.catch(() => {});
-    await applying;
+    await this.micQueue;
+    if (room === this.room) await applyMicSettings(room.localParticipant, getSettings());
   }
 
   private micEnabled() {

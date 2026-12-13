@@ -915,14 +915,13 @@ class VoiceEngine {
     if (!room) return;
     if (ptt) void this.syncMic();
     if (!micSettingsChanged(s, previous)) return;
-    const applying = this.micQueue.then(async () => {
-      if (room !== this.room) return;
-      const whisperRoom = this.whisperSendRoom;
-      if (whisperRoom) await applyMicSettings(whisperRoom.localParticipant, getSettings());
-      if (room === this.room) await applyMicSettings(room.localParticipant, getSettings());
-    });
-    this.micQueue = applying.catch(() => {});
-    await applying;
+    await this.micQueue;
+    if (room !== this.room) return;
+    const whisperRoom = this.whisperSendRoom;
+    await Promise.all([
+      applyMicSettings(room.localParticipant, getSettings()),
+      whisperRoom && applyMicSettings(whisperRoom.localParticipant, getSettings()),
+    ]);
   }
 
   // ---- personal output controls (0-200% boost + personal mute + Priority Speaker & Whisper ducking) ----

@@ -10,6 +10,10 @@ class SonoraProcessor extends AudioWorkletProcessor {
     this.bufferStart = sonora_init(denoise, gain, echo, delayMs);
     this.echo = echo;
     this.offset = 0;
+    this.destroyed = false;
+    this.port.onmessage = ({ data }) => {
+      if (data === "destroy") this.destroyed = true;
+    };
     this.refreshBuffers();
   }
 
@@ -24,6 +28,7 @@ class SonoraProcessor extends AudioWorkletProcessor {
   }
 
   process(inputs, outputs) {
+    if (this.destroyed) return false;
     const input = inputs[0][0];
     const render = inputs[1]?.[0];
     const output = outputs[0][0];

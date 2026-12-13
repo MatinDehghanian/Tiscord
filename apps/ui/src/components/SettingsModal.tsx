@@ -698,43 +698,48 @@ export function SettingsModal({
               <SettingRow title="Microphone test">
                 <MicMeter deviceId={s.inputDeviceId} />
               </SettingRow>
-              <SettingRow title="Noise suppression" hint="Reduces background noise picked up by your mic.">
-                <Select
-                  aria-label="Noise suppression"
-                  items={[
-                    { value: "off", label: "Off" },
-                    { value: "standard", label: "Built-in" },
-                    { value: "strong", label: "RNNoise" },
-                    { value: "sonora", label: "Sonora" },
-                  ]}
-                  value={s.noiseSuppression}
-                  onValueChange={(v) => updateSettings({ noiseSuppression: v as NoiseMode })}
-                />
-              </SettingRow>
-              <SettingRow title="Echo cancellation" hint="Reduces call audio picked up by your mic.">
-                <Select
-                  aria-label="Echo cancellation"
-                  items={[
-                    { value: "off", label: "Off" },
-                    { value: "built-in", label: "Built-in" },
-                    { value: "sonora", label: "Sonora (AEC3)" },
-                  ]}
-                  value={s.echoCancellation}
-                  onValueChange={(v) => updateSettings({ echoCancellation: v as AudioEffectMode })}
-                />
-              </SettingRow>
-              <SettingRow title="Automatic gain control" hint="Balances your speaking volume automatically.">
-                <Select
-                  aria-label="Automatic gain control"
-                  items={[
-                    { value: "off", label: "Off" },
-                    { value: "built-in", label: "Built-in" },
-                    { value: "sonora", label: "Sonora (AGC2)" },
-                  ]}
-                  value={s.autoGainControl}
-                  onValueChange={(v) => updateSettings({ autoGainControl: v as AudioEffectMode })}
-                />
-              </SettingRow>
+              <div className="mic-effects">
+                <SettingRow title="Noise suppression" hint="Reduces keyboard clicks and fan noise.">
+                  <Segmented
+                    block
+                    aria-label="Noise suppression"
+                    items={[
+                      { value: "off", label: "Off" },
+                      { value: "standard", label: "Built-in" },
+                      { value: "strong", label: "RNNoise" },
+                      { value: "sonora", label: "Sonora" },
+                    ]}
+                    value={s.noiseSuppression}
+                    onValueChange={(v) => updateSettings({ noiseSuppression: v as NoiseMode })}
+                  />
+                </SettingRow>
+                <SettingRow title="Echo cancellation" hint="Reduces echo when you use speakers.">
+                  <Segmented
+                    block
+                    aria-label="Echo cancellation"
+                    items={[
+                      { value: "off", label: "Off" },
+                      { value: "built-in", label: "Built-in" },
+                      { value: "sonora", label: "Sonora (AEC3)" },
+                    ]}
+                    value={s.echoCancellation}
+                    onValueChange={(v) => updateSettings({ echoCancellation: v as AudioEffectMode })}
+                  />
+                </SettingRow>
+                <SettingRow title="Automatic gain control" hint="Keeps your voice at a steady volume.">
+                  <Segmented
+                    block
+                    aria-label="Automatic gain control"
+                    items={[
+                      { value: "off", label: "Off" },
+                      { value: "built-in", label: "Built-in" },
+                      { value: "sonora", label: "Sonora (AGC2)" },
+                    ]}
+                    value={s.autoGainControl}
+                    onValueChange={(v) => updateSettings({ autoGainControl: v as AudioEffectMode })}
+                  />
+                </SettingRow>
+              </div>
               <SettingRow title="Voice gate sensitivity" hint={s.sensitivity === 0 ? "Off — mic stays open" : "Mic opens only above this threshold"} value={s.sensitivity === 0 ? "Off" : `${s.sensitivity}%`}>
                 <Slider aria-label="Input sensitivity" min={0} max={100} value={s.sensitivity} onValueChange={(v) => updateSettings({ sensitivity: v })} />
               </SettingRow>

@@ -6,7 +6,7 @@ import {
   RnnoiseWorkletNode,
   loadRnnoise,
 } from "@sapphi-red/web-noise-suppressor";
-import noiseGateWorklet from "@sapphi-red/web-noise-suppressor/noiseGateWorklet.js?url";
+import noiseGateWorklet from "@sapphi-red/web-noise-suppressor/noiseGateWorklet.js?url&no-inline";
 import rnnoiseWorklet from "@sapphi-red/web-noise-suppressor/rnnoiseWorklet.js?url";
 import rnnoiseWasm from "@sapphi-red/web-noise-suppressor/rnnoise.wasm?url";
 import rnnoiseSimdWasm from "@sapphi-red/web-noise-suppressor/rnnoise_simd.wasm?url";
@@ -122,7 +122,10 @@ function disconnectWorklets(worklets: AudioWorkletNode[]) {
   for (const worklet of worklets) {
     worklet.disconnect();
     if (worklet instanceof RnnoiseWorkletNode) worklet.destroy();
-    else worklet.port.close();
+    else {
+      if (!(worklet instanceof NoiseGateWorkletNode)) worklet.port.postMessage("destroy");
+      worklet.port.close();
+    }
   }
 }
 
@@ -136,6 +139,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private input?: MediaStreamTrack;
   private chain: MicChain;
   private capture: ReturnType<typeof micCaptureOptions>;
+  private settingsQueue = Promise.resolve();
   private building: Promise<void> = Promise.resolve();
   private rebuildTimer?: number;
 
@@ -164,6 +168,8 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   }
 
   async restart(opts: AudioProcessorOptions) {
+    // LiveKit restores the mute state only after the new input has been connected.
+    if (opts.localTrack?.isMuted) opts.track.enabled = false;
     this.input = opts.track;
     await this.build();
   }
@@ -181,7 +187,14 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     if (ctx && ctx !== this.playback?.context) await ctx.close().catch(() => {});
   }
 
-  async applySettings(track: LocalAudioTrack, settings: Settings) {
+  applySettings(track: LocalAudioTrack, settings: Settings) {
+    // Serialize device changes on this processor without blocking mute or PTT on asset loads.
+    const applying = this.settingsQueue.then(() => this.updateSettings(track, settings));
+    this.settingsQueue = applying.catch(() => {});
+    return applying;
+  }
+
+  private async updateSettings(track: LocalAudioTrack, settings: Settings) {
     const next = chainFor(settings);
     const capture = micCaptureOptions(settings);
     if (this.capture.deviceId === capture.deviceId && this.capture.echoCancellation === capture.echoCancellation &&
@@ -219,12 +232,19 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
 
   // Volume is instant. Debounce gate changes during slider drags.
   private async configure(next: MicChain) {
+    const previous = this.chain;
     this.setChain(next);
     if (!this.input) return;
     if (next.denoise !== this.graph?.denoise || next.sonoraEcho !== this.graph?.sonoraEcho ||
         next.sonoraGain !== this.graph?.sonoraGain) {
       window.clearTimeout(this.rebuildTimer);
-      await this.build();
+      try {
+        await this.build();
+      } catch (error) {
+        // A later device restart must use the working effects, even if the new module is still unavailable.
+        this.chain = { ...previous, gain: next.gain };
+        throw error;
+      }
       return;
     }
     if (next.gateDb !== this.graph?.gateDb) {

@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import { readFile } from "node:fs/promises";
 import { runInNewContext } from "node:vm";
-import { Room, RoomEvent, Track } from "livekit-client";
+import { LocalAudioTrack, Room, RoomEvent, Track } from "livekit-client";
 import { createServer } from "vite";
 
 const saved = new Map();
@@ -95,6 +95,36 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
   }
 });
 
+test("a failed effect load preserves the previous chain when a muted mic restarts", async t => {
+  const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
+  const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const settings = { ...getSettings(), noiseSuppression: "off", echoCancellation: "off" };
+  const inputs = [];
+  const context = {
+    audioWorklet: { async addModule() { throw new Error("module unavailable"); } },
+    createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [{ stop() {} }] } }),
+    createMediaStreamSource(stream) { inputs.push(stream.input.enabled); return new TestAudioNode(); },
+    createGain: () => Object.assign(new TestAudioNode(), { gain: {} }),
+    resume: async () => {},
+  };
+  const processor = new MicProcessor(settings, { context, mix: new TestAudioNode() });
+  const mediaStream = globalThis.MediaStream;
+  globalThis.MediaStream = class { constructor([input]) { this.input = input; } };
+  t.mock.method(globalThis, "fetch", async () => new Response(await readFile(new URL("../sonora-wasm/sonora.wasm", import.meta.url))));
+  try {
+    await processor.init({ track: { enabled: true } });
+    await assert.rejects(processor.applySettings(null, { ...settings, noiseSuppression: "sonora" }), /module unavailable/);
+    await processor.restart({ track: { enabled: true }, localTrack: { isMuted: true } });
+    assert.deepEqual(inputs, [true, false]);
+    const restartTrack = t.mock.fn(async () => {});
+    await processor.applySettings({ restartTrack }, { ...settings, inputDeviceId: "replacement" });
+    assert.equal(restartTrack.mock.callCount(), 1);
+  } finally {
+    globalThis.MediaStream = mediaStream;
+    await processor.destroy();
+  }
+});
+
 test("Sonora processes gain, noise, and echo independently of browser DSP", async () => {
   const { micCaptureOptions } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
@@ -114,12 +144,16 @@ test("Sonora processes gain, noise, and echo independently of browser DSP", asyn
   const module = await WebAssembly.compile(wasm);
   let Processor;
   runInNewContext(worklet, {
-    AudioWorkletProcessor: class {},
+    AudioWorkletProcessor: class { port = {}; },
     registerProcessor: (name, ctor) => {
       assert.equal(name, "tiscord-sonora");
       Processor = ctor;
     },
   });
+
+  const retired = new Processor({ processorOptions: { module, echo: true } });
+  retired.port.onmessage({ data: "destroy" });
+  assert.equal(retired.process([[], []], [[new Float32Array(128)]]), false);
 
   function rms(options, sample, reference, frames = 300) {
     const processor = new Processor({ processorOptions: { module, ...options } });
@@ -260,6 +294,48 @@ test("direct calls apply peer mute, live volume and push-to-talk", async () => {
     voice.setUserMuted("peer", false);
     callEngine.outputs.clear();
     callEngine.set({ active: null });
+  }
+});
+
+test("muting a channel or call does not wait for a pending microphone effect", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const { callEngine } = await vite.ssrLoadModule("/src/lib/call.ts");
+  const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
+  for (const [engine, state, mute] of [
+    [voice, { status: "connected", muted: false, deafened: false }, { muted: true }],
+    [callEngine, { active: { muted: false, deafened: false } }, { active: { muted: true, deafened: false } }],
+  ]) {
+    const previous = engine.getSnapshot();
+    const loading = Promise.withResolvers();
+    const started = Promise.withResolvers();
+    const processor = new MicProcessor(getSettings());
+    processor.applySettings = () => { started.resolve(); return loading.promise; };
+    const track = Object.create(LocalAudioTrack.prototype);
+    track.getProcessor = () => processor;
+    const participant = {
+      isMicrophoneEnabled: true,
+      getTrackPublication: () => ({ track }),
+      async setMicrophoneEnabled(on) { this.isMicrophoneEnabled = on; },
+    };
+    t.mock.method(engine, "refresh", () => {});
+    engine.room = { localParticipant: participant };
+    if (engine === callEngine) engine.connected = true;
+    engine.set(state);
+    const applying = engine.applySettings({ ...getSettings(), inputVolume: 0 });
+    await started.promise;
+    engine.set(mute);
+    const muting = engine.syncMic();
+    try {
+      await new Promise(resolve => setImmediate(resolve));
+      assert.equal(participant.isMicrophoneEnabled, false);
+    } finally {
+      loading.resolve();
+      await Promise.all([applying, muting]);
+      engine.room = null;
+      if (engine === callEngine) engine.connected = false;
+      engine.set(previous);
+    }
   }
 });
 
