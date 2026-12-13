@@ -57,7 +57,7 @@ For the [stable installation](README.md#install-the-stable-release), use `main`.
 curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo TISCORD_BRANCH=dev bash
 ```
 
-That's it. The installer will:
+Choose **Standalone Server** for the steps below. See [deployment roles](README.md#deployment-roles) for the other choices. To inspect the roles implemented by a particular branch, run `bash install.sh --plan` from that checkout.
 
 1. Check your OS, RAM and disk, and add a swap file on small VPSes so the build doesn't run out of memory.
 2. Install **git, curl, openssl and Docker + Compose**. If `get.docker.com` is unreachable, it uses your distro's packages instead.
@@ -114,11 +114,14 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 | Variable | Default | Meaning |
 |---|---|---|
 | `TISCORD_BRANCH` | `main` | Set to `dev` for preview builds |
+| `TISCORD_ROLE` | `standalone` | `standalone`, `primary` or `edge`. The `replica` and `hybrid` previews exit before installation. |
+| `TISCORD_PRIMARY_URL` | required for edge | HTTPS origin receiving LiveKit webhooks, e.g. `https://chat.example.com` |
+| `TISCORD_NODE_NAME`, `TISCORD_NODE_REGION`, `TISCORD_NODE_COUNTRY` | empty | Fresh full server labels, e.g. `Germany`, `Frankfurt`, `DE` |
 | `TISCORD_DIR` | `/opt/tiscord` | Install directory |
 | `TISCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (direct IP and port, testing only) |
 | `TISCORD_PORT` | `8080` | HTTP/WebSocket port on the host, saved in `deploy/.env` |
 | `TISCORD_DOMAIN` | *(empty → `<ip>.sslip.io`)* | Domain for the web app |
-| `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice |
+| `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice. Supply a separate DNS name explicitly on an edge. |
 | `TISCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
 | `TISCORD_ADMIN_PASS` | *(random)* | Owner password (8+ characters) |
 | `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:<branch>` | Prebuilt server Docker image to pull |
@@ -142,6 +145,7 @@ The installer adds a `tiscord` command. Run these commands as root or prefix the
 
 ```sh
 tiscord status        # container status
+tiscord node          # saved role and endpoints
 tiscord logs          # follow all logs   (tiscord logs tiscord | livekit | caddy)
 tiscord update        # refresh the full stack on the current branch (same as update all)
 tiscord update both   # update the server and web client together, leaving LiveKit and Caddy running
@@ -174,7 +178,7 @@ If Docker Hub or `get.docker.com` is blocked or rate-limited where your server i
   ```
 
 - If UDP is throttled, voice falls back to TCP port 7881. For very restrictive networks, enable LiveKit's TURN/TLS server. See the comments in [`deploy/livekit.yaml`](deploy/livekit.yaml).
-- For blackout resilience, run a second node in another country and add both in the client's **Node Manager**.
+- A second full installation gives you a separate community with its own data. A dedicated media edge still needs a reachable Tiscord server. See the [regional outage design and test plan](docs/NODE_ARCHITECTURE.md) before deploying a second host. On an edge use `tiscord update all` and `tiscord logs livekit`. There is no owner account or database to back up.
 
 ---
 

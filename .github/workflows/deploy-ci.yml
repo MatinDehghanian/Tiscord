@@ -5,6 +5,8 @@ on:
     paths: &deployment
       - install.sh
       - deploy/docker-compose.yml
+      - deploy/docker-compose.edge.yml
+      - deploy/Caddyfile.edge
       - deploy/.env.example
       - apps/ui/publish-web.sh
       - scripts/test-deploy.sh
@@ -19,4 +21,8 @@ jobs:
       - uses: actions/checkout@v4
       - run: bash scripts/test-deploy.sh
       - working-directory: deploy
-        run: docker compose --env-file .env.example --profile tls config --quiet
+        run: |
+          docker compose --env-file .env.example --profile tls config --quiet
+          export LIVEKIT_DOMAIN=lk.example.com COMPOSE_FILE=docker-compose.edge.yml
+          test "$(docker compose --profile tls config --services | sort)" = $'caddy\nlivekit'
+          test "$(docker compose config --services)" = livekit

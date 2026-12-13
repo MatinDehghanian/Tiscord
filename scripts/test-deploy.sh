@@ -3,11 +3,89 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export TISCORD_YES=1
-unset GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE
+unset GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE TISCORD_ROLE TISCORD_PRIMARY_URL TISCORD_UPDATE LIVEKIT_DOMAIN TISCORD_MODE
+unset TISCORD_NODE_NAME TISCORD_NODE_REGION TISCORD_NODE_COUNTRY TISCORD_DOMAIN TISCORD_ADMIN_USER TISCORD_ADMIN_PASS
+bash -n install.sh
 source <(sed '/^main "\$@"/d' install.sh)
 trap - ERR
 DEPLOY=$(mktemp -d)
 trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
+
+# Exercise fresh installs and upgrades in an isolated checkout with no system writes.
+(
+  TISCORD_DIR="$DEPLOY"
+  DEPLOY="$TISCORD_DIR/deploy"
+  mkdir "$DEPLOY"
+  preflight() { echo preflight >> "$DEPLOY/calls"; }
+  install_base() { :; }
+  ensure_swap() { echo swap >> "$DEPLOY/calls"; }
+  install_docker() { :; }
+  fetch_code() { :; }
+  install_cli() { render_cli > "$DEPLOY/tiscord"; }
+  check_ports() { EXTERNAL_PROXY=0; }
+  open_firewall() { :; }
+  public_ip() { echo 192.0.2.1; }
+  resolve_ip() { echo 192.0.2.1; }
+  docker() {
+    echo "${COMPOSE_FILE:-default} $*" >> "$DEPLOY/calls"
+    if [[ "$*" = "compose ps --status running --services" ]]; then echo livekit; fi
+  }
+  curl() { echo "curl $*" >> "$DEPLOY/calls"; }
+  [[ $(main --plan) == *"Hybrid Node (planned)"* ]]
+  for role in replica hybrid unknown; do
+    if (TISCORD_ROLE=$role; main) >/dev/null 2>&1; then exit 1; fi
+  done
+  TISCORD_PRIMARY_URL=https://chat.example.com/
+  LIVEKIT_DOMAIN=lk.example.com
+  for bad in http://chat.example.com https://user@chat.example.com https://chat.example.com/path https://lk.example.com; do
+    if (TISCORD_ROLE=edge; TISCORD_PRIMARY_URL=$bad; main) >/dev/null 2>&1; then exit 1; fi
+  done
+  [[ ! -e "$DEPLOY/calls" && ! -e "$DEPLOY/.env" ]]
+  (ask() { echo 4; }; main) > "$DEPLOY/output"
+  [[ $(env_get TISCORD_ROLE) = edge && $(env_get LIVEKIT_URL) = wss://lk.example.com ]]
+  [[ $(stat -c %a "$DEPLOY/.env") = 600 && $(stat -c %a "$DEPLOY/livekit.generated.yaml") = 600 ]]
+  grep -Fq 'https://chat.example.com/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
+  grep -Fxq 'docker-compose.edge.yml compose pull' "$DEPLOY/calls"
+  grep -Fxq 'docker-compose.edge.yml compose up -d --no-build --force-recreate' "$DEPLOY/calls"
+  if grep -Eq 'TISCORD_(ADMIN|JWT|IMAGE)|swap|8080|api/node/info|build (web|tiscord)' "$DEPLOY/.env" "$DEPLOY/calls"; then exit 1; fi
+  secret="$(env_get LIVEKIT_API_SECRET)"
+  [[ -n "$secret" ]]
+  bash "$DEPLOY/tiscord" node >> "$DEPLOY/output"
+  if grep -Fq "$secret" "$DEPLOY/output"; then exit 1; fi
+  export -f docker
+  export DEPLOY
+  bash "$DEPLOY/tiscord" restart
+  grep -Fxq 'docker-compose.edge.yml compose up -d --force-recreate' "$DEPLOY/calls"
+  if bash "$DEPLOY/tiscord" backup 2>/dev/null; then exit 1; fi
+  if bash "$DEPLOY/tiscord" update web 2>/dev/null; then exit 1; fi
+  if (TISCORD_UPDATE=both; main) >/dev/null 2>&1; then exit 1; fi
+  if (TISCORD_ROLE=primary; main) >/dev/null 2>&1; then exit 1; fi
+  (unset LIVEKIT_DOMAIN TISCORD_PRIMARY_URL; main) >/dev/null
+  [[ $(env_get LIVEKIT_API_SECRET) = "$secret" ]]
+  rm "$DEPLOY/.env"
+  if (main) >/dev/null 2>&1; then exit 1; fi
+  if bash "$DEPLOY/tiscord" restart 2>/dev/null; then exit 1; fi
+  [[ ! -e "$DEPLOY/.env" ]]
+  rm "$DEPLOY/livekit.generated.yaml"
+  TISCORD_DOMAIN=chat.example.com
+  TISCORD_NODE_COUNTRY=DE
+  TISCORD_NODE_REGION=Frankfurt
+  TISCORD_NODE_NAME="Germany Server"
+  (main) >/dev/null
+  [[ $(env_get TISCORD_ROLE) = standalone && $(env_get TISCORD_NODE_NAME) = "Germany Server" ]]
+  secret="$(env_get TISCORD_JWT_SECRET)"
+  [[ -n "$secret" ]]
+  sed -i '/^TISCORD_ROLE=/d' "$DEPLOY/.env"
+  if (TISCORD_ROLE=edge; main) >/dev/null 2>&1; then exit 1; fi
+  (main) >/dev/null
+  [[ $(env_get TISCORD_ROLE) = standalone ]]
+  (TISCORD_ROLE=primary; main) >/dev/null
+  [[ $(env_get TISCORD_ROLE) = primary && $(env_get TISCORD_JWT_SECRET) = "$secret" ]]
+  grep -Fq 'http://127.0.0.1:8080/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
+  rm "$DEPLOY/"{.env,output,calls,tiscord,livekit.generated.yaml,docker-compose.override.yml}
+  rmdir "$DEPLOY"
+  echo "Deployment roles passed"
+)
 
 # Test the command users actually run, without installing it or contacting GitHub.
 (

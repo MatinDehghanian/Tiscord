@@ -34,9 +34,23 @@ Use the **`main` branch** for a regular installation. For preview builds, follow
    curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/main/install.sh | sudo TISCORD_BRANCH=main bash
    ```
 
-3. **Choose how to connect.** Press Enter for automatic HTTPS with an `sslip.io` address. For your own domain, first point two DNS A records such as `chat.example.com` and `lk.chat.example.com` at the server's public IPv4 address, then choose option 2. Use DNS-only records if you use Cloudflare.
+3. **Choose a role and connection.** Press Enter for Standalone Server, then Enter for automatic HTTPS with an `sslip.io` address. For your own domain, first point two DNS A records such as `chat.example.com` and `lk.chat.example.com` at the server's public IPv4 address, then choose option 2 in the connection menu. Use DNS-only records if you use Cloudflare.
 4. **Create the owner account.** Enter a username and password, or leave the password blank to generate one. Save the login and URL printed at the end. The installer stores the configuration in `/opt/tiscord/deploy/.env`.
 5. **Sign in.** Open the HTTPS URL in a browser or enter it in the [desktop client](https://github.com/MatinDehghanian/Tiscord/releases/latest). Run `sudo tiscord status` to check the services or `sudo tiscord logs tiscord` to investigate startup errors.
+
+## Deployment roles
+
+Run `bash install.sh --plan` in a checkout to see the choices without root or changes to the host. Use one deployment per host. The installer saves `TISCORD_ROLE` in `deploy/.env`. Check it with `sudo tiscord node`.
+
+| Choice | `TISCORD_ROLE` | Current behavior |
+|---|---|---|
+| 1. Standalone Server | `standalone` | Default. Independent web, API, SQLite, uploads and LiveKit. |
+| 2. Primary Server | `primary` | Same full stack, marked as the intended primary. All traffic stays local by default. |
+| 3. Full Replica Node | `replica` | Preview only. The installer stops before making changes. |
+| 4. Edge Node | `edge` | LiveKit with HTTPS on a dedicated host. No Tiscord login, API, database or file service. |
+| 5. Hybrid Node | `hybrid` | Preview only. Offline writes and reconciliation are pending. |
+
+For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. **A manual switch to an edge moves all real-time media, including video and screen sharing.** Per-room routing, replication and automatic regional failover are planned.
 
 ## Updates
 
@@ -57,13 +71,13 @@ The installer pulls both images in parallel, prepares any necessary source build
 | `sudo tiscord update server` | API and WebSocket server only |
 | `sudo tiscord update` or `sudo tiscord update all` | Full installation, including LiveKit, Caddy when enabled, and the management command |
 
-Updates follow the installed branch. Each desktop user can update separately through **Settings → Updates**.
+Updates follow the installed branch. Existing servers without a saved role default to `standalone`. On an edge use `sudo tiscord update all` to refresh only the media stack and helper. Component updates and database backups apply to full servers. Each desktop user can update separately through **Settings → Updates**.
 
 <p align="center">
   <img src="docs/screenshots/dark-workspace.png" alt="Tiscord Dark Theme — Default Squad Hub Server" width="100%" />
 </p>
 
-Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**, and **Linux**: every fresh deployment automatically boots with a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas so your private host stays organized and secure.
+Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**, and **Linux**. Fresh full servers default to a pre-configured **Squad** Main Hub Server (bundled icon, banner, default hoisted roles, read-only guide channels, AFK lounge, and auto-join for new members) and role-based server-creation quotas.
 
 ---
 
@@ -114,9 +128,9 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 - **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with JPEG, PNG and WebP metadata removal, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
 - **Key verification** uses signed device bindings, signed epoch transitions, owner-signed admission, safety numbers and local encryption pins. See [the security model](SECURITY.md) for key retention, trust assumptions and recovery limits.
 
-### Sovereign Multi-Node Architecture (Zero-SPOF Regional Resilience)
-- **Connect Multiple Independent Nodes in One App**: link completely autonomous Tiscord nodes across countries (e.g., an **Iran** edge node for intranet/blackout resilience + a **Germany** node for European gaming / VPN routes)
-- **Zero Single Point of Failure**: every node runs its own SQLite + LiveKit stack with **parallel independent WebSockets** and **multi-endpoint fallback URLs** — if one country or node goes offline, your other nodes and servers stay 100% live
+### Independent servers in one client
+- Each full server has its own SQLite database, uploads and WebSocket connection. Adding a second server does not copy accounts, channels, messages or attachments.
+- Fallback URLs must reach the same server identity. An independent server or a LiveKit edge cannot serve as a mirror of your chat history.
 - **Unified Cryptographic Identity**: sign in across any number of nodes with one local **Ed25519 Master Identity** via domain-bound challenge-response (`POST /api/auth/key/challenge` + `verify`), backed by an optional zero-knowledge Argon2id + AES-256-GCM Recovery Vault
 - **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, node selector when creating servers, live RTT latency probes, and cross-node invite codes (`CODE@host`)
 

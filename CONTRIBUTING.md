@@ -24,6 +24,8 @@ cd apps/ui && npm ci && npm run dev
 
 ## Project Layout
 
+For regional deployment work, read the [node architecture and continuation checklist](docs/NODE_ARCHITECTURE.md) first. Keep its implementation status, installer options and tests in sync.
+
 - `crates/server` — Axum HTTP/WS server, SQLite migrations (`migrations/`), RBAC/governance, default `Squad` seeding, LiveKit token & RoomService integration
 - `crates/crypto` — shared cryptography library. Changes run checks for both consumers.
 - `apps/desktop/remote` — Remote desktop input gate and OS input injection (`enigo`)
