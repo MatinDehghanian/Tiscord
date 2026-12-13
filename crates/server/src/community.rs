@@ -478,6 +478,11 @@ async fn post_thread_message_inner(
         e2ee_epoch,
         sender_device_id,
     };
+    let mentions = if enc_ver == 0 {
+        crate::parser::resolve_guild_mentions(s, &guild_id, content).await.unwrap_or_default()
+    } else {
+        crate::parser::ResolvedGuildMentions::default()
+    };
     broadcast_channel_viewers(
         s,
         &guild_id,
@@ -488,10 +493,13 @@ async fn post_thread_message_inner(
             "channel_id": channel_id,
             "parent_message_id": parent_message_id,
             "message_count": count,
+            "mentioned_user_ids": mentions.mentioned_user_ids,
+            "mentions_everyone": mentions.mentions_everyone,
             "message": out,
         }),
     )
     .await;
+    s.push.channel(&guild_id, &channel_id, me, &parent_message_id, mentions);
     Ok(out)
 }
 

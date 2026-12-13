@@ -1,14 +1,16 @@
-import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, KeyRound, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, Keyboard, KeyRound, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, uploadGuildAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { readTheme, type ThemeFont } from "../lib/appearance";
+import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
-import { type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
-import { playMessageSound, requestNotificationPermission, showNotification } from "../lib/sound";
+import { alertLabels, defaultDesktopAlerts, type AlertKind, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { desktopUpdater, useUpdater } from "../lib/updater";
-import { keyLabel } from "../lib/util";
+import { KeybindSettings } from "./KeybindSettings";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
 import { Button, Input, Modal, Progress, Segmented, Select, Slider, Switch } from "./ui";
@@ -103,14 +105,14 @@ function SettingRow({ title, hint, value, children }: { title: string; hint?: st
   );
 }
 
-function ToggleRow({ title, hint, checked, onChange }: { title: string; hint?: string; checked: boolean; onChange: (v: boolean) => void }) {
+function ToggleRow({ title, hint, checked, onChange, disabled }: { title: string; hint?: string; checked: boolean; onChange: (v: boolean) => void; disabled?: boolean }) {
   return (
     <div className="set-toggle">
       <div>
         <div className="set-title">{title}</div>
         {hint && <div className="set-hint">{hint}</div>}
       </div>
-      <Switch aria-label={title} checked={checked} onCheckedChange={onChange} />
+      <Switch aria-label={title} checked={checked} onCheckedChange={onChange} disabled={disabled} />
     </div>
   );
 }
@@ -123,6 +125,9 @@ export function SettingsModal({
   onUserUpdate,
   onLogout,
   onChangeServer,
+  nodeId,
+  guildAvatar,
+  onGuildAvatarChange,
 }: {
   editProfile: boolean;
   open: boolean;
@@ -131,14 +136,16 @@ export function SettingsModal({
   onUserUpdate: (patch: Partial<User>) => void;
   onLogout: () => void;
   onChangeServer: () => void;
+  nodeId: string | null;
+  guildAvatar?: { id: string; name: string; key?: string | null };
+  onGuildAvatarChange: (guildId: string, key: string | null) => void;
 }) {
   const s = useSettings();
   const act = useActivity();
   const upd = useUpdater();
-  const [settingsTab, setTab] = useState<"account" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "remote" | "bots" | "updates">("account");
+  const [settingsTab, setTab] = useState<"account" | "server" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "keybinds" | "remote" | "bots" | "updates">("account");
 
   const tab = editProfile ? "account" : settingsTab;
-  const [binding, setBinding] = useState(false);
 
   // Developer Bots state
   const [bots, setBots] = useState<BotAccount[]>([]);
@@ -153,10 +160,12 @@ export function SettingsModal({
   const [bioDraft, setBioDraft] = useState(user.bio ?? "");
   const [savingBio, setSavingBio] = useState(false);
   const [cropFile, setCropFile] = useState<File | null>(null);
-  const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
+  const [cropTarget, setCropTarget] = useState<"avatar" | "banner" | "guild-avatar">("avatar");
+  const [cropGuild, setCropGuild] = useState<{ id: string; nodeId: string } | null>(null);
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
+  const guildFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
 
   useEffect(() => {
@@ -264,10 +273,11 @@ export function SettingsModal({
     }
   }
 
-  function handleMediaPick(target: "avatar" | "banner", file: File | undefined | null) {
+  function handleMediaPick(target: "avatar" | "banner" | "guild-avatar", file: File | undefined | null) {
     if (!file) return;
     if (avatarFileRef.current) avatarFileRef.current.value = "";
     if (bannerFileRef.current) bannerFileRef.current.value = "";
+    if (guildFileRef.current) guildFileRef.current.value = "";
     if (!file.type.startsWith("image/")) {
       toast("Please select an image file", "error");
       return;
@@ -277,13 +287,19 @@ export function SettingsModal({
       return;
     }
     setCropTarget(target);
+    setCropGuild(target === "guild-avatar" && guildAvatar && nodeId ? { id: guildAvatar.id, nodeId } : null);
     setCropFile(file);
   }
 
   async function uploadCroppedMedia(cropped: File) {
     setUploadingMedia(true);
     try {
-      if (cropTarget === "banner") {
+      if (cropTarget === "guild-avatar" && cropGuild) {
+        const res = await uploadGuildAvatar(cropGuild.id, cropped, cropGuild.nodeId);
+        onGuildAvatarChange(cropGuild.id, res.guild_avatar_key);
+        setCropFile(null);
+        toast("Server avatar updated");
+      } else if (cropTarget === "banner") {
         const res = await uploadUserBanner(cropped);
         onUserUpdate({ banner_updated_at: res.banner_updated_at });
         setCropFile(null);
@@ -314,6 +330,20 @@ export function SettingsModal({
     }
   }
 
+  async function removeGuildAvatar() {
+    if (!guildAvatar || !nodeId) return;
+    setUploadingMedia(true);
+    try {
+      await nodeApi(nodeId, `/guilds/${encodeURIComponent(guildAvatar.id)}/me/avatar`, "DELETE");
+      onGuildAvatarChange(guildAvatar.id, null);
+      toast("Server avatar removed");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setUploadingMedia(false);
+    }
+  }
+
   async function removeBanner() {
     setUploadingMedia(true);
     try {
@@ -327,18 +357,6 @@ export function SettingsModal({
     }
   }
 
-
-  useEffect(() => {
-    if (!binding) return;
-    const h = (e: KeyboardEvent) => {
-      e.preventDefault();
-      e.stopPropagation();
-      if (e.code !== "Escape") updateSettings({ pttKey: e.code });
-      setBinding(false);
-    };
-    window.addEventListener("keydown", h, true);
-    return () => window.removeEventListener("keydown", h, true);
-  }, [binding]);
 
   return (
     <Modal open={open} onClose={onClose} title={editProfile ? "Edit Profile & Activity" : "Settings"} size={editProfile ? "md" : "lg"}>
@@ -365,6 +383,9 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "voice" ? " active" : "")} onClick={() => setTab("voice")}>
             <Mic size={16} strokeWidth={1.8} /> Voice &amp; Audio
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "keybinds" ? " active" : "")} onClick={() => setTab("keybinds")}>
+            <Keyboard size={16} strokeWidth={1.8} /> Keybinds
+          </button>
           <button type="button" className={"set-nav-item" + (tab === "remote" ? " active" : "")} onClick={() => setTab("remote")}>
             <Monitor size={16} strokeWidth={1.8} /> Remote Desktop
           </button>
@@ -377,6 +398,9 @@ export function SettingsModal({
             </button>
           )}
           <div className="set-nav-sep" />
+          {isDesktop && <button type="button" className={"set-nav-item" + (tab === "server" ? " active" : "")} onClick={() => setTab("server")}>
+            <Server size={16} strokeWidth={1.8} /> Change server
+          </button>}
           <button type="button" className="set-nav-item danger" onClick={onLogout}>
             <LogOut size={16} strokeWidth={1.8} /> Log out
           </button>
@@ -458,13 +482,22 @@ export function SettingsModal({
                         onClick={() => void removeAvatar()}
                       />
                     )}
-                    {!editProfile && isDesktop && (
-                      <Button size="sm" onClick={onChangeServer}>Change server</Button>
-                    )}
                   </div>
                 </div>
               </div>
 
+              {guildAvatar && <SettingRow title="Server avatar" hint={`Only shown in ${guildAvatar.name}.`}>
+                <div className="settings-inline">
+                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at}
+                    nodeId={nodeId ?? undefined} guildAvatarKey={guildAvatar.key ?? null} size={44} />
+                  <input ref={guildFileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
+                    onChange={e => handleMediaPick("guild-avatar", e.target.files?.[0])} />
+                  <Button size="sm" variant="secondary" disabled={uploadingMedia} onClick={() => guildFileRef.current?.click()}>
+                    {guildAvatar.key ? "Change avatar" : "Set server avatar"}
+                  </Button>
+                  {guildAvatar.key && <Button size="sm" variant="ghost" disabled={uploadingMedia} onClick={() => void removeGuildAvatar()}>Remove</Button>}
+                </div>
+              </SettingRow>}
               <SettingRow title="Custom status" hint="Shown to your friends and server members (up to 100 characters).">
                 <form className="status-form" onSubmit={(e) => { e.preventDefault(); void saveStatus(statusDraft); }}>
                   <Input
@@ -518,39 +551,40 @@ export function SettingsModal({
           )}
 
           {open && tab === "password" && <PasswordSettings key={user.id} />}
+          {isDesktop && tab === "server" && <div className="set-section">
+            <SettingRow title="Connected server" hint="Changing servers signs you out and opens the server address screen.">
+              <strong style={{overflowWrap: "anywhere"}}>{getServer()}</strong>
+              <div><Button variant="primary" icon={<Server size={15} />} onClick={onChangeServer}>Sign out and change server</Button></div>
+            </SettingRow>
+          </div>}
           {open && isDesktop && tab === "startup" && <StartupSettings />}
           {tab === "appearance" && (
-            <div className="set-section">
-              <SettingRow title="Theme" hint="Choose a crisp dark or light interface.">
-                <Segmented
-                  aria-label="Theme"
-                  items={[
-                    { value: "dark", label: "Dark" },
-                    { value: "light", label: "Light" },
-                  ]}
-                  value={s.theme}
-                  onValueChange={(v) => updateSettings({ theme: v as ThemeMode })}
-                />
-              </SettingRow>
-            </div>
+            <AppearanceSettings />
           )}
 
           {tab === "notifications" && (
             <div className="set-section">
+              {!isDesktop && <WebAppSettings key={`${nodeId}:${user.id}`} nodeId={nodeId} userId={user.id} />}
+              <p className="set-hint">Use the bell in a server, channel, or conversation to save its notification settings to your account.</p>
               <ToggleRow
-                title="UI & message sounds"
-                hint="Play chimes for messages, mentions, voice connections and new screen shares."
+                title="Notification sounds"
+                hint="Do Not Disturb silences automatic sounds and desktop alerts."
                 checked={s.soundsEnabled}
                 onChange={(v) => updateSettings({ soundsEnabled: v })}
               />
-              <div>
-                <Button size="sm" variant="secondary" icon={<Volume2 size={14} strokeWidth={1.8} />} onClick={() => playMessageSound()}>
-                  Test notification sound
-                </Button>
-              </div>
+              {s.soundsEnabled && <SettingRow title="Alert volume" value={s.alertVolume + "%"}>
+                <Slider aria-label="Alert volume" min={0} max={100} value={s.alertVolume} onValueChange={alertVolume => updateSettings({ alertVolume })} />
+                <div className="alert-previews">
+                  {(["dm", "join", "leave"] as const).map(kind =>
+                    <Button key={kind} size="sm" variant="secondary" disabled={!s.alertVolume}
+                      icon={<Volume2 size={14} />} onClick={() => previewAlert(kind)}>
+                      {{dm: "Message", join: "Join", leave: "Leave"}[kind]}
+                    </Button>)}
+                </div>
+              </SettingRow>}
               <ToggleRow
                 title="Desktop notifications"
-                hint="Show OS notifications for DMs, group messages, @mentions, calls and friend requests when Tiscord is in the background."
+                hint="Show system alerts when Tiscord is in the background."
                 checked={s.desktopNotifications}
                 onChange={async (v) => {
                   if (!v) {
@@ -566,12 +600,33 @@ export function SettingsModal({
                   }
                 }}
               />
+              {s.desktopNotifications && <ToggleRow title="Hide notification previews"
+                hint="Keep names and message contents out of system alerts."
+                checked={s.hidePreviews} onChange={hidePreviews => updateSettings({ hidePreviews })} />}
               {s.desktopNotifications && <div>
                 <Button size="sm" variant="secondary" onClick={() => {
                   void showNotification("Tiscord", "Desktop notifications are working.").catch(() =>
                     toast("Could not send notification. Check system permissions.", "error"));
                 }}>Send test notification</Button>
               </div>}
+              <div className="alert-list">
+                <div className="alert-row alert-header"><span>Event</span><span>Sound</span><span>Desktop</span></div>
+                {(Object.keys(alertLabels) as AlertKind[]).map(kind => (
+                  <div className="alert-row" key={kind}>
+                    <span>{alertLabels[kind]}</span>
+                    <Switch aria-label={alertLabels[kind] + " sound"} disabled={!s.soundsEnabled}
+                      checked={s.soundAlerts[kind] !== false}
+                      onCheckedChange={v => updateSettings({soundAlerts: {...s.soundAlerts, [kind]: v}})} />
+                    {kind === "connection" || kind === "mute" ? <span aria-label="Unavailable">—</span> :
+                      <Switch aria-label={alertLabels[kind] + " desktop notification"} disabled={!s.desktopNotifications}
+                        checked={s.desktopAlerts[kind] ?? defaultDesktopAlerts[kind] ?? true}
+                        onCheckedChange={v => updateSettings({desktopAlerts: {...s.desktopAlerts, [kind]: v}})} />}
+                  </div>
+                ))}
+              </div>
+              <div><Button variant="ghost" size="sm" onClick={() => updateSettings({
+                soundAlerts: {}, desktopAlerts: defaultDesktopAlerts, alertVolume: 100,
+              })}>Reset events and volume</Button></div>
             </div>
           )}
 
@@ -623,9 +678,7 @@ export function SettingsModal({
             </div>
           )}
 
-          {tab === "voice" && <p className="voice-keys">
-            In-app voice shortcuts · Ctrl + Shift + <kbd>M</kbd> mute · <kbd>D</kbd> deafen · <kbd>E</kbd> camera · <kbd>H</kbd> leave
-          </p>}
+          {tab === "keybinds" && <KeybindSettings />}
           {tab === "voice" && (
             <div className="set-section">
               <div className="set-grid-2">
@@ -662,19 +715,8 @@ export function SettingsModal({
               <SettingRow title="Voice gate sensitivity" hint={s.sensitivity === 0 ? "Off — mic stays open" : "Mic opens only above this threshold"} value={s.sensitivity === 0 ? "Off" : `${s.sensitivity}%`}>
                 <Slider aria-label="Input sensitivity" min={0} max={100} value={s.sensitivity} onValueChange={(v) => updateSettings({ sensitivity: v })} />
               </SettingRow>
-              <ToggleRow
-                title="Push to talk"
-                hint={isDesktop ? "Works globally while in a voice channel without blocking your keys in games or chat." : "Works while Tiscord is focused in the browser."}
-                checked={s.pttEnabled}
-                onChange={(v) => updateSettings({ pttEnabled: v })}
-              />
-              {s.pttEnabled && (
-                <SettingRow title="Push-to-talk key">
-                  <Button variant={binding ? "primary" : "secondary"} onClick={() => setBinding(true)}>
-                    {binding ? "Press any key… (Esc cancels)" : keyLabel(s.pttKey)}
-                  </Button>
-                </SettingRow>
-              )}
+              <KeybindSettings pttOnly />
+              <div><Button size="sm" variant="secondary" icon={<Keyboard size={15}/>} onClick={() => setTab("keybinds")}>Manage all shortcuts</Button></div>
             </div>
           )}
 
@@ -872,7 +914,7 @@ export function SettingsModal({
         busy={uploadingMedia}
         aspect={cropTarget === "banner" ? 16 / 9 : 1}
         shape={cropTarget === "banner" ? "rect" : "circle"}
-        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : "Adjust & Crop Avatar"}
+        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : cropTarget === "guild-avatar" ? "Adjust & Crop Server Avatar" : "Adjust & Crop Avatar"}
         saveLabel={cropTarget === "banner" ? "Save Banner" : "Save Avatar"}
         onClose={() => setCropFile(null)}
         onApply={uploadCroppedMedia}
@@ -881,17 +923,98 @@ export function SettingsModal({
   );
 }
 
+function AppearanceSettings() {
+  const { theme, palette, font, avatarRadius } = useSettings();
+  const [share, setShare] = useState("");
+  function exportTheme() {
+    const activePalette = theme === "custom" ? palette : theme === "light"
+      ? { base: "light", accent: "#4f5be5", background: "#ffffff", text: "#181a24" }
+      : { base: "dark", accent: "#5865f2", background: "#1e2028", text: "#eef0f6" };
+    const code = JSON.stringify({ version: 1, palette: activePalette, font, avatarRadius });
+    setShare(code);
+    void navigator.clipboard?.writeText(code).then(() => toast("Theme code copied")).catch(() => {});
+  }
+  const colorFields = [["background", "Background"], ["accent", "Accent"], ["text", "Text"]] as const;
+  return <div className="set-section">
+    <SettingRow title="Theme">
+      <Segmented aria-label="Theme" items={[
+        { value: "dark", label: "Dark" }, { value: "light", label: "Light" }, { value: "custom", label: "Custom" },
+      ]} value={theme} onValueChange={v => updateSettings({ theme: v as ThemeMode })} />
+    </SettingRow>
+    {theme === "custom" && <SettingRow title="Custom colors">
+      <div className="settings-inline">
+        <Select aria-label="Color scheme" value={palette.base} onValueChange={base => updateSettings({
+          palette: { ...palette, base: base as "dark" | "light" },
+        })} items={[{ value: "dark", label: "Dark controls" }, { value: "light", label: "Light controls" }]} />
+        {colorFields.map(([key, label]) => <label className="theme-color" key={key}>
+          <input type="color" value={palette[key]} onChange={e => updateSettings({ palette: { ...palette, [key]: e.target.value } })} />
+          {label}
+        </label>)}
+      </div>
+    </SettingRow>}
+    <SettingRow title="Interface font">
+      <Select aria-label="Interface font" value={font} onValueChange={value => updateSettings({ font: value as ThemeFont })}
+        items={[{ value: "default", label: "Inter" }, { value: "vazirmatn", label: "Vazirmatn" },
+          { value: "system", label: "System" }, { value: "serif", label: "Serif" }, { value: "mono", label: "Monospace" }]} />
+    </SettingRow>
+    <SettingRow title="Avatar roundness" value={`${avatarRadius}%`}>
+      <div className="settings-inline">
+        <Avatar name="Tiscord" size={40} />
+        <Slider min={0} max={50} aria-label="Avatar roundness" value={avatarRadius} onValueChange={value => updateSettings({ avatarRadius: value })} />
+      </div>
+    </SettingRow>
+    <SettingRow title="Share or import a theme" hint="Copy your theme code, or paste a Tiscord theme code to apply it.">
+      <textarea className="ui-textarea theme-code" aria-label="Theme code" value={share} maxLength={2000}
+        rows={3} onChange={e => setShare(e.target.value)} />
+      <div className="settings-inline">
+        <Button size="sm" variant="secondary" onClick={exportTheme}>Copy theme code</Button>
+        <Button size="sm" variant="secondary" disabled={!share.trim()} onClick={() => {
+          try { updateSettings(readTheme(share)); toast("Theme applied"); }
+          catch { toast("Paste a valid Tiscord theme code", "error"); }
+        }}>Apply theme code</Button>
+      </div>
+    </SettingRow>
+  </div>;
+}
+
+function WebAppSettings({ nodeId, userId }: { nodeId: string | null; userId: string }) {
+  const [enabled, setEnabled] = useState(() => pushEnabled(nodeId, userId));
+  const [busy, setBusy] = useState(false);
+  const [installHelp, setInstallHelp] = useState(false);
+  const canPush = supportsPush(nodeId);
+  return <>
+    {!isInstalled() && <SettingRow title="Install Tiscord">
+      <Button size="sm" variant="secondary" onClick={() => void installWebApp().then(shown => setInstallHelp(!shown))}>Install web app</Button>
+      {installHelp && <p className="set-hint">Open your browser menu and choose Install or Add to Home Screen. On iPhone and iPad, use Safari’s Share menu.</p>}
+    </SettingRow>}
+    <ToggleRow title="Background push"
+      hint={canPush ? "Receive new-message and call alerts on this device when the app is closed."
+        : "Open this server over HTTPS in a supported browser. On iPhone and iPad, open Tiscord from the Home Screen first."}
+      checked={enabled} disabled={!nodeId || !canPush || busy}
+      onChange={value => {
+        if (!nodeId) return;
+        setBusy(true);
+        const change = value ? enablePush(nodeId, userId, true) : disablePush(nodeId, userId);
+        void change.then(() => setEnabled(value)).catch(error => toast(error.message, "error")).finally(() => setBusy(false));
+      }} />
+  </>;
+}
+
 function StartupSettings() {
+  const [tray, setTray] = useState(false);
   const [enabled, setEnabled] = useState<boolean | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState(false);
 
-  async function sync(value?: boolean) {
+  async function sync(value?: boolean, minimize?: boolean) {
     const bridge = tauri();
     if (!bridge) return;
     setBusy(true);
     setError(false);
     try {
+      // Re-register existing startup entries so upgrades also receive --autostart.
+      if (minimize === true) await bridge.core.invoke("plugin:autostart|enable");
+      setTray(await bridge.core.invoke<boolean>("startup_tray", { enabled: minimize ?? null }));
       if (value !== undefined) await bridge.core.invoke(value ? "plugin:autostart|enable" : "plugin:autostart|disable");
       setEnabled(await bridge.core.invoke<boolean>("plugin:autostart|is_enabled"));
     } catch {
@@ -908,6 +1031,14 @@ function StartupSettings() {
       </div>
       <Switch aria-label="Launch Tiscord at startup" checked={enabled ?? false} disabled={busy || enabled === null}
         onCheckedChange={v => void sync(v)} />
+    </div>
+    <div className="set-toggle">
+      <div>
+        <div className="set-title">Minimize to tray on startup</div>
+        <div className="set-hint">{enabled ? "Start in the background at sign-in. Opening Tiscord manually still shows the window." : "Enable launch at startup to use this option."}</div>
+      </div>
+      <Switch aria-label="Minimize to tray on startup" checked={!!enabled && tray} disabled={busy || !enabled}
+        onCheckedChange={v => void sync(undefined, v)} />
     </div>
     {error && <p role="alert" className="err-msg">Could not access startup settings. <button className="link-btn" onClick={() => void sync()}>Retry</button></p>}
   </div>;

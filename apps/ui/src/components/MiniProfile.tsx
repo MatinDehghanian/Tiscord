@@ -42,6 +42,7 @@ export interface MiniProfileData {
   canPoke?: boolean;
   statusText?: string | null;
   avatarUpdatedAt?: number | null;
+  guildAvatarKey?: string | null;
   bio?: string | null;
   bannerUpdatedAt?: number | null;
   activity?: GameActivity | null;
@@ -251,6 +252,7 @@ export function MiniProfile({
             name={profile.username}
             userId={profile.id}
             avatarUpdatedAt={profile.avatarUpdatedAt}
+            guildAvatarKey={profile.guildAvatarKey ?? null}
             size={64}
             online={profile.online}
             presenceStatus={profile.presenceStatus}

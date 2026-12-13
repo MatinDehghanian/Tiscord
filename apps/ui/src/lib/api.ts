@@ -130,10 +130,18 @@ export async function fetchLinkPreviewImage(url: string): Promise<Blob> {
 }
 
 export async function uploadAvatar(file: File): Promise<{ avatar_updated_at: number }> {
+  return uploadProfileImage("/me/avatar", file);
+}
+
+export async function uploadGuildAvatar(guildId: string, file: File, nodeId?: string): Promise<{ guild_avatar_key: string }> {
+  return uploadProfileImage(`/guilds/${encodeURIComponent(guildId)}/me/avatar`, file, nodeId);
+}
+
+async function uploadProfileImage<T>(path: string, file: File, nodeId?: string): Promise<T> {
   const form = new FormData();
   form.append("file", file);
-  const token = getToken();
-  const res = await fetch(getServer() + "/api/me/avatar", {
+  const token = getToken(nodeId);
+  const res = await fetch(getServer(nodeId) + "/api" + path, {
     method: "POST",
     headers: token ? { authorization: "Bearer " + token } : {},
     body: form,
@@ -142,6 +150,10 @@ export async function uploadAvatar(file: File): Promise<{ avatar_updated_at: num
   const data = text ? JSON.parse(text) : null;
   if (!res.ok) throw new ApiError(res.status, data?.error ?? res.statusText);
   return data;
+}
+
+export function guildAvatarUrl(key?: string | null, nodeId?: string): string | null {
+  return key ? `${getServer(nodeId)}/api/guild-avatars/${encodeURIComponent(key)}` : null;
 }
 
 export function avatarUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
@@ -410,6 +422,9 @@ export interface BotAccount {
 
 export interface Message {
   id: string;
+  guild_id?: string;
+  mentioned_user_ids?: string[];
+  mentions_everyone?: boolean;
   channel_id: string;
   author_id: string;
   author: string;
@@ -530,6 +545,7 @@ export interface MemberRoleTag {
 }
 
 export interface Member {
+  guild_avatar_key?: string | null;
   nickname?: string | null;
   id: string;
   username: string;

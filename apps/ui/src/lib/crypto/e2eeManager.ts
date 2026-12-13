@@ -986,8 +986,10 @@ class E2eeManager {
     const author = nodeManager.getNode(nodeId)?.user?.id;
     const sig = await this.signEd25519(id.deviceSignSecretB64, JSON.stringify(["tiscord-message-v1", groupId, author, env.e, env.d, env.c, env.salt, env.n, env.ct]));
 
+    const content = JSON.stringify({ ...env, sig });
+    if (content.length > 24_000) throw new Error("The encrypted message is too large. Shorten it or send attachments separately.");
     return {
-      content: JSON.stringify({ ...env, sig }),
+      content,
       encryption_version: 1,
       e2ee_epoch: st.currentEpoch,
       sender_device_id: id.deviceId,

@@ -39,7 +39,7 @@ pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-async fn read_multipart_image(mut mp: Multipart, max_bytes: usize) -> ApiResult<(Vec<u8>, &'static str)> {
+pub(crate) async fn read_multipart_image(mut mp: Multipart, max_bytes: usize) -> ApiResult<(Vec<u8>, &'static str)> {
     while let Some(field) = mp.next_field().await.map_err(|_| ApiError::BadRequest("invalid multipart body"))? {
         if field.name() == Some("file") {
             let data = field.bytes().await.map_err(|_| ApiError::BadRequest("image too large or unreadable"))?;

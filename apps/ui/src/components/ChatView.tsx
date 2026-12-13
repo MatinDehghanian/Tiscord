@@ -35,7 +35,7 @@ import {
   User as UserIcon,
   X,
 } from "lucide-react";
-import { type ReactNode, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { thumbHashToDataURL } from "thumbhash";
 
 import {
@@ -74,6 +74,7 @@ import { toast } from "../lib/toast";
 import { dayOf, timeOf } from "../lib/util";
 import { AnchoredPopup } from "./AnchoredPopup";
 import { Avatar } from "./Avatar";
+import { MentionEditor, MessageCount, messageSize } from "./MentionEditor";
 import { PinsDrawer } from "./ChatPanels";
 import { type CtxItem, openContextMenu } from "./ContextMenu";
 import { ChatAudio, VoiceRecorder } from "./ChatAudio";
@@ -133,6 +134,13 @@ export interface MentionCandidate {
 const blobCache = new Map<string, string>();
 const thumbHashUrlCache = new Map<string, string>();
 const MAX_ATTACHMENTS = 10;
+export const UploadLimit = createContext<number | null>(null);
+export interface MessageDestination {
+  target: string;
+  message: string;
+  consume: () => void;
+}
+export const NotificationMessage = createContext<MessageDestination | null>(null);
 
 function ProxiedExternalAvatar({
   url,
@@ -664,8 +672,14 @@ function Conversation({
   onTyping,
   subscribe,
 }: TimelineProps & { drafts: Map<string, string>; draftId: string }) {
+  const maxUploadMb = useContext(UploadLimit);
+  const maxFileSize = (maxUploadMb ?? 50) * 1024 * 1024;
+  const maxSourceSize = maxFileSize - (encryptUploads ? 16 : 0);
+  const notificationMessage = useContext(NotificationMessage);
+  const jumped = useRef<typeof notificationMessage>(null);
   const [messages, setMessages] = useState<TimelineMsg[]>([]);
   const [draft, setDraft] = useState(() => drafts.get(draftId) ?? "");
+  const draftSize = messageSize(normalizeLinksInText(draft.trim()), encryptUploads);
   useLayoutEffect(() => {
     if (draft) drafts.set(draftId, draft);
     else drafts.delete(draftId);
@@ -686,6 +700,7 @@ function Conversation({
   const [hasMore, setHasMore] = useState(false);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editDraft, setEditDraft] = useState("");
+  const editSize = messageSize(normalizeLinksInText(editDraft.trim()), messages.find(m => m.id === editingId)?.encrypted);
   const [typers, setTypers] = useState<Record<string, number>>({});
   const [lightbox, setLightbox] = useState<{ src: string; filename: string } | null>(null);
   const [detachedSlice, setDetachedSlice] = useState(false);
@@ -699,6 +714,7 @@ function Conversation({
 
   // @mention autocomplete state
   const [mentionIdx, setMentionIdx] = useState(0);
+  const [mentionCursor, setMentionCursor] = useState(() => draft.length);
 
   const bottom = useRef<HTMLDivElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
@@ -951,9 +967,17 @@ function Conversation({
     [loadNearby],
   );
 
+  useEffect(() => {
+    if (!loading && notificationMessage?.target === uploadScopeId && jumped.current !== notificationMessage) {
+      jumped.current = notificationMessage;
+      jumpToMessage(notificationMessage.message);
+      notificationMessage.consume();
+    }
+  }, [loading, notificationMessage, uploadScopeId, jumpToMessage]);
+
   // Active @mention query at end of composer text.
   const activeMention = useMemo(() => {
-    const m = draft.match(/(?:^|[\s(])@([a-zA-Z0-9_.-]{0,24})$/);
+    const m = draft.slice(0, mentionCursor).match(/(?:^|[\s(،:«])@([a-zA-Z0-9_.-]{0,32})$/);
     if (!m) return null;
     const query = m[1].toLowerCase();
     const list = mentionUsers
@@ -961,16 +985,22 @@ function Conversation({
       .slice(0, 6);
     if (list.length === 0) return null;
     if (list.length === 1 && list[0].username.toLowerCase() === query) return null;
-    return { tokenLen: m[1].length + 1, items: list };
-  }, [draft, mentionUsers]);
+    return { start: mentionCursor - m[1].length - 1, items: list };
+  }, [draft, mentionCursor, mentionUsers]);
 
   useEffect(() => { setMentionIdx(0); }, [activeMention?.items.length]);
 
   function applyMention(username: string) {
     if (!activeMention) return;
-    const next = draft.slice(0, draft.length - activeMention.tokenLen) + `@${username} `;
-    setDraft(next);
-    composerRef.current?.focus();
+    const insert = `@${username} `;
+    const rest = draft.slice(mentionCursor).replace(/^[a-zA-Z0-9_.-]+/, "");
+    setDraft(draft.slice(0, activeMention.start) + insert + rest);
+    const cursor = activeMention.start + insert.length;
+    setMentionCursor(cursor);
+    requestAnimationFrame(() => {
+      composerRef.current?.focus();
+      composerRef.current?.setSelectionRange(cursor, cursor);
+    });
   }
 
   function handleFiles(input: FileList | File[] | undefined | null) {
@@ -980,8 +1010,8 @@ function Conversation({
 
     const valid: File[] = [];
     for (const file of list) {
-      if (file.size > 50 * 1024 * 1024) {
-        toast(`"${file.name}" exceeds the 50 MB upload cap`, "error");
+      if (file.size > maxSourceSize) {
+        toast(`"${file.name}" exceeds the ${maxUploadMb ?? 50} MiB per-file limit`, "error");
         continue;
       }
       if (file.type === "image/gif" && !window.confirm("GIF files keep their original metadata, which may contain personal information. Share this GIF?")) continue;
@@ -1011,7 +1041,15 @@ function Conversation({
       return;
     }
     const content = normalizeLinksInText(draft.trim());
+    if (draftSize.over) {
+      toast("Shorten the message before sending", "error");
+      return;
+    }
     const staged = pendingFiles;
+    if (staged.some(item => item.file.size > maxSourceSize)) {
+      toast(`Remove attachments above the ${maxUploadMb ?? 50} MiB per-file limit`, "error");
+      return;
+    }
     const replyId = replyingTo?.id;
     if ((!content && staged.length === 0) || sending) return;
     setSending(true);
@@ -1021,6 +1059,9 @@ function Conversation({
       for (const item of staged) {
         if (encryptUploads) {
           const enc = await e2eeManager.encryptFileForUpload(item.file, item.spoiler);
+          if (enc.encryptedFile.size > maxFileSize) {
+            throw new Error(`"${item.file.name}" exceeds the ${maxUploadMb ?? 50} MiB limit after encryption`);
+          }
           const uploaded = await uploadFile(uploadScope, uploadScopeId, enc.encryptedFile, item.spoiler);
           attachmentIds.push(uploaded.id);
           encryptedMetas.push({ id: uploaded.id, ...enc.meta });
@@ -1055,7 +1096,7 @@ function Conversation({
   async function saveEdit() {
     if (!editingId) return;
     const content = normalizeLinksInText(editDraft.trim());
-    if (!content) return;
+    if (!content || editSize.over) return;
     const id = editingId;
     try {
       const original = messages.find((m) => m.id === id);
@@ -1364,12 +1405,13 @@ function Conversation({
                   )}
                   {isEditing ? (
                     <div className="edit-box">
-                      <textarea
-                        className="composer-input edit-input"
+                      <MentionEditor
+                        className="edit-input"
                         value={editDraft}
-                        dir="auto"
+                        users={mentionUsers}
+                        aria-label="Edit message"
+                        aria-invalid={editSize.over}
                         rows={2}
-                        maxLength={4000}
                         autoFocus
                         onChange={(e) => setEditDraft(e.target.value)}
                         onKeyDown={(e) => {
@@ -1379,7 +1421,8 @@ function Conversation({
                         }}
                       />
                       <div className="edit-actions">
-                        <Button size="sm" variant="primary" icon={<Check size={14} />} onClick={() => void saveEdit()}>Save</Button>
+                        <MessageCount count={editSize} />
+                        <Button size="sm" variant="primary" disabled={!editDraft.trim() || editSize.over} icon={<Check size={14} />} onClick={() => void saveEdit()}>Save</Button>
                         <Button size="sm" variant="ghost" icon={<X size={14} />} onClick={() => setEditingId(null)}>Cancel</Button>
                       </div>
                     </div>
@@ -1696,21 +1739,22 @@ function Conversation({
             disabled={sending}
             icon={<Paperclip size={17} strokeWidth={1.8} />}
             aria-label="Attach files"
-            title="Attach up to 10 files or paste images"
+            title={`Attach up to ${MAX_ATTACHMENTS} files${maxUploadMb ? `, ${maxUploadMb} MiB each` : ""}, or paste images`}
             onClick={() => fileRef.current?.click()}
           />
           <VoiceRecorder key={threadKey} onFile={file => handleFiles([file])}
             disabled={sending || pendingFiles.length >= MAX_ATTACHMENTS} />
-          <textarea
-            ref={composerRef}
-            className="composer-input"
+          <MentionEditor
+            editorRef={composerRef}
+            users={mentionUsers}
             aria-label={placeholder}
+            aria-describedby="composer-limits"
+            aria-invalid={draftSize.over}
             placeholder={placeholder}
             value={draft}
-            dir="auto"
             rows={1}
-            maxLength={4000}
-            onChange={(e) => onDraftChange(e.target.value)}
+            onChange={e => { setMentionCursor(e.currentTarget.selectionStart); onDraftChange(e.currentTarget.value); }}
+            onSelect={e => setMentionCursor(e.currentTarget.selectionStart)}
             onPaste={(e) => {
               const pasted = [...e.clipboardData.items]
                 .filter((i) => i.kind === "file")
@@ -1761,9 +1805,13 @@ function Conversation({
             loading={sending}
             icon={<SendHorizontal size={16} strokeWidth={1.8} />}
             aria-label="Send message"
-            disabled={!draft.trim() && pendingFiles.length === 0}
+            disabled={draftSize.over || (!draft.trim() && pendingFiles.length === 0)}
           />
         </form>
+        <div className="composer-limits" id="composer-limits">
+          <span>{pendingFiles.length}/{MAX_ATTACHMENTS} files{maxUploadMb ? ` · ${maxUploadMb} MiB each` : ""}</span>
+          <MessageCount count={draftSize} />
+        </div>
         {slowmodeSecs && slowmodeSecs > 0 ? (
           <div className="slowmode-hint">
             <Clock size={12} strokeWidth={2} />

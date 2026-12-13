@@ -152,6 +152,12 @@ cd deploy
 docker compose --profile tls up -d --build
 ```
 
+### Mobile installation and background notifications
+
+Open your Tiscord server over HTTPS. On Android, choose **Install app** from the browser menu. On iPhone and iPad, use Safari’s **Share → Add to Home Screen**, then open Tiscord from its new icon. Use **Settings → Notifications → Background push** to enable notifications on each device. Push subscriptions belong to the server origin the browser is visiting. The bell in a server, channel, or conversation saves its notification preference to your account on that node.
+
+The node creates and stores its VAPID key in SQLite. Keep that database when updating or moving the node. Web Push requires outbound HTTPS access to the browser’s push provider. You can set `TISCORD_VAPID_SUBJECT` in the server process environment to a public HTTPS contact URL or a `mailto:` URI. Push payloads contain a destination and a generic event label. For encrypted rooms, mentions-only mode cannot match messages whose text the node cannot read.
+
 ---
 
 ## Environment Variables

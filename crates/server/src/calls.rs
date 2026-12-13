@@ -37,6 +37,22 @@ struct CallRow {
     created_at: i64,
 }
 
+pub const RING_SECONDS: i64 = 45;
+
+pub async fn incoming_call(State(s): State<AppState>, AuthUser(me): AuthUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+    let call: Option<(String, String, String, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT c.id, c.caller_id, u.username, u.avatar_updated_at, c.video
+         FROM dm_calls c JOIN users u ON u.id = c.caller_id
+         WHERE c.id = ? AND c.callee_id = ? AND c.status = 'ringing' AND c.created_at > ?",
+    ).bind(&id).bind(&me).bind(now() - RING_SECONDS).fetch_optional(&s.db).await?;
+    Ok(Json(match call {
+        Some((id, from_id, from, avatar, video)) => json!({
+            "id": id, "from_id": from_id, "from": from, "from_avatar_updated_at": avatar, "video": video != 0,
+        }),
+        None => Value::Null,
+    }))
+}
+
 pub async fn start_call(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -51,7 +67,7 @@ pub async fn start_call(
     if !crate::dm::are_friends(&s, &me, &b.peer_id).await? {
         return Err(ApiError::Forbidden("you can only call friends"));
     }
-    if !s.hub.is_online(&b.peer_id).await {
+    if !s.hub.is_online(&b.peer_id).await && !crate::notifications::accepts_call(&s, &b.peer_id, &me).await {
         return Err(ApiError::Conflict("user is offline"));
     }
 
@@ -93,6 +109,7 @@ pub async fn start_call(
         )
         .await;
 
+    s.push.call(&b.peer_id, &me, &id);
     Ok(Json(json!({ "id": id, "peer_id": b.peer_id, "video": b.video })))
 }
 
@@ -113,26 +130,24 @@ pub async fn respond_call(
     if row.callee_id != me {
         return Err(ApiError::Forbidden("only the callee can answer this call"));
     }
-    if row.status != "ringing" {
+    if row.status != "ringing" || row.created_at <= now() - RING_SECONDS {
         return Err(ApiError::Conflict("call is no longer ringing"));
     }
 
+    let status = if b.accept { "active" } else { "declined" };
+    let ended_ts = now();
+    let updated = sqlx::query("UPDATE dm_calls SET status = ?, ended_at = ? WHERE id = ? AND status = 'ringing' AND created_at > ?")
+        .bind(status).bind((!b.accept).then_some(ended_ts)).bind(&id).bind(ended_ts - RING_SECONDS)
+        .execute(&s.db).await?;
+    if updated.rows_affected() == 0 {
+        return Err(ApiError::Conflict("call is no longer ringing"));
+    }
     if !b.accept {
-        let ended_ts = now();
-        sqlx::query("UPDATE dm_calls SET status = 'declined', ended_at = ? WHERE id = ?")
-            .bind(ended_ts)
-            .bind(&id)
-            .execute(&s.db)
-            .await?;
         s.hub.send(&row.caller_id, "call.declined", json!({ "id": id })).await;
         record_call_summary_dm(&s, &row, ended_ts, true).await;
         return Ok(Json(json!({ "status": "declined" })));
     }
 
-    sqlx::query("UPDATE dm_calls SET status = 'active' WHERE id = ?")
-        .bind(&id)
-        .execute(&s.db)
-        .await?;
     s.hub
         .send(&row.caller_id, "call.accepted", json!({ "id": id, "video": row.video != 0 }))
         .await;
@@ -342,7 +357,8 @@ pub async fn end_calls_between(s: &AppState, a: &str, b: &str) -> ApiResult<()> 
 pub async fn end_calls_for_user(s: &AppState, user_id: &str) -> ApiResult<()> {
     let rows: Vec<CallRow> = sqlx::query_as(
         "SELECT id, caller_id, callee_id, status, video, room, created_at FROM dm_calls
-         WHERE status IN ('ringing', 'active') AND (caller_id = ?1 OR callee_id = ?1)",
+         WHERE (status = 'active' AND (caller_id = ?1 OR callee_id = ?1))
+            OR (status = 'ringing' AND caller_id = ?1)",
     )
     .bind(user_id)
     .fetch_all(&s.db)

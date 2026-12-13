@@ -1,7 +1,7 @@
 // Zero-asset synthesized notification, Poke, voice UI, and Soundboard sounds (Web Audio API) + desktop alerts.
 import { soundUrl } from "./api";
 import { tauri } from "./session";
-import { getSettings } from "./settings";
+import { getSettings, defaultDesktopAlerts, type AlertKind, type DesktopKind } from "./settings";
 
 let ctx: AudioContext | null = null;
 let dndActive = false;
@@ -25,7 +25,12 @@ function audio(): AudioContext | null {
   }
 }
 
-function tone(freq: number, startOffset: number, duration: number, gainPeak = 0.08, type: OscillatorType = "sine") {
+function tone(freq: number, start: number, duration: number, peak: number, type: OscillatorType = "sine") {
+  const scale = getSettings().alertVolume / 100;
+  if (scale > 0) rawTone(freq, start, duration, peak * scale, type);
+}
+
+function rawTone(freq: number, startOffset: number, duration: number, gainPeak = 0.08, type: OscillatorType = "sine") {
   const c = audio();
   if (!c) return;
   const now = c.currentTime + startOffset;
@@ -42,14 +47,32 @@ function tone(freq: number, startOffset: number, duration: number, gainPeak = 0.
   osc.stop(now + duration + 0.02);
 }
 
-export function playMessageSound() {
-  if (dndActive || !getSettings().soundsEnabled) return;
-  tone(587.33, 0, 0.09, 0.07);
-  tone(880, 0.07, 0.12, 0.06);
+function audible(kind: AlertKind) {
+  const s = getSettings();
+  return !dndActive && s.soundsEnabled && s.alertVolume > 0 && s.soundAlerts[kind] !== false;
+}
+
+export function playMessageSound(kind: AlertKind = "dm") {
+  if (!audible(kind)) return;
+  previewAlert("dm");
+}
+
+export function previewAlert(kind: "dm" | "join" | "leave") {
+  if (kind === "join") {
+    tone(523.25, 0, 0.08, 0.06);
+    tone(659.25, 0.065, 0.08, 0.06);
+    tone(783.99, 0.13, 0.13, 0.065);
+  } else if (kind === "leave") {
+    tone(659.25, 0, 0.08, 0.06);
+    tone(440, 0.075, 0.13, 0.06);
+  } else {
+    tone(587.33, 0, 0.09, 0.07);
+    tone(880, 0.07, 0.12, 0.06);
+  }
 }
 
 export function playPokeSound() {
-  if (dndActive || !getSettings().soundsEnabled) return;
+  if (!audible("poke")) return;
   // Classic TeamSpeak-inspired triple attention chime
   tone(783.99, 0, 0.09, 0.1, "triangle");
   tone(1046.5, 0.1, 0.09, 0.1, "triangle");
@@ -57,26 +80,21 @@ export function playPokeSound() {
 }
 
 export function playStreamSound() {
-  if (dndActive || !getSettings().soundsEnabled) return;
+  if (!audible("stream")) return;
   tone(659, 0, 0.11, 0.06);
   tone(988, 0.09, 0.16, 0.06);
 }
 
-export function playVoiceJoinSound() {
-  if (!getSettings().soundsEnabled) return;
-  tone(523.25, 0, 0.08, 0.06);
-  tone(659.25, 0.065, 0.08, 0.06);
-  tone(783.99, 0.13, 0.13, 0.065);
+export function playVoiceJoinSound(peer = false) {
+  if (audible(peer ? "join" : "connection")) previewAlert("join");
 }
 
-export function playVoiceLeaveSound() {
-  if (!getSettings().soundsEnabled) return;
-  tone(659.25, 0, 0.08, 0.06);
-  tone(440, 0.075, 0.13, 0.06);
+export function playVoiceLeaveSound(peer = false) {
+  if (audible(peer ? "leave" : "connection")) previewAlert("leave");
 }
 
 export function playMuteSound(muted: boolean) {
-  if (!getSettings().soundsEnabled) return;
+  if (!audible("mute")) return;
   if (muted) {
     tone(420, 0, 0.06, 0.05);
     tone(310, 0.05, 0.08, 0.05);
@@ -98,6 +116,7 @@ export function playSoundboardClip(soundId: string, builtin: boolean) {
     }
     return;
   }
+  const tone = rawTone; // Soundboard uses voice output volume.
   const g = 0.12 * vol;
   switch (soundId) {
     case "builtin:airhorn":
@@ -144,7 +163,7 @@ let ringTimer: number | null = null;
 export function startRingtone(kind: "incoming" | "outgoing") {
   stopRingtone();
   const pulse = () => {
-    if (dndActive || !getSettings().soundsEnabled) return;
+    if (!audible("call")) return;
     if (kind === "incoming") {
       tone(659.25, 0, 0.14, 0.065);
       tone(783.99, 0.16, 0.14, 0.065);
@@ -183,8 +202,14 @@ export async function requestNotificationPermission(): Promise<boolean> {
   }
 }
 
-export function notifyDesktop(title: string, body: string, onClick?: () => void) {
-  if (dndActive || !getSettings().desktopNotifications || (!document.hidden && document.hasFocus())) return;
+export function notifyDesktop(title: string, body: string, onClick?: () => void, kind: DesktopKind = "dm", scopeEnabled = false) {
+  const s = getSettings();
+  if (!scopeEnabled && (s.desktopAlerts[kind] ?? defaultDesktopAlerts[kind]) === false) return;
+  if (s.hidePreviews) {
+    title = "Tiscord";
+    body = "New notification";
+  }
+  if (dndActive || !s.desktopNotifications || (!document.hidden && document.hasFocus())) return;
   void showNotification(title, body, onClick).catch(() => {});
 }
 

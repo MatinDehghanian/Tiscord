@@ -15,6 +15,7 @@ mod hub;
 mod key_auth;
 mod livekit;
 mod node_info;
+mod notifications;
 mod parser;
 mod recovery;
 mod remote;
@@ -54,6 +55,7 @@ pub struct AppState {
     pub challenges: key_auth::ChallengeStore,
     pub acker: unreads::AckerBuffer,
     pub idempotency: unreads::IdempotencyStore,
+    pub push: notifications::Push,
 }
 
 pub fn now() -> i64 {
@@ -105,6 +107,10 @@ pub fn router(state: AppState) -> Router {
                 .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
         )
         .route("/api/me/password", post(api::change_password))
+        .route("/api/me/notifications", get(notifications::preferences))
+        .route("/api/me/notifications/{scope}/{target}", put(notifications::set_preference))
+        .route("/api/me/push/key", get(notifications::public_key))
+        .route("/api/me/push", put(notifications::subscribe).delete(notifications::unsubscribe))
         .route("/api/instance/policy", get(governance::get_instance_policy).put(governance::update_instance_policy))
         .route("/api/users/{id}/avatar", get(rich::get_avatar))
         .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
@@ -112,6 +118,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/join", post(api::join_guild))
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
         .route("/api/guilds/{id}/transfer", post(governance::transfer_ownership))
+        .route("/api/guilds/{id}/me/avatar", post(rich::upload_guild_avatar)
+            .delete(rich::delete_guild_avatar).layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)))
+        .route("/api/guild-avatars/{id}", get(rich::get_guild_avatar))
         .route(
             "/api/guilds/{id}/icon",
             get(server_pro::get_guild_icon)
@@ -240,6 +249,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/games", get(games::list_games))
         .route("/api/games/{id}/icon", get(games::game_icon))
         .route("/api/calls", post(calls::start_call))
+        .route("/api/calls/{id}/incoming", get(calls::incoming_call))
         .route("/api/calls/{id}/respond", post(calls::respond_call))
         .route("/api/calls/{id}/token", post(calls::call_token))
         .route("/api/calls/{id}/end", post(calls::end_call))
@@ -284,7 +294,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     node_info::init_node_info(&db, &config).await?;
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
-    let state = AppState {
+    let mut state = AppState {
         db,
         config,
         hub: hub::Hub::default(),
@@ -294,7 +304,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         challenges: key_auth::ChallengeStore::default(),
         acker: unreads::AckerBuffer::default(),
         idempotency: unreads::IdempotencyStore::default(),
+        push: notifications::Push::default(),
     };
+    notifications::Push::initialize(&mut state).await?;
     seed::bootstrap_default_instance(&state).await;
     uploads::spawn_orphan_reaper(state.clone());
     unreads::spawn_acker_flusher(state.clone());
@@ -336,6 +348,7 @@ mod tests {
             challenges: key_auth::ChallengeStore::default(),
             acker: unreads::AckerBuffer::default(),
             idempotency: unreads::IdempotencyStore::default(),
+            push: notifications::Push::default(),
         }
     }
 
@@ -354,6 +367,106 @@ mod tests {
         let (st, v) = call(app, "POST", "/api/auth/register", None, json!({"username": name, "password": "password123"})).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         (v["token"].as_str().unwrap().into(), v["user"]["id"].as_str().unwrap().into())
+    }
+
+    #[tokio::test]
+    async fn scoped_preferences_and_server_avatars_stay_local_to_the_account_and_guild() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "prefs_alice").await;
+        let (bob, _) = register(&app, "prefs_bob").await;
+        let (_, guild) = call(&app, "POST", "/api/guilds", Some(&alice), json!({"name": "Profiles"})).await;
+        let guild_id = guild["id"].as_str().unwrap();
+        let (_, channel) = call(&app, "POST", &format!("/api/guilds/{guild_id}/channels"), Some(&alice),
+            json!({"name": "test-notifications", "kind": "text"})).await;
+        let channel_id = channel["id"].as_str().unwrap();
+        let scope = format!("/api/me/notifications/channel/{channel_id}");
+        assert_eq!(call(&app, "PUT", &scope, Some(&bob), json!({"mode": "all"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", &scope, Some(&alice), json!({"mode": "mute"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&alice), Value::Null).await.1,
+            json!([{"scope":"channel", "target_id":channel_id, "mode":"mute"}]));
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&bob), Value::Null).await.1, json!([]));
+        assert_eq!(call(&app, "PUT", &scope, Some(&alice), json!({"mode": "inherit"})).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", "/api/me/notifications", Some(&alice), Value::Null).await.1, json!([]));
+
+        let avatar_path = format!("/api/guilds/{guild_id}/me/avatar");
+        let png = include_bytes!("../../../apps/ui/public/favicon-32x32.png");
+        let upload = |token: &str| {
+            let mut body = b"--avatar\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.png\"\r\n\r\n".to_vec();
+            body.extend_from_slice(png);
+            body.extend_from_slice(b"\r\n--avatar--\r\n");
+            Request::builder().method("POST").uri(&avatar_path)
+                .header("authorization", format!("Bearer {token}"))
+                .header("content-type", "multipart/form-data; boundary=avatar").body(Body::from(body)).unwrap()
+        };
+        assert_eq!(app.clone().oneshot(upload(&bob)).await.unwrap().status(), StatusCode::FORBIDDEN);
+        let response = app.clone().oneshot(upload(&alice)).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let result: Value = serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        let key = result["guild_avatar_key"].as_str().unwrap();
+        let media = format!("/api/guild-avatars/{key}");
+        let response = app.clone().oneshot(Request::builder().uri(&media).body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.into_body().collect().await.unwrap().to_bytes().as_ref(), png);
+        let (_, members) = call(&app, "GET", &format!("/api/guilds/{guild_id}/members"), Some(&alice), Value::Null).await;
+        assert_eq!(members[0]["id"], alice_id);
+        assert_eq!(members[0]["guild_avatar_key"], key);
+        assert!(members[0]["avatar_updated_at"].is_null());
+        assert_eq!(call(&app, "DELETE", &avatar_path, Some(&alice), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &media, None, Value::Null).await.0, StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn background_call_survives_until_callee_opens_the_notification() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "ring_alice").await;
+        let (bob, bob_id) = register(&app, "ring_bob").await;
+        call(&app, "POST", "/api/friends", Some(&alice), json!({"username":"ring_bob"})).await;
+        call(&app, "POST", &format!("/api/friends/{alice_id}/accept"), Some(&bob), Value::Null).await;
+        // The worker is disabled in this test. Store a subscription so the call can ring while Bob is offline.
+        sqlx::query("INSERT INTO push_subscriptions (endpoint, user_id, session_version, subscription, updated_at)
+            SELECT 'endpoint', id, session_version, '{}', ? FROM users WHERE id = ?")
+            .bind(now()).bind(&bob_id).execute(&state.db).await.unwrap();
+        let (status, offer) = call(&app, "POST", "/api/calls", Some(&alice), json!({"peer_id": bob_id})).await;
+        assert_eq!(status, StatusCode::OK, "{offer}");
+        let id = offer["id"].as_str().unwrap();
+        let incoming = format!("/api/calls/{id}/incoming");
+        crate::calls::end_calls_for_user(&state, &bob_id).await.unwrap();
+        assert_eq!(call(&app, "GET", &incoming, Some(&alice), Value::Null).await.1, Value::Null);
+        assert_eq!(call(&app, "GET", &incoming, Some(&bob), Value::Null).await.1["id"], id);
+        sqlx::query("UPDATE dm_calls SET created_at = 0 WHERE id = ?").bind(id).execute(&state.db).await.unwrap();
+        assert_eq!(call(&app, "GET", &incoming, Some(&bob), Value::Null).await.1, Value::Null);
+        assert_eq!(call(&app, "POST", &format!("/api/calls/{id}/respond"), Some(&bob),
+            json!({"accept":true})).await.0, StatusCode::CONFLICT);
+    }
+
+    #[tokio::test]
+    async fn web_push_keys_persist_and_subscriptions_belong_to_the_account() {
+        let mut state = test_state().await;
+        notifications::Push::initialize(&mut state).await.unwrap();
+        let app = router(state.clone());
+        let (alice, alice_id) = register(&app, "push_alice").await;
+        let (bob, _) = register(&app, "push_bob").await;
+        let (_, first_key) = call(&app, "GET", "/api/me/push/key", Some(&alice), Value::Null).await;
+        assert_eq!(tiscord_crypto::b64u_decode(first_key["public_key"].as_str().unwrap()).unwrap().len(), 65);
+        notifications::Push::initialize(&mut state).await.unwrap();
+        let app = router(state.clone());
+        let (_, next_key) = call(&app, "GET", "/api/me/push/key", Some(&alice), Value::Null).await;
+        assert_eq!(first_key, next_key);
+
+        let endpoint = "https://fcm.googleapis.com/fcm/send/testing";
+        let agent = webpush::UserAgent::generate();
+        let subscription = agent.subscription(endpoint);
+        let rejected = agent.subscription("https://127.0.0.1/push");
+        assert_eq!(call(&app, "PUT", "/api/me/push", Some(&alice), json!(rejected)).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", "/api/me/push", Some(&alice), json!(subscription)).await.0, StatusCode::OK);
+        call(&app, "DELETE", "/api/me/push", Some(&bob), json!({"endpoint":endpoint})).await;
+        let owner: String = sqlx::query_scalar("SELECT user_id FROM push_subscriptions WHERE endpoint = ?")
+            .bind(endpoint).fetch_one(&state.db).await.unwrap();
+        assert_eq!(owner, alice_id);
+        call(&app, "DELETE", "/api/me/push", Some(&alice), json!({"endpoint":endpoint})).await;
+        let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM push_subscriptions").fetch_one(&state.db).await.unwrap();
+        assert_eq!(count, 0);
     }
 
     #[tokio::test]

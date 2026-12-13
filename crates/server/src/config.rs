@@ -1,5 +1,17 @@
 use std::env;
 
+pub(crate) fn outbound_tls_config() -> rustls::ClientConfig {
+    let mut roots = rustls::RootCertStore::empty();
+    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+    #[allow(deprecated)]
+    let provider = std::sync::Arc::new(rustls::crypto::ring::default_provider());
+    rustls::ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .expect("ring supports default TLS versions")
+        .with_root_certificates(roots)
+        .with_no_client_auth()
+}
+
 #[derive(Clone)]
 pub struct Config {
     pub bind: String,

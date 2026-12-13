@@ -637,6 +637,7 @@ pub async fn execute_webhook(
     };
 
     crate::unreads::mark_sent(&s, &msg.author_id, "channel", &msg.channel_id, &msg.id).await;
-    crate::roles::broadcast_channel_viewers(&s, &wh.guild_id, &msg.channel_id, "message", &msg).await;
+    crate::api::broadcast_new_message(&s, &wh.guild_id, &msg, &resolved_mentions).await;
+    s.push.channel(&wh.guild_id, &msg.channel_id, &msg.author_id, &msg.id, resolved_mentions);
     Ok(Json(msg))
 }

@@ -1,5 +1,5 @@
 import { Room, RoomEvent, Track, type Participant, type LocalParticipant, ScreenSharePresets } from "livekit-client";
-import { playStreamSound } from "./sound";
+import { notifyDesktop, playStreamSound } from "./sound";
 
 export interface StreamShareOptions {
   resolution: "720p" | "1080p" | "source";
@@ -65,7 +65,10 @@ export class Streams {
       const sid = peer.getTrackPublication(Track.Source.ScreenShare)?.trackSid;
       if (sid) {
         live.add(sid);
-        if (this.ready && !this.known.has(sid) && !this.deafened()) playStreamSound();
+        if (this.ready && !this.known.has(sid) && !this.deafened()) {
+          playStreamSound();
+          notifyDesktop(peer.name || peer.identity, "Started sharing their screen", undefined, "stream");
+        }
       }
       for (const pub of peer.trackPublications.values()) {
         const screen = pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio;

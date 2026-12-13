@@ -91,17 +91,20 @@ import { e2eeManager } from "../lib/crypto/e2eeManager";
 import { connectionStatus, on, onAnyNode, onStatus } from "../lib/events";
 import { mentionsUser } from "../lib/markdown";
 import { inviteLink, nodeManager, parseInviteInput, useNodes } from "../lib/nodes";
+import { loadNotificationPreferences, notificationMode, updateNotificationPreference, type NotificationPreference } from "../lib/notificationPreferences";
+import { parseNotificationLink, pushEnabled, type NotificationLink } from "../lib/pwa";
 import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
-import { getSettings, updateSettings } from "../lib/settings";
+import { actionIds, chord, describe, type Action } from "../lib/keybinds";
+import { getSettings, updateSettings, useHotkeys } from "../lib/settings";
 import { notifyDesktop, playMessageSound, setDndMode } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
-import { Avatar } from "./Avatar";
+import { Avatar, GuildAvatars } from "./Avatar";
 import { CallLayer } from "./CallLayer";
 import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
 import { ThreadPanel } from "./ChatPanels";
-import { ChatView, DmView, GroupDmView } from "./ChatView";
+import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMessage, UploadLimit } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
 import { InviteDialog, copyInvite } from "./InviteDialog";
@@ -109,6 +112,7 @@ import { ServerPreview } from "./ServerPreview";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
 import { NodeManagerModal } from "./NodeManagerModal";
+import { NotificationMenu } from "./NotificationMenu";
 import { RemoteLayer } from "./RemoteLayer";
 import { MemberRolesModal } from "./RolesModal";
 import { ServerSettingsModal, type ServerSettingsTab } from "./ServerSettingsModal";
@@ -128,6 +132,11 @@ import { type VoiceModPayload, VoiceView } from "./VoiceView";
 import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select, Switch } from "./ui";
 
 const EMPTY_FRIENDS: FriendsResponse = { friends: [], incoming: [], outgoing: [], blocked: [] };
+
+function mentionsAccount(message: Message, user: User) {
+  if (message.encryption_version === 1) return false;
+  return message.mentions_everyone || (message.mentioned_user_ids?.includes(user.id) ?? mentionsUser(message.content, user.username));
+}
 
 type ConfirmState = {
   title: string;
@@ -214,10 +223,18 @@ export function Shell({
   const [pinsOpen, setPinsOpen] = useState(false);
   const [activeThread, setActiveThread] = useState<ThreadInfo | null>(null);
   const [mobileNav, setMobileNav] = useState(false);
+  useEffect(() => {
+    if (!mobileNav) return;
+    const closeOnEscape = (event: KeyboardEvent) => {
+      if (event.key === "Escape" && !event.defaultPrevented) setMobileNav(false);
+    };
+    window.addEventListener("keydown", closeOnEscape);
+    return () => window.removeEventListener("keydown", closeOnEscape);
+  }, [mobileNav]);
 
   const [presence, setPresence] = useState<VoiceMember[]>([]);
   const [friends, setFriends] = useState<FriendsResponse>(EMPTY_FRIENDS);
-  const [instancePolicy, setInstancePolicy] = useState<InstancePolicyResponse | null>(null);
+  const [scopedPolicy, setScopedPolicy] = useState<{ nodeId: string | null; policy: InstancePolicyResponse } | null>(null);
   const [unreadChannels, setUnreadChannels] = useState<Record<string, number>>({});
   const [mentionChannels, setMentionChannels] = useState<Record<string, number>>({});
   const [unreadDms, setUnreadDms] = useState<Record<string, number>>({});
@@ -225,10 +242,34 @@ export function Shell({
 
   const [inviteTarget, setInviteTarget] = useState<{ channel?: Channel } | null>(null);
   const [inviteInput, setInviteInput] = useState("");
-  const [destination, setDestination] = useState<{ guildId: string; channelId: string } | null>(null);
+  const [destination, setDestination] = useState<{ guildId: string; channelId: string; asText?: boolean } | null>(null);
+  const [notification, setNotification] = useState<NotificationLink | null>(() => parseNotificationLink(new URL(location.href)));
+  const [notificationMessage, setNotificationMessage] = useState<MessageDestination | null>(null);
   const [loadedGuild, setLoadedGuild] = useState<string | null>(null);
   const [dialog, setDialog] = useState<null | "guild" | "channel" | "category" | "settings" | "editProfile" | "nodes" | "security" | "createGroup" | "addGroupMember">(null);
   const { nodes, activeNodeId } = useNodes();
+  const instancePolicy = scopedPolicy?.nodeId === activeNodeId ? scopedPolicy.policy : null;
+
+  useEffect(() => {
+    for (const node of nodeManager.getSnapshot().nodes) {
+      if (node.token) void loadNotificationPreferences(node.id).catch(() => {});
+    }
+    return onAnyNode("open", (_, nodeId) => { void loadNotificationPreferences(nodeId).catch(() => {}); });
+  }, []);
+
+  useEffect(() => onAnyNode("notifications.updated", (data: NotificationPreference, nodeId) => {
+    updateNotificationPreference(nodeId, data);
+  }), []);
+
+  useEffect(() => {
+    if (!("serviceWorker" in navigator)) return;
+    const receive = (event: MessageEvent) => {
+      if (event.data?.type !== "notification-open" || typeof event.data.url !== "string") return;
+      try { setNotification(parseNotificationLink(new URL(event.data.url))); } catch { /* Invalid URL */ }
+    };
+    navigator.serviceWorker.addEventListener("message", receive);
+    return () => navigator.serviceWorker.removeEventListener("message", receive);
+  }, []);
   const activeNode = nodes.find((n) => n.id === activeNodeId) ?? nodes[0] ?? null;
 
   // Ensure local PQ-E2EE identity exists and device X-Wing keys are registered on every authenticated node.
@@ -270,16 +311,25 @@ export function Shell({
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
 
   const v = useVoice();
+  const hotkeys = useHotkeys();
+  const shortcutHint = (action: Action) => hotkeys[action] ? " (" + describe(hotkeys[action]) + ")" : "";
   useEffect(() => {
     function hotkey(e: KeyboardEvent) {
-      if (!e.ctrlKey || !e.shiftKey || e.altKey || e.metaKey || e.repeat || e.isComposing || e.defaultPrevented) return;
+      if (e.repeat || e.isComposing || e.defaultPrevented) return;
+      if (!e.ctrlKey && !e.metaKey && !e.altKey && e.target instanceof HTMLElement &&
+        (e.target.closest("input,textarea,select,[contenteditable=true]") ||
+          (e.target.closest("button") && ["Space", "Enter"].includes(e.code)))) return;
+      const keys = getSettings().hotkeys;
+      const pressed = chord(e, e.code);
+      const action = actionIds.find(id => keys[id] && keys[id] === pressed);
+      if (!action) return;
       const direct = callEngine.getSnapshot().active;
       if ((!direct && !voice.getSnapshot().channel) || document.querySelector('.ui-backdrop, .lightbox, .mini-profile, [role="menu"]')) return;
-      switch (e.code) {
-        case "KeyM": void voice.toggleMute(); break;
-        case "KeyD": void voice.toggleDeafen(); break;
-        case "KeyE": void (direct ? callEngine.toggleCamera() : voice.toggleCamera()); break;
-        case "KeyH": void (direct ? callEngine.end() : voice.leave()); break;
+      switch (action) {
+        case "mute": void voice.toggleMute(); break;
+        case "deafen": void voice.toggleDeafen(); break;
+        case "camera": void (direct ? callEngine.toggleCamera() : voice.toggleCamera()); break;
+        case "leave": void (direct ? callEngine.end() : voice.leave()); break;
         default: return;
       }
       e.preventDefault();
@@ -295,6 +345,16 @@ export function Shell({
   const voiceChannels = channels.filter((c) => c.kind === "voice");
   const textChannel = channels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
   const myMember = members.find((m) => m.id === user.id);
+  const guildAvatars = useMemo(() => new Map(members.flatMap(member => member.guild_avatar_key
+    ? [[member.id, member.guild_avatar_key] as const] : [])), [members]);
+  function applyGuildAvatar(id: string, userId: string, key: string | null) {
+    if (loadedGuild !== id) return;
+    setMembers(prev => prev.map(member => member.id === userId ? { ...member, guild_avatar_key: key } : member));
+  }
+  const receiveGuildAvatar = useEffectEvent((event: { guild_id: string; user_id: string; guild_avatar_key: string | null }) => {
+    applyGuildAvatar(event.guild_id, event.user_id, event.guild_avatar_key);
+  });
+  useEffect(() => on("guild.avatar", event => receiveGuildAvatar(event)), []);
   const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
   const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
   const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
@@ -426,7 +486,10 @@ export function Shell({
   }, []);
 
   const loadInstancePolicy = useCallback(() => {
-    api<InstancePolicyResponse>("/instance/policy").then(setInstancePolicy).catch(() => {});
+    const nodeId = nodeManager.getActiveNodeId();
+    api<InstancePolicyResponse>("/instance/policy").then(policy => {
+      if (nodeId === nodeManager.getActiveNodeId()) setScopedPolicy({ nodeId, policy });
+    }).catch(() => {});
   }, []);
 
   const loadUnreads = useCallback(() => {
@@ -548,23 +611,39 @@ export function Shell({
 
   // Inactive nodes stay connected, but their events never reach the active view's handlers.
   useEffect(() => {
-    function notifyOtherNode(nodeId: string, from: string | null, title: string, body: string) {
+    function notifyOtherNode(kind: "friend" | "group" | "dm" | "mention" | "channel", nodeId: string, from: string | null, title: string, body: string, scopeEnabled = false) {
       if (nodeId === nodeManager.getActiveNodeId()) return;
       const node = nodeManager.getNode(nodeId);
       if (!node?.user || node.user.id === from || node.user.presence_status === "dnd") return;
-      if (!voice.getSnapshot().deafened) playMessageSound();
-      notifyDesktop(nodeManager.nodeDisplayName(node) + " · " + title, body);
+      if (!voice.getSnapshot().deafened) playMessageSound(kind);
+      if (kind === "friend" || !pushEnabled(nodeId, node.user.id)) {
+        notifyDesktop(nodeManager.nodeDisplayName(node) + " · " + title, body, undefined, kind, scopeEnabled);
+      }
     }
     const off = [
-      onAnyNode("friend.request", (_, id) => notifyOtherNode(id, null, "Friend request", "You received a new friend request")),
-      onAnyNode("dm.message", (m: DmMessage, id) => notifyOtherNode(id, m.sender_id, "Message from " + m.sender,
-        m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment")),
-      onAnyNode("group.message", (m: GroupMessage, id) => notifyOtherNode(id, m.author_id, "Group message from " + m.author,
-        m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment")),
-      onAnyNode("message", (m: Message, id) => {
-        if (id === nodeManager.getActiveNodeId() || m.encryption_version === 1) return;
+      onAnyNode("friend.request", (_, id) => notifyOtherNode("friend", id, null, "Friend request", "You received a new friend request")),
+      onAnyNode("dm.message", (m: DmMessage, id) => {
+        if (notificationMode(id, "dm", m.sender_id) === "mute") return;
+        notifyOtherNode("dm", id, m.sender_id, "Message from " + m.sender,
+          m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment");
+      }),
+      onAnyNode("group.message", (m: GroupMessage, id) => {
+        const mode = notificationMode(id, "group", m.group_id);
         const me = nodeManager.getNode(id)?.user;
-        if (me && mentionsUser(m.content, me.username)) notifyOtherNode(id, m.author_id, m.author + " mentioned you", m.content);
+        if (mode === "mute" || (mode === "mentions" && (!me || m.encryption_version === 1 || !mentionsUser(m.content, me.username)))) return;
+        notifyOtherNode("group", id, m.author_id, "Group message from " + m.author,
+          m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment", mode !== "inherit");
+      }),
+      onAnyNode("message", (m: Message, id) => {
+        if (id === nodeManager.getActiveNodeId()) return;
+        const me = nodeManager.getNode(id)?.user;
+        if (!me) return;
+        const mode = notificationMode(id, "channel", m.channel_id, m.guild_id);
+        const mentioned = mentionsAccount(m, me);
+        if (mode === "mute" || (!mentioned && mode !== "all")) return;
+        notifyOtherNode(mentioned ? "mention" : "channel", id, m.author_id,
+          mentioned ? m.author + " mentioned you" : "Channel message from " + m.author,
+          m.encryption_version === 1 ? "Encrypted message" : m.content || "Sent an attachment", mode !== "inherit");
       }),
     ];
     return () => off.forEach(unsubscribe => unsubscribe());
@@ -615,22 +694,24 @@ export function Shell({
           return;
         }
         setUnreadGroups((prev) => ({ ...prev, [m.group_id]: (prev[m.group_id] ?? 0) + 1 }));
-        if (!v.deafened) playMessageSound();
+        const mode = notificationMode(activeNodeId ?? "", "group", m.group_id);
+        if (mode === "mute" || (mode === "mentions" && (m.encryption_version === 1 || !mentionsUser(m.content, user.username)))) return;
+        if (!v.deafened) playMessageSound("group");
         const isEnc = (m.encryption_version ?? 0) === 1;
-        notifyDesktop(
+        if (!pushEnabled(activeNodeId, user.id)) notifyDesktop(
           `Group message from ${m.author}`,
-          isEnc ? "🔒 Post-Quantum Encrypted Message" : m.content || "Sent an attachment",
+          isEnc ? "🔒 Post-Quantum Encrypted Message" : m.content || "Sent an attachment", undefined, "group", mode !== "inherit",
         );
       }),
-    [activeGroupId, homeTab, section, user.id, v.deafened],
+    [activeGroupId, activeNodeId, homeTab, section, user.id, user.username, v.deafened],
   );
 
   useEffect(
     () =>
       on("friend.request", () => {
         loadFriends();
-        if (!v.deafened) playMessageSound();
-        notifyDesktop("Tiscord — Friend Request", "You received a new friend request");
+        if (!v.deafened) playMessageSound("friend");
+        notifyDesktop("Tiscord — Friend Request", "You received a new friend request", undefined, "friend");
       }),
     [loadFriends, v.deafened],
   );
@@ -929,7 +1010,7 @@ export function Shell({
       on("message", (m: Message) => {
         if (m.author_id === user.id) return;
         const isEnc = (m.encryption_version ?? 0) === 1;
-        const mentioned = !isEnc && mentionsUser(m.content, user.username);
+        const mentioned = mentionsAccount(m, user);
         const viewing =
           section === "guild" &&
           ((guildView === "chat" && textChannel?.id === m.channel_id) ||
@@ -942,17 +1023,18 @@ export function Shell({
             setMentionChannels((prev) => ({ ...prev, [m.channel_id]: (prev[m.channel_id] ?? 0) + 1 }));
           }
         }
+        const mode = notificationMode(activeNodeId ?? "", "channel", m.channel_id, m.guild_id ?? guildId ?? undefined);
+        if (mode === "mute" || (mode === "mentions" && !mentioned)) return;
+        const viaPush = pushEnabled(activeNodeId, user.id);
         if (mentioned) {
-          if (!v.deafened) playMessageSound();
-          notifyDesktop(`${m.author} mentioned you`, m.content || "Sent an attachment");
-        } else if (!viewing && (document.hidden || !document.hasFocus())) {
-          if (!v.deafened) playMessageSound();
-          if (isEnc) {
-            notifyDesktop(`Encrypted message from ${m.author}`, "🔒 Post-Quantum Encrypted Message");
-          }
+          if (!v.deafened) playMessageSound("mention");
+          if (!viaPush) notifyDesktop(`${m.author} mentioned you`, m.content || "Sent an attachment", undefined, "mention", mode !== "inherit");
+        } else if ((mode === "all" && !viewing) || document.hidden || !document.hasFocus()) {
+          if (!v.deafened) playMessageSound("channel");
+          if (!viaPush) notifyDesktop(`Channel message from ${m.author}`, isEnc ? "Encrypted message" : m.content || "Sent an attachment", undefined, "channel", mode === "all");
         }
       }),
-    [guildView, section, textChannel?.id, user.id, user.username, v.channel?.id, v.deafened, voiceChatOpen],
+    [activeNodeId, guildId, guildView, section, textChannel?.id, user.id, user.username, v.channel?.id, v.deafened, voiceChatOpen],
   );
 
   useEffect(
@@ -961,24 +1043,27 @@ export function Shell({
         if (m.sender_id === user.id) return;
         const isEnc = (m.encryption_version ?? 0) === 1;
         const viewing = section === "home" && homeTab === "dm" && dmPeer?.id === m.sender_id;
-        if (!v.deafened && (!viewing || document.hidden || !document.hasFocus())) {
+        const mode = notificationMode(activeNodeId ?? "", "dm", m.sender_id);
+        const muted = mode === "mute";
+        if (!muted && !v.deafened && (!viewing || document.hidden || !document.hasFocus())) {
           playMessageSound();
         }
-        notifyDesktop(
+        if (!muted && !pushEnabled(activeNodeId, user.id)) notifyDesktop(
           `Message from ${m.sender}`,
           isEnc ? "🔒 Post-Quantum Encrypted Message" : m.content || "Sent an attachment",
           () => {
             openDm({ id: m.sender_id, username: m.sender });
           },
+          "dm", mode === "all",
         );
         if (viewing) {
           void ackDm(m.sender_id, m.id).catch(() => {});
           return;
         }
         setUnreadDms((prev) => ({ ...prev, [m.sender_id]: (prev[m.sender_id] ?? 0) + 1 }));
-        toast(isEnc ? `New encrypted message from ${m.sender}` : `New message from ${m.sender}`);
+        if (!muted) toast(isEnc ? `New encrypted message from ${m.sender}` : `New message from ${m.sender}`);
       }),
-    [dmPeer?.id, homeTab, section, user.id, v.deafened],
+    [activeNodeId, dmPeer?.id, homeTab, section, user.id, v.deafened],
   );
 
   useEffect(() => {
@@ -1183,7 +1268,7 @@ export function Shell({
     const c = channels.find(ch => ch.id === destination.channelId && ch.guild_id === guild.id);
     if (!c) {
       toast("Channel unavailable or you don't have access", "error");
-    } else if (c.kind === "text") {
+    } else if (c.kind === "text" || destination.asText) {
       openText(c);
     } else if (v.channel?.id === c.id) {
       setGuildView("voice");
@@ -1228,6 +1313,57 @@ export function Shell({
     });
     void ackGroup(grp.id).catch(() => {});
   }
+
+  const openNotification = useEffectEvent((link: NotificationLink, nodeId: string) => {
+    if (link.message) {
+      const request: MessageDestination = {
+        target: link.target,
+        message: link.message,
+        consume: () => setNotificationMessage(current => current === request ? null : current),
+      };
+      setNotificationMessage(request);
+    }
+    if (link.scope === "channel" && link.guild) {
+      selectGuild(link.guild, nodeId);
+      setDestination({ guildId: link.guild, channelId: link.target, asText: true });
+    } else if (link.scope === "group") {
+      void nodeApi<DmGroup>(nodeId, `/groups/${encodeURIComponent(link.target)}`).then(group => {
+        if (nodeManager.getActiveNodeId() !== nodeId) return;
+        setDmGroups(prev => prev.some(entry => entry.id === group.id) ? prev : [...prev, group]);
+        openGroup(group);
+      }).catch(() => toast("Group is no longer available", "error"));
+    } else if (link.scope === "dm") {
+      if (link.call) void callEngine.openIncoming(nodeId, link.call).then(opened => {
+        if (!opened) toast("This call has ended");
+      }).catch(() => {});
+      void nodeApi<FriendsResponse>(nodeId, "/friends").then(data => {
+        if (nodeManager.getActiveNodeId() !== nodeId) return;
+        const friend = data.friends.find(entry => entry.id === link.target);
+        if (friend) openDm(friend);
+        else toast("Conversation is no longer available", "error");
+      }).catch(() => toast("Could not open conversation", "error"));
+    }
+  });
+
+  useEffect(() => {
+    if (!notification) return;
+    const node = nodes.find(entry => entry.serverNodeId === notification.node && entry.user?.id === notification.account);
+    if (!node?.token || node.status === "offline") {
+      if (!nodes.some(entry => entry.token && (entry.status === "connecting" || entry.status === "idle"))) {
+        setNotification(null);
+      }
+      return;
+    }
+    if (node.id !== activeNodeId) {
+      nodeManager.setActiveNode(node.id);
+      return;
+    }
+    if (user.id !== node.user?.id) return;
+    setNotification(null);
+    const url = new URL(location.href);
+    if (url.searchParams.has("notification")) history.replaceState(null, "", url.pathname + url.hash);
+    openNotification(notification, node.id);
+  }, [notification, nodes, activeNodeId, user.id]);
 
   function openCreateChannel(kind: "text" | "voice", categoryId = "") {
     setChannelDefaultKind(kind);
@@ -1470,6 +1606,7 @@ export function Shell({
       canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
       statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
       avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+      guildAvatarKey: section === "guild" ? mem?.guild_avatar_key : null,
       bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
       bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
       activity: isSelf ? act.current : (mem ? mem.online && mem.activity || null : fr?.online ? fr.activity : null),
@@ -1478,7 +1615,7 @@ export function Shell({
       isMutualClose: Boolean(fr && fr.close && fr.close_back),
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, user.avatar_updated_at, user.banner_updated_at, user.bio, user.id, user.presence_status, user.status_text]);
+  }, [act.current, canPokeGuild, canVoiceDeafen, canVoiceMute, conn, friends.friends, members, miniProfile, myRank, section, user.avatar_updated_at, user.banner_updated_at, user.bio, user.id, user.presence_status, user.status_text]);
 
   function editNickname(m: Member) {
     if (!guild || !canNickname || !canActOn(m)) return;
@@ -1647,15 +1784,11 @@ export function Shell({
                     icon: <MessageSquare size={14} strokeWidth={1.8} />,
                     onSelect: () => openDm({ id: m.id, username: m.username, avatar_updated_at: m.avatar_updated_at }),
                   },
-                  ...(m.online
-                    ? [
-                        {
-                          label: "Voice Call",
-                          icon: <Phone size={14} strokeWidth={1.8} />,
-                          onSelect: () => void callEngine.start(m.id, m.username, m.avatar_updated_at, false),
-                        },
-                      ]
-                    : []),
+                  {
+                    label: "Voice Call",
+                    icon: <Phone size={14} strokeWidth={1.8} />,
+                    onSelect: () => void callEngine.start(m.id, m.username, m.avatar_updated_at, false),
+                  },
                   ...(mutualClose && m.online
                     ? [
                         {
@@ -1681,6 +1814,7 @@ export function Shell({
           name={m.username}
           userId={m.id}
           avatarUpdatedAt={m.avatar_updated_at}
+          guildAvatarKey={m.guild_avatar_key}
           size={32}
           online={m.online}
           presenceStatus={m.presence_status}
@@ -2305,7 +2439,7 @@ export function Shell({
                 openContextMenu(e, ctx);
               }}
             >
-              <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} size={22} speaking={speaking} />
+              <Avatar name={p.username} userId={p.user_id} avatarUpdatedAt={avatarVersions[p.user_id]} guildAvatarKey={mem?.guild_avatar_key} size={22} speaking={speaking} />
               <span className="nav-label" style={mem?.roles?.[0] ? { color: mem.roles[0].color } : undefined}>
                 {mem?.nickname || p.username}
               </span>
@@ -2343,7 +2477,7 @@ export function Shell({
   const uncatVoice = voiceChannels.filter((c) => !c.category_id || !validCatIds.has(c.category_id));
 
   return (
-    <div className="shell" onClickCapture={e => {
+    <div className={"shell" + (mobileNav ? " mobile-nav-open" : "")} onClickCapture={e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
       const link = e.target.closest<HTMLAnchorElement>("a.msg-link");
       if (!link || !new URL(link.href).searchParams.has("invite")) return;
@@ -2546,7 +2680,7 @@ export function Shell({
       </nav>
 
       {/* 2. Context Sidebar (Home DMs or Server Channels) */}
-      {mobileNav && <div className="scrim" onClick={() => setMobileNav(false)} aria-hidden="true" />}
+      {mobileNav && <button type="button" className="scrim" onClick={() => setMobileNav(false)} aria-label="Close navigation" />}
       <aside className={"sidebar" + (mobileNav ? " open" : "")}>
         {section === "home" || !guild ? (
           <>
@@ -2817,6 +2951,7 @@ export function Shell({
                       }
                       items={serverMenuItems}
                     />
+                    {activeNodeId && <div className="side-notifications"><NotificationMenu nodeId={activeNodeId} scope="guild" target={guild.id} /></div>}
                   </div>
                   {guild.description && (
                     <div className="side-desc" title={guild.description} dir="auto">
@@ -3005,7 +3140,7 @@ export function Shell({
                 size="sm"
                 variant={v.cameraOn ? "primary" : "ghost"}
                 icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
-                title={v.cameraOn ? "Turn off camera (Ctrl+Shift+E)" : "Turn on camera (Ctrl+Shift+E)"}
+                title={(v.cameraOn ? "Turn off camera" : "Turn on camera") + shortcutHint("camera")}
                 aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
                 onClick={() => void voice.toggleCamera()}
               />
@@ -3037,7 +3172,7 @@ export function Shell({
                 size="sm"
                 variant="danger"
                 icon={<PhoneOff size={15} strokeWidth={1.8} />}
-                title="Disconnect (Ctrl+Shift+H)"
+                title={"Disconnect" + shortcutHint("leave")}
                 aria-label="Disconnect from voice"
                 onClick={() => void voice.leave()}
               />
@@ -3128,7 +3263,7 @@ export function Shell({
             <button
               type="button"
               className={"ico-btn" + (v.muted || v.serverMuted || v.serverDeafened ? " danger" : "")}
-              title={v.serverMuted || v.serverDeafened ? "Server Muted (by moderator)" : v.muted ? "Unmute (Ctrl+Shift+M)" : "Mute (Ctrl+Shift+M)"}
+              title={v.serverMuted || v.serverDeafened ? "Server Muted (by moderator)" : (v.muted ? "Unmute" : "Mute") + shortcutHint("mute")}
               aria-label={v.muted || v.serverMuted ? "Unmute" : "Mute"}
               onClick={() => void voice.toggleMute()}
             >
@@ -3137,7 +3272,7 @@ export function Shell({
             <button
               type="button"
               className={"ico-btn" + (v.deafened || v.serverDeafened ? " danger" : "")}
-              title={v.serverDeafened ? "Server Deafened (by moderator)" : v.deafened ? "Undeafen (Ctrl+Shift+D)" : "Deafen (Ctrl+Shift+D)"}
+              title={v.serverDeafened ? "Server Deafened (by moderator)" : (v.deafened ? "Undeafen" : "Deafen") + shortcutHint("deafen")}
               aria-label={v.deafened || v.serverDeafened ? "Undeafen" : "Deafen"}
               onClick={() => void voice.toggleDeafen()}
             >
@@ -3158,6 +3293,9 @@ export function Shell({
 
       {/* 3. Main Workspace */}
       <main className="main">
+        <NotificationMessage.Provider value={notificationMessage}>
+        <UploadLimit.Provider value={instancePolicy?.settings.max_upload_mb ?? null}>
+        <GuildAvatars.Provider value={section === "guild" && loadedGuild === guildId ? guildAvatars : null}>
         {section === "home" ? (
           homeTab === "group" && activeGroup ? (
             <>
@@ -3175,6 +3313,7 @@ export function Shell({
                   </span>
                 </div>
                 <div className="head-actions">
+                  {activeNodeId && <NotificationMenu nodeId={activeNodeId} scope="group" target={activeGroup.id} />}
                   <Button
                     size="sm"
                     variant="ghost"
@@ -3281,7 +3420,8 @@ export function Shell({
                   )}
                 </div>
                 <div className="head-actions">
-                  {dmPeer.id !== user.id && activeDmFriend?.online && (
+                  {activeNodeId && dmPeer.id !== user.id && activeDmFriend && <NotificationMenu nodeId={activeNodeId} scope="dm" target={dmPeer.id} />}
+                  {dmPeer.id !== user.id && activeDmFriend && (
                     <>
                       <Button
                         size="sm"
@@ -3333,6 +3473,11 @@ export function Shell({
               />
             </>
           ) : (
+            <>
+            <header className="mobile-only mobile-section-head">
+              <button type="button" className="ico-btn" aria-label="Menu" onClick={() => setMobileNav(true)}><MenuIcon size={20} /></button>
+              <b>Friends</b>
+            </header>
             <FriendsPanel
               data={friends}
               onJoinVoice={room => {
@@ -3344,6 +3489,7 @@ export function Shell({
               onOpenProfile={(f, anchor) => openProfileFor(f.id, f.username, anchor)}
               unreadDms={unreadDms}
             />
+            </>
           )
         ) : guildView === "voice" && v.channel ? (
           <div className="voice-split">
@@ -3365,6 +3511,7 @@ export function Shell({
             {voiceChatOpen && (
               <aside className="voice-chat-pane" aria-label="Voice channel text chat">
                 <header className="voice-chat-head">
+                  {activeNodeId && <NotificationMenu nodeId={activeNodeId} scope="channel" target={v.channel.id} />}
                   <div className="voice-chat-title">
                     <MessageSquare size={15} strokeWidth={1.9} />
                     <b>{v.channel.name}</b>
@@ -3437,6 +3584,7 @@ export function Shell({
                 ) : null}
               </div>
               <div className="head-actions">
+                {activeNodeId && <NotificationMenu nodeId={activeNodeId} scope="channel" target={textChannel.id} />}
                 {textChannel.kind === "voice" && (
                   <Button
                     size="sm"
@@ -3549,6 +3697,11 @@ export function Shell({
             </div>
           </>
         ) : (
+          <>
+          <header className="mobile-only mobile-section-head">
+            <button type="button" className="ico-btn" aria-label="Menu" onClick={() => setMobileNav(true)}><MenuIcon size={20} /></button>
+            <b>{guild?.name ?? "Tiscord"}</b>
+          </header>
           <div className="empty-state">
             <TiscordLogo size={54} badge />
             <h3>Welcome to Tiscord</h3>
@@ -3558,7 +3711,11 @@ export function Shell({
               <Button icon={<Users size={16} />} onClick={() => { setSection("home"); setHomeTab("friends"); }}>Open Friends</Button>
             </div>
           </div>
+          </>
         )}
+        </GuildAvatars.Provider>
+        </UploadLimit.Provider>
+        </NotificationMessage.Provider>
       </main>
 
       {inviteTarget && guild && allowInvite && (
@@ -3631,14 +3788,19 @@ export function Shell({
         }}
         onClose={() => setDialog(null)}
       />
-      <SettingsModal editProfile={dialog === "editProfile"} open={dialog === "settings" || dialog === "editProfile"} onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout} onChangeServer={onChangeServer} />
+      <SettingsModal editProfile={dialog === "editProfile"} open={dialog === "settings" || dialog === "editProfile"}
+        onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout}
+        onChangeServer={onChangeServer} nodeId={activeNodeId}
+        guildAvatar={section === "guild" && guild && loadedGuild === guild.id && myMember
+          ? { id: guild.id, name: guild.name, key: myMember.guild_avatar_key } : undefined}
+        onGuildAvatarChange={(id, key) => applyGuildAvatar(id, user.id, key)} />
       <ServerSettingsModal
         open={!!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}
         guild={guild}
         ownedGuilds={guilds.filter((g) => g.owner_id === user.id)}
         instancePolicy={instancePolicy}
-        onPolicyUpdated={setInstancePolicy}
+        onPolicyUpdated={policy => setScopedPolicy({ nodeId: activeNodeId, policy })}
         selfId={user.id}
         voiceChannels={voiceChannels}
         members={members}

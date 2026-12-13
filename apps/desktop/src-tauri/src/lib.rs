@@ -143,6 +143,11 @@ fn remote_set_display(app: AppHandle, agent: State<'_, Agent>, width: u32, heigh
 /// without swallowing keystrokes in other apps, emitting `ptt` (true on press, false on release).
 /// Pass null to stop monitoring.
 #[tauri::command]
+fn ptt_supported(code: String) -> bool {
+    ptt::supported(&code)
+}
+
+#[tauri::command]
 fn ptt_set(app: AppHandle, monitor: State<'_, ptt::PttMonitor>, code: Option<String>) -> Result<(), String> {
     monitor.set(app, code)
 }
@@ -216,6 +221,43 @@ fn system_idle_ms() -> Option<u32> {
     None
 }
 
+const STARTUP_ARG: &str = "--autostart";
+
+fn startup_visibility(autostart: bool, tray: bool) -> bool {
+    !(autostart && tray)
+}
+
+#[tauri::command]
+fn startup_tray(app: AppHandle, enabled: Option<bool>) -> Result<bool, String> {
+    let dir = app.path().app_config_dir().map_err(|e| e.to_string())?;
+    tray_preference(&dir, enabled).map_err(|e| e.to_string())
+}
+
+fn tray_preference(dir: &std::path::Path, enabled: Option<bool>) -> std::io::Result<bool> {
+    let path = dir.join("startup-tray");
+    match enabled {
+        Some(true) => {
+            std::fs::create_dir_all(dir)?;
+            std::fs::write(&path, b"1")?;
+        }
+        Some(false) if path.try_exists()? => std::fs::remove_file(&path)?,
+        _ => {}
+    }
+    path.try_exists()
+}
+
+#[test]
+fn startup_tray_only_hides_automatic_launches() {
+    let dir = std::env::temp_dir().join(format!("tiscord-startup-{}", std::process::id()));
+    assert!(startup_visibility(true, tray_preference(&dir, None).unwrap()));
+    assert!(tray_preference(&dir, Some(true)).unwrap());
+    let saved = tray_preference(&dir, None).unwrap();
+    assert!(!startup_visibility(true, saved));
+    assert!(startup_visibility(false, saved));
+    assert!(!tray_preference(&dir, Some(false)).unwrap());
+    std::fs::remove_dir(dir).unwrap();
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -226,9 +268,13 @@ fn show_main_window(app: &AppHandle) {
 
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _, _| show_main_window(app)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, _| {
+            if !args.iter().any(|arg| arg == STARTUP_ARG) {
+                show_main_window(app);
+            }
+        }))
         .plugin(tauri_plugin_dialog::init())
-        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, None))
+        .plugin(tauri_plugin_autostart::init(tauri_plugin_autostart::MacosLauncher::LaunchAgent, Some(vec![STARTUP_ARG])))
         .plugin(tauri_plugin_notification::init())
         .plugin(tauri_plugin_global_shortcut::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -242,7 +288,9 @@ pub fn run() {
             remote_input,
             remote_set_display,
             ptt_set,
+            ptt_supported,
             system_idle_ms,
+            startup_tray,
             list_running_processes,
             crypto_native_status,
             crypto_keychain_get,
@@ -332,6 +380,11 @@ pub fn run() {
                 tray = tray.icon(icon);
             }
             let _ = tray.build(app)?;
+            let autostart = std::env::args_os().any(|arg| arg == STARTUP_ARG);
+            let tray = startup_tray(app.handle().clone(), None).unwrap_or(false);
+            if startup_visibility(autostart, tray) {
+                show_main_window(app.handle());
+            }
             Ok(())
         })
         .run(tauri::generate_context!())

@@ -1,10 +1,27 @@
+import { defaults, type Bindings } from "./keybinds";
+import { defaultPalette, type ThemeFont, type ThemePalette } from "./appearance";
 import { useSyncExternalStore } from "react";
 
 export type NoiseMode = "off" | "standard" | "strong";
-export type ThemeMode = "dark" | "light";
+export type ThemeMode = "dark" | "light" | "custom";
+
+export const alertLabels = {
+  dm: "Direct messages", group: "Group messages", mention: "Mentions",
+  channel: "Channel messages", friend: "Friend requests", call: "Calls", poke: "Pokes",
+  join: "Someone joins voice", leave: "Someone leaves voice", stream: "Screen shares",
+  connection: "Your voice connection", mute: "Mute and unmute",
+};
+export type AlertKind = keyof typeof alertLabels;
+export type DesktopKind = Exclude<AlertKind, "connection" | "mute">;
+export const defaultDesktopAlerts: Partial<Record<DesktopKind, boolean>> = {
+  channel: false, join: false, leave: false, stream: false,
+};
 
 export interface Settings {
   theme: ThemeMode;
+  palette: ThemePalette;
+  font: ThemeFont;
+  avatarRadius: number;
   inputDeviceId: string;
   outputDeviceId: string;
   inputVolume: number; // 0..200 (%)
@@ -15,8 +32,13 @@ export interface Settings {
   /** Voice gate: mic is silent below this level. 0 = off. */
   sensitivity: number; // 0..100
   pttEnabled: boolean;
-  pttKey: string; // KeyboardEvent.code
+  pttKey: string;
+  hotkeys: Bindings;
   soundsEnabled: boolean;
+  alertVolume: number;
+  soundAlerts: Partial<Record<AlertKind, boolean>>;
+  desktopAlerts: Partial<Record<DesktopKind, boolean>>;
+  hidePreviews: boolean;
   desktopNotifications: boolean;
   gameDetectionEnabled: boolean;
   manualGameId: string | null;
@@ -26,6 +48,9 @@ export interface Settings {
 
 const DEFAULTS: Settings = {
   theme: "dark",
+  palette: defaultPalette,
+  font: "default",
+  avatarRadius: 50,
   inputDeviceId: "default",
   outputDeviceId: "default",
   inputVolume: 100,
@@ -36,7 +61,12 @@ const DEFAULTS: Settings = {
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",
+  hotkeys: defaults,
   soundsEnabled: true,
+  alertVolume: 100,
+  soundAlerts: {},
+  desktopAlerts: defaultDesktopAlerts,
+  hidePreviews: false,
   desktopNotifications: false,
   gameDetectionEnabled: true,
   manualGameId: null,
@@ -66,12 +96,13 @@ export function updateSettings(patch: Partial<Settings>) {
   const previous = current;
   if (!keys.some(key => previous[key] !== patch[key])) return;
   current = { ...previous, ...patch };
-  if (keys.every(key => key === "inputVolume" || key === "outputVolume" || key === "sensitivity")) {
+  if (keys.every(key => key === "alertVolume" || key === "inputVolume" || key === "outputVolume" || key === "sensitivity")) {
     clearTimeout(pendingSave);
     pendingSave = setTimeout(save, 180);
   } else save();
   listeners.forEach(l => l(previous));
 }
 export const subscribeSettings = (l: Listener) => (listeners.add(l), () => listeners.delete(l));
+export const useHotkeys = () => useSyncExternalStore(subscribeSettings, () => current.hotkeys);
 export const useTheme = () => useSyncExternalStore(subscribeSettings, () => current.theme);
 export const useSettings = () => useSyncExternalStore(subscribeSettings, getSettings);

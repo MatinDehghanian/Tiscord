@@ -16,8 +16,41 @@ mod poll {
 
     use super::*;
 
+    #[derive(Clone, Copy)]
+    struct Binding {
+        key: i32,
+        modifiers: [Option<(i32, i32)>; 4],
+    }
+
+    impl Binding {
+        fn parse(code: &str) -> Option<Self> {
+            let mut parts = code.rsplit('+');
+            let key = os_keycode(parts.next()?)?;
+            let mut modifiers = [None; 4];
+            for part in parts {
+                let (index, name) = match part {
+                    "Ctrl" => (0, "Control"),
+                    "Alt" => (1, "Alt"),
+                    "Shift" => (2, "Shift"),
+                    "Meta" => (3, "Meta"),
+                    _ => return None,
+                };
+                modifiers[index] = Some((os_keycode(&format!("{name}Left"))?, os_keycode(&format!("{name}Right"))?));
+            }
+            Some(Self { key, modifiers })
+        }
+
+        fn held(self) -> bool {
+            is_key_down(self.key) && self.modifiers.iter().flatten().all(|&(left, right)| is_key_down(left) || is_key_down(right))
+        }
+    }
+
+    pub fn supported(code: &str) -> bool {
+        Binding::parse(code).is_some()
+    }
+
     struct Shared {
-        key: Option<i32>,
+        key: Option<Binding>,
         app: Option<AppHandle>,
     }
 
@@ -37,7 +70,7 @@ mod poll {
     impl PttMonitor {
         pub fn set(&self, app: AppHandle, code: Option<String>) -> Result<(), String> {
             let mapped = match code {
-                Some(c) => Some(os_keycode(&c).ok_or_else(|| format!("Unsupported push-to-talk key: {c}"))?),
+                Some(c) => Some(Binding::parse(&c).ok_or_else(|| format!("Unsupported push-to-talk key: {c}"))?),
                 None => None,
             };
             let (lock, cvar) = &*self.state;
@@ -72,7 +105,7 @@ mod poll {
                 last_app = Some(a.clone());
             }
 
-            let down = is_key_down(vk);
+            let down = vk.held();
             if down != was_down {
                 was_down = down;
                 if let Some(ref a) = app {
@@ -125,6 +158,10 @@ mod poll {
             "Space" => 0x20,
             "Tab" => 0x09,
             "CapsLock" => 0x14,
+            "MetaLeft" => 0x5B,
+            "MetaRight" => 0x5C,
+            "Enter" => 0x0D,
+            "Backspace" => 0x08,
             "ShiftLeft" => 0xA0,
             "ShiftRight" => 0xA1,
             "ControlLeft" => 0xA2,
@@ -227,6 +264,10 @@ mod poll {
             "Tab" => 0x30,
             "Space" => 0x31,
             "Backquote" => 0x32,
+            "MetaLeft" => 0x37,
+            "MetaRight" => 0x36,
+            "Enter" => 0x24,
+            "Backspace" => 0x33,
             "ShiftLeft" => 0x38,
             "CapsLock" => 0x39,
             "AltLeft" => 0x3A,
@@ -260,6 +301,10 @@ mod poll {
 
         #[test]
         fn maps_common_ptt_codes() {
+            assert!(super::supported("Ctrl+Shift+KeyV"));
+            assert!(!super::supported("Bad+KeyV"));
+            #[cfg(target_os = "windows")]
+            assert!(super::supported("Mouse3"));
             assert!(os_keycode("KeyV").is_some());
             assert!(os_keycode("ControlLeft").is_some());
             assert!(os_keycode("AltLeft").is_some());
@@ -278,6 +323,10 @@ mod fallback {
     use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
     use super::*;
+
+    pub fn supported(code: &str) -> bool {
+        code.parse::<Shortcut>().is_ok()
+    }
 
     #[derive(Default)]
     pub struct PttMonitor(Mutex<Option<Shortcut>>);
@@ -304,7 +353,7 @@ mod fallback {
 }
 
 #[cfg(any(target_os = "windows", target_os = "macos"))]
-pub use poll::PttMonitor;
+pub use poll::{PttMonitor, supported};
 
 #[cfg(not(any(target_os = "windows", target_os = "macos")))]
-pub use fallback::PttMonitor;
+pub use fallback::{PttMonitor, supported};

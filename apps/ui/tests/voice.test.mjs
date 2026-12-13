@@ -11,7 +11,17 @@ globalThis.localStorage = {
   removeItem: key => saved.delete(key),
 };
 globalThis.location = { origin: "http://localhost" };
-globalThis.AudioWorkletNode = class {};
+class TestAudioNode {
+  connections = new Set();
+  connect(node) { this.connections.add(node); }
+  disconnect(node) {
+    if (node) this.connections.delete(node);
+    else this.connections.clear();
+  }
+}
+globalThis.AudioWorkletNode = class extends TestAudioNode {
+  port = { postMessage() {}, close() {} };
+};
 const commands = [];
 globalThis.window = {
   addEventListener() {}, clearInterval, clearTimeout, setInterval,
@@ -36,6 +46,86 @@ after(() => vite.close());
 
 const { Streams, startScreenShare } = await vite.ssrLoadModule("/src/lib/streams.ts");
 const { SpeechActivity, SpeakingMonitor } = await vite.ssrLoadModule("/src/lib/speaking.ts");
+
+test("enabling RNNoise keeps the published mic audible while the worklet loads", async t => {
+  const moduleStarted = Promise.withResolvers();
+  const moduleReady = Promise.withResolvers();
+  const input = {};
+  const output = { stop() {} };
+  const source = new TestAudioNode();
+  const gain = Object.assign(new TestAudioNode(), { gain: { value: 1 } });
+  const context = {
+    audioWorklet: { addModule: () => { moduleStarted.resolve(); return moduleReady.promise; } },
+    createMediaStreamDestination: () => ({ stream: { getAudioTracks: () => [output] } }),
+    createMediaStreamSource: () => source,
+    createGain: () => gain,
+    resume: async () => {},
+    close: async () => {},
+  };
+  const previous = { AudioContext: globalThis.AudioContext, MediaStream: globalThis.MediaStream };
+  globalThis.AudioContext = class { constructor() { return context; } };
+  globalThis.MediaStream = class {};
+  t.mock.method(globalThis, "fetch", async () => new Response(new Uint8Array([0])));
+  const { MicProcessor, chainFor } = await vite.ssrLoadModule("/src/lib/noise.ts");
+  const processor = new MicProcessor(chainFor("off", 100, 0));
+  try {
+    await processor.init({ track: input });
+    const switching = processor.configure(chainFor("strong", 100, 0));
+    await moduleStarted.promise;
+    assert.deepEqual([...source.connections], [gain]);
+    assert.equal(processor.processedTrack, output);
+
+    moduleReady.resolve();
+    await switching;
+    const [worklet] = source.connections;
+    assert.ok(worklet instanceof AudioWorkletNode);
+    assert.ok(worklet.connections.has(gain));
+    assert.equal(processor.processedTrack, output);
+
+    await processor.configure(chainFor("off", 70, 0));
+    assert.deepEqual([...source.connections], [gain]);
+    assert.equal(gain.gain.value, 0.7);
+  } finally {
+    await processor.destroy();
+    Object.assign(globalThis, previous);
+  }
+});
+
+test("custom keybinds preserve physical keys, flag conflicts and support side mouse buttons", async () => {
+  const { defaults, bindingError, describe, chord, matchesPtt, mouseCode } = await vite.ssrLoadModule("/src/lib/keybinds.ts");
+  const ctrlShift = { ctrlKey: true, shiftKey: true };
+  assert.equal(chord(ctrlShift, "KeyM"), defaults.mute);
+  assert.match(bindingError("leave", defaults.mute, defaults, "KeyV"), /Mute/);
+  assert.match(bindingError("ptt", "KeyM", defaults, "KeyV"), /Mute/);
+  assert.match(bindingError("camera", "Ctrl+KeyV", defaults, "KeyV"), /Push/);
+  assert.equal(bindingError("ptt", "ControlLeft", defaults, "KeyV"), "");
+  assert.equal(bindingError("leave", "F8", defaults, "KeyV"), "");
+  assert.equal(chord(ctrlShift, "ShiftLeft"), "ShiftLeft");
+  assert.equal(describe(chord(ctrlShift, mouseCode(3))), "Ctrl + Shift + Mouse Back");
+  assert.equal(mouseCode(0), "");
+  assert.equal(matchesPtt("Ctrl+Mouse4", "Mouse4"), false);
+  assert.equal(matchesPtt("Ctrl+Mouse4", "Ctrl+Shift+Mouse4"), true);
+});
+
+test("recording a shortcut releases PTT and prevents transmission until capture ends", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const { getSettings, updateSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const before = getSettings();
+  const engine = new voice.constructor();
+  t.after(() => {engine.setDirectCall(false); updateSettings(before);});
+  updateSettings({pttEnabled:true, pttKey:"KeyV"});
+  engine.setDirectCall(true);
+  engine.setPtt(true);
+  engine.setRecordingBinding(true);
+  engine.setPtt(true);
+  assert.equal(engine.getSnapshot().pttDown, false);
+  updateSettings({pttKey:"Ctrl+KeyG"});
+  const last = () => commands.filter(c => c.name === "ptt_set").at(-1).args.code;
+  assert.equal(last(), null);
+  engine.setRecordingBinding(false);
+  assert.equal(last(), "Ctrl+KeyG");
+  assert.equal(engine.getSnapshot().pttDown, false);
+});
 
 test("leaving during voice token fetch ignores a late failure", async () => {
   const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
@@ -344,7 +434,7 @@ test("voice channels and direct calls attach the mic processor before publishing
   const { callEngine } = await vite.ssrLoadModule("/src/lib/call.ts");
   const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const audioContext = {};
-  const processedTrack = new EventTarget();
+  const processedTrack = Object.assign(new EventTarget(), { stop() {} });
   let captures = 0;
   globalThis.MediaStream = class {
     constructor(tracks) { this.tracks = tracks; }
@@ -405,9 +495,8 @@ test("voice channels and direct calls attach the mic processor before publishing
   assert.equal(captures, 2);
 });
 
-test("a new stream chimes once, existing streams and deafened listeners stay quiet", () => {
-  let sounds = 0;
-  let deafened = false;
+let sounds = 0;
+function installAudioMock() {
   const param = { setValueAtTime() {}, exponentialRampToValueAtTime() {} };
   window.AudioContext = class {
     currentTime = 0;
@@ -416,6 +505,11 @@ test("a new stream chimes once, existing streams and deafened listeners stay qui
     }
     createGain() { return { gain: param, connect() {} }; }
   };
+}
+
+test("a new stream chimes once, existing streams and deafened listeners stay quiet", () => {
+  installAudioMock();
+  let deafened = false;
   const room = new EventEmitter();
   let trackSid = "existing";
   room.remoteParticipants = new Map([["a", { trackPublications: new Map(), getTrackPublication: () => ({ trackSid }) }]]);
@@ -432,4 +526,61 @@ test("a new stream chimes once, existing streams and deafened listeners stay qui
   trackSid = "muted";
   room.emit(RoomEvent.TrackPublished);
   assert.equal(sounds, once);
+});
+
+test("voice membership chimes only for live peers and respects separate join and leave preferences", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const { getSettings, updateSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const { setDndMode } = await vite.ssrLoadModule("/src/lib/sound.ts");
+  const prev = getSettings();
+  const engine = new voice.constructor();
+  const room = new EventEmitter();
+  engine.room = room;
+  engine.wire(room);
+  t.after(() => { engine.room = null; updateSettings(prev); setDndMode(false); });
+  const peer = {identity: "guest", name: "Guest"};
+  const join = () => room.emit(RoomEvent.ParticipantConnected, peer);
+  const leave = () => room.emit(RoomEvent.ParticipantDisconnected, peer);
+  installAudioMock();
+  const baseline = sounds;
+  room.state = "connected";
+  engine.set({ status: "connecting", deafened: false });
+  join();
+  engine.set({ status: "connected" });
+  room.state = "reconnecting";
+  leave();
+  room.state = "connected";
+  engine.set({ serverDeafened: true });
+  join();
+  engine.set({ serverDeafened: false, deafened: true });
+  leave();
+  engine.set({ deafened: false });
+  setDndMode(true);
+  join();
+  setDndMode(false);
+  assert.equal(sounds, baseline);
+  join();
+  assert.equal(sounds, baseline + 3);
+  updateSettings({ soundAlerts: {join: false} });
+  join();
+  leave();
+  assert.equal(sounds, baseline + 5);
+  updateSettings({ alertVolume: 0 });
+  leave();
+  assert.equal(sounds, baseline + 5);
+});
+
+test("desktop alerts filter events independently of sounds and hide names and bodies", async t => {
+  const { notifyDesktop } = await vite.ssrLoadModule("/src/lib/sound.ts");
+  const { getSettings, updateSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const prev = getSettings();
+  t.after(() => updateSettings(prev));
+  updateSettings({ desktopNotifications: true, soundsEnabled: false, hidePreviews: true,
+    desktopAlerts: { dm: false, join: true } });
+  const start = commands.length;
+  for (const kind of ["dm", "leave", "join"]) notifyDesktop("Alice", "Secret", undefined, kind);
+  const notices = commands.slice(start).filter(cmd => cmd.name === "plugin:notification|notify");
+  assert.deepEqual(notices.map(cmd => cmd.args.options), [
+    { title: "Tiscord", body: "New notification", silent: true },
+  ]);
 });

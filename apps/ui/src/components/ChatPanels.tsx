@@ -17,6 +17,7 @@ import { nodeManager } from "../lib/nodes";
 import { toast } from "../lib/toast";
 import { timeOf } from "../lib/util";
 import { Avatar } from "./Avatar";
+import { MentionEditor, MessageCount, messageSize } from "./MentionEditor";
 import { Button, Spinner } from "./ui";
 
 async function decodePin(
@@ -209,6 +210,8 @@ export function ThreadPanel({
   const [sending, setSending] = useState(false);
   const endRef = useRef<HTMLDivElement>(null);
   const effectiveNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? "";
+  const encrypted = Boolean(isEncrypted || (thread && e2eeManager.requiresEncryption(effectiveNodeId, thread.guild_id)));
+  const count = messageSize(draft.trim(), encrypted);
 
   useEffect(() => {
     if (!thread) return;
@@ -253,11 +256,11 @@ export function ThreadPanel({
   if (!thread) return null;
 
   async function submit() {
-    if (!thread || !draft.trim() || sending) return;
+    if (!thread || !draft.trim() || sending || count.over) return;
     setSending(true);
     const content = draft.trim();
     try {
-      if (isEncrypted || e2eeManager.requiresEncryption(effectiveNodeId, thread.guild_id)) {
+      if (encrypted) {
         const wrapped = await e2eeManager.encryptPayloadForGroup(
           effectiveNodeId,
           thread.channel_id,
@@ -330,24 +333,29 @@ export function ThreadPanel({
       </div>
 
       <form className="thread-composer" onSubmit={(e) => { e.preventDefault(); void submit(); }}>
-        <input
-          type="text"
+        <MentionEditor
+          users={members}
           placeholder={isEncrypted ? `Encrypted reply in ${thread.name}…` : `Reply in ${thread.name}…`}
-          maxLength={4000}
+          aria-label="Thread reply"
+          aria-invalid={count.over}
           value={draft}
-          dir="auto"
+          rows={1}
           onChange={(e) => setDraft(e.target.value)}
+          onKeyDown={e => {
+            if (e.key === "Enter" && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); void submit(); }
+          }}
         />
         <Button
           type="submit"
           size="sm"
           variant="primary"
           loading={sending}
-          disabled={!draft.trim()}
+          disabled={!draft.trim() || count.over}
           icon={<SendHorizontal size={14} strokeWidth={1.8} />}
           aria-label="Send thread reply"
         />
       </form>
+      <div className="thread-message-count"><MessageCount count={count} /></div>
     </aside>
   );
 }

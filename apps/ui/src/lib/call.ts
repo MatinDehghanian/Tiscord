@@ -13,7 +13,9 @@ import { useSyncExternalStore } from "react";
 import { api, nodeApi, type CallToken } from "./api";
 import { onAnyNode } from "./events";
 import { nodeManager } from "./nodes";
-import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
+import { notificationMode } from "./notificationPreferences";
+import { pushEnabled } from "./pwa";
+import { MicProcessor, chainFor, preloadNoiseSuppression, publishProcessedMicrophone } from "./noise";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
@@ -105,13 +107,13 @@ class CallEngine {
       this.set({ notice: e instanceof Error ? e.message : "Could not apply call settings" })));
 
     onAnyNode("call.incoming", (d: IncomingCall, nodeId: string) => {
-      if (this.snap.active) return; // busy in another call
-      this.set({ incoming: { ...d, nodeId } });
-      startRingtone("incoming");
-      notifyDesktop(
-        `${d.from} is calling…`,
-        d.video ? "Incoming video call on Tiscord" : "Incoming voice call on Tiscord",
-      );
+      if (!this.showIncoming(d, nodeId) || notificationMode(nodeId, "dm", d.from_id) === "mute") return;
+      if (!pushEnabled(nodeId, nodeManager.getNode(nodeId)?.user?.id ?? "")) {
+        notifyDesktop(
+          `${d.from} is calling…`,
+          d.video ? "Incoming video call on Tiscord" : "Incoming voice call on Tiscord", undefined, "call",
+        );
+      }
     });
 
     onAnyNode("call.accepted", (d: { id: string; video?: boolean }, nodeId: string) => {
@@ -161,6 +163,25 @@ class CallEngine {
     this.set({ notice: null });
   }
 
+  private showIncoming(call: IncomingCall, nodeId: string) {
+    if (this.snap.active || this.snap.incoming?.id === call.id) return false;
+    this.set({ incoming: { ...call, nodeId } });
+    if (notificationMode(nodeId, "dm", call.from_id) !== "mute") startRingtone("incoming");
+    window.setTimeout(() => {
+      if (this.snap.incoming?.id !== call.id) return;
+      stopRingtone();
+      this.set({ incoming: null });
+    }, 45_000);
+    return true;
+  }
+
+  async openIncoming(nodeId: string, callId: string): Promise<boolean> {
+    const call = await this.callApi<IncomingCall | null>(nodeId, `/calls/${encodeURIComponent(callId)}/incoming`);
+    if (!call || call.id !== callId) return false;
+    this.showIncoming(call, nodeId);
+    return true;
+  }
+
   async start(peerId: string, peerName: string, peerAvatarUpdatedAt?: number | null, video = false, nodeId?: string) {
     if (this.snap.active || this.snap.outgoing) return;
     const targetNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
@@ -168,6 +189,11 @@ class CallEngine {
       const r = await this.callApi<{ id: string }>(targetNodeId, "/calls", "POST", { peer_id: peerId, video });
       this.set({ outgoing: { id: r.id, peerId, peerName, peerAvatarUpdatedAt, video, nodeId: targetNodeId }, notice: null });
       startRingtone("outgoing");
+      window.setTimeout(() => {
+        if (this.snap.outgoing?.id !== r.id || this.connectingId === r.id) return;
+        this.set({ notice: "No answer" });
+        void this.cancelOutgoing();
+      }, 45_000);
     } catch (e) {
       this.set({ notice: e instanceof Error ? e.message : "Could not start call" });
     }
@@ -206,6 +232,7 @@ class CallEngine {
     nodeId?: string,
   ) {
     this.connectingId = id;
+    preloadNoiseSuppression();
     try {
       // Leave guild voice channel first so mics don't collide.
       if (voice.getSnapshot().status !== "idle") await voice.leave();

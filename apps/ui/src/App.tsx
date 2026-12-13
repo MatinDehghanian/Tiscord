@@ -12,7 +12,9 @@ import { callEngine } from "./lib/call";
 import * as events from "./lib/events";
 import { nodeManager, useNodes } from "./lib/nodes";
 import { remote } from "./lib/remote";
-import { useTheme } from "./lib/settings";
+import { getSettings, subscribeSettings } from "./lib/settings";
+import { applyAppearance } from "./lib/appearance";
+import { disablePush, enablePush, pushEnabled } from "./lib/pwa";
 import { voice } from "./lib/voice";
 import { isDesktop, needsServer } from "./lib/session";
 
@@ -21,12 +23,38 @@ type Phase = "boot" | "connect" | "auth" | "offline" | "app";
 export default function App() {
   const [phase, setPhase] = useState<Phase>(needsServer() ? "connect" : "boot");
   const [user, setUser] = useState<User | null>(null);
-  const theme = useTheme();
   const { nodes, activeNodeId } = useNodes();
 
   useEffect(() => {
-    document.documentElement.dataset.theme = theme;
-  }, [theme]);
+    function apply(previous?: ReturnType<typeof getSettings>) {
+      const { theme, palette, font, avatarRadius } = getSettings();
+      if (previous?.theme === theme && previous.palette === palette && previous.font === font && previous.avatarRadius === avatarRadius) return;
+      applyAppearance(theme, palette, font, avatarRadius);
+    }
+    apply();
+    const unsubscribe = subscribeSettings(apply);
+    return () => { unsubscribe(); };
+  }, []);
+
+  useEffect(() => {
+    if (phase !== "app" || !activeNodeId || !user || !pushEnabled(activeNodeId, user.id)) return;
+    void enablePush(activeNodeId, user.id).catch(() => {});
+  }, [phase, activeNodeId, user?.id]);
+
+  useEffect(() => {
+    const viewport = window.visualViewport;
+    if (!viewport) return;
+    const root = document.documentElement;
+    const resize = () => {
+      if (viewport.scale === 1) root.style.setProperty("--app-viewport-height", `${viewport.height}px`);
+    };
+    resize();
+    viewport.addEventListener("resize", resize);
+    return () => {
+      viewport.removeEventListener("resize", resize);
+      root.style.removeProperty("--app-viewport-height");
+    };
+  }, []);
 
   // Keep top-level user synced whenever user switches active node in Multi-Node mode.
   useEffect(() => {
@@ -51,12 +79,13 @@ export default function App() {
     setPhase("app");
   }, []);
 
-  const logout = useCallback(async () => {
+  const logout = useCallback(async (changeServer = false) => {
     const active = nodeManager.getActiveNode();
     if (active) {
       const calls = callEngine.getSnapshot();
       const sessions = remote.getSnapshot();
       await Promise.allSettled([
+        active.user && disablePush(active.id, active.user.id),
         calls.active?.nodeId === active.id && callEngine.end(),
         calls.outgoing?.nodeId === active.id && callEngine.cancelOutgoing(),
         calls.incoming?.nodeId === active.id && callEngine.respond(false),
@@ -71,6 +100,11 @@ export default function App() {
     }
     // If another authenticated node is still connected, seamlessly switch to it instead of kicking user out!
     const other = nodeManager.getSnapshot().nodes.find((n) => n.id !== active?.id && n.token && n.user);
+    if (other && changeServer) {
+      setUser(null);
+      setPhase("connect");
+      return;
+    }
     if (other && other.user) {
       nodeManager.setActiveNode(other.id);
       setUser(other.user);
@@ -84,7 +118,7 @@ export default function App() {
     events.disconnect();
     localStorage.removeItem("tiscord.guild");
     setUser(null);
-    setPhase("auth");
+    setPhase(changeServer ? "connect" : "auth");
   }, []);
 
   // Multi-node silent sign-in: refreshes ALL saved nodes in parallel so an offline foreign node
@@ -128,7 +162,7 @@ export default function App() {
   return (
     <div className="app-root">
       {phase === "boot" && <Splash />}
-      {phase === "connect" && <ConnectScreen onDone={() => void boot()} />}
+      {phase === "connect" && <ConnectScreen onDone={() => nodeManager.getActiveNode()?.token ? void boot() : setPhase("auth")} />}
       {phase === "auth" && <AuthScreen onAuthed={enter} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
       {phase === "offline" && <Offline onRetry={() => void boot()} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}
       {phase === "app" && user && (
@@ -139,8 +173,8 @@ export default function App() {
             const aid = nodeManager.getActiveNodeId();
             if (aid) nodeManager.updateNodeUser(aid, patch);
           }}
-          onLogout={logout}
-          onChangeServer={() => { logout(); setPhase("connect"); }}
+          onLogout={() => void logout()}
+          onChangeServer={() => void logout(true)}
         />
       )}
       <ContextMenuHost />

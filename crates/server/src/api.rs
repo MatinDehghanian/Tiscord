@@ -1072,6 +1072,7 @@ pub async fn reorder_channels(
 #[derive(sqlx::FromRow)]
 struct MemberRow {
     nickname: Option<String>,
+    guild_avatar_key: Option<String>,
     id: String,
     username: String,
     is_bot: i64,
@@ -1127,7 +1128,7 @@ pub async fn list_members(
         return Err(ApiError::Forbidden("not a member"));
     }
     let rows: Vec<MemberRow> = sqlx::query_as(
-        "SELECT u.id, u.username, m.nickname, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
+        "SELECT u.id, u.username, m.nickname, m.avatar_key AS guild_avatar_key, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
                 u.presence_status, m.joined_at, m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
          WHERE m.guild_id = ?
@@ -1175,6 +1176,7 @@ pub async fn list_members(
             "presence_status": pub_status,
             "status_text": m.status_text,
             "avatar_updated_at": m.avatar_updated_at,
+            "guild_avatar_key": m.guild_avatar_key,
             "bio": m.bio,
             "banner_updated_at": m.banner_updated_at,
             "activity": activity,
@@ -1923,8 +1925,17 @@ async fn post_message_inner(
         sender_device_id,
     };
     crate::unreads::mark_sent(s, &msg.author_id, "channel", &msg.channel_id, &msg.id).await;
-    crate::roles::broadcast_channel_viewers(s, &c.guild_id, &msg.channel_id, "message", &msg).await;
+    broadcast_new_message(s, &c.guild_id, &msg, &resolved_mentions).await;
+    s.push.channel(&c.guild_id, &msg.channel_id, me, &msg.id, resolved_mentions);
     Ok(msg)
+}
+
+pub(crate) async fn broadcast_new_message(s: &AppState, guild: &str, msg: &MessageOut, mentions: &crate::parser::ResolvedGuildMentions) {
+    let mut event = json!(msg);
+    event["guild_id"] = json!(guild);
+    event["mentioned_user_ids"] = json!(mentions.mentioned_user_ids);
+    event["mentions_everyone"] = json!(mentions.mentions_everyone);
+    crate::roles::broadcast_channel_viewers(s, guild, &msg.channel_id, "message", &event).await;
 }
 
 #[derive(sqlx::FromRow)]

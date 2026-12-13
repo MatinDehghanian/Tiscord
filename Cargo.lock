@@ -1354,6 +1354,7 @@ dependencies = [
  "digest 0.11.3",
  "ff",
  "group",
+ "hkdf",
  "hybrid-array",
  "pem-rfc7468",
  "pkcs8",
@@ -6435,7 +6436,7 @@ dependencies = [
 
 [[package]]
 name = "tiscord-desktop"
-version = "0.3.0"
+version = "0.3.5"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",
@@ -6469,7 +6470,7 @@ dependencies = [
 
 [[package]]
 name = "tiscord-server"
-version = "0.3.0"
+version = "0.3.5"
 dependencies = [
  "argon2",
  "axum",
@@ -6502,6 +6503,7 @@ dependencies = [
  "url",
  "uuid",
  "webpki-roots 1.0.12",
+ "webpush",
 ]
 
 [[package]]
@@ -7198,6 +7200,23 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7265c9301c16a8711c992c2d8da90ee77ef54b1ed51482d6dfeb00dc756b1297"
 dependencies = [
  "rustls-pki-types",
+]
+
+[[package]]
+name = "webpush"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "51530c38888a5d5401c689128389be2e094caa5fd0a91df52ade32d7efc277fe"
+dependencies = [
+ "aes-gcm",
+ "base64 0.23.1",
+ "hkdf",
+ "http",
+ "p256",
+ "serde",
+ "serde_json",
+ "sha2 0.11.3",
+ "thiserror 2.0.21",
 ]
 
 [[package]]

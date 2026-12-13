@@ -565,6 +565,7 @@ async fn post_dm_message_inner(
     s.hub.send(me, "dm.message", &msg).await;
     if !is_saved {
         s.hub.send(&peer, "dm.message", &msg).await;
+        s.push.conversation("dm", &peer, me, &msg.id, None);
     }
     Ok(msg)
 }

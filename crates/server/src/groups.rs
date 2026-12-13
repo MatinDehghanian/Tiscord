@@ -1008,6 +1008,7 @@ async fn post_group_message_inner(
 
     let member_ids = group_member_ids(s, &group_id).await?;
     crate::unreads::mark_sent(s, me, "group", &group_id, &msg.id).await;
+    s.push.conversation("group", &group_id, me, &msg.id, (enc_ver == 0).then_some(content));
     for uid in member_ids {
         s.hub.send(&uid, "group.message", &msg).await;
     }

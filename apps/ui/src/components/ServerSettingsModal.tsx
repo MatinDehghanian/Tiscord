@@ -1280,6 +1280,7 @@ export function ServerSettingsModal({
                         name={m.username}
                         userId={m.id}
                         avatarUpdatedAt={m.avatar_updated_at}
+                        guildAvatarKey={m.guild_avatar_key}
                         size={32}
                         online={m.online}
                         presenceStatus={m.presence_status}

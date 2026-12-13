@@ -275,6 +275,7 @@ export function Select({
         type="button"
         role="combobox"
         aria-label={ariaLabel}
+        title={selected?.label ?? placeholder}
         aria-haspopup="listbox"
         aria-expanded={open}
         disabled={disabled}

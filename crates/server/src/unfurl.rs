@@ -117,18 +117,6 @@ pub fn is_public_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn rustls_config() -> rustls::ClientConfig {
-    let mut roots = rustls::RootCertStore::empty();
-    roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    #[allow(deprecated)]
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
-    rustls::ClientConfig::builder_with_provider(provider)
-        .with_safe_default_protocol_versions()
-        .expect("ring supports default TLS versions")
-        .with_root_certificates(roots)
-        .with_no_client_auth()
-}
-
 fn validate_url(raw: &str) -> Result<Url, ApiError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || trimmed.len() > 2048 {
@@ -181,7 +169,7 @@ async fn resolve_public(url: &Url) -> Result<(String, Vec<SocketAddr>), ApiError
 
 async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, String, Vec<u8>), ApiError> {
     let mut current = validate_url(raw)?;
-    let tls = rustls_config();
+    let tls = crate::config::outbound_tls_config();
 
     for _ in 0..=MAX_REDIRECTS {
         let (host, addrs) = resolve_public(&current).await?;

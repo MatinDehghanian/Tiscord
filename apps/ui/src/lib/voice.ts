@@ -16,13 +16,14 @@ import { e2eeManager } from "./crypto/e2eeManager";
 import { createLiveKitE2eeWorker, PqVoiceKeyProvider } from "./crypto/voiceE2ee";
 import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
-import { MicProcessor, chainFor, publishProcessedMicrophone } from "./noise";
+import { MicProcessor, chainFor, preloadNoiseSuppression, publishProcessedMicrophone } from "./noise";
+import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
 export type { StreamShareOptions } from "./streams";
 import { tauri } from "./session";
-import { playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
+import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 
 export interface Peer {
   identity: string;
@@ -166,6 +167,7 @@ class VoiceEngine {
   private afkTimer: number | null = null;
 
   constructor() {
+    if (getSettings().noiseSuppression === "strong") preloadNoiseSuppression();
     const prefs = loadPrefs();
     this.selfMuted = Boolean(prefs.selfMuted);
     this.snap = { ...IDLE, muted: this.selfMuted || !!prefs.deafened, deafened: !!prefs.deafened };
@@ -184,6 +186,8 @@ class VoiceEngine {
       this.set({ error: e instanceof Error ? e.message : "Could not apply voice settings" })));
     window.addEventListener("keydown", (e) => this.key(e, true));
     window.addEventListener("keyup", (e) => this.key(e, false));
+    window.addEventListener("mousedown", e => this.key(e, true));
+    window.addEventListener("mouseup", e => this.key(e, false));
     window.addEventListener("blur", () => this.setPtt(false));
     window.addEventListener("pagehide", () => {
       if (this.volumeTimer) this.savePrefs();
@@ -379,6 +383,7 @@ class VoiceEngine {
   async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
     if (!this.closing && this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
+    preloadNoiseSuppression();
     encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);
     const request = ++this.connectionId;
     await this.disconnectOnce();
@@ -699,7 +704,18 @@ class VoiceEngine {
       this.refresh();
       this.applyAllOutputs();
     };
+    // Only live changes in the active room, never the initial roster or a reconnect.
+    const membership = (p: Participant, joined: boolean) => {
+      if (this.room !== room || this.snap.status !== "connected" || room.state !== "connected" ||
+          p.isLocal || this.snap.deafened || this.snap.serverDeafened) return;
+      if (joined) playVoiceJoinSound(true);
+      else playVoiceLeaveSound(true);
+      notifyDesktop(p.name || p.identity, joined ? "Joined your voice channel" : "Left your voice channel",
+        undefined, joined ? "join" : "leave");
+    };
     room
+      .on(RoomEvent.ParticipantConnected, p => membership(p, true))
+      .on(RoomEvent.ParticipantDisconnected, p => membership(p, false))
       .on(RoomEvent.ActiveSpeakersChanged, refresh)
       .on(RoomEvent.AudioPlaybackStatusChanged, refresh)
       .on(RoomEvent.TrackMuted, refresh)
@@ -822,18 +838,34 @@ class VoiceEngine {
     this.applyAllOutputs();
     return this.syncMic();
   }
+  private recordingBinding = false;
+  setRecordingBinding(active: boolean) {
+    this.recordingBinding = active;
+    if (active) this.setPtt(false);
+    if (getSettings().pttEnabled) void this.syncGlobalPtt();
+  }
+
   setPtt(down: boolean) {
+    if (down && this.recordingBinding) return;
     if (!getSettings().pttEnabled || this.snap.pttDown === down) return;
     if (down) this.lastActivityAt = Date.now();
     this.set({ pttDown: down });
     void this.syncMic();
   }
-  private key(e: KeyboardEvent, down: boolean) {
+  private key(e: KeyboardEvent | MouseEvent, down: boolean) {
     const s = getSettings();
-    if (!s.pttEnabled || e.code !== s.pttKey || tauri()) return;
-    const t = e.target as HTMLElement | null;
-    if (down && t && /^(INPUT|TEXTAREA|SELECT)$/.test(t.tagName)) return;
-    this.setPtt(down);
+    if (!s.pttEnabled || this.recordingBinding || tauri()) return;
+    const code = "code" in e ? e.code : mouseCode(e.button);
+    if (!code) return;
+    if (!down) {
+      const keys = s.pttKey.split("+");
+      if (keys.at(-1) === code || keys.includes(code.replace(/(Left|Right)$/, "").replace("Control", "Ctrl"))) this.setPtt(false);
+      return;
+    }
+    if (("repeat" in e && e.repeat) || !matchesPtt(s.pttKey, chord(e, code))) return;
+    if (e.target instanceof HTMLElement && e.target.closest("input,textarea,select,[contenteditable=true]")) return;
+    if (code.startsWith("Mouse")) e.preventDefault();
+    this.setPtt(true);
   }
   private directCall = false;
   setDirectCall(active: boolean) {
@@ -845,7 +877,7 @@ class VoiceEngine {
     const t = tauri();
     if (!t) return;
     const s = getSettings();
-    const active = s.pttEnabled && (this.directCall || this.snap.status !== "idle");
+    const active = !this.recordingBinding && s.pttEnabled && (this.directCall || this.snap.status !== "idle");
     try {
       await t.core.invoke("ptt_set", { code: active ? s.pttKey : null });
     } catch (e) {

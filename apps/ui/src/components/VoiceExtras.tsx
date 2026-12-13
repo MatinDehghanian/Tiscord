@@ -432,7 +432,7 @@ export function PokeLayer({
   useEffect(() => {
     return on("user.poke", (d: PokeEvent) => {
       playPokeSound();
-      notifyDesktop(`Poke from ${d.from_username}`, d.message);
+      notifyDesktop(`Poke from ${d.from_username}`, d.message, undefined, "poke");
       setPokes((prev) => [...prev.slice(-4), d]);
     });
   }, []);

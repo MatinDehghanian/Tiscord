@@ -519,3 +519,38 @@ pub async fn get_avatar(State(s): State<AppState>, Path(user_id): Path<String>) 
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
     Ok((headers, data))
 }
+
+pub async fn upload_guild_avatar(
+    State(s): State<AppState>, AuthUser(me): AuthUser, Path(guild): Path<String>, multipart: Multipart,
+) -> ApiResult<Json<Value>> {
+    s.action_limiter.check_upload(&me)?;
+    let (data, mime) = crate::server_pro::read_multipart_image(multipart, MAX_AVATAR_BYTES).await?;
+    let key = crate::new_id();
+    let result = sqlx::query("UPDATE guild_members SET avatar_key = ?, avatar_data = ?, avatar_mime = ? WHERE guild_id = ? AND user_id = ?")
+        .bind(&key).bind(data).bind(mime).bind(&guild).bind(&me).execute(&s.db).await?;
+    if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
+    let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": key });
+    crate::roles::broadcast_guild_event(&s, &guild, "guild.avatar", &event).await;
+    Ok(Json(event))
+}
+
+pub async fn delete_guild_avatar(
+    State(s): State<AppState>, AuthUser(me): AuthUser, Path(guild): Path<String>,
+) -> ApiResult<Json<Value>> {
+    let result = sqlx::query("UPDATE guild_members SET avatar_key = NULL, avatar_data = NULL, avatar_mime = NULL WHERE guild_id = ? AND user_id = ?")
+        .bind(&guild).bind(&me).execute(&s.db).await?;
+    if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
+    let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": null });
+    crate::roles::broadcast_guild_event(&s, &guild, "guild.avatar", &event).await;
+    Ok(Json(event))
+}
+
+pub async fn get_guild_avatar(State(s): State<AppState>, Path(key): Path<String>) -> ApiResult<impl IntoResponse> {
+    let (mime, data): (String, Vec<u8>) = sqlx::query_as("SELECT avatar_mime, avatar_data FROM guild_members WHERE avatar_key = ?")
+        .bind(key).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+    Ok(([
+        (header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png"))),
+        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
+        (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
+    ], data))
+}
