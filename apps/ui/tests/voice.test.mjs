@@ -1,6 +1,8 @@
 import { after, test } from "node:test";
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
+import { readFile } from "node:fs/promises";
+import { runInNewContext } from "node:vm";
 import { Room, RoomEvent, Track } from "livekit-client";
 import { createServer } from "vite";
 
@@ -66,11 +68,13 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
   globalThis.AudioContext = class { constructor() { return context; } };
   globalThis.MediaStream = class {};
   t.mock.method(globalThis, "fetch", async () => new Response(new Uint8Array([0])));
-  const { MicProcessor, chainFor } = await vite.ssrLoadModule("/src/lib/noise.ts");
-  const processor = new MicProcessor(chainFor("off", 100, 0));
+  const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
+  const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const settings = { ...getSettings(), noiseSuppression: "off", inputVolume: 100, sensitivity: 0 };
+  const processor = new MicProcessor(settings);
   try {
     await processor.init({ track: input });
-    const switching = processor.configure(chainFor("strong", 100, 0));
+    const switching = processor.applySettings(null, { ...settings, noiseSuppression: "strong" });
     await moduleStarted.promise;
     assert.deepEqual([...source.connections], [gain]);
     assert.equal(processor.processedTrack, output);
@@ -82,13 +86,63 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
     assert.ok(worklet.connections.has(gain));
     assert.equal(processor.processedTrack, output);
 
-    await processor.configure(chainFor("off", 70, 0));
+    await processor.applySettings(null, { ...settings, inputVolume: 70 });
     assert.deepEqual([...source.connections], [gain]);
     assert.equal(gain.gain.value, 0.7);
   } finally {
     await processor.destroy();
     Object.assign(globalThis, previous);
   }
+});
+
+test("Sonora processes gain and noise independently of browser DSP", async () => {
+  const { micCaptureOptions } = await vite.ssrLoadModule("/src/lib/noise.ts");
+  const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  const constraints = (autoGainControl, noiseSuppression) =>
+    micCaptureOptions({ ...getSettings(), autoGainControl, noiseSuppression });
+  assert.equal(constraints("sonora", "standard").autoGainControl, false);
+  assert.equal(constraints("sonora", "standard").noiseSuppression, true);
+  assert.equal(constraints("built-in", "sonora").autoGainControl, true);
+  assert.equal(constraints("built-in", "sonora").noiseSuppression, false);
+
+  const [wasm, worklet] = await Promise.all([
+    readFile(new URL("../sonora-wasm/sonora.wasm", import.meta.url)),
+    readFile(new URL("../src/lib/sonora.worklet.js", import.meta.url), "utf8"),
+  ]);
+  const module = await WebAssembly.compile(wasm);
+  let Processor;
+  runInNewContext(worklet, {
+    AudioWorkletProcessor: class {},
+    registerProcessor: (name, ctor) => {
+      assert.equal(name, "tiscord-sonora");
+      Processor = ctor;
+    },
+  });
+
+  function rms({ denoise, gain }, sample) {
+    const processor = new Processor({ processorOptions: { module, denoise, gain } });
+    const input = new Float32Array(128);
+    const output = new Float32Array(128);
+    let squares = 0;
+    for (let frame = 0; frame < 300; frame++) {
+      input.forEach((_, i) => { input[i] = sample(frame * input.length + i); });
+      processor.process([[input]], [[output]]);
+      if (frame >= 250) for (const value of output) squares += value * value;
+    }
+    return Math.sqrt(squares / (50 * output.length));
+  }
+
+  const quietTone = i => 0.006 * Math.sin(i * 2 * Math.PI * 200 / 48000);
+  assert.ok(rms({ denoise: false, gain: true }, quietTone) > rms({ denoise: false, gain: false }, quietTone) * 2);
+
+  const noise = () => {
+    let seed = 1;
+    return () => {
+      seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+      return (seed / 2 ** 32 - 0.5) * 0.03;
+    };
+  };
+  assert.ok(rms({ denoise: true, gain: false }, noise()) < rms({ denoise: false, gain: false }, noise()) * 0.7);
 });
 
 test("custom keybinds preserve physical keys, flag conflicts and support side mouse buttons", async () => {

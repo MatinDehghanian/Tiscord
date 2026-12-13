@@ -2,7 +2,8 @@ import { defaults, type Bindings } from "./keybinds";
 import { defaultPalette, type ThemeFont, type ThemePalette } from "./appearance";
 import { useSyncExternalStore } from "react";
 
-export type NoiseMode = "off" | "standard" | "strong";
+export type NoiseMode = "off" | "standard" | "strong" | "sonora";
+export type GainMode = "off" | "built-in" | "sonora";
 export type ThemeMode = "dark" | "light" | "custom";
 
 export const alertLabels = {
@@ -26,9 +27,9 @@ export interface Settings {
   outputDeviceId: string;
   inputVolume: number; // 0..200 (%)
   outputVolume: number; // 0..100 (%)
-  noiseSuppression: NoiseMode; // standard = browser DSP, strong = RNNoise
+  noiseSuppression: NoiseMode;
   echoCancellation: boolean;
-  autoGainControl: boolean;
+  autoGainControl: GainMode;
   /** Voice gate: mic is silent below this level. 0 = off. */
   sensitivity: number; // 0..100
   pttEnabled: boolean;
@@ -57,7 +58,7 @@ const DEFAULTS: Settings = {
   outputVolume: 100,
   noiseSuppression: "strong",
   echoCancellation: true,
-  autoGainControl: true,
+  autoGainControl: "built-in",
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",
@@ -87,7 +88,19 @@ function save() {
 window.addEventListener("pagehide", () => { if (pendingSave) save(); });
 
 function safeParse(s: string | null): Partial<Settings> {
-  try { return s ? JSON.parse(s) : {}; } catch { return {}; }
+  try {
+    if (!s) return {};
+    const { autoGainControl, ...rest }: Partial<Omit<Settings, "autoGainControl">> & {
+      autoGainControl?: GainMode | boolean;
+    } = JSON.parse(s);
+    if (typeof autoGainControl === "boolean") {
+      return { ...rest, autoGainControl: autoGainControl ? "built-in" : "off" };
+    }
+    if (autoGainControl === "off" || autoGainControl === "built-in" || autoGainControl === "sonora") {
+      return { ...rest, autoGainControl };
+    }
+    return rest;
+  } catch { return {}; }
 }
 
 export const getSettings = () => current;

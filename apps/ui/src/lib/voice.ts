@@ -1,7 +1,6 @@
 // Voice engine: LiveKit room + mic chain + mute/deafen/PTT + server moderation
 // + 200% Web Audio boost + Priority Speaker ducking + Whisper Lists + Soundboard + AFK + Stream Quality Picker.
 import {
-  type LocalAudioTrack,
   type Participant,
   type RemoteTrack,
   Room,
@@ -16,7 +15,7 @@ import { e2eeManager } from "./crypto/e2eeManager";
 import { createLiveKitE2eeWorker, PqVoiceKeyProvider } from "./crypto/voiceE2ee";
 import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
-import { MicProcessor, chainFor, preloadNoiseSuppression, publishProcessedMicrophone } from "./noise";
+import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone } from "./noise";
 import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
@@ -151,14 +150,12 @@ class VoiceEngine {
   private whisperSendGuildId: string | null = null;
   private whisperRecvRoom: Room | null = null;
   private whisperHost: HTMLDivElement;
-  private processor: MicProcessor | null = null;
   private audioHost: HTMLDivElement;
   private outCtx: AudioContext | null = null;
   private remoteNodes = new Map<string, RemoteAudioNode[]>();
   private priorityIds = new Set<string>();
   private locallyMuted: Set<string>;
   private userVolume: Map<string, number>;
-  private appliedCapture = "";
   private soundBannerTimer: number | null = null;
 
   // AFK auto-move state
@@ -167,7 +164,7 @@ class VoiceEngine {
   private afkTimer: number | null = null;
 
   constructor() {
-    if (getSettings().noiseSuppression === "strong") preloadNoiseSuppression();
+    preloadMicProcessing(getSettings());
     const prefs = loadPrefs();
     this.selfMuted = Boolean(prefs.selfMuted);
     this.snap = { ...IDLE, muted: this.selfMuted || !!prefs.deafened, deafened: !!prefs.deafened };
@@ -383,7 +380,7 @@ class VoiceEngine {
   async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
     if (!this.closing && this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
-    preloadNoiseSuppression();
+    preloadMicProcessing(getSettings());
     encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);
     const request = ++this.connectionId;
     await this.disconnectOnce();
@@ -553,7 +550,6 @@ class VoiceEngine {
     this.room = null;
     this.speaking.clear();
     this.streams = undefined;
-    this.processor = null;
     this.e2eeEpochUnsub?.();
     this.e2eeEpochUnsub = null;
     this.e2eeKeyProvider = null;
@@ -614,7 +610,13 @@ class VoiceEngine {
       await this.syncMic();
       if (this.whisperSendRoom !== wRoom || request !== this.connectionId) return;
       if (this.room?.localParticipant.isMicrophoneEnabled) throw new Error("Could not mute channel microphone");
-      await wRoom.localParticipant.setMicrophoneEnabled(true, this.captureOptions());
+      const shouldPublish = () => this.whisperSendRoom === wRoom && request === this.connectionId &&
+        this.snap.whispering && !this.snap.muted && !this.snap.serverMuted && !this.snap.serverDeafened;
+      const publishing = this.micQueue.then(async () => {
+        if (shouldPublish()) await publishProcessedMicrophone(wRoom.localParticipant, getSettings(), shouldPublish);
+      });
+      this.micQueue = publishing.catch(() => {});
+      await publishing;
     } catch (e) {
       if (request !== this.connectionId) return;
       await this.stopWhisper();
@@ -799,16 +801,7 @@ class VoiceEngine {
       const on = this.effectiveMicOn();
       if (lp.isMicrophoneEnabled === on) return;
       if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
-        const s = getSettings();
-        const capture = this.captureOptions();
-        const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-        this.processor = processor;
-        this.appliedCapture = JSON.stringify(capture);
-        try {
-          await publishProcessedMicrophone(lp, capture, processor, () => this.room === room && this.effectiveMicOn());
-        } finally {
-          if (this.processor === processor && !lp.getTrackPublication(Track.Source.Microphone)) this.processor = null;
-        }
+        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.effectiveMicOn());
       } else {
         await lp.setMicrophoneEnabled(on);
       }
@@ -886,16 +879,6 @@ class VoiceEngine {
   }
 
   // ---- devices / processing ----
-  captureOptions() {
-    const s = getSettings();
-    return {
-      deviceId: s.inputDeviceId,
-      echoCancellation: s.echoCancellation,
-      autoGainControl: s.autoGainControl,
-      noiseSuppression: s.noiseSuppression === "standard",
-      channelCount: 1,
-    };
-  }
   async applySettings(previous: Settings) {
     const s = getSettings();
     const ptt = previous.pttKey !== s.pttKey || previous.pttEnabled !== s.pttEnabled;
@@ -911,20 +894,15 @@ class VoiceEngine {
     const room = this.room;
     if (!room) return;
     if (ptt) void this.syncMic();
-    if (s.noiseSuppression !== previous.noiseSuppression || s.inputVolume !== previous.inputVolume ||
-        s.sensitivity !== previous.sensitivity) {
-      await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-    }
-    if (room !== this.room || (previous.inputDeviceId === s.inputDeviceId &&
-        previous.echoCancellation === s.echoCancellation && previous.autoGainControl === s.autoGainControl &&
-        previous.noiseSuppression === s.noiseSuppression)) return;
-    const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
-    const options = this.captureOptions();
-    const capture = JSON.stringify(options);
-    if (track && capture !== this.appliedCapture) {
-      await track.restartTrack(options);
-      if (this.room === room) this.appliedCapture = capture;
-    }
+    if (!micSettingsChanged(s, previous)) return;
+    const applying = this.micQueue.then(async () => {
+      if (room !== this.room) return;
+      const whisperRoom = this.whisperSendRoom;
+      if (whisperRoom) await applyMicSettings(whisperRoom.localParticipant, getSettings());
+      if (room === this.room) await applyMicSettings(room.localParticipant, getSettings());
+    });
+    this.micQueue = applying.catch(() => {});
+    await applying;
   }
 
   // ---- personal output controls (0-200% boost + personal mute + Priority Speaker & Whisper ducking) ----

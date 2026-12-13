@@ -200,6 +200,16 @@ LIVEKIT_API_SECRET=secret cargo run -p tiscord-server  # terminal 2 → http://l
 cd apps/ui && npm run dev                              # optional: hot-reload UI on :5173
 ```
 
+The UI ships a prebuilt Sonora WebAssembly module. To regenerate it after changing the Rust wrapper or its dependencies, run these commands from the repository root.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown --target-dir target/sonora-wasm --manifest-path apps/ui/sonora-wasm/Cargo.toml
+node -e "require('node:fs').copyFileSync('target/sonora-wasm/wasm32-unknown-unknown/release/tiscord_sonora.wasm', 'apps/ui/sonora-wasm/sonora.wasm')"
+```
+
+Update the [Sonora license notices](apps/ui/public/sonora-licenses.txt) when changing its bundled dependencies.
+
 ### Desktop app
 
 ```sh
