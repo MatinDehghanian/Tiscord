@@ -6436,7 +6436,7 @@ dependencies = [
 
 [[package]]
 name = "tiscord-desktop"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "keyring",
  "reqwest 0.12.28",
@@ -6470,7 +6470,7 @@ dependencies = [
 
 [[package]]
 name = "tiscord-server"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "argon2",
  "axum",
