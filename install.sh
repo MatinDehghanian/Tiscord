@@ -4,7 +4,7 @@
 #
 #  One command, fresh server, working Tiscord with HTTPS + voice:
 #
-#    curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
+#    curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/main/install.sh | sudo bash
 #
 #  Re-running the same command later UPDATES an existing install (your .env,
 #  database and uploads are kept).
@@ -14,7 +14,7 @@
 #    curl -fsSL .../install.sh | sudo TISCORD_DOMAIN=chat.example.com TISCORD_YES=1 bash
 #
 #  Variables:
-#    TISCORD_BRANCH        git branch to deploy                (default: dev)
+#    TISCORD_BRANCH        git branch to deploy                (default: main)
 #    TISCORD_REPO          git repository                      (default: GitHub repo)
 #    TISCORD_DIR           install directory                   (default: /opt/tiscord)
 #    TISCORD_MODE          tls | http                          (default: tls)
@@ -23,7 +23,8 @@
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
 #    TISCORD_ADMIN_USER    first owner account                 (default: admin)
 #    TISCORD_ADMIN_PASS    owner password                      (default: random)
-#    TISCORD_IMAGE         prebuilt Docker image               (default: ghcr.io/matindehghanian/tiscord:<branch>)
+#    TISCORD_IMAGE         prebuilt Docker image               (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
+#    GHCR_MIRROR           GitHub registry host or mirror      (default: ghcr.io; Iran: ghcr-mirror.liara.ir or focker.ir/ghcr.io)
 #    TISCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
 #    TISCORD_SKIP_SWAP=1   don't create a swap file on low-RAM machines
@@ -32,7 +33,7 @@
 set -Eeuo pipefail
 
 TISCORD_REPO="${TISCORD_REPO:-https://github.com/MatinDehghanian/Tiscord.git}"
-TISCORD_BRANCH="${TISCORD_BRANCH:-dev}"
+TISCORD_BRANCH="${TISCORD_BRANCH:-main}"
 TISCORD_DIR="${TISCORD_DIR:-/opt/tiscord}"
 TISCORD_MODE="${TISCORD_MODE:-}"
 TISCORD_PORT="${TISCORD_PORT:-}"
@@ -40,7 +41,9 @@ TISCORD_DOMAIN="${TISCORD_DOMAIN:-}"
 LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
 TISCORD_ADMIN_USER="${TISCORD_ADMIN_USER:-}"
 TISCORD_ADMIN_PASS="${TISCORD_ADMIN_PASS:-}"
-TISCORD_IMAGE="${TISCORD_IMAGE:-ghcr.io/matindehghanian/tiscord:${TISCORD_BRANCH}}"
+GHCR_MIRROR="${GHCR_MIRROR:-}"; GHCR_MIRROR="${GHCR_MIRROR#https://}"; GHCR_MIRROR="${GHCR_MIRROR#http://}"; GHCR_MIRROR="${GHCR_MIRROR%/}"
+TISCORD_IMAGE_EXPLICIT=0; [ -n "${TISCORD_IMAGE:-}" ] && TISCORD_IMAGE_EXPLICIT=1
+TISCORD_IMAGE="${TISCORD_IMAGE:-${GHCR_MIRROR:-ghcr.io}/matindehghanian/tiscord:${TISCORD_BRANCH}}"
 TISCORD_BUILD_LOCAL="${TISCORD_BUILD_LOCAL:-0}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 TISCORD_SKIP_SWAP="${TISCORD_SKIP_SWAP:-0}"
@@ -277,12 +280,25 @@ configure() {
     TISCORD_ADMIN_USER="$(env_get TISCORD_ADMIN_USER)"
     TISCORD_ADMIN_PASS="$(env_get TISCORD_ADMIN_PASS)"
     PUBLIC_IP="$(env_get TISCORD_SERVER_IP)"
-    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main).
+    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main),
+    # preserving a previously chosen GHCR mirror unless a new one / an explicit image is given.
     local saved_image
     saved_image="$(env_get TISCORD_IMAGE)"
-    if [[ "$saved_image" =~ ^ghcr\.io/matindehghanian/tiscord:[^:/]+$ ]] && [ "$saved_image" != "$TISCORD_IMAGE" ]; then
-      sed -i "s|^TISCORD_IMAGE=.*|TISCORD_IMAGE=${TISCORD_IMAGE}|" "$DEPLOY/.env"
-      ok "Switched image ${saved_image} → ${TISCORD_IMAGE}"
+    if [ "$TISCORD_IMAGE_EXPLICIT" != 1 ] && [ -z "$GHCR_MIRROR" ] &&
+      [[ "$saved_image" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
+      TISCORD_IMAGE="${BASH_REMATCH[1]}/matindehghanian/tiscord:${TISCORD_BRANCH}"
+    fi
+    if [ -z "$saved_image" ]; then
+      printf '\nTISCORD_IMAGE=%s\n' "$TISCORD_IMAGE" >> "$DEPLOY/.env"
+      ok "Image set to ${TISCORD_IMAGE}"
+    elif [ "$saved_image" != "$TISCORD_IMAGE" ]; then
+      if [[ "$saved_image" =~ /matindehghanian/tiscord:[^:/]+$ ]] || [ "$TISCORD_IMAGE_EXPLICIT" = 1 ] || [ -n "$GHCR_MIRROR" ]; then
+        sed -i "s|^TISCORD_IMAGE=.*|TISCORD_IMAGE=${TISCORD_IMAGE}|" "$DEPLOY/.env"
+        ok "Switched image ${saved_image} → ${TISCORD_IMAGE}"
+      else
+        TISCORD_IMAGE="$saved_image"
+        ok "Keeping custom image ${TISCORD_IMAGE}"
+      fi
     fi
     local saved_port
     saved_port="$(env_get TISCORD_PORT)"
