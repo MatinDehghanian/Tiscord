@@ -223,6 +223,7 @@ export function NodeManagerModal({
                       <span className={`node-dot ${n.status}`} title={n.status} />
                       {n.countryCode && <span className="node-cc-pill">{n.countryCode}</span>}
                       <strong>{nodeManager.nodeDisplayName(n)}</strong>
+                      <span className="node-tag" title="Server version">{nodeManager.nodeVersionLabel(n)}</span>
                       {isActive && <span className="node-tag primary">Active</span>}
                       {supportsPq && (
                         <span className="node-tag pq" title="Supports Post-Quantum E2EE (X-Wing ML-KEM-768)">

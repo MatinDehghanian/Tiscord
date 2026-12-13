@@ -277,6 +277,13 @@ configure() {
     TISCORD_ADMIN_USER="$(env_get TISCORD_ADMIN_USER)"
     TISCORD_ADMIN_PASS="$(env_get TISCORD_ADMIN_PASS)"
     PUBLIC_IP="$(env_get TISCORD_SERVER_IP)"
+    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main).
+    local saved_image
+    saved_image="$(env_get TISCORD_IMAGE)"
+    if [[ "$saved_image" =~ ^ghcr\.io/matindehghanian/tiscord:[^:/]+$ ]] && [ "$saved_image" != "$TISCORD_IMAGE" ]; then
+      sed -i "s|^TISCORD_IMAGE=.*|TISCORD_IMAGE=${TISCORD_IMAGE}|" "$DEPLOY/.env"
+      ok "Switched image ${saved_image} → ${TISCORD_IMAGE}"
+    fi
     local saved_port
     saved_port="$(env_get TISCORD_PORT)"
     configure_port "$saved_port"

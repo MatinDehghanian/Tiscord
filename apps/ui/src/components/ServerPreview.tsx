@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import { createPortal } from "react-dom";
-import { nodeApi, type Guild, type User } from "../lib/api";
+import { ApiError, nodeApi, type Guild, type User } from "../lib/api";
 import { onAnyNode } from "../lib/events";
 import { nodeManager } from "../lib/nodes";
 import { Avatar } from "./Avatar";
@@ -9,7 +9,7 @@ type Summary = { total: number; online: number; members: User[] };
 
 export function ServerPreview({ guild, anchor }: { guild: Guild; anchor: HTMLElement }) {
   const [summary, setSummary] = useState<Summary | null>(null);
-  const [failed, setFailed] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
   const node = nodeManager.getNode(guild._nodeId ?? nodeManager.getActiveNodeId());
   const nodeId = node?.id;
   const offline = node?.status === "offline";
@@ -25,9 +25,9 @@ export function ServerPreview({ guild, anchor }: { guild: Guild; anchor: HTMLEle
       nodeApi<Summary>(nodeId!, `/guilds/${guild.id}/online`).then(data => {
         if (live && request === version) {
           setSummary(data);
-          setFailed(false);
+          setFailed(null);
         }
-      }).catch(() => { if (live && request === version) setFailed(true); });
+      }).catch(e => { if (live && request === version) setFailed(failureReason(e)); });
     }
     refresh();
     const off = ["presence.update", "guild.member_joined", "guild.member_left"].map(event =>
@@ -50,8 +50,8 @@ export function ServerPreview({ guild, anchor }: { guild: Guild; anchor: HTMLEle
   return createPortal(
     <div role="tooltip" id="server-preview" className="server-preview" style={{ top, left: rect.right + 12 }}>
       <strong>{guild.name}{guild.is_encrypted && " · PQ-E2EE"}</strong>
-      {node && <small>{nodeManager.nodeDisplayName(node)}</small>}
-      {offline || failed ? <small>{offline ? "Node offline" : "Presence unavailable"}</small> : !summary ? (
+      {node && <small>{nodeManager.nodeDisplayName(node)} · {nodeManager.nodeVersionLabel(node)}</small>}
+      {offline || failed ? <small>{offline ? "Node offline" : `Presence unavailable — ${failed}`}</small> : !summary ? (
         <small>Loading members…</small>
       ) : <>
         <div className="server-count"><i />{summary.online} online <span>·</span> {summary.total} members</div>
@@ -66,4 +66,14 @@ export function ServerPreview({ guild, anchor }: { guild: Guild; anchor: HTMLEle
       </>}
     </div>, document.body
   );
+}
+
+function failureReason(e: unknown): string {
+  const status = e instanceof ApiError ? e.status : 0;
+  if (status === 404) return "node is outdated";
+  if (status === 403) return "not a member";
+  if (status === 401) return "session expired";
+  if (status >= 500) return `server error (${status})`;
+  if (status) return `HTTP ${status}`;
+  return "network error";
 }

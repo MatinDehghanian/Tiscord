@@ -29,6 +29,8 @@ export interface NodeState {
   region: string;
   countryCode: string;
   capabilities: string[];
+  /** Server software version reported by /api/node/info (empty when unknown). */
+  version?: string;
   registrationMode: "open" | "closed";
   token: string | null;
   user: User | null;
@@ -48,6 +50,7 @@ interface StoredNode {
   region?: string;
   countryCode?: string;
   capabilities?: string[];
+  version?: string;
   registrationMode?: "open" | "closed";
   token?: string | null;
   user?: User | null;
@@ -251,6 +254,7 @@ class NodeManager {
                 region: n.region || "",
                 countryCode: n.countryCode || "",
                 capabilities: Array.isArray(n.capabilities) ? n.capabilities : [],
+                version: typeof n.version === "string" ? n.version : "",
                 registrationMode: n.registrationMode === "closed" ? "closed" : "open",
                 token: n.token ?? null,
                 user: n.user ?? null,
@@ -321,6 +325,7 @@ class NodeManager {
           region: n.region,
           countryCode: n.countryCode,
           capabilities: n.capabilities,
+          version: n.version,
           registrationMode: n.registrationMode,
           token: n.token,
           user: n.user,
@@ -452,6 +457,7 @@ class NodeManager {
         patch.region = probe.info.region;
         patch.countryCode = probe.info.country_code;
         patch.capabilities = probe.info.capabilities;
+        patch.version = probe.info.version || "";
         patch.registrationMode = probe.info.registration_mode;
       }
       this.updateNode(existing.id, patch);
@@ -471,6 +477,7 @@ class NodeManager {
       region: probe.info?.region || "",
       countryCode: probe.info?.country_code || "",
       capabilities: probe.info?.capabilities ?? [],
+      version: probe.info?.version || "",
       registrationMode: probe.info?.registration_mode === "closed" ? "closed" : "open",
       token: null,
       user: null,
@@ -613,6 +620,7 @@ class NodeManager {
           patch.region = res.info.region;
           patch.countryCode = res.info.country_code;
           patch.capabilities = res.info.capabilities;
+          patch.version = res.info.version || "";
           patch.registrationMode = res.info.registration_mode;
         }
         this.updateNode(nodeId, patch);
@@ -898,6 +906,10 @@ class NodeManager {
     if (s === "online") return "open";
     if (s === "connecting" || s === "offline") return "connecting";
     return "idle";
+  }
+
+  nodeVersionLabel(node: NodeState): string {
+    return node.version ? `v${node.version.replace(/^v/i, "")}` : "version unknown";
   }
 
   nodeDisplayName(node: NodeState): string {

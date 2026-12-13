@@ -87,6 +87,7 @@ export function NetworkStatus({ room, nodeId }: { room?: Room | null; nodeId?: s
         <dl className="network-details">
           {node && <>
             <dt>Server</dt><dd>{nodeManager.nodeDisplayName(node)}</dd>
+            <dt>Version</dt><dd>{nodeManager.nodeVersionLabel(node)}</dd>
             {node.region && <><dt>Region</dt><dd>{node.region}</dd></>}
             <dt>Gateway</dt><dd>{gateway}</dd>
             <dt>Server latency</dt><dd>{ms(node.latencyMs)}</dd>
