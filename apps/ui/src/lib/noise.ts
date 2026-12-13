@@ -1,5 +1,5 @@
 // Microphone processing chain, attached to the LiveKit mic track:
-//   mic -> [RNNoise] -> [Sonora denoise and/or AGC] -> [voice gate] -> input volume
+//   mic -> [echo cancellation] -> [denoise] -> [AGC] -> [voice gate] -> input volume
 // RNNoise (xiph, BSD-3) runs in an AudioWorklet via @sapphi-red/web-noise-suppressor (MIT).
 import {
   NoiseGateWorkletNode,
@@ -24,10 +24,18 @@ import type { Settings } from "./settings";
 
 interface MicChain {
   denoise: "rnnoise" | "sonora" | null;
+  sonoraEcho: boolean;
   sonoraGain: boolean;
   gain: number; // 1.0 = unity
   gateDb: number | null; // null = no gate
 }
+
+export interface MicPlayback {
+  context: AudioContext;
+  mix: GainNode;
+}
+
+const loadedWorklets = new WeakMap<AudioContext, Map<string, Promise<void>>>();
 
 let rnnoisePromise: Promise<ArrayBuffer> | undefined;
 const loadRnnoiseWasm = () => (rnnoisePromise ??= loadRnnoise({ url: rnnoiseWasm, simdUrl: rnnoiseSimdWasm }).catch(error => {
@@ -46,13 +54,15 @@ const loadSonoraWasm = () => (sonoraPromise ??= fetch(sonoraWasm).then(async res
 
 export function preloadMicProcessing(settings: Settings) {
   if (settings.noiseSuppression === "strong") void loadRnnoiseWasm().catch(() => {});
-  if (settings.noiseSuppression === "sonora" || settings.autoGainControl === "sonora") {
+  if (settings.noiseSuppression === "sonora" || settings.autoGainControl === "sonora" ||
+      settings.echoCancellation === "sonora") {
     void loadSonoraWasm().catch(() => {});
   }
 }
 
-const chainFor = ({ noiseSuppression, autoGainControl, inputVolume, sensitivity }: Settings): MicChain => ({
+const chainFor = ({ noiseSuppression, echoCancellation, autoGainControl, inputVolume, sensitivity }: Settings): MicChain => ({
   denoise: noiseSuppression === "strong" ? "rnnoise" : noiseSuppression === "sonora" ? "sonora" : null,
+  sonoraEcho: echoCancellation === "sonora",
   sonoraGain: autoGainControl === "sonora",
   gain: inputVolume / 100,
   gateDb: sensitivity > 0 ? -80 + sensitivity * 0.7 : null,
@@ -60,7 +70,7 @@ const chainFor = ({ noiseSuppression, autoGainControl, inputVolume, sensitivity 
 
 export const micCaptureOptions = (settings: Settings) => ({
   deviceId: settings.inputDeviceId,
-  echoCancellation: settings.echoCancellation,
+  echoCancellation: settings.echoCancellation === "built-in",
   autoGainControl: settings.autoGainControl === "built-in",
   noiseSuppression: settings.noiseSuppression === "standard",
   channelCount: 1,
@@ -76,6 +86,7 @@ export async function publishProcessedMicrophone(
   participant: LocalParticipant,
   settings: Settings,
   shouldPublish: () => boolean,
+  playback: MicPlayback | null,
 ) {
   // LiveKit assigns the room's audio context only after creating the track.
   const [track] = await participant.createTracks({ audio: micCaptureOptions(settings) });
@@ -83,7 +94,7 @@ export async function publishProcessedMicrophone(
   try {
     if (!(track instanceof LocalAudioTrack)) throw new Error("Could not create microphone track");
     if (!shouldPublish()) return;
-    await track.setProcessor(new MicProcessor(settings));
+    await track.setProcessor(new MicProcessor(settings, playback));
     if (!shouldPublish()) return;
     await participant.publishTrack(track);
     published = true;
@@ -99,11 +110,12 @@ export async function applyMicSettings(participant: LocalParticipant, settings: 
   if (processor instanceof MicProcessor) await processor.applySettings(track, settings);
 }
 
-interface MicGraph extends Pick<MicChain, "denoise" | "sonoraGain" | "gateDb"> {
+interface MicGraph extends Pick<MicChain, "denoise" | "sonoraEcho" | "sonoraGain" | "gateDb"> {
   track: MediaStreamTrack;
   source: MediaStreamAudioSourceNode;
   head: AudioNode;
   worklets: AudioWorkletNode[];
+  echoWorklet?: AudioWorkletNode;
 }
 
 function disconnectWorklets(worklets: AudioWorkletNode[]) {
@@ -125,18 +137,17 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private chain: MicChain;
   private capture: ReturnType<typeof micCaptureOptions>;
   private building: Promise<void> = Promise.resolve();
-  private loadedWorklets = new Map<string, Promise<void>>();
   private rebuildTimer?: number;
 
-  constructor(settings: Settings) {
+  constructor(settings: Settings, private playback: MicPlayback | null = null) {
     this.chain = chainFor(settings);
     this.capture = micCaptureOptions(settings);
   }
 
   async init(opts: AudioProcessorOptions) {
     this.input = opts.track;
-    // Both RNNoise and the Sonora worklet consume 48 kHz audio.
-    const ctx = this.ctx = new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
+    // Sharing the playback clock keeps the AEC reference aligned with capture.
+    const ctx = this.ctx = this.playback?.context ?? new AudioContext({ sampleRate: 48000, latencyHint: "interactive" });
     try {
       // Keep the published track and its gain node stable across graph changes.
       const dest = ctx.createMediaStreamDestination();
@@ -165,10 +176,9 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     this.disconnectGraph();
     this.gainNode?.disconnect();
     this.gainNode = undefined;
-    this.loadedWorklets.clear();
     this.processedTrack?.stop();
     this.processedTrack = undefined;
-    await ctx?.close().catch(() => {});
+    if (ctx && ctx !== this.playback?.context) await ctx.close().catch(() => {});
   }
 
   async applySettings(track: LocalAudioTrack, settings: Settings) {
@@ -211,7 +221,8 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   private async configure(next: MicChain) {
     this.setChain(next);
     if (!this.input) return;
-    if (next.denoise !== this.graph?.denoise || next.sonoraGain !== this.graph?.sonoraGain) {
+    if (next.denoise !== this.graph?.denoise || next.sonoraEcho !== this.graph?.sonoraEcho ||
+        next.sonoraGain !== this.graph?.sonoraGain) {
       window.clearTimeout(this.rebuildTimer);
       await this.build();
       return;
@@ -223,19 +234,25 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
   }
 
   private ensureWorklet(ctx: AudioContext, url: string) {
-    const existing = this.loadedWorklets.get(url);
+    let modules = loadedWorklets.get(ctx);
+    if (!modules) {
+      modules = new Map();
+      loadedWorklets.set(ctx, modules);
+    }
+    const existing = modules.get(url);
     if (existing) return existing;
     const loading = ctx.audioWorklet.addModule(url).catch(error => {
-      if (this.ctx === ctx) this.loadedWorklets.delete(url);
+      modules.delete(url);
       throw error;
     });
-    this.loadedWorklets.set(url, loading);
+    modules.set(url, loading);
     return loading;
   }
 
-  private loadChain(ctx: AudioContext, { denoise, sonoraGain, gateDb }: MicChain) {
+  private loadChain(ctx: AudioContext, { denoise, sonoraEcho, sonoraGain, gateDb }: MicChain) {
+    if (sonoraEcho && !this.playback) throw new Error("Sonora echo cancellation requires a voice playback context");
     const rnnoise = denoise === "rnnoise";
-    const sonora = denoise === "sonora" || sonoraGain;
+    const sonora = denoise === "sonora" || sonoraEcho || sonoraGain;
     return Promise.all([
       rnnoise ? loadRnnoiseWasm() : undefined,
       sonora ? loadSonoraWasm() : undefined,
@@ -249,6 +266,7 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     const graph = this.graph;
     if (!graph) return;
     graph.source.disconnect(graph.head);
+    if (graph.echoWorklet) this.playback?.mix.disconnect(graph.echoWorklet, 0, 1);
     disconnectWorklets(graph.worklets);
     this.graph = undefined;
   }
@@ -263,29 +281,45 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     const { ctx, input, gainNode: gain } = this;
     if (!ctx || !input || !gain) return;
     const chain = this.chain;
-    const { denoise, sonoraGain, gateDb } = chain;
+    const { denoise, sonoraEcho, sonoraGain, gateDb } = chain;
     const previous = this.graph;
     if (previous?.track === input && previous.denoise === denoise &&
-        previous.sonoraGain === sonoraGain && previous.gateDb === gateDb) return;
+        previous.sonoraEcho === sonoraEcho && previous.sonoraGain === sonoraGain && previous.gateDb === gateDb) return;
 
     // Keep audio flowing through the old graph while the next graph's assets load.
     const [wasmBinary, sonoraModule] = await this.loadChain(ctx, chain);
     if (this.ctx !== ctx || this.input !== input) return;
-    if (denoise !== this.chain.denoise || sonoraGain !== this.chain.sonoraGain ||
+    if (denoise !== this.chain.denoise || sonoraEcho !== this.chain.sonoraEcho || sonoraGain !== this.chain.sonoraGain ||
         gateDb !== this.chain.gateDb) return this.buildNow();
 
     const source = previous?.track === input ? previous.source : ctx.createMediaStreamSource(new MediaStream([input]));
     const worklets: AudioWorkletNode[] = [];
+    let echoWorklet: AudioWorkletNode | undefined;
+    const addSonora = (module: WebAssembly.Module, echo: boolean, gain: boolean, denoise: boolean) => {
+      const captureLatency = echo ? (input.getSettings() as MediaTrackSettings & { latency?: number }).latency : 0;
+      const delayMs = echo ? Math.round(1000 * ((ctx.baseLatency ?? 0) + (ctx.outputLatency ?? 0) +
+        (captureLatency ?? 0))) : 0;
+      const node = new AudioWorkletNode(ctx, "tiscord-sonora", {
+        numberOfInputs: echo ? 2 : 1,
+        channelCount: 1,
+        channelCountMode: "explicit",
+        outputChannelCount: [1],
+        processorOptions: { module, echo, delayMs, gain, denoise },
+      });
+      worklets.push(node);
+      if (echo) {
+        this.playback?.mix.connect(node, 0, 1);
+        echoWorklet = node;
+      }
+    };
     let head: AudioNode;
     try {
+      // When RNNoise is selected, cancel echo before it and apply AGC after it.
+      if (sonoraModule && sonoraEcho && wasmBinary) addSonora(sonoraModule, true, false, false);
       if (wasmBinary) worklets.push(new RnnoiseWorkletNode(ctx, { maxChannels: 1, wasmBinary }));
       if (sonoraModule) {
-        worklets.push(new AudioWorkletNode(ctx, "tiscord-sonora", {
-          channelCount: 1,
-          channelCountMode: "explicit",
-          outputChannelCount: [1],
-          processorOptions: { module: sonoraModule, denoise: denoise === "sonora", gain: sonoraGain },
-        }));
+        const echo = sonoraEcho && !wasmBinary;
+        if (echo || sonoraGain || denoise === "sonora") addSonora(sonoraModule, echo, sonoraGain, denoise === "sonora");
       }
       if (gateDb !== null) {
         worklets.push(new NoiseGateWorkletNode(ctx, {
@@ -299,10 +333,11 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
       head = worklets[0] ?? gain;
       source.connect(head);
     } catch (error) {
+      if (echoWorklet) this.playback?.mix.disconnect(echoWorklet, 0, 1);
       disconnectWorklets(worklets);
       throw error;
     }
     this.disconnectGraph();
-    this.graph = { track: input, source, head, worklets, denoise, sonoraGain, gateDb };
+    this.graph = { track: input, source, head, worklets, echoWorklet, denoise, sonoraEcho, sonoraGain, gateDb };
   }
 }

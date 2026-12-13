@@ -384,7 +384,7 @@ class CallEngine {
       const on = this.micEnabled();
       if (lp.isMicrophoneEnabled === on) return;
       if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
-        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.micEnabled());
+        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.micEnabled(), voice.getMicPlayback());
       } else {
         await lp.setMicrophoneEnabled(on);
       }

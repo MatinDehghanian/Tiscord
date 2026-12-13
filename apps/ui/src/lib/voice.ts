@@ -15,7 +15,7 @@ import { e2eeManager } from "./crypto/e2eeManager";
 import { createLiveKitE2eeWorker, PqVoiceKeyProvider } from "./crypto/voiceE2ee";
 import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
-import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone } from "./noise";
+import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone, type MicPlayback } from "./noise";
 import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
@@ -150,8 +150,9 @@ class VoiceEngine {
   private whisperSendGuildId: string | null = null;
   private whisperRecvRoom: Room | null = null;
   private whisperHost: HTMLDivElement;
+  private whisperOutputs = new Map<RemoteTrack, RemoteAudioNode>();
   private audioHost: HTMLDivElement;
-  private outCtx: AudioContext | null = null;
+  private playback: MicPlayback | null = null;
   private remoteNodes = new Map<string, RemoteAudioNode[]>();
   private priorityIds = new Set<string>();
   private locallyMuted: Set<string>;
@@ -345,23 +346,27 @@ class VoiceEngine {
     this.applyAllOutputs();
   }
 
-  private ensureOutCtx(): AudioContext | null {
+  getMicPlayback(): MicPlayback | null {
     try {
-      if (!this.outCtx) {
+      if (!this.playback) {
         const Ctor = window.AudioContext || (window as unknown as { webkitAudioContext?: typeof AudioContext }).webkitAudioContext;
         if (!Ctor) return null;
-        this.outCtx = new Ctor();
+        const context = new Ctor({ sampleRate: 48000, latencyHint: "interactive" });
+        const mix = context.createGain();
+        mix.connect(context.destination);
+        this.playback = { context, mix };
         void this.routeOutput(getSettings().outputDeviceId);
       }
-      if (this.outCtx.state === "suspended") void this.outCtx.resume();
-      return this.outCtx;
+      const { context } = this.playback;
+      if (context.state === "suspended") void context.resume().catch(() => {});
+      return this.playback;
     } catch {
       return null;
     }
   }
 
   private async routeOutput(deviceId: string) {
-    const ctx = this.outCtx as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | null;
+    const ctx = this.playback?.context as (AudioContext & { setSinkId?: (id: string) => Promise<void> }) | undefined;
     if (ctx?.setSinkId) {
       try { await ctx.setSinkId(deviceId === "default" ? "" : deviceId); }
       catch { this.set({ error: "Could not switch audio output" }); }
@@ -613,7 +618,9 @@ class VoiceEngine {
       const shouldPublish = () => this.whisperSendRoom === wRoom && request === this.connectionId &&
         this.snap.whispering && !this.snap.muted && !this.snap.serverMuted && !this.snap.serverDeafened;
       const publishing = this.micQueue.then(async () => {
-        if (shouldPublish()) await publishProcessedMicrophone(wRoom.localParticipant, getSettings(), shouldPublish);
+        if (shouldPublish()) {
+          await publishProcessedMicrophone(wRoom.localParticipant, getSettings(), shouldPublish, this.getMicPlayback());
+        }
       });
       this.micQueue = publishing.catch(() => {});
       await publishing;
@@ -646,11 +653,14 @@ class VoiceEngine {
       this.whisperRecvRoom = r;
       r.on(RoomEvent.TrackSubscribed, (track: RemoteTrack) => {
         if (this.whisperRecvRoom === r && track.kind === Track.Kind.Audio) {
-          const el = track.attach();
-          el.dataset.identity = d.from_id;
-          this.applyNodeOutput(d.from_id, { el }, true);
-          this.whisperHost.append(el);
+          this.removeWhisperOutput(track);
+          const node = this.createOutput(track, d.from_id);
+          this.whisperOutputs.set(track, node);
+          this.applyNodeOutput(d.from_id, node, true);
+          this.whisperHost.append(node.el);
         }
+      }).on(RoomEvent.TrackUnsubscribed, (track: RemoteTrack) => {
+        if (this.whisperRecvRoom === r) this.removeWhisperOutput(track);
       }).on(RoomEvent.Disconnected, () => {
         if (this.whisperRecvRoom === r) void this.stopReceivingWhisper();
       });
@@ -667,7 +677,7 @@ class VoiceEngine {
   private async stopReceivingWhisper() {
     const r = this.whisperRecvRoom;
     this.whisperRecvRoom = null;
-    this.whisperHost.replaceChildren();
+    for (const track of this.whisperOutputs.keys()) this.removeWhisperOutput(track);
     if (this.snap.incomingWhisper) {
       this.set({ incomingWhisper: null });
       this.applyAllOutputs();
@@ -675,18 +685,28 @@ class VoiceEngine {
     if (r) await r.disconnect().catch(() => {});
   }
 
+  private removeWhisperOutput(track: RemoteTrack) {
+    const node = this.whisperOutputs.get(track);
+    if (!node) return;
+    track.detach(node.el);
+    node.el.remove();
+    node.src?.disconnect();
+    node.gain?.disconnect();
+    this.whisperOutputs.delete(track);
+  }
+
   createOutput(track: RemoteTrack, identity: string): RemoteAudioNode {
     const el = track.attach();
     el.dataset.identity = identity;
     const node: RemoteAudioNode = { el };
-    const ctx = this.ensureOutCtx();
-    if (ctx && track.mediaStream) {
+    const playback = this.getMicPlayback();
+    if (playback) {
       try {
-        const src = ctx.createMediaStreamSource(track.mediaStream);
-        const gain = ctx.createGain();
+        const src = playback.context.createMediaStreamSource(new MediaStream([track.mediaStreamTrack]));
+        const gain = playback.context.createGain();
         gain.gain.value = 0;
         src.connect(gain);
-        gain.connect(ctx.destination);
+        gain.connect(playback.mix);
         el.muted = true;
         node.src = src;
         node.gain = gain;
@@ -801,7 +821,7 @@ class VoiceEngine {
       const on = this.effectiveMicOn();
       if (lp.isMicrophoneEnabled === on) return;
       if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
-        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.effectiveMicOn());
+        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.effectiveMicOn(), this.getMicPlayback());
       } else {
         await lp.setMicrophoneEnabled(on);
       }
@@ -930,7 +950,7 @@ class VoiceEngine {
   private applyPeerOutputs(identity: string) {
     this.remoteNodes.get(identity)?.forEach(node => this.applyNodeOutput(identity, node));
     if (this.snap.incomingWhisper?.fromId === identity) {
-      this.whisperHost.querySelectorAll("audio").forEach(el => this.applyNodeOutput(identity, { el }, true));
+      for (const node of this.whisperOutputs.values()) this.applyNodeOutput(identity, node, true);
     }
   }
 
@@ -960,7 +980,7 @@ class VoiceEngine {
   }
 
   private applyAllOutputs() {
-    this.whisperHost.querySelectorAll("audio").forEach(el => this.applyNodeOutput(el.dataset.identity ?? "", { el }, true));
+    for (const node of this.whisperOutputs.values()) this.applyNodeOutput(node.el.dataset.identity ?? "", node, true);
     for (const [id, list] of this.remoteNodes.entries()) {
       for (const n of list) this.applyNodeOutput(id, n);
     }

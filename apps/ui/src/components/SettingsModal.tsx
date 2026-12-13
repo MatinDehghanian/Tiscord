@@ -6,7 +6,7 @@ import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, u
 import { readTheme, type ThemeFont } from "../lib/appearance";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
-import { alertLabels, defaultDesktopAlerts, type AlertKind, type GainMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { desktopUpdater, useUpdater } from "../lib/updater";
@@ -711,7 +711,18 @@ export function SettingsModal({
                   onValueChange={(v) => updateSettings({ noiseSuppression: v as NoiseMode })}
                 />
               </SettingRow>
-              <ToggleRow title="Echo cancellation" hint="Prevents speaker audio from looping back into your mic." checked={s.echoCancellation} onChange={(v) => updateSettings({ echoCancellation: v })} />
+              <SettingRow title="Echo cancellation" hint="Reduces call audio picked up by your mic.">
+                <Select
+                  aria-label="Echo cancellation"
+                  items={[
+                    { value: "off", label: "Off" },
+                    { value: "built-in", label: "Built-in" },
+                    { value: "sonora", label: "Sonora (AEC3)" },
+                  ]}
+                  value={s.echoCancellation}
+                  onValueChange={(v) => updateSettings({ echoCancellation: v as AudioEffectMode })}
+                />
+              </SettingRow>
               <SettingRow title="Automatic gain control" hint="Balances your speaking volume automatically.">
                 <Select
                   aria-label="Automatic gain control"
@@ -721,7 +732,7 @@ export function SettingsModal({
                     { value: "sonora", label: "Sonora (AGC2)" },
                   ]}
                   value={s.autoGainControl}
-                  onValueChange={(v) => updateSettings({ autoGainControl: v as GainMode })}
+                  onValueChange={(v) => updateSettings({ autoGainControl: v as AudioEffectMode })}
                 />
               </SettingRow>
               <SettingRow title="Voice gate sensitivity" hint={s.sensitivity === 0 ? "Off — mic stays open" : "Mic opens only above this threshold"} value={s.sensitivity === 0 ? "Off" : `${s.sensitivity}%`}>

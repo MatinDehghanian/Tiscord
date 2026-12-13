@@ -95,15 +95,17 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
   }
 });
 
-test("Sonora processes gain and noise independently of browser DSP", async () => {
+test("Sonora processes gain, noise, and echo independently of browser DSP", async () => {
   const { micCaptureOptions } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
-  const constraints = (autoGainControl, noiseSuppression) =>
-    micCaptureOptions({ ...getSettings(), autoGainControl, noiseSuppression });
+  const constraints = (autoGainControl, noiseSuppression, echoCancellation = "built-in") =>
+    micCaptureOptions({ ...getSettings(), autoGainControl, noiseSuppression, echoCancellation });
   assert.equal(constraints("sonora", "standard").autoGainControl, false);
   assert.equal(constraints("sonora", "standard").noiseSuppression, true);
   assert.equal(constraints("built-in", "sonora").autoGainControl, true);
   assert.equal(constraints("built-in", "sonora").noiseSuppression, false);
+  assert.equal(constraints("sonora", "strong").echoCancellation, true);
+  assert.equal(constraints("built-in", "strong", "sonora").echoCancellation, false);
 
   const [wasm, worklet] = await Promise.all([
     readFile(new URL("../sonora-wasm/sonora.wasm", import.meta.url)),
@@ -119,15 +121,17 @@ test("Sonora processes gain and noise independently of browser DSP", async () =>
     },
   });
 
-  function rms({ denoise, gain }, sample) {
-    const processor = new Processor({ processorOptions: { module, denoise, gain } });
+  function rms(options, sample, reference, frames = 300) {
+    const processor = new Processor({ processorOptions: { module, ...options } });
     const input = new Float32Array(128);
+    const render = new Float32Array(128);
     const output = new Float32Array(128);
     let squares = 0;
-    for (let frame = 0; frame < 300; frame++) {
+    for (let frame = 0; frame < frames; frame++) {
       input.forEach((_, i) => { input[i] = sample(frame * input.length + i); });
-      processor.process([[input]], [[output]]);
-      if (frame >= 250) for (const value of output) squares += value * value;
+      if (reference) render.forEach((_, i) => { render[i] = reference(frame * render.length + i); });
+      processor.process([[input], reference ? [render] : []], [[output]]);
+      if (frame >= frames - 50) for (const value of output) squares += value * value;
     }
     return Math.sqrt(squares / (50 * output.length));
   }
@@ -143,6 +147,18 @@ test("Sonora processes gain and noise independently of browser DSP", async () =>
     };
   };
   assert.ok(rms({ denoise: true, gain: false }, noise()) < rms({ denoise: false, gain: false }, noise()) * 0.7);
+
+  const noiseSample = noise();
+  let filtered = 0;
+  const playback = Float32Array.from({ length: 2400 * 128 }, (_, i) => {
+    filtered = filtered * 0.7 + noiseSample() * 10;
+    return filtered * (0.25 + 0.75 * Math.abs(Math.sin(i / 14011)));
+  });
+  const reference = i => playback[i];
+  const echo = i => 0.7 * (playback[i - 2400] ?? 0) + 0.18 * (playback[i - 2530] ?? 0);
+  const echoOn = rms({ echo: true, delayMs: 50 }, echo, reference, 2400);
+  const echoOff = rms({ echo: false }, echo, reference, 2400);
+  assert.ok(echoOn < echoOff * 0.25);
 });
 
 test("custom keybinds preserve physical keys, flag conflicts and support side mouse buttons", async () => {

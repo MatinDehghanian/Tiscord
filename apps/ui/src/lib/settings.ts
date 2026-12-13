@@ -3,7 +3,7 @@ import { defaultPalette, type ThemeFont, type ThemePalette } from "./appearance"
 import { useSyncExternalStore } from "react";
 
 export type NoiseMode = "off" | "standard" | "strong" | "sonora";
-export type GainMode = "off" | "built-in" | "sonora";
+export type AudioEffectMode = "off" | "built-in" | "sonora";
 export type ThemeMode = "dark" | "light" | "custom";
 
 export const alertLabels = {
@@ -28,8 +28,8 @@ export interface Settings {
   inputVolume: number; // 0..200 (%)
   outputVolume: number; // 0..100 (%)
   noiseSuppression: NoiseMode;
-  echoCancellation: boolean;
-  autoGainControl: GainMode;
+  echoCancellation: AudioEffectMode;
+  autoGainControl: AudioEffectMode;
   /** Voice gate: mic is silent below this level. 0 = off. */
   sensitivity: number; // 0..100
   pttEnabled: boolean;
@@ -57,7 +57,7 @@ const DEFAULTS: Settings = {
   inputVolume: 100,
   outputVolume: 100,
   noiseSuppression: "strong",
-  echoCancellation: true,
+  echoCancellation: "built-in",
   autoGainControl: "built-in",
   sensitivity: 0,
   pttEnabled: false,
@@ -90,17 +90,18 @@ window.addEventListener("pagehide", () => { if (pendingSave) save(); });
 function safeParse(s: string | null): Partial<Settings> {
   try {
     if (!s) return {};
-    const { autoGainControl, ...rest }: Partial<Omit<Settings, "autoGainControl">> & {
-      autoGainControl?: GainMode | boolean;
-    } = JSON.parse(s);
-    if (typeof autoGainControl === "boolean") {
-      return { ...rest, autoGainControl: autoGainControl ? "built-in" : "off" };
-    }
-    if (autoGainControl === "off" || autoGainControl === "built-in" || autoGainControl === "sonora") {
-      return { ...rest, autoGainControl };
-    }
-    return rest;
+    const { autoGainControl, echoCancellation, ...rest } = JSON.parse(s);
+    return {
+      ...rest,
+      autoGainControl: audioEffectMode(autoGainControl) ?? DEFAULTS.autoGainControl,
+      echoCancellation: audioEffectMode(echoCancellation) ?? DEFAULTS.echoCancellation,
+    };
   } catch { return {}; }
+}
+
+function audioEffectMode(value: unknown): AudioEffectMode | undefined {
+  if (typeof value === "boolean") return value ? "built-in" : "off";
+  if (value === "off" || value === "built-in" || value === "sonora") return value;
 }
 
 export const getSettings = () => current;
