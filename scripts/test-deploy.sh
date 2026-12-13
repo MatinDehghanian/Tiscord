@@ -90,8 +90,23 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
 # Test the command users actually run, without installing it or contacting GitHub.
 (
   TISCORD_DIR="$DEPLOY"
+  TISCORD_ROLE=standalone
   mkdir "$DEPLOY/deploy"
-  render_cli > "$DEPLOY/tiscord"
+  # Simulate an older, shorter tiscord CLI replacing itself via install_cli.
+  cat > "$DEPLOY/tiscord" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+case "${1:-help}" in
+  update) install_cli "$0" >/dev/null ;;
+esac
+EOF
+  old_inode="$(stat -c %i "$DEPLOY/tiscord")"
+  ok() { :; }
+  export TISCORD_DIR TISCORD_ROLE
+  export -f install_cli render_cli ok die
+  bash "$DEPLOY/tiscord" update
+  new_inode="$(stat -c %i "$DEPLOY/tiscord")"
+  [[ "$old_inode" != "$new_inode" ]]
   bash -n "$DEPLOY/tiscord"
   git() { echo main; }
   curl() { echo 'echo "$TISCORD_BRANCH/$TISCORD_UPDATE"'; }

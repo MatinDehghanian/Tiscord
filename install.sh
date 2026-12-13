@@ -688,8 +688,14 @@ EOF
 }
 
 install_cli() {
-  render_cli > /usr/local/bin/tiscord
-  chmod 755 /usr/local/bin/tiscord
+  local target="${1:-/usr/local/bin/tiscord}" tmp
+  # Replace atomically via a new inode so a running `tiscord update` does not
+  # read past its old EOF into the rewritten script.
+  tmp="$(mktemp "${target}.XXXXXX")"
+  if ! render_cli > "$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    die "Failed to install $target"
+  fi
   ok "Installed the 'tiscord' command (try: tiscord help)"
 }
 
