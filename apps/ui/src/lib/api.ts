@@ -662,6 +662,8 @@ export interface VoiceMember {
   priority?: boolean;
 }
 export interface VoiceToken {
+  backend_id?: string;
+  region?: string;
   url: string;
   token: string;
   room: string;

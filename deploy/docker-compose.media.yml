@@ -1,0 +1,7 @@
+# Optional Primary overlay. Keep credentials outside the checkout.
+services:
+  tiscord:
+    environment:
+      TISCORD_MEDIA_REGISTRY: /run/tiscord-media/registry.json
+    volumes:
+      - /etc/tiscord/media:/run/tiscord-media:ro

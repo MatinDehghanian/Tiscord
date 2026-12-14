@@ -51,8 +51,13 @@ pub async fn handle_livekit_webhook(
     body: String,
 ) -> ApiResult<Json<Value>> {
     let auth_jwt = extract_webhook_jwt(&headers)?;
-    let verifier =
-        TokenVerifier::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret);
+    // The untrusted issuer selects a key only. Authenticate the JWT and body before any room lookup.
+    #[derive(serde::Deserialize)]
+    struct Issuer { iss: String }
+    let issuer = jsonwebtoken::dangerous::insecure_decode::<Issuer>(auth_jwt)
+        .map_err(|_| ApiError::Unauthorized)?.claims.iss;
+    let backend = s.config.media.for_issuer(&issuer)?;
+    let verifier = TokenVerifier::with_api_key(&backend.key, &backend.secret);
     let receiver = WebhookReceiver::new(verifier);
     let event = receiver
         .receive(&body, auth_jwt)
@@ -64,26 +69,37 @@ pub async fn handle_livekit_webhook(
         .map(|r| r.name.as_str())
         .unwrap_or_default();
 
+    let channel = if let Some(name) = room_name.strip_prefix("voice-") {
+        let id = name.split('.').next().unwrap_or_default();
+        let (assigned, physical_room) = crate::media::current(&s, id).await?;
+        if assigned.id != backend.id || physical_room != room_name {
+            // Do not touch the live assignment on a delayed or misdirected callback.
+            return Err(ApiError::Forbidden("wrong media backend or room"));
+        }
+        Some(id)
+    } else {
+        if backend.id != crate::media::DEFAULT {
+            return Err(ApiError::Forbidden("this backend only serves assigned voice rooms"));
+        }
+        None
+    };
+
     match event.event.as_str() {
         "participant_joined" => {
             if let (Some(group), Some(p)) = (room_name.strip_prefix("group-"), event.participant.as_ref())
                 && !crate::groups::is_group_member(&s, group, &p.identity).await?
             {
-                crate::livekit::remove_participant(&s.config, room_name, &p.identity).await;
+                crate::livekit::remove_participant(backend, room_name, &p.identity).await;
             }
-            if let (Some(channel_id), Some(p)) =
-                (room_name.strip_prefix("voice-"), event.participant.as_ref())
-            {
+            if let (Some(channel_id), Some(p)) = (channel, event.participant.as_ref()) {
                 let uid = p.identity.trim();
                 if !uid.is_empty() {
-                    reconcile_voice_join(&s, room_name, channel_id, uid).await;
+                    reconcile_voice_join(&s, backend, room_name, channel_id, uid).await;
                 }
             }
         }
         "participant_left" | "participant_connection_aborted" => {
-            if let (Some(channel_id), Some(p)) =
-                (room_name.strip_prefix("voice-"), event.participant.as_ref())
-            {
+            if let (Some(channel_id), Some(p)) = (channel, event.participant.as_ref()) {
                 let uid = p.identity.trim();
                 if !uid.is_empty()
                     && let Some(old) = s.hub.voice_leave_channel(uid, channel_id).await
@@ -95,10 +111,11 @@ pub async fn handle_livekit_webhook(
             }
         }
         "room_finished" => {
-            if let Some(channel_id) = room_name.strip_prefix("voice-") {
+            if let Some(channel_id) = channel {
                 for old in s.hub.voice_leave_all_in_channel(channel_id).await {
                     crate::api::broadcast_voice_state(&s, &old.guild_id, &old, false).await;
                 }
+                crate::media::release(&s.db, &backend.id, room_name).await?;
             } else if let Some(call_id) = room_name.strip_prefix("call-") {
                 let _ = crate::calls::finish_call_by_id(&s, call_id).await;
             }
@@ -119,7 +136,7 @@ pub async fn handle_livekit_webhook(
                     room_name
                 );
                 crate::livekit::mute_published_track(
-                    &s.config,
+                    backend,
                     room_name,
                     uid,
                     &track.sid,
@@ -156,7 +173,7 @@ pub async fn handle_livekit_webhook(
     Ok(Json(json!({ "ok": true, "event": event.event })))
 }
 
-async fn reconcile_voice_join(s: &AppState, room_name: &str, channel_id: &str, user_id: &str) {
+async fn reconcile_voice_join(s: &AppState, backend: &crate::media::Backend, room_name: &str, channel_id: &str, user_id: &str) {
     let ch: Option<(String, String)> =
         sqlx::query_as("SELECT guild_id, kind FROM channels WHERE id = ?")
             .bind(channel_id)
@@ -165,11 +182,11 @@ async fn reconcile_voice_join(s: &AppState, room_name: &str, channel_id: &str, u
             .ok()
             .flatten();
     let Some((guild_id, kind)) = ch else {
-        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        crate::livekit::remove_participant(backend, room_name, user_id).await;
         return;
     };
     if kind != "voice" {
-        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        crate::livekit::remove_participant(backend, room_name, user_id).await;
         return;
     }
     let perms = crate::roles::effective_channel_permissions(s, &guild_id, channel_id, user_id)
@@ -177,12 +194,12 @@ async fn reconcile_voice_join(s: &AppState, room_name: &str, channel_id: &str, u
         .ok()
         .flatten();
     let Some(perms) = perms else {
-        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        crate::livekit::remove_participant(backend, room_name, user_id).await;
         return;
     };
     let required = crate::roles::PERM_VIEW_CHANNEL | crate::roles::PERM_VOICE_CONNECT;
     if (perms & required) != required {
-        crate::livekit::remove_participant(&s.config, room_name, user_id).await;
+        crate::livekit::remove_participant(backend, room_name, user_id).await;
         return;
     }
 

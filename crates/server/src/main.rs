@@ -14,6 +14,9 @@ mod guild_extras;
 mod hub;
 mod key_auth;
 mod livekit;
+mod media;
+#[cfg(test)]
+mod media_tests;
 mod node_info;
 mod notifications;
 mod parser;
@@ -288,7 +291,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "tiscord_server=info,tower_http=info".into()),
         )
         .init();
-    let config = config::Config::from_env();
+    let mut config = config::Config::from_env();
+    if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
+        config.media.load(std::path::Path::new(&path))?;
+    }
     if config.jwt_secret == "dev-secret-change-me" {
         tracing::warn!("TISCORD_JWT_SECRET is not set; using an insecure development secret");
     }
@@ -310,6 +316,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     notifications::Push::initialize(&mut state).await?;
     seed::bootstrap_default_instance(&state).await;
+    media::spawn_reaper(state.clone());
     uploads::spawn_orphan_reaper(state.clone());
     unreads::spawn_acker_flusher(state.clone());
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
@@ -328,7 +335,7 @@ mod tests {
 
     use super::*;
 
-    async fn test_state() -> AppState {
+    pub(super) async fn test_state() -> AppState {
         let path = std::env::temp_dir().join(format!("tiscord-test-{}.db", new_id()));
         let uploads = std::env::temp_dir().join(format!("tiscord-uploads-{}", new_id()));
         let mut config = config::Config::from_env();
@@ -336,7 +343,7 @@ mod tests {
         config.key_origins = vec!["https://iran.tiscord.local".into(), "https://ir.example".into()];
         config.web_dir = "does-not-exist".into();
         config.upload_dir = uploads.display().to_string();
-        config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
+        config.media.default.control_url = String::new(); // disabled unless a test mounts a mock LiveKit
         config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
         node_info::init_node_info(&db, &config).await.unwrap();
@@ -354,7 +361,7 @@ mod tests {
         }
     }
 
-    async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    pub(super) async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
@@ -365,7 +372,7 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn register(app: &Router, name: &str) -> (String, String) {
+    pub(super) async fn register(app: &Router, name: &str) -> (String, String) {
         let (st, v) = call(app, "POST", "/api/auth/register", None, json!({"username": name, "password": "password123"})).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         (v["token"].as_str().unwrap().into(), v["user"]["id"].as_str().unwrap().into())
@@ -673,7 +680,7 @@ mod tests {
         });
 
         let mut state = test_state().await;
-        state.config.livekit_http_url = format!("http://{addr}");
+        state.config.media.default.control_url = format!("http://{addr}");
         let hub = state.hub.clone();
         let app = router(state.clone());
         let (ta, ida) = register(&app, "hostuser").await;
@@ -3191,8 +3198,8 @@ mod tests {
 
         let state = test_state().await;
         let hub = state.hub.clone();
-        let lk_key = state.config.livekit_api_key.clone();
-        let lk_secret = state.config.livekit_api_secret.clone();
+        let lk_key = state.config.media.default.key.clone();
+        let lk_secret = state.config.media.default.secret.clone();
         let app = router(state.clone());
 
         let (t_alice, id_alice) = register(&app, "vi_alice").await;

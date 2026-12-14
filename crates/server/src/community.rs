@@ -1086,7 +1086,7 @@ pub async fn whisper_start(
         .await?;
 
     let room = format!("whisper-{guild}-{me}");
-    let sender_token = AccessToken::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret)
+    let sender_token = AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
         .with_identity(&me)
         .with_name(&from_name)
         .with_grants(VideoGrants {
@@ -1111,7 +1111,7 @@ pub async fn whisper_start(
     }
 
     for uid in &target_list {
-        let Ok(recv_token) = AccessToken::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret)
+        let Ok(recv_token) = AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
             .with_identity(uid)
             .with_grants(VideoGrants {
                 room_join: true,
@@ -1135,7 +1135,7 @@ pub async fn whisper_start(
                     "from_id": me,
                     "from_username": from_name,
                     "room": room,
-                    "url": s.config.livekit_url,
+                    "url": s.config.media.default.public_url,
                     "token": recv_token,
                 }),
             )
@@ -1143,7 +1143,7 @@ pub async fn whisper_start(
     }
 
     Ok(Json(json!({
-        "url": s.config.livekit_url,
+        "url": s.config.media.default.public_url,
         "token": sender_token,
         "room": room,
         "recipient_count": target_list.len(),

@@ -561,7 +561,7 @@ pub(crate) async fn apply_visibility_diffs(
                     if let Some(left) = s.hub.voice_leave(&uid, None).await {
                         crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
                     }
-                    crate::livekit::remove_participant(&s.config, &format!("voice-{old_cid}"), &uid).await;
+                    crate::media::evict(s, &old_cid, &uid).await;
                     s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
                 }
             }
@@ -1121,7 +1121,8 @@ pub async fn moderate_voice(
         {
             crate::api::broadcast_voice_state(&s, &guild, &vs, true).await;
             if sm || sd {
-                crate::livekit::mute_participant_audio(&s.config, &format!("voice-{}", vs.channel_id), &target, true).await;
+                let (backend, room) = crate::media::current(&s, &vs.channel_id).await?;
+                crate::livekit::mute_participant_audio(backend, &room, &target, true).await;
             }
         }
         s.hub
@@ -1160,7 +1161,7 @@ pub async fn moderate_voice(
             if let Some(old) = s.hub.voice_leave(&target, None).await {
                 crate::api::broadcast_voice_state(&s, &guild, &old, false).await;
             }
-            crate::livekit::remove_participant(&s.config, &format!("voice-{}", cur.channel_id), &target).await;
+            crate::media::evict(&s, &cur.channel_id, &target).await;
         }
         s.hub
             .send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me }))

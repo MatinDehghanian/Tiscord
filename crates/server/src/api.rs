@@ -552,7 +552,11 @@ pub async fn delete_guild(
         .bind(&guild)
         .fetch_all(&s.db)
         .await?;
-    sqlx::query("DELETE FROM guilds WHERE id = ?").bind(&guild).execute(&s.db).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let rooms = crate::media::rooms_for_deletion(&mut tx, &guild, None).await?;
+    sqlx::query("DELETE FROM guilds WHERE id = ?").bind(&guild).execute(&mut *tx).await?;
+    tx.commit().await?;
+    crate::media::close_rooms(&s, rooms).await;
     let payload = json!({ "id": guild });
     for (uid,) in members {
         s.hub.send(&uid, "guild.deleted", &payload).await;
@@ -576,6 +580,7 @@ pub async fn leave_guild(
         .await?;
     if let Some(old) = s.hub.voice_leave(&me, None).await {
         if old.guild_id == guild {
+            crate::media::evict(&s, &old.channel_id, &old.user_id).await;
             broadcast_voice(&s, &guild, &old, false).await;
         } else {
             s.hub.voice_join(old).await;
@@ -1022,11 +1027,15 @@ pub async fn delete_channel(
             .fetch_optional(&s.db)
             .await?;
     let (cname,) = existing.ok_or(ApiError::NotFound)?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let rooms = crate::media::rooms_for_deletion(&mut tx, &guild, Some(&cid)).await?;
     sqlx::query("DELETE FROM channels WHERE id = ? AND guild_id = ?")
         .bind(&cid)
         .bind(&guild)
-        .execute(&s.db)
+        .execute(&mut *tx)
         .await?;
+    tx.commit().await?;
+    crate::media::close_rooms(&s, rooms).await;
     crate::roles::log_audit(&s, &guild, &me, "channel.deleted", Some(&cid), &cname).await;
     broadcast_guild(&s, &guild, "guild.channel_deleted", &json!({ "guild_id": guild, "id": cid })).await;
     Ok(Json(json!({ "deleted": true })))
@@ -1333,6 +1342,7 @@ pub async fn kick_member(
 
     if let Some(old) = s.hub.voice_leave(&target, None).await {
         if old.guild_id == guild {
+            crate::media::evict(&s, &old.channel_id, &old.user_id).await;
             broadcast_voice(&s, &guild, &old, false).await;
         } else {
             s.hub.voice_join(old).await;
@@ -2133,6 +2143,8 @@ pub async fn delete_message(
 
 #[derive(Deserialize, Default)]
 pub struct VoiceTokenBody {
+    #[serde(default)]
+    media_registry: u8,
     password: Option<String>,
     device_id: Option<String>,
 }
@@ -2202,24 +2214,27 @@ pub async fn voice_token(
         .bind(&me)
         .fetch_one(&s.db)
         .await?;
-    let token = AccessToken::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret)
+    let (backend, room) = s.config.media.assign(&s.db, &c.id, parsed_body.media_registry == 1).await?;
+    let token = AccessToken::with_api_key(&backend.key, &backend.secret)
         .with_identity(&me)
         .with_name(&username)
         .with_grants(VideoGrants {
             room_join: true,
-            room: format!("voice-{}", c.id),
+            room: room.clone(),
             can_publish: Some(can_speak),
             can_subscribe: Some(true),
             can_publish_data: Some(true),
             ..Default::default()
         })
-        .with_ttl(std::time::Duration::from_secs(60 * 60))
+        .with_ttl(std::time::Duration::from_secs(crate::media::TOKEN_TTL))
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({
-        "url": s.config.livekit_url,
+        "url": backend.public_url,
+        "backend_id": backend.id,
+        "region": backend.region,
         "token": token,
-        "room": format!("voice-{}", c.id),
+        "room": room,
         "can_speak": can_speak,
         "priority": priority,
         "server_muted": server_muted != 0,

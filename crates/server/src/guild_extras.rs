@@ -385,7 +385,8 @@ pub async fn timeout_member(
         && let Some(vs) = s.hub.voice_get(&target).await
         && vs.guild_id == guild
     {
-        crate::livekit::mute_participant_audio(&s.config, &format!("voice-{}", vs.channel_id), &target, true).await;
+        let (backend, room) = crate::media::current(&s, &vs.channel_id).await?;
+        crate::livekit::mute_participant_audio(backend, &room, &target, true).await;
     }
 
     let detail = match (until, b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty())) {

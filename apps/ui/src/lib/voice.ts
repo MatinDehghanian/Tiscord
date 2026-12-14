@@ -410,7 +410,7 @@ class VoiceEngine {
         targetNodeId,
         `/channels/${channel.id}/voice-token`,
         "POST",
-        { password, device_id: deviceId },
+        { password, device_id: deviceId, media_registry: 1 },
       );
       if (request !== this.connectionId) return;
       const s = getSettings();
