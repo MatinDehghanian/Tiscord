@@ -4099,12 +4099,23 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
 }
 .server-preview > strong { font-size: 15px; }
 .server-preview > small { color: var(--txt-2); margin-top: 4px; }
-.server-count, .preview-member, .invite-target, .invite-copy, .invite-list > div {
+.server-count, .invite-target, .invite-copy, .invite-list > div {
   display: flex; align-items: center; gap: 10px;
 }
 .server-count { color: var(--txt-2); gap: 6px; margin: 10px 0 4px; font-size: 12px; }
 .server-count i { width: 8px; height: 8px; border-radius: 50%; background: var(--ok); }
-.preview-member { min-height: 34px; }
+.preview-voice {
+  display: flex; flex-wrap: wrap; align-items: center; gap: 7px 10px;
+  margin-top: 10px; color: var(--txt-2); font-size: 12px;
+}
+.preview-room {
+  display: flex; align-items: center; max-width: 100%; padding: 3px;
+  border-radius: 20px; background: var(--bg-main); box-shadow: 0 0 0 1px var(--border);
+}
+.preview-room .avatar { box-shadow: 0 0 0 2px var(--bg-main); }
+.preview-room .avatar + .avatar { margin-left: -6px; }
+.preview-room > span:last-child:not(.avatar) { margin: 0 6px; font-size: 11px; font-weight: 600; }
+.preview-voice small { font-size: 11px; }
 .invite-list { max-height: min(36vh, 300px); overflow-y: auto; }
 .invite-list > div { padding: 6px; font-size: 14px; }
 .invite-target { color: var(--txt-2); overflow-wrap: anywhere; }

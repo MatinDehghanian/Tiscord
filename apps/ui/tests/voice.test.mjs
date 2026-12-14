@@ -42,7 +42,7 @@ globalThis.document = {
 };
 const vite = await createServer({
   configFile: false, appType: "custom", optimizeDeps: { noDiscovery: true },
-  server: { middlewareMode: true, hmr: false, watch: null },
+  server: { middlewareMode: true, hmr: false, ws: false, watch: null },
 });
 after(() => vite.close());
 
@@ -729,4 +729,24 @@ test("desktop alerts filter events independently of sounds and hide names and bo
   assert.deepEqual(notices.map(cmd => cmd.args.options), [
     { title: "Tiscord", body: "New notification", silent: true },
   ]);
+});
+
+const { groupVoicePreview } = await vite.ssrLoadModule("/src/lib/voicePreview.ts");
+
+test("server preview groups interleaved voice participants and hides empty rooms", () => {
+  assert.deepEqual(groupVoicePreview([]), { visible: [], hidden: 0 });
+  const roster = ["a", "b", "b", "a", "a"].map((channel_id, user_id) => ({ channel_id, user_id }));
+  const { visible, hidden } = groupVoicePreview(roster);
+  assert.equal(hidden, 0);
+  assert.deepEqual(visible.map(room => room.people.map(p => p.user_id)), [[0, 3, 4], [1, 2]]);
+});
+
+test("server preview caps avatars and counts overflow even in large rooms", () => {
+  const roster = Array.from({ length: 10000 }, (_, user_id) => ({
+    channel_id: user_id < 100 ? String(user_id % 10) : "large", user_id,
+  }));
+  const { visible, hidden } = groupVoicePreview(roster);
+  assert.equal(hidden, 8);
+  assert.deepEqual(visible.map(room => room.count), [9900, 10, 10]);
+  assert.deepEqual(visible.map(room => room.people.length), [5, 5, 5]);
 });

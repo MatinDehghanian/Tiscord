@@ -1381,11 +1381,20 @@ pub async fn voice_snapshot(
     }
     let all = s.hub.voice_in_guild(&guild).await;
     let mut visible = Vec::with_capacity(all.len());
+    // Everyone in the same room shares the viewer's permission check for this snapshot.
+    let mut visibility = std::collections::HashMap::new();
     for vs in all {
-        if crate::roles::effective_channel_permissions(&s, &guild, &vs.channel_id, &me)
-            .await?
-            .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL))
-        {
+        let can_view = match visibility.get(&vs.channel_id) {
+            Some(&allowed) => allowed,
+            None => {
+                let allowed = crate::roles::effective_channel_permissions(&s, &guild, &vs.channel_id, &me)
+                    .await?
+                    .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL));
+                visibility.insert(vs.channel_id.clone(), allowed);
+                allowed
+            }
+        };
+        if can_view {
             visible.push(vs);
         }
     }

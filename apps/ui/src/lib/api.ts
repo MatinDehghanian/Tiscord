@@ -156,9 +156,10 @@ export function guildAvatarUrl(key?: string | null, nodeId?: string): string | n
   return key ? `${getServer(nodeId)}/api/guild-avatars/${encodeURIComponent(key)}` : null;
 }
 
-export function avatarUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
+export function avatarUrl(userId?: string, updatedAt?: number | "unknown" | null, nodeId?: string | null): string | null {
   if (!userId || !updatedAt) return null;
-  return `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
+  const url = `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/avatar`;
+  return updatedAt === "unknown" ? url : `${url}?v=${updatedAt}`;
 }
 
 export function userBannerUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {

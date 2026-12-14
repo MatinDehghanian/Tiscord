@@ -19,7 +19,7 @@ export function Avatar({
   name: string;
   nodeId?: string;
   userId?: string;
-  avatarUpdatedAt?: number | null;
+  avatarUpdatedAt?: number | "unknown" | null;
   guildAvatarKey?: string | null;
   size?: number;
   online?: boolean;
