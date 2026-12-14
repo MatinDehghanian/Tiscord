@@ -1,12 +1,12 @@
 # Regional nodes and outage recovery
 
-**Continuation checkpoint · 2026-12-13** · Baseline `db25094` · Server 0.3.7 · Client 0.3.8
+**Continuation checkpoint · 2026-12-14** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
 
 ## خلاصه برای ادامهٔ کار
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-تا این مرحله نصب مستقل LiveKit اضافه شده است. سرور اصلی هنوز فقط یک مقصد برای همهٔ تماس‌ها دارد. انتخاب منطقه برای هر اتاق، همگام‌سازی و کار در زمان قطعی هنوز پیاده نشده‌اند. برای ادامه ابتدا وضعیت گیت و تست‌های نصب را بررسی کن و سپس از اولین مرحلهٔ باز در [برنامهٔ اجرا](#implementation-checklist) شروع کن. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. انتخاب فعلی با فایل تنظیمات است. مرحلهٔ بعد، سیاست اتاق، اجازهٔ مدیر، انتخاب منطقه و محدودیت صدای زنده است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
@@ -49,7 +49,7 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/main/instal
     TISCORD_PRIMARY_URL=https://chat.example.com LIVEKIT_DOMAIN=lk.ir.example.com bash
 ```
 
-Use two distinct DNS names. The primary origin takes HTTPS with no credentials, port, path or query. The installer generates dedicated credentials in `/opt/tiscord/deploy/.env`, writes the webhook destination `https://chat.example.com/api/livekit/webhook` and uses `docker-compose.edge.yml`. It makes no changes to Germany.
+Use two distinct DNS names. The primary origin takes HTTPS with an optional port and no credentials, path or query. The installer generates dedicated credentials in `/opt/tiscord/deploy/.env`, writes the webhook destination `https://chat.example.com/api/livekit/webhook` and uses `docker-compose.edge.yml`. It makes no changes to Germany.
 
 1. Run `sudo tiscord node` and `sudo tiscord status`. Expect `livekit` and, for bundled TLS, `caddy`. No server, web image, owner or database should appear.
 2. Verify `curl -fsS https://lk.ir.example.com/` from a client network. Inspect `sudo tiscord logs livekit` and `sudo tiscord logs caddy` if needed. The installer's localhost probe alone cannot verify public TLS or media transport.
@@ -57,13 +57,91 @@ Use two distinct DNS names. The primary origin takes HTTPS with no credentials, 
 
 ### Manual pairing for a dedicated test server
 
-**Skip pairing on the German production server for the intended cost policy.** Today the API selects one backend for the entire instance. Pairing changes every live room, DM call, group call, video and screen share. Uploads and recorded voice messages still use the API. An unpaired edge receives no calls from that server.
+**Skip pairing on the German production server for the intended cost policy.** This legacy procedure replaces the default backend for all unassigned rooms, DM calls, group calls, video and screen share. For per-channel testing use the [backend registry](#backend-registry). Uploads and recorded voice messages still use the API. An edge without any configured routes receives no calls from that server.
 
 1. Use a separate test Tiscord instance with its own HTTPS origin as the edge's `TISCORD_PRIMARY_URL`. Save its original LiveKit settings. Drain calls first.
 2. Transfer only `LIVEKIT_URL`, `LIVEKIT_HTTP_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from the edge's protected `.env` to the test API process environment through a private channel. The URLs should be `wss://lk.ir.example.com` for clients and `https://lk.ir.example.com` for RoomService. Do not copy entire environment files or send credentials to clients.
 3. For manual Compose, replace those four values in the test server's `deploy/.env` and run `docker compose up -d --no-deps --force-recreate tiscord` from `deploy/`. Leave the local LiveKit config unchanged. Avoid a full installer rerun while testing because it regenerates the local LiveKit config from the same credentials.
 4. Join from two networks, verify audio both ways, check the selected media endpoint and confirm participant leave and room cleanup reach the test API. Check signed webhook handling and RoomService connectivity. Test a file upload separately. A healthy HTTPS endpoint cannot prove that WebRTC works.
 5. To roll back, restore the four original settings and recreate only `tiscord` again. Rejoin a room and verify the original endpoint. Keep the primary on German LiveKit until regional routing is available.
+
+### Shared test hosts
+
+On a fresh TLS install, use a matching port suffix on both names, for example `TISCORD_DOMAIN=chat.example.com:8443 LIVEKIT_DOMAIN=lk.de.example.com:8443`. On the edge use `TISCORD_PRIMARY_URL=https://chat.example.com:8443 LIVEKIT_DOMAIN=lk.ir.example.com:8443`. The two machines may choose different HTTPS ports. Keep TCP 80 reachable for certificate issuance. Enter the explicit HTTPS URL including the port in the client. The interactive installer offers an alternate port when 443 is occupied. Existing services keep running. With an external proxy on a fresh install, forward to the loopback listeners on the same host.
+
+Set `LIVEKIT_UDP_START=30000` on each fresh host to use UDP 30000–30100. The default remains 50000–50100. The installer stores the start port in the protected environment file and reuses it on updates. Allow the chosen range, TCP 7881 and the chosen HTTPS port through the provider firewall. Keep the LiveKit control listener private. Use `sudo tiscord info` in a private terminal for the initial owner login after an unattended install. Do not paste its output into logs.
+
+### Verification from the two hosts
+
+Run [check_edge.py](../scripts/check_edge.py) with Python 3 on the test hosts. It checks the installed configuration, running service image IDs, HTTPS, a filtered [LiveKit ListRooms request](https://docs.livekit.io/reference/other/roomservice-api/) and the webhook receiver using a synthetic event. It does not change the routing. Run the first command on the primary before pairing, the second on both machines after pairing, and the last on the primary after restoring the four original settings. For a nonstandard port include the suffix in each hostname.
+
+```sh
+sudo python3 scripts/check_edge.py --primary chat.example.com --media lk.de.example.com --phase baseline
+sudo python3 scripts/check_edge.py --primary chat.example.com --media lk.ir.example.com --phase paired
+sudo python3 scripts/check_edge.py --primary chat.example.com --media lk.de.example.com --phase rollback
+```
+
+For media, run [check_media.py](../scripts/check_media.py) concurrently on two separate client networks. Use a disposable seeded Squad with auto-join enabled and an empty first voice channel. Each client publishes a synthetic tone to that room. Use distinct test users, with each test password supplied on stdin from a private file. Add `--register` once for a fresh test user. Keep SDK diagnostic logs private. The clients connect without a Tiscord WebSocket so voice state in the API depends on actual LiveKit events.
+
+```sh
+# In an isolated test client with Python 3.12
+python3 -m pip install livekit==1.3.0
+python3 scripts/check_media.py --primary chat.example.com --media lk.ir.example.com \
+  --user ProbeA --transport udp < /path/to/private-test-password
+```
+
+Repeat with `--transport tcp` on both clients after denying outbound UDP to the media range **only inside the disposable clients**. The argument checks the selected transport. It does not modify networking. Repeat UDP after the edge update and again with the original media hostname after rollback. Confirm the test room disappears from RoomService. Exercise an upload and compare the downloaded bytes on the primary.
+
+### Lab results
+
+Two Ubuntu 24.04.5 x86_64 hosts in Amsterdam and London ran Docker 29.10.1 and Compose 5.8.1. Their existing TCP 443 listeners stayed in place. The lab used DNS-only sslip.io names, TCP 80/8443/7881 and UDP 30000–30100. Tiscord 0.3.7, LiveKit 1.14.0 and Caddy 2.11.9 ran from the published images with the working-tree installer. The table records the immutable local image IDs, not registry manifest digests.
+
+| Service | Running image ID |
+|---|---|
+| Tiscord API | `sha256:7e50e9643092baad72280882afb1e0d26b09531bd7f5145ee5e53d756fb8c7bf` |
+| LiveKit | `sha256:b0d5e14b41154c43a4b0128f58f82be2aa2ed1eaddbc4bb9aec2913b4fc23df2` |
+| Caddy | `sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0` |
+
+- Public HTTPS and WSS, authenticated RoomService and signed webhook delivery passed. A changed body returned 401. Only LiveKit and Caddy ran in the edge Compose project.
+- Both clients received at least 50 non-silent frames each on the local backend, on the edge over UDP, and on the edge over TCP 7881 when media UDP was unavailable. The API observed both joins and departures. RoomService returned zero matching rooms after cleanup. A separate upload to the primary downloaded byte-for-byte unchanged.
+- The full installer pulled and recreated the edge with unchanged image IDs. It retained credentials and routing. A second UDP call succeeded. This validates the update procedure on the same versions. Repeat on the next release before claiming cross-version compatibility.
+- Restoring the original primary configuration and recreating only the API restored local voice. A subsequent full primary update and a fresh two-client UDP call passed. The edge remains independent. No regional policy or replication was enabled.
+
+## Backend registry
+
+The API automatically maps the existing `LIVEKIT_*` settings to `default`. Keep those settings local on the primary. The global pairing procedure above is for older deployments. Drain active rooms before upgrading to migration 0021, back up SQLite and keep a matching API build for rollback. New rooms get a unique physical name on each activation.
+
+To add a backend on an installer-managed primary:
+
+1. Keep the Edge webhook pointed at the primary. Create a root-only directory `/etc/tiscord/media` (0700). Put just the Edge's two literal lines `LIVEKIT_API_KEY=...` and `LIVEKIT_API_SECRET=...` in `edge1.env` (0600). Use distinct keys and secrets for every backend.
+2. Write `registry.json` in the same directory. Replace the sample channel ID and origins. Only the public WSS URL, backend ID and region are returned as route metadata to authorized clients. The control origin must be reachable over trusted HTTPS from the API.
+3. For the installer with a generated override, set `COMPOSE_FILE=docker-compose.yml:docker-compose.override.yml:docker-compose.media.yml` in `deploy/.env`. Preserve any custom overlays. Run `docker compose config --quiet` and recreate only the API with `docker compose up -d --no-deps --force-recreate tiscord` using an image built from this revision. Outside Compose, set `TISCORD_MEDIA_REGISTRY` to the JSON path. Restart the API to reload changes.
+
+```json
+[
+  {
+    "id": "edge1", "region": "Test region", "status": "active",
+    "capabilities": ["guild_voice"], "max_rooms": 2,
+    "public_url": "wss://media.example.org",
+    "control_url": "https://control.example.org",
+    "credential_ref": "edge1", "channels": ["replace-with-voice-channel-id"]
+  }
+]
+```
+
+- Clients send `{"media_registry":1}` to the existing voice token endpoint. The server chooses from operator routes. Legacy first joins and unmapped channels use `default`. A legacy client joining a pinned Edge room receives 409 to avoid splitting the call. DM, group, whisper and remote sessions stay on the default.
+- Reservations count against capacity. Draining accepts existing rooms only. Disabled blocks new tokens. Remove a route before draining if new rooms should start locally. Keep endpoint IDs, origins and credentials stable until rooms finish. Missing assigned endpoints fail closed.
+- The API verifies each webhook signature, body digest, backend and physical room. A matching finish releases its assignment. Every five minutes, reservations older than the one-hour token lifetime plus one minute are eligible for removal only after RoomService confirms absence.
+- For a registered Edge run `scripts/check_edge.py` with `--phase paired --registry-edge` on the Edge. Use `scripts/check_media.py` on both clients with `--registry --channel-index 0 --expect-backend edge1`, then another voice channel with `--channel-index 1 --expect-backend default` and the matching media hostname. Indices follow the API’s voice channel order.
+
+### Registry lab verification · 2026-12-14
+
+The same two hosts ran a working-tree API (unoptimized Rust lab image) and web build on the primary. The earlier image table records the installer baseline. The primary's default LiveKit remained local. Only Lobby was mapped to the Edge. No published image was updated.
+
+- All 43 Rust and 39 client tests passed, including 12 concurrent first joins, room capacity, draining, disabled routes, old clients and stale callbacks.
+- Parallel token requests for Lobby and Gaming Squad returned consistent, distinct routes. Both physical names survived an API restart. Correctly signed finish events sent by the other backend returned 403 in both directions. A changed webhook body returned 401.
+- Each of two clients decoded at least 50 non-silent frames on both routes over UDP and on the Edge over TCP 7881 with media UDP blocked only inside each test client's network namespace. The primary's moderator disconnect removed the probe from the Edge participant list and disconnected the SDK.
+- After departure the API cleared presence, SQLite released both reservations and both RoomService endpoints reported no matching rooms. Reopening Lobby created a new physical name.
 
 ## Intended routing policy
 
@@ -98,9 +176,9 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 
 - [x] Separate server and client versioning and updates. Preserve `tiscord update both` on full hosts.
 - [x] Add role selection, media-only Compose and TLS configuration, preview guards, operator docs and mock installer tests.
-- [ ] **Next — validate the edge on two disposable Linux hosts.** Check DNS, TLS, signed webhooks, RoomService, UDP and TCP fallback, upgrade and rollback. Record tested image versions. Keep production routing unchanged.
-- [ ] **Introduce a backend registry.** Model endpoint ID, region, capabilities, public WSS, private control URL, credential reference, status and limits. Migrate existing single-backend settings to a default entry. Store room-to-backend assignments atomically. Bind token issuance, webhook verification, moderation and room cleanup to that assignment. Reject events from the wrong backend. Keep old clients on the default route.
-- [ ] **Expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
+- [x] **Validate the edge on two disposable Linux hosts.** DNS, TLS, signed webhooks, RoomService, UDP, TCP fallback, same-version update and routing rollback passed. See [lab results](#lab-results).
+- [x] **Introduce a backend registry.** Model endpoint ID, region, capabilities, public WSS, private control URL, credential reference, status and limits. Migrate existing single-backend settings to a default entry. Store room-to-backend assignments atomically. Bind token issuance, webhook verification, moderation and room cleanup to that assignment. Reject events from the wrong backend. Keep old clients on the default route.
+- [ ] **Next — expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
 - [ ] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
 - [ ] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
 - [ ] **Enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
@@ -108,19 +186,20 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 
 ## Code map and verification
 
-**Last local check, 2026-12-13.** The Linux mock suite passed for the installer changes in this working tree, including a missing edge configuration, preserved secrets and blocked component updates. YAML parsing, local documentation links and whitespace checks passed. Docker was unavailable locally. Compose validation is wired into deployment CI. Container startup, public TLS, real calls and webhook delivery still need verification.
+**Last verification, 2026-12-14.** See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
 
 | Start here | Responsibility |
 |---|---|
 | `install.sh`, `deploy/docker-compose.yml`, `deploy/docker-compose.edge.yml`, `deploy/Caddyfile.edge` | Role selection, persisted configuration, scoped startup and updates |
 | `crates/server/src/main.rs`, `config.rs`, `node_info.rs`, `hub.rs` | Boot, database, node discovery, live state |
 | `crates/server/src/api.rs`, `uploads.rs` | Message writes, media storage and authorization |
-| `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Audit every token and endpoint response before adding room routing |
+| `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Default call routes and guild voice tokens |
+| `crates/server/src/media.rs`, `media_tests.rs`, `deploy/docker-compose.media.yml` | Registry, room assignments, reconciliation and integration tests |
 | `crates/server/src/livekit.rs`, `voice_ingress.rs` | RoomService and signed `POST /api/livekit/webhook` events |
 | `apps/ui/src/lib/nodes.ts` | Independent connections, identity checks and fallback handling |
 | `scripts/test-deploy.sh`, `.github/workflows/deploy-ci.yml` | Mock installer regression tests and Compose validation |
 
-Resume from the repository root. Read the working tree before changing it. The baseline commit predates this file. Update the checkpoint after each milestone with the last verified revision, pending migrations and any failed checks.
+Resume from the repository root. Read the working tree before changing it. Update the checkpoint after each milestone with the last verified revision, pending migrations and any failed checks.
 
 ```sh
 git status --short
