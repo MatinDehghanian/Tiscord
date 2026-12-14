@@ -38,6 +38,8 @@ Use the **`main` branch** for a regular installation. For preview builds, follow
 4. **Create the owner account.** Enter a username and password, or leave the password blank to generate one. Save the login and URL printed at the end. The installer stores the configuration in `/opt/tiscord/deploy/.env`.
 5. **Sign in.** Open the HTTPS URL in a browser or enter it in the [desktop client](https://github.com/MatinDehghanian/Tiscord/releases/latest). Run `sudo tiscord status` to check the services or `sudo tiscord logs tiscord` to investigate startup errors.
 
+For a host already using TCP 443, see [alternate HTTPS and media ports](docs/NODE_ARCHITECTURE.md#shared-test-hosts). Unattended installs keep the owner password out of the installation log. Run `sudo tiscord info` privately to retrieve it.
+
 ## Deployment roles
 
 Run `bash install.sh --plan` in a checkout to see the choices without root or changes to the host. Use one deployment per host. The installer saves `TISCORD_ROLE` in `deploy/.env`. Check it with `sudo tiscord node`.

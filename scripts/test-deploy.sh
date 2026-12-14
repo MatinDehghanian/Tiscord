@@ -3,13 +3,26 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export TISCORD_YES=1
-unset GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE TISCORD_ROLE TISCORD_PRIMARY_URL TISCORD_UPDATE LIVEKIT_DOMAIN TISCORD_MODE
+unset LIVEKIT_UDP_START GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE TISCORD_ROLE TISCORD_PRIMARY_URL TISCORD_UPDATE LIVEKIT_DOMAIN TISCORD_MODE
 unset TISCORD_NODE_NAME TISCORD_NODE_REGION TISCORD_NODE_COUNTRY TISCORD_DOMAIN TISCORD_ADMIN_USER TISCORD_ADMIN_PASS
 bash -n install.sh
 source <(sed '/^main "\$@"/d' install.sh)
 trap - ERR
 DEPLOY=$(mktemp -d)
 trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
+
+# Shared host: select an alternate port without touching the service on 443.
+(
+  HAS_TTY=1
+  TISCORD_ROLE=primary
+  TISCORD_DOMAIN=chat.example.com
+  LIVEKIT_DOMAIN=lk.example.com
+  ss() { if [[ "$*" == *:443 ]]; then echo busy; fi; }
+  ask() { echo 8443; }
+  choose_tls_listener
+  [[ $TISCORD_DOMAIN = chat.example.com:8443 && $LIVEKIT_DOMAIN = lk.example.com:8443 ]]
+  [[ $(tls_port) = 8443 ]]
+)
 
 # Exercise fresh installs and upgrades in an isolated checkout with no system writes.
 (
@@ -23,7 +36,8 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   fetch_code() { :; }
   install_cli() { render_cli > "$DEPLOY/tiscord"; }
   check_ports() { EXTERNAL_PROXY=0; }
-  open_firewall() { :; }
+  # Exercise firewall reporting without invoking the host's firewall tools.
+  have() { return 1; }
   public_ip() { echo 192.0.2.1; }
   resolve_ip() { echo 192.0.2.1; }
   docker() {
@@ -40,12 +54,18 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   for bad in http://chat.example.com https://user@chat.example.com https://chat.example.com/path https://lk.example.com; do
     if (TISCORD_ROLE=edge; TISCORD_PRIMARY_URL=$bad; main) >/dev/null 2>&1; then exit 1; fi
   done
+  for bad in 0 65500 invalid; do
+    if (TISCORD_ROLE=edge; LIVEKIT_UDP_START=$bad; main) >/dev/null 2>&1; then exit 1; fi
+  done
+  for bad in lk.example.com:65536 lk.example.com:80 lk.example.com:7880 chat.example.com:8443; do
+    if (TISCORD_ROLE=edge; LIVEKIT_DOMAIN=$bad; main) >/dev/null 2>&1; then exit 1; fi
+  done
   [[ ! -e "$DEPLOY/calls" && ! -e "$DEPLOY/.env" ]]
   (ask() { echo 4; }; main) > "$DEPLOY/output"
   [[ $(env_get TISCORD_ROLE) = edge && $(env_get LIVEKIT_URL) = wss://lk.example.com ]]
   [[ $(stat -c %a "$DEPLOY/.env") = 600 && $(stat -c %a "$DEPLOY/livekit.generated.yaml") = 600 ]]
   grep -Fq 'https://chat.example.com/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
-  grep -Fxq 'docker-compose.edge.yml compose pull' "$DEPLOY/calls"
+  grep -Fxq 'docker-compose.edge.yml compose pull --quiet' "$DEPLOY/calls"
   grep -Fxq 'docker-compose.edge.yml compose up -d --no-build --force-recreate' "$DEPLOY/calls"
   if grep -Eq 'TISCORD_(ADMIN|JWT|IMAGE)|swap|8080|api/node/info|build (web|tiscord)' "$DEPLOY/.env" "$DEPLOY/calls"; then exit 1; fi
   secret="$(env_get LIVEKIT_API_SECRET)"
@@ -67,11 +87,28 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   if bash "$DEPLOY/tiscord" restart 2>/dev/null; then exit 1; fi
   [[ ! -e "$DEPLOY/.env" ]]
   rm "$DEPLOY/livekit.generated.yaml"
+  (
+    TISCORD_ROLE=edge
+    TISCORD_PRIMARY_URL=https://chat.example.com:8443
+    LIVEKIT_DOMAIN=lk.example.com:8443
+    LIVEKIT_UDP_START=30000
+    main > "$DEPLOY/output"
+    grep -Fq 'https://chat.example.com:8443/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
+    grep -Fq 'bind_addresses: ["127.0.0.1"]' "$DEPLOY/livekit.generated.yaml"
+    grep -Fq 'tcp 7881 80 8443 and udp 30000-30100' "$DEPLOY/output"
+    [[ $(env_get LIVEKIT_URL) = wss://lk.example.com:8443 ]]
+    LIVEKIT_UDP_START=50000
+    main >/dev/null
+    grep -Fq 'port_range_end: 30100' "$DEPLOY/livekit.generated.yaml"
+    rm "$DEPLOY/.env" "$DEPLOY/livekit.generated.yaml"
+  )
   TISCORD_DOMAIN=chat.example.com
   TISCORD_NODE_COUNTRY=DE
   TISCORD_NODE_REGION=Frankfurt
   TISCORD_NODE_NAME="Germany Server"
-  (main) >/dev/null
+  (main) > "$DEPLOY/output"
+  if grep -Fq "$(env_get TISCORD_ADMIN_PASS)" "$DEPLOY/output"; then exit 1; fi
+  grep -Fq 'TISCORD_BIND: "127.0.0.1:' "$DEPLOY/docker-compose.override.yml"
   [[ $(env_get TISCORD_ROLE) = standalone && $(env_get TISCORD_NODE_NAME) = "Germany Server" ]]
   secret="$(env_get TISCORD_JWT_SECRET)"
   [[ -n "$secret" ]]
@@ -92,6 +129,7 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   TISCORD_DIR="$DEPLOY"
   TISCORD_ROLE=standalone
   mkdir "$DEPLOY/deploy"
+  touch "$DEPLOY/deploy/.env"
   # Simulate an older, shorter tiscord CLI replacing itself via install_cli.
   cat > "$DEPLOY/tiscord" <<'EOF'
 #!/usr/bin/env bash
@@ -115,7 +153,9 @@ EOF
   for scope in both server web all; do
     [[ $(bash "$DEPLOY/tiscord" update "$scope") == "main/$scope" ]]
   done
-  rm "$DEPLOY/tiscord"
+  echo LIVEKIT_UDP_START=30000 > "$DEPLOY/deploy/.env"
+  if bash "$DEPLOY/tiscord" update all 2>/dev/null; then exit 1; fi
+  rm "$DEPLOY/tiscord" "$DEPLOY/deploy/.env"
   rmdir "$DEPLOY/deploy"
 )
 
@@ -129,7 +169,7 @@ configure_images
 
 docker() {
   echo "$*" >> "$DEPLOY/calls"
-  [[ "$*" != "compose pull web" ]]
+  [[ "$*" != "compose pull --quiet web" ]]
 }
 curl() {
   if [ "${CHECK_HEALTH:-0}" = 1 ]; then echo "check API" >> "$DEPLOY/calls"; fi
@@ -137,17 +177,17 @@ curl() {
 }
 TISCORD_UPDATE=web
 (update_component)
-[[ $(cat "$DEPLOY/calls") == $'compose pull web\ncompose build web\ncompose run --rm --no-deps web' ]]
+[[ $(cat "$DEPLOY/calls") == $'compose pull --quiet web\ncompose build web\ncompose run --rm --no-deps web' ]]
 
 : > "$DEPLOY/calls"
 TISCORD_UPDATE=server
 (update_component)
-[[ $(cat "$DEPLOY/calls") == $'compose pull tiscord\ncompose up -d --no-build --no-deps tiscord' ]]
+[[ $(cat "$DEPLOY/calls") == $'compose pull --quiet tiscord\ncompose up -d --no-build --no-deps tiscord' ]]
 
 : > "$DEPLOY/calls"
 TISCORD_UPDATE=both
 (CHECK_HEALTH=1; update_component)
-[[ $(head -n2 "$DEPLOY/calls" | sort) == $'compose pull tiscord\ncompose pull web' ]]
+[[ $(head -n2 "$DEPLOY/calls" | sort) == $'compose pull --quiet tiscord\ncompose pull --quiet web' ]]
 [[ $(tail -n+3 "$DEPLOY/calls") == $'compose build web\ncompose up -d --no-build --no-deps tiscord\ncheck API\ncompose run --rm --no-deps web' ]]
 
 : > "$DEPLOY/calls"
