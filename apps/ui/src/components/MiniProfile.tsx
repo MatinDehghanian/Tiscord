@@ -5,6 +5,7 @@ import {
   Clock,
   Gamepad2,
   HeadphoneOff,
+  Link2,
   MessageSquare,
   MicOff,
   MonitorUp,
@@ -21,6 +22,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
 import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus, userBannerUrl } from "../lib/api";
+import { copyInternalLink, profileLink } from "../lib/internalLinks";
 import { hueFor } from "../lib/util";
 import { useUserVolume, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
@@ -258,7 +260,11 @@ export function MiniProfile({
             presenceStatus={profile.presenceStatus}
           />
         </div>
-
+        <button type="button" className="ico-btn" style={{ marginInlineStart: "auto" }}
+          aria-label="Copy Profile Link" title="Copy Profile Link"
+          onClick={() => void copyInternalLink(profileLink(profile.id))}>
+          <Link2 size={18} />
+        </button>
       </div>
 
       <div className="mp-body">
@@ -310,7 +316,7 @@ export function MiniProfile({
                   </div>
                 )}
               </div>
-            ) : (
+            ) : (profile.online !== undefined || profile.presenceStatus) && (
               <div className="mp-pres-static">
                 <i className={`pres-mini-dot ${presenceDotClass(profile.presenceStatus, profile.online)}`} />
                 <small>{presenceLabel(profile.presenceStatus, profile.online)}</small>

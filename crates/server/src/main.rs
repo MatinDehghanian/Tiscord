@@ -112,10 +112,12 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me/push/key", get(notifications::public_key))
         .route("/api/me/push", put(notifications::subscribe).delete(notifications::unsubscribe))
         .route("/api/instance/policy", get(governance::get_instance_policy).put(governance::update_instance_policy))
+        .route("/api/users/{id}/profile", get(api::profile_summary))
         .route("/api/users/{id}/avatar", get(rich::get_avatar))
         .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
+        .route("/api/guilds/invite-preview", get(api::preview_invite))
         .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
         .route("/api/guilds/{id}/transfer", post(governance::transfer_ownership))
         .route("/api/guilds/{id}/me/avatar", post(rich::upload_guild_avatar)
@@ -793,6 +795,11 @@ mod tests {
         let (ta, ida) = register(&app, "dm_alice").await;
         let (tb, idb) = register(&app, "dm_bob").await;
 
+        let profile = format!("/api/users/{idb}/profile");
+        let (st, card) = call(&app, "GET", &profile, Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(card, json!({"id": idb, "username": "dm_bob", "avatar_updated_at": null}));
+
         // cannot DM before being friends
         let (st, _) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hi"})).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
@@ -820,6 +827,7 @@ mod tests {
         // block removes friendship and blocks future friend requests & DMs
         let (st, _) = call(&app, "POST", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &profile, Some(&ta), Value::Null).await.0, StatusCode::NOT_FOUND);
         let (st, _) = call(&app, "POST", "/api/friends", Some(&tb), json!({"username": "dm_alice"})).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = call(&app, "POST", &format!("/api/dms/{ida}/messages"), Some(&tb), json!({"content": "hey"})).await;
@@ -1247,8 +1255,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{inv}");
         let mcode = inv["code"].as_str().unwrap().to_string();
+        let preview = format!("/api/guilds/invite-preview?code={mcode}");
+        let (st, card) = call(&app, "GET", &preview, Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(card, json!({"name": "ProGuild", "members": 1}));
         assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": mcode})).await.0, StatusCode::OK);
         assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": mcode})).await.0, StatusCode::BAD_REQUEST);
+
+        assert_eq!(call(&app, "GET", &preview, Some(&tb), Value::Null).await.0, StatusCode::BAD_REQUEST);
 
         // Ban + List Bans + Unban flow
         let base_code = g["invite_code"].as_str().unwrap().to_string();

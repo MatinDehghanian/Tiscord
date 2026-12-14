@@ -35,7 +35,7 @@ import {
   User as UserIcon,
   X,
 } from "lucide-react";
-import { createContext, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, memo, type ReactNode, useCallback, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { thumbHashToDataURL } from "thumbhash";
 
 import {
@@ -66,6 +66,8 @@ import {
   useE2ee,
 } from "../lib/crypto/e2eeManager";
 import { on, send as sendWs } from "../lib/events";
+import { InternalLinkCard } from "./InternalLinkCard";
+import { copyInternalLink, parseInternalLink, profileLink, serverLink } from "../lib/internalLinks";
 import { extractUrls, hostnameOf, normalizeLinksInText } from "../lib/links";
 import { mentionsUser, RichMessage } from "../lib/markdown";
 import { nodeManager } from "../lib/nodes";
@@ -227,6 +229,16 @@ function getLinkPreview(url: string): Promise<LinkPreview | null> {
   }
   return p;
 }
+
+const LinkPreviews = memo(function LinkPreviews({ content, localOnly }: { content: string; localOnly: boolean }) {
+  const cards = extractUrls(content).map(url => {
+    const link = parseInternalLink(url);
+    if (link) return <InternalLinkCard key={url} url={url} link={link} localOnly={localOnly} />;
+    if (localOnly || /^tiscord:/i.test(url) || /[?&](?:invite|tiscord|tiscord-user)=/i.test(url)) return null;
+    return <LinkPreviewCard key={url} url={url} />;
+  });
+  return cards.some(Boolean) ? <div className="link-previews">{cards}</div> : null;
+});
 
 function LinkPreviewCard({ url }: { url: string }) {
   const [data, setData] = useState<LinkPreview | null>(() => previewCache.get(url) ?? null);
@@ -1298,12 +1310,17 @@ function Conversation({
                           onSelect: () => { void navigator.clipboard?.writeText(m.content); toast("Message copied"); },
                         }]
                       : []),
+                    ...(uploadScope === "channel" && pinsGuildId ? [{
+                      label: "Copy Message Link",
+                      icon: <ExternalLink size={14} />,
+                      onSelect: () => void copyInternalLink(serverLink(pinsGuildId, pinsNodeId, uploadScopeId, m.id)),
+                    }] : []),
                     ...(anchorEl?.href
                       ? [
                           {
                             label: "Open Link",
                             icon: <ExternalLink size={14} strokeWidth={1.8} />,
-                            onSelect: () => window.open(anchorEl.href, "_blank", "noopener,noreferrer"),
+                            onSelect: () => anchorEl.click(),
                           },
                           {
                             label: "Copy Link",
@@ -1312,6 +1329,11 @@ function Conversation({
                           },
                         ]
                       : []),
+                    ...(!m.webhookId ? [{
+                      label: "Copy Profile Link",
+                      icon: <Copy size={14} />,
+                      onSelect: () => void copyInternalLink(profileLink(m.authorId, pinsNodeId)),
+                    }] : []),
                     {
                       label: `View ${m.author}'s Profile`,
                       icon: <UserIcon size={14} strokeWidth={1.8} />,
@@ -1441,12 +1463,8 @@ function Conversation({
                           guildEmojis={guildEmojis}
                         />
                       ) : null}
-                      {!disableLinkPreviews && !m.encrypted && !m.decryptError && m.content && extractUrls(m.content).length > 0 && (
-                        <div className="link-previews">
-                          {extractUrls(m.content).map((u) => (
-                            <LinkPreviewCard key={u} url={u} />
-                          ))}
-                        </div>
+                      {!m.decryptError && m.content && (
+                        <LinkPreviews content={m.content} localOnly={Boolean(disableLinkPreviews || m.encrypted)} />
                       )}
                       {!m.decryptError && (m.attachments?.length || m.attachment) ? (
                         <MessageAttachments

@@ -661,13 +661,7 @@ pub(crate) async fn add_guild_member(s: &AppState, guild: &str, user: &str) -> A
     Ok(inserted)
 }
 
-pub async fn join_guild(
-    State(s): State<AppState>,
-    AuthUser(me): AuthUser,
-    Json(b): Json<JoinBody>,
-) -> ApiResult<Json<Guild>> {
-    crate::bots::ensure_human_caller(&s, &me).await?;
-    let code = b.code.trim();
+async fn resolve_invite(s: &AppState, me: &str, code: &str) -> ApiResult<(Guild, Option<String>)> {
     let mut managed_code: Option<String> = None;
 
     let g: Guild = if let Some(inv) = sqlx::query_as::<_, ManagedInviteRow>(
@@ -684,7 +678,7 @@ pub async fn join_guild(
             return Err(ApiError::BadRequest("this invite link has reached its maximum uses"));
         }
         managed_code = Some(inv.code);
-        fetch_guild(&s, &inv.guild_id).await?
+        fetch_guild(s, &inv.guild_id).await?
     } else {
         let row: GuildRow = sqlx::query_as(
             "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
@@ -707,13 +701,37 @@ pub async fn join_guild(
     let banned: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_bans WHERE guild_id = ? AND user_id = ?")
             .bind(&g.id)
-            .bind(&me)
+            .bind(me)
             .fetch_optional(&s.db)
             .await?;
     if banned.is_some() {
         return Err(ApiError::Forbidden("you are banned from this server"));
     }
 
+    Ok((g, managed_code))
+}
+
+pub async fn preview_invite(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Query(b): Query<JoinBody>,
+) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
+    let (g, _) = resolve_invite(&s, &me, b.code.trim()).await?;
+    let (members,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_members WHERE guild_id = ?")
+        .bind(&g.id)
+        .fetch_one(&s.db)
+        .await?;
+    Ok(Json(json!({"name": g.name, "members": members})))
+}
+
+pub async fn join_guild(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Json(b): Json<JoinBody>,
+) -> ApiResult<Json<Guild>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
+    let (g, managed_code) = resolve_invite(&s, &me, b.code.trim()).await?;
     if add_guild_member(&s, &g.id, &me).await? {
         if let Some(ref mc) = managed_code {
             let _ = sqlx::query("UPDATE guild_invites SET uses = uses + 1 WHERE code = ?")
@@ -2259,6 +2277,24 @@ async fn visible_room(s: &AppState, viewer: &str, v: &crate::hub::VoiceState) ->
     .fetch_optional(&s.db)
     .await?;
     Ok(names)
+}
+
+/// Link cards expose only the account name and global avatar, never private presence or activity.
+pub async fn profile_summary(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if crate::dm::is_blocked_either(&s, &me, &id).await? {
+        return Err(ApiError::NotFound);
+    }
+    let (username, avatar): (String, Option<i64>) =
+        sqlx::query_as("SELECT username, avatar_updated_at FROM users WHERE id = ?")
+            .bind(&id)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    Ok(Json(json!({"id": id, "username": username, "avatar_updated_at": avatar})))
 }
 
 pub async fn list_friends(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {

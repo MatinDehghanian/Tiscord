@@ -108,6 +108,9 @@ import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMes
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
 import { InviteDialog, copyInvite } from "./InviteDialog";
+import { LinkDirectory, lookupProfile } from "./InternalLinkCard";
+import { copyInternalLink, parseInternalLink, profileLink, serverLink, type InternalLink } from "../lib/internalLinks";
+import { MessageReferences } from "./MessageReferences";
 import { ServerPreview } from "./ServerPreview";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
@@ -166,6 +169,7 @@ export function Shell({
   onChangeServer: () => void;
 }) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
+  const [guildsReady, setGuildsReady] = useState(false);
   const [preview, setPreview] = useState<{ guild: Guild; anchor: HTMLElement } | null>(null);
   const previewTimer = useRef<number | undefined>(undefined);
   const hidePreview = useCallback(() => {
@@ -242,7 +246,7 @@ export function Shell({
 
   const [inviteTarget, setInviteTarget] = useState<{ channel?: Channel } | null>(null);
   const [inviteInput, setInviteInput] = useState("");
-  const [destination, setDestination] = useState<{ guildId: string; channelId: string; asText?: boolean } | null>(null);
+  const [destination, setDestination] = useState<{ guildId: string; channelId: string; asText?: boolean; message?: string } | null>(null);
   const [notification, setNotification] = useState<NotificationLink | null>(() => parseNotificationLink(new URL(location.href)));
   const [notificationMessage, setNotificationMessage] = useState<MessageDestination | null>(null);
   const [loadedGuild, setLoadedGuild] = useState<string | null>(null);
@@ -398,6 +402,7 @@ export function Shell({
     if (allNodes.length === 0) {
       const gs = await api<Guild[]>("/guilds");
       setGuilds(gs);
+      setGuildsReady(true);
       if (gs.length === 0) {
         setGuildId(null);
         setSection("home");
@@ -424,6 +429,7 @@ export function Shell({
 
     const combined = perNode.flat();
     setGuilds(combined);
+    setGuildsReady(true);
     if (combined.length === 0) {
       setGuildId(null);
       setSection("home");
@@ -1270,6 +1276,7 @@ export function Shell({
       toast("Channel unavailable or you don't have access", "error");
     } else if (c.kind === "text" || destination.asText) {
       openText(c);
+      if (destination.message) requestMessageJump(c.id, destination.message);
     } else if (v.channel?.id === c.id) {
       setGuildView("voice");
     } else {
@@ -1281,6 +1288,66 @@ export function Shell({
       });
     }
   }, [destination, loadedGuild, guildId, channels, guild]);
+
+  const profileRequest = useRef(0);
+  function openInternalLink(link: InternalLink, href: string, rect?: DOMRect) {
+    const request = ++profileRequest.current;
+    if (link.invite) {
+      setInviteInput(href);
+      setDialog("guild");
+      return;
+    }
+    const node = nodeManager.findNodeByUrl(link.nodeUrl);
+    if (link.profile) {
+      if (!node?.token) {
+        toast("Sign in to this node to open the profile", "error");
+        return;
+      }
+      const anchor = rect ? { x: rect.left, y: rect.bottom + 6 } :
+        { x: window.innerWidth / 2 - 150, y: window.innerHeight / 2 - 180 };
+      const person = node.id === activeNodeId ? profiles.get(link.profile) : undefined;
+      if (person) {
+        openProfileFor(person.id, person.username, anchor, person);
+        return;
+      }
+      void lookupProfile(node.id, link.profile).then(p => {
+        if (request !== profileRequest.current || nodeManager.getActiveNodeId() !== activeNodeId ||
+            nodeManager.getNode(node.id)?.user?.id !== node.user?.id) return;
+        if (node.id !== activeNodeId) {
+          nodeManager.setActiveNode(node.id);
+          setSection("home");
+          setHomeTab("friends");
+          setGuildId(null);
+        }
+        setMiniProfile({ id: p.id, username: p.username, avatarUpdatedAt: p.avatar_updated_at,
+          isSelf: p.id === node.user?.id, anchor });
+      }).catch(() => {
+        if (request === profileRequest.current) toast("Profile unavailable on this node", "error");
+      });
+      return;
+    }
+    const target = node && guilds.find(g => g.id === link.guild && (g._nodeId ?? activeNodeId) === node.id);
+    if (!node?.token || !target || node.status === "offline") {
+      toast(node?.status === "offline" ? "Server is offline" : "Sign in and join this server to open the link", "error");
+      return;
+    }
+    setNotificationMessage(null);
+    selectGuild(target.id, node.id);
+    if (link.channel) setDestination({
+      guildId: target.id, channelId: link.channel, message: link.message, asText: !!link.message,
+    });
+  }
+
+  const openInitialLink = useEffectEvent(openInternalLink);
+  useEffect(() => {
+    if (!guildsReady) return;
+    const url = new URL(location.href);
+    const link = parseInternalLink(url.href);
+    if (!link?.guild && !link?.profile) return;
+    openInitialLink(link, url.href);
+    for (const key of ["tiscord", "tiscord-user", "channel", "message"]) url.searchParams.delete(key);
+    history.replaceState(history.state, "", url);
+  }, [guildsReady]);
 
   function openDm(peer: User) {
     setDmPeer(peer);
@@ -1314,15 +1381,16 @@ export function Shell({
     void ackGroup(grp.id).catch(() => {});
   }
 
+  function requestMessageJump(target: string, message: string) {
+    const request: MessageDestination = {
+      target, message,
+      consume: () => setNotificationMessage(current => current === request ? null : current),
+    };
+    setNotificationMessage(request);
+  }
+
   const openNotification = useEffectEvent((link: NotificationLink, nodeId: string) => {
-    if (link.message) {
-      const request: MessageDestination = {
-        target: link.target,
-        message: link.message,
-        consume: () => setNotificationMessage(current => current === request ? null : current),
-      };
-      setNotificationMessage(request);
-    }
+    if (link.message) requestMessageJump(link.target, link.message);
     if (link.scope === "channel" && link.guild) {
       selectGuild(link.guild, nodeId);
       setDestination({ guildId: link.guild, channelId: link.target, asText: true });
@@ -1376,6 +1444,28 @@ export function Shell({
   const homeBadge = totalUnreadDms + totalUnreadGroups + friends.incoming.length;
   const activeGroup = dmGroups.find((g) => g.id === activeGroupId) ?? null;
 
+  const profiles = useMemo(() => {
+    const people = new Map<string, User>();
+    if (homeTab === "group" && activeGroup) {
+      for (const m of activeGroup.members) people.set(m.id, m);
+    }
+    if (homeTab === "dm" && dmPeer) people.set(dmPeer.id, dmPeer);
+    for (const f of friends.friends) people.set(f.id, f);
+    if (guild?._nodeId === activeNodeId && loadedGuild === guildId) {
+      for (const m of members) people.set(m.id, m);
+    }
+    people.set(user.id, user);
+    for (const blocked of friends.blocked) people.delete(blocked.id);
+    return people;
+  }, [homeTab, activeGroup?.members, dmPeer, friends.friends, friends.blocked, guild?._nodeId, activeNodeId, loadedGuild, guildId, members, user]);
+  const linkDirectory = useMemo(() => ({ guilds, channels, profiles }), [guilds, channels, profiles]);
+  const inGuildChat = section === "guild" && loadedGuild === guildId && !!guildId;
+  const referencePeople = useMemo(() => {
+    if (inGuildChat) return members;
+    if (homeTab === "group" && activeGroup) return [user, ...activeGroup.members];
+    return homeTab === "dm" && dmPeer ? [user, dmPeer] : [user];
+  }, [inGuildChat, members, homeTab, activeGroup, user, dmPeer]);
+
   const sortedFriends = useMemo(
     () => [...friends.friends].sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username)),
     [friends.friends],
@@ -1414,6 +1504,11 @@ export function Shell({
   const serverMenuItems = useMemo<MenuItem[]>(() => {
     if (!guild) return [];
     const items: MenuItem[] = [
+      {
+        label: "Copy Server Link",
+        icon: <Copy size={14} />,
+        onSelect: () => void copyInternalLink(serverLink(guild.id, guild._nodeId)),
+      },
       {
         label: "Mark Server as Read",
         icon: <CheckCheck size={14} strokeWidth={1.8} />,
@@ -1548,7 +1643,8 @@ export function Shell({
   }, [friends.friends, members, user.avatar_updated_at, user.id]);
 
   const openProfileFor = useCallback(
-    (targetId: string, fallbackName: string, anchor: { x: number; y: number }) => {
+    (targetId: string, fallbackName: string, anchor: { x: number; y: number }, fallback?: User) => {
+      ++profileRequest.current;
       const isSelf = targetId === user.id;
       const mem = members.find((m) => m.id === targetId);
       const fr = friends.friends.find((f) => f.id === targetId);
@@ -1569,7 +1665,7 @@ export function Shell({
         canVoiceDeafen: canTarget && canVoiceDeafen,
         canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
         statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
-        avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+        avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at ?? fallback?.avatar_updated_at),
         bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
         bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
         activity: isSelf ? act.current : (mem ? mem.online && mem.activity || null : fr?.online ? fr.activity : null),
@@ -1605,7 +1701,7 @@ export function Shell({
       canVoiceDeafen: canTarget && canVoiceDeafen,
       canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
       statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
-      avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+      avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at ?? miniProfile.avatarUpdatedAt),
       guildAvatarKey: section === "guild" ? mem?.guild_avatar_key : null,
       bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
       bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
@@ -1800,6 +1896,7 @@ export function Shell({
                     : []),
                 ]
               : []),
+            profileLinkItem(m.id),
             {
               label: "Copy Username",
               icon: <Copy size={14} strokeWidth={1.8} />,
@@ -2009,6 +2106,16 @@ export function Shell({
   }
 
   const allowInvite = guild?.invite_code && !guild.invites_paused && (canCreateInvites || canManageServer);
+  const profileLinkItem = (id: string) => ({
+    label: "Copy Profile Link",
+    icon: <Copy size={14} />,
+    onSelect: () => void copyInternalLink(profileLink(id)),
+  });
+  const channelLinkItem = (c: Channel) => ({
+    label: "Copy Channel Link",
+    icon: <Copy size={14} />,
+    onSelect: () => void copyInternalLink(serverLink(c.guild_id, guild?._nodeId, c.id)),
+  });
   const channelInvites = (c: Channel) => allowInvite ? [{
     label: "Invite Friends",
     icon: <UserPlus size={14} />,
@@ -2045,6 +2152,7 @@ export function Shell({
         onContextMenu={(e) =>
           openContextMenu(e, [
             { kind: "header", label: `#${c.name}` },
+            channelLinkItem(c),
             ...channelInvites(c),
             { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
             ...(unread > 0 || (mentionChannels[c.id] ?? 0) > 0
@@ -2190,6 +2298,7 @@ export function Shell({
           onContextMenu={(e) =>
             openContextMenu(e, [
               { kind: "header", label: c.name },
+              channelLinkItem(c),
               ...channelInvites(c),
               {
                 label: here ? "View Voice Room" : "Join Voice Channel",
@@ -2363,6 +2472,7 @@ export function Shell({
                     icon: <UserIcon size={14} strokeWidth={1.8} />,
                     onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
                   },
+                  profileLinkItem(p.user_id),
                 ];
                 if (mem && canNickname && canActOn(mem)) {
                   ctx.push({ label: "Set Nickname", onSelect: () => editNickname(mem) });
@@ -2479,11 +2589,12 @@ export function Shell({
   return (
     <div className={"shell" + (mobileNav ? " mobile-nav-open" : "")} onClickCapture={e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
-      const link = e.target.closest<HTMLAnchorElement>("a.msg-link");
-      if (!link || !new URL(link.href).searchParams.has("invite")) return;
+      const anchor = e.target.closest<HTMLAnchorElement>("a.msg-link, a.internal-card");
+      if (!anchor) return;
+      const link = parseInternalLink(anchor.href);
+      if (!link) return;
       e.preventDefault();
-      setInviteInput(link.href);
-      setDialog("guild");
+      openInternalLink(link, anchor.href, anchor.getBoundingClientRect());
     }}>
       {/* 1. Server Rail */}
       <nav className="rail" aria-label="Navigation">
@@ -2503,7 +2614,10 @@ export function Shell({
         <div className="rail-sep" />
 
         {preview && !dragging && preview.anchor.isConnected &&
-          <ServerPreview key={preview.guild.id} guild={preview.guild} anchor={preview.anchor} />}
+          <ServerPreview key={preview.guild.id} guild={preview.guild} anchor={preview.anchor}
+            roster={preview.guild.id === guildId && loadedGuild === guildId &&
+              (preview.guild._nodeId ?? activeNodeId) === activeNodeId ? presence : undefined}
+            members={members} />}
         <div className="rail-guilds" onScroll={hidePreview}>
           {orderedGuilds.map((g) => {
             const gNode = g._nodeId ? nodes.find((n) => n.id === g._nodeId) : activeNode;
@@ -2549,6 +2663,11 @@ export function Shell({
                         label:
                           (g.is_primary ? `${g.name} (Main Hub)` : g.name) +
                           (gNode && nodes.length > 1 ? ` · ${nodeManager.nodeDisplayName(gNode)}` : ""),
+                      },
+                      {
+                        label: "Copy Server Link",
+                        icon: <Copy size={14} />,
+                        onSelect: () => void copyInternalLink(serverLink(g.id, g._nodeId)),
                       },
                       ...(copyableInvite
                         ? [
@@ -2891,6 +3010,7 @@ export function Shell({
                                 .catch((err) => toast((err as Error).message, "error"));
                             },
                           },
+                          profileLinkItem(f.id),
                           {
                             label: "Copy Username",
                             icon: <Copy size={14} strokeWidth={1.8} />,
@@ -3190,6 +3310,7 @@ export function Shell({
                 icon: <UserIcon size={14} strokeWidth={1.8} />,
                 onSelect: () => openProfileFor(user.id, user.username, { x: e.clientX, y: e.clientY - 220 }),
               },
+              profileLinkItem(user.id),
               {
                 label: "Copy Username",
                 icon: <Copy size={14} strokeWidth={1.8} />,
@@ -3295,6 +3416,10 @@ export function Shell({
       <main className="main">
         <NotificationMessage.Provider value={notificationMessage}>
         <UploadLimit.Provider value={instancePolicy?.settings.max_upload_mb ?? null}>
+        <LinkDirectory.Provider value={linkDirectory}>
+        <MessageReferences people={referencePeople} guildMembers={inGuildChat ? members : undefined}
+          channels={inGuildChat ? channels : undefined} roles={inGuildChat ? roles : undefined}
+          onProfile={openProfileFor} onChannel={setDestination}>
         <GuildAvatars.Provider value={section === "guild" && loadedGuild === guildId ? guildAvatars : null}>
         {section === "home" ? (
           homeTab === "group" && activeGroup ? (
@@ -3714,6 +3839,8 @@ export function Shell({
           </>
         )}
         </GuildAvatars.Provider>
+        </MessageReferences>
+        </LinkDirectory.Provider>
         </UploadLimit.Provider>
         </NotificationMessage.Provider>
       </main>

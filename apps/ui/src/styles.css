@@ -1166,6 +1166,17 @@ button.live-badge:hover { background: #e04051; }
 }
 .md-mention.me { background: var(--acc); color: #fff; }
 
+button.md-mention {
+  display: inline; border: 0; font: inherit; font-weight: 600; cursor: pointer;
+  vertical-align: baseline; overflow-wrap: anywhere; text-align: inherit;
+}
+button.md-mention:hover, button.md-mention:focus-visible {
+  color: #fff; background: var(--acc); text-decoration: underline;
+}
+.mention-members { display: grid; max-height: 45vh; overflow-y: auto; }
+.mention-members button { border: 0; background: transparent; cursor: pointer; padding: 8px; text-align: start; border-radius: 6px; overflow-wrap: anywhere; }
+.mention-members button:hover, .mention-members button:focus-visible { background: var(--bg-active); }
+
 /* Message Replies */
 .reply-ref {
   display: inline-flex;
@@ -4177,3 +4188,14 @@ body.sorting .chan-acts { display: none; }
 @media (hover: none) {
   .chan-row .chan-acts:has(.invite-friend-btn) { display: flex; }
 }
+
+.link-card.internal-card {
+  flex-direction: row; align-items: center; gap: 12px; cursor: pointer;
+  text-decoration: none; overflow-wrap: anywhere;
+}
+.internal-card .link-card-body { flex: 1; }
+.internal-icon {
+  display: grid; place-items: center; width: 38px; height: 38px; flex: none;
+  border-radius: 12px; color: var(--acc); background: var(--acc-soft);
+}
+.internal-card > svg { color: var(--txt-2); }

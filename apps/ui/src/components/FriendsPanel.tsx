@@ -3,6 +3,7 @@ import { useState } from "react";
 
 import { api, type FriendVoice, type Friend, type FriendsResponse, gameIconUrl, type User } from "../lib/api";
 import { callEngine } from "../lib/call";
+import { copyInternalLink, profileLink } from "../lib/internalLinks";
 import { remote } from "../lib/remote";
 import { toast } from "../lib/toast";
 import { Avatar } from "./Avatar";
@@ -106,6 +107,11 @@ export function FriendsPanel({
               label: f.close ? "Remove Close Friend" : "Mark as Close Friend",
               icon: <Star size={14} strokeWidth={1.8} />,
               onSelect: () => act(api(`/friends/${f.id}/close`, "PUT", { close: !f.close })),
+            },
+            {
+              label: "Copy Profile Link",
+              icon: <Copy size={14} />,
+              onSelect: () => void copyInternalLink(profileLink(f.id)),
             },
             {
               label: "Copy Username",
