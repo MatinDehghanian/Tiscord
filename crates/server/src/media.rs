@@ -52,7 +52,7 @@ pub struct Backend {
 pub struct Registry {
     pub default: Backend,
     extras: Arc<HashMap<String, Backend>>,
-    routes: Arc<HashMap<String, String>>,
+    routes: Arc<HashMap<String, Vec<String>>>,
 }
 
 fn valid_origin(raw: &str, scheme: &str) -> bool {
@@ -72,6 +72,19 @@ fn valid_name(s: &str) -> bool {
         && s.len() <= 64
         && s.bytes()
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+impl Backend {
+    pub fn audio_only(&self) -> bool {
+        self.id != DEFAULT
+    }
+
+    pub fn summary(&self) -> serde_json::Value {
+        serde_json::json!({
+            "id": self.id, "region": self.region, "audio_only": self.audio_only(),
+            "available": self.status == Status::Active
+        })
+    }
 }
 
 impl Registry {
@@ -103,7 +116,7 @@ impl Registry {
         let entries: Vec<Entry> =
             serde_json::from_slice(&data).map_err(|_| "invalid media registry JSON")?;
         let mut extras = HashMap::<String, Backend>::new();
-        let mut routes = HashMap::new();
+        let mut routes = HashMap::<String, Vec<String>>::new();
         for e in entries {
             if !valid_name(&e.id)
                 || e.id == DEFAULT
@@ -143,9 +156,10 @@ impl Registry {
                 return Err("media backends require unique credentials and endpoints");
             }
             for channel in e.channels {
-                if !valid_name(&channel) || routes.insert(channel, e.id.clone()).is_some() {
+                if !valid_name(&channel) || routes.get(&channel).is_some_and(|ids| ids.contains(&e.id)) {
                     return Err("invalid or duplicate voice channel route");
                 }
+                routes.entry(channel).or_default().push(e.id.clone());
             }
             extras.insert(
                 e.id.clone(),
@@ -183,11 +197,16 @@ impl Registry {
             .ok_or(ApiError::Unauthorized)
     }
 
+    pub fn candidates(&self, channel: &str) -> &[String] {
+        self.routes.get(channel).map(Vec::as_slice).unwrap_or_default()
+    }
+
     pub async fn assign(
         &self,
         db: &SqlitePool,
         channel: &str,
         aware: bool,
+        choice: Option<&str>,
     ) -> ApiResult<(&Backend, String)> {
         // Acquire SQLite's writer lock before checking both the channel and the backend quota.
         let mut tx = db.begin_with("BEGIN IMMEDIATE").await?;
@@ -199,6 +218,9 @@ impl Registry {
         .await?;
         let (backend, room) = if let Some((id, room)) = existing {
             let backend = self.backend(&id)?;
+            if choice.is_some_and(|requested| requested != id) {
+                return Err(ApiError::Conflict("room region changed, choose again"));
+            }
             if !aware && id != DEFAULT {
                 return Err(ApiError::Conflict(
                     "update the client to join this regional room",
@@ -214,10 +236,16 @@ impl Registry {
                 .await?;
             (backend, room)
         } else {
-            let backend = match self.routes.get(channel) {
-                Some(id) if aware => self.backend(id)?,
-                _ => &self.default,
-            };
+            let requested = choice.unwrap_or(DEFAULT);
+            if requested != DEFAULT {
+                let allowed: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM voice_channel_backends WHERE channel_id=? AND backend_id=?)"
+                ).bind(channel).bind(requested).fetch_one(&mut *tx).await?;
+                if !aware || !allowed || !self.candidates(channel).iter().any(|id| id == requested) {
+                    return Err(ApiError::Forbidden("voice region not allowed"));
+                }
+            }
+            let backend = self.backend(requested)?;
             if backend.status != Status::Active {
                 return Err(ApiError::Conflict("media backend not accepting new rooms"));
             }

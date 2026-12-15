@@ -9,6 +9,7 @@ import sys
 from array import array
 
 from livekit import rtc
+from livekit.rtc.participant import PublishTrackError
 
 
 def require(condition, message):
@@ -59,7 +60,12 @@ async def run(args):
     base = "guilds/" + guild["id"]
     channel = [c for c in api(base + "/channels") if c["kind"] == "voice"][args.channel_index]
     cid = channel["id"]
-    voice = api(f"channels/{cid}/voice-token", {"media_registry": 1} if args.registry else {})
+    body = {"media_registry": 1} if args.registry else {}
+    if args.select_backend:
+        body.update(media_registry=1, backend_id=args.select_backend)
+    voice = api(f"channels/{cid}/voice-token", body)
+    if args.check_audio_only:
+        require(voice.get("audio_only") is True, "expected audio-only policy")
     if args.expect_backend:
         require(voice.get("backend_id") == args.expect_backend, "wrong backend assignment")
     require(voice["url"] == "wss://" + args.media, "unexpected media destination")
@@ -114,6 +120,20 @@ async def run(args):
                 paths.extend(selected(rows))
         require(paths and all(proto == args.transport for proto, _ in paths), "wrong ICE transport")
         print("transport", paths)
+        if args.check_audio_only:
+            for kind in (rtc.TrackSource.SOURCE_CAMERA, rtc.TrackSource.SOURCE_SCREENSHARE):
+                video = rtc.VideoSource(64, 64)
+                track = rtc.LocalVideoTrack.create_video_track("blocked", video)
+                try:
+                    await asyncio.wait_for(room.local_participant.publish_track(
+                        track, rtc.TrackPublishOptions(source=kind)), 18)
+                except PublishTrackError:
+                    require(room.isconnected(), "connection lost during video test")
+                    print("PASS rejected video source", kind, flush=True)
+                else:
+                    raise RuntimeError("SFU accepted forbidden video")
+                finally:
+                    await video.aclose()
         if args.wait_for_kick:
             for _ in range(60):
                 if not room.isconnected():
@@ -147,4 +167,6 @@ if __name__ == "__main__":
     parser.add_argument("--registry", action="store_true")
     parser.add_argument("--wait-for-kick", action="store_true", help="require a moderator to disconnect this client")
     parser.add_argument("--expect-backend")
+    parser.add_argument("--select-backend")
+    parser.add_argument("--check-audio-only", action="store_true")
     asyncio.run(asyncio.wait_for(run(parser.parse_args()), 85))

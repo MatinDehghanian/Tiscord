@@ -96,7 +96,17 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     state.config.media.load(&registry).unwrap();
     let app = router(state.clone());
     let endpoint = format!("/api/channels/{cid}/voice-token");
-    let body = json!({"media_registry": 1});
+    let body = json!({"media_registry": 1, "backend_id": "test"});
+    let policy = format!("/api/channels/{cid}/voice-policy");
+    let (_, initial) = call(&app, "GET", &policy, Some(&owner), Value::Null).await;
+    assert_eq!(initial["allowed"], json!([]));
+    assert_eq!(initial["options"][1]["audio_only"], true);
+    assert_eq!(call(&app, "POST", &endpoint, Some(&owner), body.clone()).await.0, StatusCode::FORBIDDEN);
+    for id in [cid, second] {
+        let patch = format!("{path}/{id}");
+        assert_eq!(call(&app, "PATCH", &patch, Some(&owner), json!({"voice_backends":["bogus"]})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PATCH", &patch, Some(&owner), json!({"voice_backends":["test"]})).await.0, StatusCode::OK);
+    }
     assert_eq!(
         call(&app, "POST", &endpoint, Some(&outsider), body.clone())
             .await
@@ -119,6 +129,8 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
                 .verify(reply["token"].as_str().unwrap())
                 .unwrap();
         assert_eq!(claims.video.room, room);
+        assert_eq!(claims.video.can_publish_sources, ["microphone"]);
+        assert_eq!(claims.video.can_publish_data, Some(false));
     }
     assert_eq!(
         call(&app, "POST", &endpoint, Some(&owner), Value::Null)
@@ -130,14 +142,14 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
         state
             .config
             .media
-            .assign(&state.db, second, true)
+            .assign(&state.db, second, true, Some("test"))
             .await
             .is_err()
     );
     let (legacy, legacy_room) = state
         .config
         .media
-        .assign(&state.db, second, false)
+        .assign(&state.db, second, false, None)
         .await
         .unwrap();
     assert_eq!(legacy.id, "default");
@@ -145,12 +157,15 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
         state
             .config
             .media
-            .assign(&state.db, second, true)
+            .assign(&state.db, second, true, None)
             .await
             .unwrap()
             .1,
         legacy_room
     );
+    assert!(state.config.media.assign(&state.db, cid, true, Some("default")).await.is_err());
+    let (_, active) = call(&app, "GET", &policy, Some(&owner), Value::Null).await;
+    assert_eq!(active["current"]["id"], "test");
     let local = &state.config.media.default;
     assert_eq!(
         send_event(&app, edge, "room_finished", "call-unrelated", &uid).await,
@@ -174,15 +189,15 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let mut changed = state.config.media.clone();
     write("draining", json!([second]));
     changed.load(&registry).unwrap();
-    assert_eq!(changed.assign(&state.db, cid, true).await.unwrap().1, room);
+    assert_eq!(changed.assign(&state.db, cid, true, Some("test")).await.unwrap().1, room);
     assert_eq!(
         send_event(&app, local, "room_finished", &legacy_room, &uid).await,
         StatusCode::OK
     );
-    assert!(changed.assign(&state.db, second, true).await.is_err());
+    assert!(changed.assign(&state.db, second, true, Some("test")).await.is_err());
     write("disabled", json!([]));
     changed.load(&registry).unwrap();
-    assert!(changed.assign(&state.db, cid, true).await.is_err());
+    assert!(changed.assign(&state.db, cid, true, Some("test")).await.is_err());
     assert_eq!(
         send_event(&app, edge, "room_finished", room, &uid).await,
         StatusCode::OK
@@ -191,7 +206,7 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let (_, next) = state
         .config
         .media
-        .assign(&state.db, cid, true)
+        .assign(&state.db, cid, true, Some("test"))
         .await
         .unwrap();
     assert_ne!(next, room);

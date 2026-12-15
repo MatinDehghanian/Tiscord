@@ -908,6 +908,7 @@ pub async fn create_channel(
 
 #[derive(Deserialize)]
 pub struct ChannelUpdateBody {
+    voice_backends: Option<Vec<String>>,
     name: Option<String>,
     /// Empty string unsets category; Some(id) sets it.
     category_id: Option<String>,
@@ -981,6 +982,23 @@ pub async fn update_channel(
         None => existing.password_hash,
     };
 
+    if let Some(ids) = &b.voice_backends {
+        crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_ADMINISTRATOR, "administrator required for regional traffic").await?;
+        let candidates = s.config.media.candidates(&cid);
+        if existing.kind != "voice" || ids.len() > candidates.len()
+            || ids.iter().enumerate().any(|(i,id)| !candidates.contains(id) || ids[..i].contains(id)) {
+            return Err(ApiError::BadRequest("invalid voice backend allowlist"));
+        }
+    }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(ids) = &b.voice_backends {
+        sqlx::query("DELETE FROM voice_channel_backends WHERE channel_id=?")
+            .bind(&cid).execute(&mut *tx).await?;
+        for id in ids {
+            sqlx::query("INSERT INTO voice_channel_backends(channel_id, backend_id) VALUES (?,?)")
+                .bind(&cid).bind(id).execute(&mut *tx).await?;
+        }
+    }
     sqlx::query(
         "UPDATE channels SET name = ?, category_id = ?, position = ?, user_limit = ?, bitrate = ?, slowmode_secs = ?, password_hash = ?
          WHERE id = ? AND guild_id = ?",
@@ -994,8 +1012,12 @@ pub async fn update_channel(
     .bind(&password_hash)
     .bind(&cid)
     .bind(&guild)
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
+    if let Some(ids) = &b.voice_backends {
+        crate::roles::log_audit(&s, &guild, &me, "voice.policy", Some(&cid), &ids.join(",")).await;
+    }
 
     let ch = Channel {
         id: cid.clone(),
@@ -2141,10 +2163,38 @@ pub async fn delete_message(
 
 // ---------- voice ----------
 
+pub async fn voice_policy(
+    State(s): State<AppState>, AuthUser(me): AuthUser, Path(channel): Path<String>,
+) -> ApiResult<Json<Value>> {
+    use crate::roles;
+    let c = channel_row_info(&s, &channel, &me).await?;
+    if c.kind != "voice" {
+        return Err(ApiError::BadRequest("not a voice channel"));
+    }
+    let perms = roles::require_channel_perm(&s, &c.guild_id, &channel, &me,
+        roles::PERM_VIEW_CHANNEL | roles::PERM_VOICE_CONNECT, "voice access required").await?;
+    let admin = roles::has_perm(perms, roles::PERM_ADMINISTRATOR);
+    let registry = &s.config.media;
+    let allowed: Vec<String> = sqlx::query_scalar("SELECT backend_id FROM voice_channel_backends WHERE channel_id=?")
+        .bind(&channel).fetch_all(&s.db).await?;
+    let mut options = vec![registry.default.summary()];
+    for id in registry.candidates(&channel) {
+        if admin || allowed.contains(id) {
+            options.push(registry.backend(id)?.summary());
+        }
+    }
+    let pinned: Option<String> = sqlx::query_scalar("SELECT backend_id FROM voice_room_backends WHERE channel_id=?")
+        .bind(&channel).fetch_optional(&s.db).await?;
+    let current = pinned.map(|id| registry.backend(&id).map(|b| b.summary())).transpose()?;
+    Ok(Json(json!({"options": options, "allowed": allowed.into_iter().filter(|id| registry.candidates(&channel).contains(id)).collect::<Vec<_>>(),
+        "current": current, "admin": admin})))
+}
+
 #[derive(Deserialize, Default)]
 pub struct VoiceTokenBody {
     #[serde(default)]
     media_registry: u8,
+    backend_id: Option<String>,
     password: Option<String>,
     device_id: Option<String>,
 }
@@ -2155,7 +2205,10 @@ pub async fn voice_token(
     Path(channel): Path<String>,
     body: String,
 ) -> ApiResult<Json<Value>> {
-    let parsed_body: VoiceTokenBody = serde_json::from_str(&body).unwrap_or_default();
+    let parsed_body = match body.trim() {
+        "" | "null" => VoiceTokenBody::default(),
+        _ => serde_json::from_str(&body).map_err(|_| ApiError::BadRequest("invalid voice request"))?,
+    };
     let c = channel_row_info(&s, &channel, &me).await?;
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
@@ -2165,7 +2218,7 @@ pub async fn voice_token(
         &c.guild_id,
         &channel,
         &me,
-        crate::roles::PERM_VOICE_CONNECT,
+        crate::roles::PERM_VOICE_CONNECT | crate::roles::PERM_VIEW_CHANNEL,
         "missing Connect to Voice permission",
     )
     .await?;
@@ -2214,7 +2267,7 @@ pub async fn voice_token(
         .bind(&me)
         .fetch_one(&s.db)
         .await?;
-    let (backend, room) = s.config.media.assign(&s.db, &c.id, parsed_body.media_registry == 1).await?;
+    let (backend, room) = s.config.media.assign(&s.db, &c.id, parsed_body.media_registry == 1, parsed_body.backend_id.as_deref()).await?;
     let token = AccessToken::with_api_key(&backend.key, &backend.secret)
         .with_identity(&me)
         .with_name(&username)
@@ -2222,8 +2275,14 @@ pub async fn voice_token(
             room_join: true,
             room: room.clone(),
             can_publish: Some(can_speak),
+            // LiveKit source grants override can_publish. Never give one to a listener.
+            can_publish_sources: if backend.audio_only() && can_speak {
+                vec!["microphone".into()]
+            } else {
+                vec![]
+            },
             can_subscribe: Some(true),
-            can_publish_data: Some(true),
+            can_publish_data: Some(!backend.audio_only()),
             ..Default::default()
         })
         .with_ttl(std::time::Duration::from_secs(crate::media::TOKEN_TTL))
@@ -2232,6 +2291,7 @@ pub async fn voice_token(
     Ok(Json(json!({
         "url": backend.public_url,
         "backend_id": backend.id,
+        "audio_only": backend.audio_only(),
         "region": backend.region,
         "token": token,
         "room": room,

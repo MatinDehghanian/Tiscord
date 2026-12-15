@@ -218,6 +218,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/bots/{id}/regenerate-token", post(bots::regenerate_bot_token))
         .route("/api/bots/{id}/invite", post(bots::invite_bot_to_guild))
         .route("/api/threads/{tid}/messages", get(community::list_thread_messages).post(community::post_thread_message))
+        .route("/api/channels/{id}/voice-policy", get(api::voice_policy))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/poke/{uid}", post(community::poke_user))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))

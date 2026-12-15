@@ -20,6 +20,7 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     "text-in-voice-v1",
     "voice-ingress-v1",
     "media-registry-v1",
+    "room-policy-v1",
     "group-dms-v1",
     "saved-messages-v1",
     "webhooks-v1",
