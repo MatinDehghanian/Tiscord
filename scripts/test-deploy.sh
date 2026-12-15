@@ -3,7 +3,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export TISCORD_YES=1
-unset LIVEKIT_UDP_START GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE TISCORD_ROLE TISCORD_PRIMARY_URL TISCORD_UPDATE LIVEKIT_DOMAIN TISCORD_MODE
+unset LIVEKIT_METRICS_PORT LIVEKIT_UDP_START GHCR_MIRROR TISCORD_IMAGE TISCORD_WEB_IMAGE TISCORD_ROLE TISCORD_PRIMARY_URL TISCORD_UPDATE LIVEKIT_DOMAIN TISCORD_MODE
 unset TISCORD_NODE_NAME TISCORD_NODE_REGION TISCORD_NODE_COUNTRY TISCORD_DOMAIN TISCORD_ADMIN_USER TISCORD_ADMIN_PASS
 bash -n install.sh
 source <(sed '/^main "\$@"/d' install.sh)
@@ -61,7 +61,8 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
     if (TISCORD_ROLE=edge; LIVEKIT_DOMAIN=$bad; main) >/dev/null 2>&1; then exit 1; fi
   done
   [[ ! -e "$DEPLOY/calls" && ! -e "$DEPLOY/.env" ]]
-  (ask() { echo 4; }; main) > "$DEPLOY/output"
+  if (TISCORD_ROLE=edge; LIVEKIT_METRICS_PORT=99999; main) >/dev/null 2>&1; then exit 1; fi
+  (LIVEKIT_METRICS_PORT=16789; ask() { echo 4; }; main) > "$DEPLOY/output"
   [[ $(env_get TISCORD_ROLE) = edge && $(env_get LIVEKIT_URL) = wss://lk.example.com ]]
   [[ $(stat -c %a "$DEPLOY/.env") = 600 && $(stat -c %a "$DEPLOY/livekit.generated.yaml") = 600 ]]
   grep -Fq 'https://chat.example.com/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
@@ -70,6 +71,12 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   if grep -Eq 'TISCORD_(ADMIN|JWT|IMAGE)|swap|8080|api/node/info|build (web|tiscord)' "$DEPLOY/.env" "$DEPLOY/calls"; then exit 1; fi
   secret="$(env_get LIVEKIT_API_SECRET)"
   [[ -n "$secret" ]]
+  grep -Fxq 'prometheus: {port: 16789}' "$DEPLOY/livekit.generated.yaml"
+  (
+    curl() { printf '%s\n' '# HELP livekit_packet_bytes' 'livekit_packet_bytes{direction="incoming"} 10' 'livekit_packet_bytes{direction="incoming"} 3' 'livekit_packet_bytes{direction="outgoing"} 8'; }
+    export -f curl
+    bash "$DEPLOY/tiscord" traffic | grep -q 'received 13 B · sent 8 B'
+  )
   bash "$DEPLOY/tiscord" node >> "$DEPLOY/output"
   if grep -Fq "$secret" "$DEPLOY/output"; then exit 1; fi
   export -f docker
