@@ -79,6 +79,17 @@ impl Backend {
         self.id != DEFAULT
     }
 
+    // A revoked binding must never revert to the pre-enrollment registry behavior.
+    pub async fn require_trusted(&self, conn: &mut sqlx::SqliteConnection) -> ApiResult<()> {
+        let blocked: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM media_peers WHERE backend=? AND (revoked IS NOT NULL OR endpoint<>?))"
+        ).bind(&self.id).bind(&self.public_url).fetch_one(conn).await?;
+        if blocked {
+            return Err(ApiError::Forbidden("media peer revoked or endpoint changed"));
+        }
+        Ok(())
+    }
+
     pub fn summary(&self) -> serde_json::Value {
         serde_json::json!({
             "id": self.id, "region": self.region, "audio_only": self.audio_only(),
@@ -265,6 +276,9 @@ impl Registry {
                 .bind(channel).bind(&backend.id).bind(&room).bind(now()).execute(&mut *tx).await?;
             (backend, room)
         };
+        if backend.id != DEFAULT {
+            backend.require_trusted(&mut tx).await?;
+        }
         tx.commit().await?;
         Ok((backend, room))
     }

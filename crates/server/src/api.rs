@@ -2177,15 +2177,36 @@ pub async fn voice_policy(
     let registry = &s.config.media;
     let allowed: Vec<String> = sqlx::query_scalar("SELECT backend_id FROM voice_channel_backends WHERE channel_id=?")
         .bind(&channel).fetch_all(&s.db).await?;
-    let mut options = vec![registry.default.summary()];
-    for id in registry.candidates(&channel) {
-        if admin || allowed.contains(id) {
-            options.push(registry.backend(id)?.summary());
-        }
-    }
     let pinned: Option<String> = sqlx::query_scalar("SELECT backend_id FROM voice_room_backends WHERE channel_id=?")
         .bind(&channel).fetch_optional(&s.db).await?;
-    let current = pinned.map(|id| registry.backend(&id).map(|b| b.summary())).transpose()?;
+    let mut options = vec![registry.default.summary()];
+    let candidates = registry.candidates(&channel);
+    let peers: Vec<(String, String, bool)> = if candidates.is_empty() && pinned.as_deref().is_none_or(|id| id == crate::media::DEFAULT) {
+        Vec::new()
+    } else {
+        sqlx::query_as("SELECT backend, endpoint, revoked IS NOT NULL FROM media_peers").fetch_all(&s.db).await?
+    };
+    let blocked = |backend: &crate::media::Backend| peers.iter().any(|(id, url, revoked)|
+        id == &backend.id && (*revoked || url != &backend.public_url));
+    for id in candidates {
+        if admin || allowed.contains(id) {
+            let backend = registry.backend(id)?;
+            let mut summary = backend.summary();
+            if blocked(backend) {
+                summary["available"] = json!(false);
+            }
+            options.push(summary);
+        }
+    }
+    let current = if let Some(id) = pinned {
+        let backend = registry.backend(&id)?;
+        if blocked(backend) {
+            return Err(ApiError::Conflict("active room peer unavailable"));
+        }
+        Some(backend.summary())
+    } else {
+        None
+    };
     Ok(Json(json!({"options": options, "allowed": allowed.into_iter().filter(|id| registry.candidates(&channel).contains(id)).collect::<Vec<_>>(),
         "current": current, "admin": admin})))
 }

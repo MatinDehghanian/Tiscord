@@ -63,6 +63,9 @@ pub async fn handle_livekit_webhook(
         .receive(&body, auth_jwt)
         .map_err(|_| ApiError::Unauthorized)?;
 
+    if backend.id != crate::media::DEFAULT {
+        backend.require_trusted(&mut *s.db.acquire().await?).await?;
+    }
     let room_name = event
         .room
         .as_ref()

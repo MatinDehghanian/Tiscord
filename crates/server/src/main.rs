@@ -20,6 +20,7 @@ mod media_tests;
 mod node_info;
 mod notifications;
 mod parser;
+mod peers;
 mod recovery;
 mod remote;
 mod rich;
@@ -50,6 +51,7 @@ use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 #[derive(Clone)]
 pub struct AppState {
     pub db: SqlitePool,
+    pub authority: Option<std::sync::Arc<tiscord_crypto::IdentityKeypair>>,
     pub config: config::Config,
     pub hub: hub::Hub,
     pub auth_limiter: auth::AuthRateLimiter,
@@ -76,6 +78,7 @@ pub fn router(state: AppState) -> Router {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
     Router::new()
+        .route("/api/peers/exchange", post(peers::exchange).layer(DefaultBodyLimit::max(8192)))
         .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
@@ -296,15 +299,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
         config.media.load(std::path::Path::new(&path))?;
     }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.first().is_some_and(|arg| arg == "peer") {
+        let db = SqlitePool::connect(&config.database_url).await?;
+        println!("{}", peers::command(&db, &config.media, &args[1..]).await?);
+        return Ok(());
+    }
     if config.jwt_secret == "dev-secret-change-me" {
         tracing::warn!("TISCORD_JWT_SECRET is not set; using an insecure development secret");
     }
     let db = connect(&config.database_url).await?;
     node_info::init_node_info(&db, &config).await?;
+    let authority = match std::env::var_os("TISCORD_PEER_KEY_FILE") {
+        Some(path) => Some(peers::authority(&db, std::path::Path::new(&path)).await?),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
     let mut state = AppState {
         db,
+        authority,
         config,
         hub: hub::Hub::default(),
         auth_limiter: auth::AuthRateLimiter::default(),
@@ -350,6 +364,7 @@ mod tests {
         node_info::init_node_info(&db, &config).await.unwrap();
         AppState {
             db,
+            authority: None,
             config,
             hub: hub::Hub::default(),
             auth_limiter: auth::AuthRateLimiter::default(),
