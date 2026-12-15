@@ -1,12 +1,12 @@
 # Regional nodes and outage recovery
 
-**Continuation checkpoint · 2026-12-14** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
+**Continuation checkpoint · 2026-12-15** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
 
 ## خلاصه برای ادامهٔ کار
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. انتخاب فعلی با فایل تنظیمات است. مرحلهٔ بعد، سیاست اتاق، اجازهٔ مدیر، انتخاب منطقه و محدودیت صدای زنده است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. مرحلهٔ بعد ثبت امن همتاها و مدیریت کلیدهای آن‌هاست. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
@@ -129,10 +129,10 @@ To add a backend on an installer-managed primary:
 ]
 ```
 
-- Clients send `{"media_registry":1}` to the existing voice token endpoint. The server chooses from operator routes. Legacy first joins and unmapped channels use `default`. A legacy client joining a pinned Edge room receives 409 to avoid splitting the call. DM, group, whisper and remote sessions stay on the default.
+- Clients send `{"media_registry":1}` to the existing voice token endpoint. Without an explicit choice, new rooms use the primary. See [room policy](#room-policy) to enable regional choices. Legacy first joins and unmapped channels use `default`. A legacy client joining a pinned Edge room receives 409 to avoid splitting the call. DM, group, whisper and remote sessions stay on the default.
 - Reservations count against capacity. Draining accepts existing rooms only. Disabled blocks new tokens. Remove a route before draining if new rooms should start locally. Keep endpoint IDs, origins and credentials stable until rooms finish. Missing assigned endpoints fail closed.
 - The API verifies each webhook signature, body digest, backend and physical room. A matching finish releases its assignment. Every five minutes, reservations older than the one-hour token lifetime plus one minute are eligible for removal only after RoomService confirms absence.
-- For a registered Edge run `scripts/check_edge.py` with `--phase paired --registry-edge` on the Edge. Use `scripts/check_media.py` on both clients with `--registry --channel-index 0 --expect-backend edge1`, then another voice channel with `--channel-index 1 --expect-backend default` and the matching media hostname. Indices follow the API’s voice channel order.
+- For a registered Edge run `scripts/check_edge.py` with `--phase paired --registry-edge` on the Edge. Use `scripts/check_media.py` on both clients with `--registry --channel-index 0 --select-backend edge1 --expect-backend edge1 --check-audio-only`, then another voice channel with `--channel-index 1 --expect-backend default` and the matching media hostname. Indices follow the API’s voice channel order.
 
 ### Registry lab verification · 2026-12-14
 
@@ -142,6 +142,26 @@ The same two hosts ran a working-tree API (unoptimized Rust lab image) and web b
 - Parallel token requests for Lobby and Gaming Squad returned consistent, distinct routes. Both physical names survived an API restart. Correctly signed finish events sent by the other backend returned 403 in both directions. A changed webhook body returned 401.
 - Each of two clients decoded at least 50 non-silent frames on both routes over UDP and on the Edge over TCP 7881 with media UDP blocked only inside each test client's network namespace. The primary's moderator disconnect removed the probe from the Edge participant list and disconnected the SDK.
 - After departure the API cleared presence, SQLite released both reservations and both RoomService endpoints reported no matching rooms. Reopening Lobby created a new physical name.
+
+## Room policy
+
+Migration 0022 starts with an empty allowlist for every channel. Existing registry `channels` entries now define eligibility. A channel can appear on multiple hosts. Existing room assignments persist until finish. Drain old rooms and let pre-upgrade tokens expire before relying on microphone-only grants.
+
+1. Add eligible voice channel IDs to each backend in the registry and restart the API. In **Channel Settings → General → Allowed voice regions**, a guild administrator can enable a subset. The underlying channel PATCH field is `voice_backends`, an array of backend IDs. An empty array restores local-only routing for future calls. Changes are audited.
+2. Clients detecting `room-policy-v1` read `GET /api/channels/{id}/voice-policy` before joining. The first token locks the room. To select a region send `{"media_registry":1,"backend_id":"edge1"}` to the voice-token endpoint. A conflicting explicit choice gets 409. The client must refresh before joining. Changes to the allowlist apply to the next call.
+3. Primary stays available by default. All extra backends use LiveKit microphone-only source grants with data publishing disabled. Listeners without speaking permission receive no source grant. The UI shows the region, warns about traffic costs and disables camera and screen sharing. There is no automatic failover during a call.
+
+### Local traffic counters
+
+For a loopback-bound LiveKit host, set `LIVEKIT_METRICS_PORT=16789` or another unused TCP port in the installer environment on first install or in `deploy/.env` before a full reconfiguration. Keep metrics private. Verify the listener is on 127.0.0.1. Run `sudo tiscord traffic` on each host. It sums LiveKit Prometheus `livekit_packet_bytes` by direction across all rooms since the last LiveKit restart. These estimates exclude HTTP uploads and other services. Use provider billing data for costs.
+
+### Room policy lab verification
+
+On 2026-12-15 the two existing lab hosts tested the working-tree API and web build. Lobby allowed the London Edge. Gaming Squad remained local. Both hosts ran real SDK clients with synthetic microphone input.
+
+- Non-admin edits, unlisted IDs, unauthorized channels and conflicting selections failed. Removing an allowance preserved the active room. With no explicit selection Lobby started locally.
+- Both clients received 50 non-silent frames each on the Edge and Primary. LiveKit denied camera and screen publications on the Edge. Both reservations and physical rooms cleared after exit.
+- Text, WAV and Ogg/Opus voice attachments downloaded byte-for-byte from the primary. Both local traffic counters increased on their respective calls. All 43 Rust tests, 41 client tests and installer regression tests passed.
 
 ## Intended routing policy
 
@@ -178,15 +198,15 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] Add role selection, media-only Compose and TLS configuration, preview guards, operator docs and mock installer tests.
 - [x] **Validate the edge on two disposable Linux hosts.** DNS, TLS, signed webhooks, RoomService, UDP, TCP fallback, same-version update and routing rollback passed. See [lab results](#lab-results).
 - [x] **Introduce a backend registry.** Model endpoint ID, region, capabilities, public WSS, private control URL, credential reference, status and limits. Migrate existing single-backend settings to a default entry. Store room-to-backend assignments atomically. Bind token issuance, webhook verification, moderation and room cleanup to that assignment. Reject events from the wrong backend. Keep old clients on the default route.
-- [ ] **Next — expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
-- [ ] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
+- [x] **Expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
+- [ ] **Next — enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
 - [ ] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
 - [ ] **Enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
 - [ ] **Enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
 
 ## Code map and verification
 
-**Last verification, 2026-12-14.** See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
+**Last verification, 2026-12-15.** See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
 
 | Start here | Responsibility |
 |---|---|
