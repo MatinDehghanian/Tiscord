@@ -51,6 +51,8 @@ export interface IncomingWhisper {
 }
 
 export interface VoiceSnapshot {
+  audioOnly: boolean;
+  region?: string;
   status: "idle" | "connecting" | "connected";
   channel: Channel | null;
   nodeId: string | null;
@@ -75,6 +77,8 @@ export interface VoiceSnapshot {
 }
 
 const IDLE: VoiceSnapshot = {
+  audioOnly: false,
+  region: undefined,
   status: "idle",
   channel: null,
   nodeId: null,
@@ -382,7 +386,7 @@ class VoiceEngine {
   }
 
   // ---- connection ----
-  async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false) {
+  async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false, backendId?: string) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
     if (!this.closing && this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
     preloadMicProcessing(getSettings());
@@ -410,7 +414,7 @@ class VoiceEngine {
         targetNodeId,
         `/channels/${channel.id}/voice-token`,
         "POST",
-        { password, device_id: deviceId, media_registry: 1 },
+        { password, device_id: deviceId, media_registry: 1, backend_id: backendId },
       );
       if (request !== this.connectionId) return;
       const s = getSettings();
@@ -513,6 +517,8 @@ class VoiceEngine {
 
       this.set({
         status: "connected",
+        region: t.region,
+        audioOnly: !!t.audio_only,
         e2eeActive,
         e2eeEpoch,
         e2eeCode,
@@ -987,6 +993,7 @@ class VoiceEngine {
 
   // ---- sharing (with quality/FPS/system-audio picker) & camera ----
   async toggleShare(opts?: StreamShareOptions) {
+    if (this.snap.audioOnly) return;
     const lp = this.room?.localParticipant;
     if (!lp) return;
     try {
@@ -1002,6 +1009,7 @@ class VoiceEngine {
   }
 
   async toggleCamera() {
+    if (this.snap.audioOnly) return;
     const lp = this.room?.localParticipant;
     if (!lp) return;
     try {

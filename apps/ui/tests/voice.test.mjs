@@ -750,3 +750,31 @@ test("server preview caps avatars and counts overflow even in large rooms", () =
   assert.deepEqual(visible.map(room => room.count), [9900, 10, 10]);
   assert.deepEqual(visible.map(room => room.people.length), [5, 5, 5]);
 });
+
+test("join choices hide unapproved candidates and follow the pinned room even after edits", async () => {
+  const { joinRegions } = await vite.ssrLoadModule("/src/lib/voicePolicy.ts");
+  const primary = { id: "default" };
+  const edge = { id: "edge", audio_only: true };
+  const policy = { options: [primary, edge], allowed: [], admin: true };
+  assert.deepEqual(joinRegions(policy), [primary]);
+  assert.deepEqual(joinRegions({ ...policy, allowed: ["edge"] }), [primary, edge]);
+  assert.deepEqual(joinRegions({ ...policy, current: edge }), [edge]);
+  assert.deepEqual(joinRegions({ ...policy, allowed: ["edge"], current: primary }), [primary]);
+});
+
+test("voice requests carry the selected backend and audio-only shortcuts cannot start capture", async () => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  let body;
+  engine.voiceApi = async (_node, _path, _method, data) => {
+    body = data;
+    throw new Error("stop before connecting");
+  };
+  await engine.join({ guild_id: "g", id: "room" }, undefined, "test-node", false, "edge");
+  assert.equal(body.backend_id, "edge");
+  assert.equal(body.media_registry, 1);
+  engine.set({ audioOnly: true });
+  engine.room = { get localParticipant() { throw new Error("unexpected capture"); } };
+  await engine.toggleShare();
+  await engine.toggleCamera();
+});

@@ -661,7 +661,20 @@ export interface VoiceMember {
   server_deafened?: boolean;
   priority?: boolean;
 }
+export interface VoiceRegion {
+  id: string;
+  region: string;
+  audio_only: boolean;
+  available: boolean;
+}
+export interface VoicePolicy {
+  admin: boolean;
+  allowed: string[];
+  options: VoiceRegion[];
+  current: VoiceRegion | null;
+}
 export interface VoiceToken {
+  audio_only?: boolean;
   backend_id?: string;
   region?: string;
   url: string;

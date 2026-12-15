@@ -85,6 +85,7 @@ import {
   type User,
   type UserServerQuota,
   type VoiceMember,
+  type VoicePolicy,
 } from "../lib/api";
 import { callEngine } from "../lib/call";
 import { e2eeManager } from "../lib/crypto/e2eeManager";
@@ -107,6 +108,7 @@ import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMessage, UploadLimit } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
+import { joinRegions } from "../lib/voicePolicy";
 import { InviteDialog, copyInvite } from "./InviteDialog";
 import { LinkDirectory, lookupProfile } from "./InternalLinkCard";
 import { copyInternalLink, parseInternalLink, profileLink, serverLink, type InternalLink } from "../lib/internalLinks";
@@ -309,6 +311,10 @@ export function Shell({
   useEffect(() => setRename(null), [guildId]);
   const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
   const [pokeTarget, setPokeTarget] = useState<{ id: string; username: string; guildId?: string | null } | null>(null);
+  const regionRequest = useRef(0);
+  const [regionPicker, setRegionPicker] = useState<{
+    channel: Channel; password?: string; watch?: string; policy: VoicePolicy; node: string;
+  } | null>(null);
   const [pwChannel, setPwChannel] = useState<{ channel: Channel; watch?: string } | null>(null);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [whisperOpen, setWhisperOpen] = useState(false);
@@ -345,6 +351,10 @@ export function Shell({
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
   const guild = guilds.find((g) => g.id === guildId) ?? null;
+  useEffect(() => {
+    regionRequest.current++;
+    setRegionPicker(null);
+  }, [guildId, guild?._nodeId]);
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
   const textChannel = channels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
@@ -1238,9 +1248,25 @@ export function Shell({
     void ackChannel(c.id).catch(() => {});
   }
 
-  function openVoice(c: Channel, password?: string, watch?: string) {
+  function openVoice(c: Channel, password?: string, watch?: string, backendId?: string) {
+    const request = ++regionRequest.current;
     if (c.has_password && !password && !hasPerm(myPerms, PERM.ADMINISTRATOR)) {
       setPwChannel({ channel: c, watch });
+      return;
+    }
+    const nodeId = guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
+    if (!backendId && nodeId && nodeManager.getNode(nodeId)?.capabilities.includes("room-policy-v1")) {
+      void nodeApi<VoicePolicy>(nodeId, `/channels/${c.id}/voice-policy`).then(policy => {
+        if (request !== regionRequest.current) return;
+        const options = joinRegions(policy);
+        if (options.length === 1 && options[0].id === "default" && !policy.allowed.length) {
+          openVoice(c, password, watch, "default");
+          return;
+        }
+        setRegionPicker({ channel: c, password, watch, policy: { ...policy, options }, node: nodeId });
+      }).catch(e => {
+        if (request === regionRequest.current) toast((e as Error).message, "error");
+      });
       return;
     }
     const currentCall = callEngine.getSnapshot().active;
@@ -1251,7 +1277,7 @@ export function Shell({
         confirmLabel: "End Call & Join",
         run: async () => {
           if (callEngine.getSnapshot().active?.id === currentCall.id) await callEngine.end();
-          openVoice(c, password, watch);
+          openVoice(c, password, watch, backendId);
         },
       });
       return;
@@ -1261,8 +1287,7 @@ export function Shell({
     setGuildView("voice");
     setSearchOpen(false);
     setMobileNav(false);
-    const nodeId = guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
-    void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted)).then(() => {
+    void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted), backendId).then(() => {
       const current = voice.getSnapshot();
       if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch);
     });
@@ -3262,6 +3287,7 @@ export function Shell({
                 icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
                 title={(v.cameraOn ? "Turn off camera" : "Turn on camera") + shortcutHint("camera")}
                 aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
+                disabled={v.audioOnly}
                 onClick={() => void voice.toggleCamera()}
               />
               <Button
@@ -3270,6 +3296,7 @@ export function Shell({
                 icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
                 title={v.sharing ? "Stop screen share" : "Share screen (choose quality & audio)"}
                 aria-label={v.sharing ? "Stop screen share" : "Share screen"}
+                disabled={v.audioOnly}
                 onClick={() => (v.sharing ? void voice.toggleShare() : setStreamPickerOpen(true))}
               />
               <Button
@@ -4019,6 +4046,27 @@ export function Shell({
         voiceChannels={voiceChannels}
         onClose={() => setWhisperOpen(false)}
       />
+      <Modal open={!!regionPicker} onClose={() => setRegionPicker(null)} title="Voice region" size="sm">
+        {regionPicker && <div className="region-picker">
+          <p>{regionPicker.channel.name} · {regionPicker.policy.current
+            ? "Everyone joins the active region."
+            : "Your choice applies to everyone until this call ends."}</p>
+          {regionPicker.policy.options.map(o => (
+            <button type="button" className="region-option" key={o.id}
+              disabled={!o.available && !regionPicker.policy.current}
+              onClick={() => {
+                setRegionPicker(null);
+                if (regionPicker.node === (guild?._nodeId ?? nodeManager.getActiveNodeId()))
+                  openVoice(regionPicker.channel, regionPicker.password, regionPicker.watch, o.id);
+              }}>
+              <span><b>{o.region}</b> · {o.id === "default" ? "Primary" : o.id}
+                <small>{o.audio_only ? "Microphone only · No camera or screen sharing · Extra traffic costs may apply" : "Standard traffic · Camera and screen sharing supported"}</small>
+              </span>
+              <strong>{regionPicker.policy.current ? "Join" : o.available ? "Select" : "Unavailable"}</strong>
+            </button>
+          ))}
+        </div>}
+      </Modal>
       <ChannelPasswordModal
         channel={pwChannel?.channel ?? null}
         onClose={() => setPwChannel(null)}

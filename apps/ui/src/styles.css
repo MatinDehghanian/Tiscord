@@ -4199,3 +4199,20 @@ body.sorting .chan-acts { display: none; }
   border-radius: 12px; color: var(--acc); background: var(--acc-soft);
 }
 .internal-card > svg { color: var(--txt-2); }
+
+.region-picker { display: grid; gap: 10px; }
+.region-picker p, .region-option small { color: var(--txt-2); line-height: 1.5; }
+.region-option, .field label.region-option {
+  display: flex; gap: 12px; align-items: center; padding: 12px 14px;
+  border: 1px solid var(--border); border-radius: 10px; text-align: start;
+  background: var(--bg-main); color: var(--txt); cursor: pointer; font: inherit;
+}
+.region-option span { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.region-option small { display: block; margin-top: 4px; font-size: 12px; }
+.region-option strong { color: var(--acc); font-size: 13px; }
+.region-option:hover, .region-option:focus-within { border-color: var(--acc); }
+.region-option:disabled { opacity: .6; cursor: default; }
+.region-badge {
+  max-width: 38%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis;
+  padding: 4px 9px; border-radius: 99px; background: var(--acc-soft); font-size: 12px;
+}

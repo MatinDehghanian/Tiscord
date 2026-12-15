@@ -301,6 +301,7 @@ export function VoiceView({
           </button>
           <Volume2 size={18} strokeWidth={1.8} />
           <h2>{v.channel.name}</h2>
+          {v.region && <span className="region-badge">{v.region}{v.audioOnly && " · Audio only"}</span>}
           <span className="head-meta">
             {v.status === "connecting"
               ? "Connecting…"
@@ -356,6 +357,7 @@ export function VoiceView({
             title={v.sharing ? "Stop Stream" : "Stream"}
             aria-label={v.sharing ? "Stop Stream" : "Stream"}
             icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
+            disabled={v.audioOnly}
             onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
           >
             {v.sharing ? "Stop Stream" : "Stream"}
