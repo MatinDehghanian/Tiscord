@@ -1,19 +1,19 @@
 # Regional nodes and outage recovery
 
-**Continuation checkpoint · 2026-12-15** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
+**Continuation checkpoint · 2026-12-16** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
 
 ## خلاصه برای ادامهٔ کار
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. مرحلهٔ بعد ثبت امن همتاها و مدیریت کلیدهای آن‌هاست. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. مرحلهٔ بعد همگام‌سازی پایدار یک کانال بین دو دیتابیس با آزمون قطع ارتباط و راه‌اندازی دوباره است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
 | Installer choice | Deployed services | Data and limits |
 |---|---|---|
 | 1 · `standalone` | API, web, LiveKit, optional Caddy | Independent community. Default for unattended installs and older deployments. |
-| 2 · `primary` | Same services as standalone | Records the intended primary in the installer. No peers, enrollment or synchronization yet. |
+| 2 · `primary` | Same services as standalone | Optional media peer enrollment with the registry overlay. Durable sync is pending. |
 | 3 · `replica` | Preview only | Intended for a full copy with controlled promotion. Installation exits before host changes. |
 | 4 · `edge` | LiveKit, optional bundled Caddy | Independent media host. No API, web, account database, stored messages or attachments. |
 | 5 · `hybrid` | Preview only | Intended for limited background sync and local writes during a partition. Installation exits before host changes. |
@@ -163,6 +163,44 @@ On 2026-12-15 the two existing lab hosts tested the working-tree API and web bui
 - Both clients received 50 non-silent frames each on the Edge and Primary. LiveKit denied camera and screen publications on the Edge. Both reservations and physical rooms cleared after exit.
 - Text, WAV and Ogg/Opus voice attachments downloaded byte-for-byte from the primary. Both local traffic counters increased on their respective calls. All 43 Rust tests, 41 client tests and installer regression tests passed.
 
+## Peer enrollment
+
+This revision supports media peers only. Each installation keeps its physical node ID. The primary also persists a logical community ID in migration 0023. Discovery exposes both IDs. Trust comes from an out-of-band public key exchange and proof of possession. An Edge runs the CLI on demand and keeps no user database.
+
+### Pair a registered Edge
+
+Use the matching installer, API and CLI from this revision. First configure the [backend registry](#backend-registry) with a dedicated LiveKit key and WSS endpoint. The media Compose overlay sets `TISCORD_PEER_KEY_FILE=/data/peer-authority.key`. On first boot the API creates that owner-only Ed25519 seed and pins its public key in SQLite. Protect it separately from a database export. Backups of the entire data volume **include the private key**. A missing or mismatched key at the configured path prevents startup. Without this setting the enrollment endpoint is disabled.
+
+The Edge needs Python 3 and the distribution's `python3-cryptography` package. Verify the SSH hosts and use synchronized clocks. In the example, `primary` and `edge` are trusted SSH aliases with noninteractive sudo. Replace `edge1` with the registered backend ID. Run from an operator shell with shell tracing disabled.
+
+```bash
+set -eo pipefail
+ssh edge 'sudo -n tiscord peer init'
+ssh primary 'sudo -n tiscord peer list'
+```
+
+Check the Edge node UUID and public key over your trusted channel. Assign those two public values to `NODE` and `KEY`. Verify the authority fingerprint or public key with the primary operator. Keep the invitation off the command line and out of logs.
+
+```bash
+ssh primary "sudo -n tiscord peer invite edge1 $NODE $KEY" |
+  ssh edge 'sudo -n tiscord peer enroll'
+ssh edge 'sudo -n tiscord peer check'
+ssh primary 'sudo -n tiscord peer list'
+```
+
+The invitation expires in ten minutes. It binds a random 256-bit secret to one node, public key, backend and endpoint. Only its hash is stored. Issuing another invitation for that backend cancels the previous one. Successful redemption and credential registration share a SQLite transaction. Existing manual registry routes continue working until enrolled.
+
+### Protocol and lifecycle
+
+- The Edge signs the exact base64url payload of `POST /api/peers/exchange` using Ed25519. The primary checks the community, physical IDs, credential, endpoint, timestamp and scope. Both peers must support version 1. The sole capability is `guild_voice`. The Edge validates a signed 60-second response bound to the request digest and negotiated capability. The primary rejects duplicate signed payloads across restarts. Neither message grants chat, file, account or synchronization privileges.
+- Run `sudo tiscord peer rotate` on the Edge. The current and proposed keys both sign the transition under distinct domain tags. The Edge stages the new key before sending. If the reply is lost, run `sudo tiscord peer check` to reconcile. The Edge identity lives under `/etc/tiscord/peer`, outside the checkout. Preserve it across updates and retire it separately on decommission.
+- Run `sudo tiscord peer revoke edge1` on the primary. This cancels pending invitations, blocks the peer protocol, hides availability and denies new media tokens and webhook effects. Drain calls first when possible. Existing LiveKit sessions and already signed access tokens have their own lifetime. If a host is compromised, isolate it and replace its LiveKit credentials separately. Peer rotation covers the Edge signing key. Changing the primary authority requires a separate coordinated trust reset.
+- To re-enroll the same revoked Edge, use `sudo tiscord peer prepare` to stage a fresh public key, update `NODE` and `KEY` and repeat the invitation pipe. Retired keys cannot be reused. Keep the original authority, community, backend and endpoint pins.
+
+### Peer enrollment lab verification
+
+On 2026-12-16 the existing primary and London Edge negotiated v1 over HTTPS. Both peers rejected invalid credentials in the lifecycle tests. The primary rejected replay, an altered signature, unknown versions, excessive scope, a different community and expired requests. The Edge rotated its signing key and the prior key stopped working. Following revocation and API recreation, the Edge received 401 and the primary refused a new regional reservation. A fresh key restored the same Edge identity and replaying its invitation failed. Both clients then decoded 50 non-silent frames each over UDP and both hosts cleared the test room. Run `python3 -B scripts/test_peer.py` for client receipt and interrupted rotation tests and `cargo test --locked --workspace` for the server suite.
+
 ## Intended routing policy
 
 The following sections describe planned behavior. The preferred arrangement is Germany as primary and Iran as hybrid. A full replica is a separate, higher-bandwidth option for operators who require a complete standby.
@@ -199,14 +237,14 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Validate the edge on two disposable Linux hosts.** DNS, TLS, signed webhooks, RoomService, UDP, TCP fallback, same-version update and routing rollback passed. See [lab results](#lab-results).
 - [x] **Introduce a backend registry.** Model endpoint ID, region, capabilities, public WSS, private control URL, credential reference, status and limits. Migrate existing single-backend settings to a default entry. Store room-to-backend assignments atomically. Bind token issuance, webhook verification, moderation and room cleanup to that assignment. Reject events from the wrong backend. Keep old clients on the default route.
 - [x] **Expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
-- [ ] **Next — enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
-- [ ] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
+- [x] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
+- [ ] **Next — build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
 - [ ] **Enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
 - [ ] **Enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
 
 ## Code map and verification
 
-**Last verification, 2026-12-15.** See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
+**Last verification, 2026-12-16.** See [peer enrollment results](#peer-enrollment-lab-verification). See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
 
 | Start here | Responsibility |
 |---|---|
@@ -214,6 +252,7 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 | `crates/server/src/main.rs`, `config.rs`, `node_info.rs`, `hub.rs` | Boot, database, node discovery, live state |
 | `crates/server/src/api.rs`, `uploads.rs` | Message writes, media storage and authorization |
 | `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Default call routes and guild voice tokens |
+| `crates/server/src/peers.rs`, `scripts/peer.py`, `scripts/test_peer.py` | Enrollment authority, signed exchanges and Edge key lifecycle |
 | `crates/server/src/media.rs`, `media_tests.rs`, `deploy/docker-compose.media.yml` | Registry, room assignments, reconciliation and integration tests |
 | `crates/server/src/livekit.rs`, `voice_ingress.rs` | RoomService and signed `POST /api/livekit/webhook` events |
 | `apps/ui/src/lib/nodes.ts` | Independent connections, identity checks and fallback handling |

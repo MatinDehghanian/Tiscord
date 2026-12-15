@@ -52,7 +52,7 @@ Run `bash install.sh --plan` in a checkout to see the choices without root or ch
 | 4. Edge Node | `edge` | LiveKit with HTTPS on a dedicated host. No Tiscord login, API, database or file service. |
 | 5. Hybrid Node | `hybrid` | Preview only. Offline writes and reconciliation are pending. |
 
-For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. **A manual switch to an edge moves all real-time media, including video and screen sharing.** Per-room routing, replication and automatic regional failover are planned.
+For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. Use the [backend registry](docs/NODE_ARCHITECTURE.md#backend-registry), [room policy](docs/NODE_ARCHITECTURE.md#room-policy) and [peer enrollment](docs/NODE_ARCHITECTURE.md#peer-enrollment) for microphone-only regional calls. Replacing the default LiveKit endpoint changes all calls. Replication and automatic failover are pending.
 
 ## Updates
 
