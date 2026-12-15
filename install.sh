@@ -274,7 +274,7 @@ describe_role() {
     standalone) info "Standalone Server — web, API, local database, uploads and LiveKit." ;;
     primary) info "Primary Server — full stack with local LiveKit. Replication and regional routing are not enabled." ;;
     replica) info "Full Replica Node (planned) — complete standby with verified media and controlled promotion." ;;
-    edge) info "Edge Node — dedicated LiveKit and HTTPS only. No chat, files, web client or database. Pair manually." ;;
+    edge) info "Edge Node — dedicated LiveKit and HTTPS only. No chat, files, web client or database. Use tiscord peer init for enrollment." ;;
     hybrid) info "Hybrid Node (planned) — minimal sync, local chat/files/voice during outages, then reconciliation." ;;
     *) die "Use TISCORD_ROLE=standalone, primary, replica, edge or hybrid." ;;
   esac
@@ -713,6 +713,17 @@ set -euo pipefail
 DIR="${TISCORD_DIR}"
 cd "\$DIR/deploy"
 ROLE="$TISCORD_ROLE"
+if [ "\${1:-}" = peer ]; then
+  shift
+  if [ "\$ROLE" = edge ]; then
+    exec python3 "\$DIR/scripts/peer.py" "\$@"
+  fi
+  if [ "\${1:-}" = invite ] && [ -t 1 ]; then
+    echo "Pipe the invitation directly to the intended Edge." >&2
+    exit 1
+  fi
+  exec docker compose exec -T -e RUST_LOG=off tiscord tiscord-server peer "\$@"
+fi
 if [ "\${1:-}" = traffic ]; then
   port="\$(sed -n 's/^LIVEKIT_METRICS_PORT=//p' .env)"
   [[ "\$port" =~ ^[1-9][0-9]{3,4}\$ ]] || { echo "Set LIVEKIT_METRICS_PORT in deploy/.env and reconfigure LiveKit first." >&2; exit 1; }
@@ -736,7 +747,7 @@ if [ "\$ROLE" = edge ]; then
     info|node) grep -E '^(TISCORD_ROLE|LIVEKIT_URL|TISCORD_PRIMARY_URL)=' .env; exit ;;
     status|start|stop|restart|logs|uninstall) ;;
     backup) echo "Edge has no Tiscord database or uploads." >&2; exit 1 ;;
-    *) echo "Usage: tiscord status | node | traffic | info | logs [livekit|caddy] | start | stop | restart | update all | uninstall"; exit ;;
+    *) echo "Usage: tiscord status | node | traffic | peer | info | logs [livekit|caddy] | start | stop | restart | update all | uninstall"; exit ;;
   esac
 fi
 case "\${1:-help}" in
@@ -769,6 +780,7 @@ case "\${1:-help}" in
   *) cat <<'H'
 Usage: tiscord <command>
   node        show deployment role and endpoints
+  peer        invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND
   traffic     show local LiveKit media byte counters
   status      show containers
   logs [svc]  follow logs (svc: tiscord | web | livekit | caddy)
@@ -917,8 +929,8 @@ summary() {
     info "Media     wss://$LIVEKIT_DOMAIN"
     info "Manage    tiscord node | status | logs livekit | logs caddy"
     info "Webhook destination: $TISCORD_PRIMARY_URL"
-    info "Credentials stay in $DEPLOY/.env. See docs/NODE_ARCHITECTURE.md for manual pairing."
-    warn "No automatic pairing. Switching the primary affects ALL calls, video and screen sharing."
+    info "Keep LiveKit credentials in $DEPLOY/.env. For regional voice, follow Peer enrollment in docs/NODE_ARCHITECTURE.md."
+    warn "Use tiscord peer init with Python 3 and python3-cryptography. Replacing the default LiveKit affects all calls."
     return
   fi
   local url
