@@ -340,6 +340,7 @@ export interface Guild {
   afk_timeout_secs?: number;
   verification_level?: number;
   invites_paused?: boolean;
+  hide_members?: boolean;
   is_primary?: boolean;
   is_encrypted?: boolean;
   e2ee_suite?: string | null;

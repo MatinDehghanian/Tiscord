@@ -203,7 +203,7 @@ export function Shell({
   const [channels, setChannels] = useState<Channel[]>([]);
   const [categories, setCategories] = useState<ChannelCategory[]>([]);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
-  const [members, setMembers] = useState<Member[]>([]);
+  const [roster, setMembers] = useState<Member[]>([]);
   const [roles, setRoles] = useState<GuildRole[]>([]);
   const [emojis, setEmojis] = useState<GuildEmoji[]>([]);
   const [stickers, setStickers] = useState<GuildSticker[]>([]);
@@ -358,7 +358,14 @@ export function Shell({
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
   const textChannel = channels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
-  const myMember = members.find((m) => m.id === user.id);
+  const myMember = roster.find((m) => m.id === user.id);
+  const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
+  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
+  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
+  const canListMembers = !guild?.hide_members || canManageServer;
+  // Drop cached names from mentions and search immediately, even during a slow refresh.
+  const members = useMemo(() => canListMembers ? roster : myMember ? [myMember] : [],
+    [canListMembers, roster, myMember]);
   const guildAvatars = useMemo(() => new Map(members.flatMap(member => member.guild_avatar_key
     ? [[member.id, member.guild_avatar_key] as const] : [])), [members]);
   function applyGuildAvatar(id: string, userId: string, key: string | null) {
@@ -369,9 +376,6 @@ export function Shell({
     applyGuildAvatar(event.guild_id, event.user_id, event.guild_avatar_key);
   });
   useEffect(() => on("guild.avatar", event => receiveGuildAvatar(event)), []);
-  const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
-  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
-  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canManageRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
   const canManageChannels = hasPerm(myPerms, PERM.MANAGE_CHANNELS);
   const canManageMessages = hasPerm(myPerms, PERM.MANAGE_MESSAGES);
@@ -392,11 +396,9 @@ export function Shell({
   );
   const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
   const canOpenServerSettings =
-    canNickname ||
+    (canListMembers && (canNickname || canBanPerm || canKickPerm)) ||
     canManageServer ||
     canManageRoles ||
-    canBanPerm ||
-    canKickPerm ||
     canCreateInvites ||
     canManageExpressions ||
     canViewAudit ||
@@ -802,11 +804,11 @@ export function Shell({
           shortcut: "Ctrl+F",
           onSelect: () => setSearchOpen(true),
         },
-        {
+        ...(canListMembers && section === "guild" ? [{
           label: showMembers ? "Hide Members List" : "Show Members List",
           icon: <Users size={14} strokeWidth={1.8} />,
           onSelect: () => setShowMembers((m) => !m),
-        },
+        }] : []),
         "separator",
         {
           label: theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
@@ -827,7 +829,7 @@ export function Shell({
       return items;
     });
     return () => setContextMenuFallback(null);
-  }, [showMembers]);
+  }, [showMembers, canListMembers, section]);
 
   useEffect(
     () =>
@@ -856,9 +858,12 @@ export function Shell({
         setGuilds((prev) => prev.map(x => x.id === g.id
           ? { ...x, ...g, invite_code: x.invite_code ? g.invite_code : "" }
           : x));
+        if (g.id === guildId && g.hide_members !== guild?.hide_members) {
+          loadChannels(g.id).catch(() => {});
+        }
         loadInstancePolicy();
       }),
-    [loadInstancePolicy],
+    [loadInstancePolicy, guildId, guild?.hide_members, loadChannels],
   );
   useEffect(
     () =>
@@ -1576,7 +1581,7 @@ export function Shell({
                       ? "emojis"
                       : canBanPerm
                         ? "bans"
-                        : canKickPerm || canNickname ? "members" : "audit",
+                        : canListMembers && (canKickPerm || canNickname) ? "members" : "audit",
           ),
       });
     }
@@ -1659,7 +1664,7 @@ export function Shell({
       });
     }
     return items;
-  }, [canBanPerm, canKickPerm, canNickname, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
+  }, [canListMembers, canBanPerm, canKickPerm, canNickname, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
@@ -3782,7 +3787,7 @@ export function Shell({
                   aria-label="Search messages"
                   onClick={() => setSearchOpen((o) => !o)}
                 />
-                <Button
+                {canListMembers && <Button
                   size="sm"
                   variant={showMembers ? "secondary" : "ghost"}
                   icon={<Users size={15} strokeWidth={1.8} />}
@@ -3791,7 +3796,7 @@ export function Shell({
                   onClick={() => { setActiveThread(null); setShowMembers(activeThread ? true : !showMembers); }}
                 >
                   {members.length}
-                </Button>
+                </Button>}
               </div>
             </header>
             <div className="guild-split">
@@ -3828,7 +3833,7 @@ export function Shell({
                   onClose={() => setActiveThread(null)}
                 />
               ) : (
-                showMembers && (
+                canListMembers && showMembers && (
                   <aside className="members-pane" aria-label="Server members">
                     <button type="button" className="ui-close members-dismiss" aria-label="Close members"
                       onClick={() => setShowMembers(false)}>✕</button>
