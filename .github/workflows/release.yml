@@ -1,12 +1,12 @@
-name: release
+name: Desktop client release
 
 on:
   push:
-    tags: ["v*"]
+    tags: ["client-v*", "v[0-9]*"]
   workflow_dispatch:
     inputs:
       tag:
-        description: "Version tag to build and release (e.g. v0.2.0 or v0.2.0-dev.1)"
+        description: "Existing client tag, for example client-v0.3.8"
         required: true
         type: string
 
@@ -21,12 +21,16 @@ jobs:
       version: ${{ steps.info.outputs.version }}
       prerelease: ${{ steps.info.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref_name }}
       - name: Resolve release metadata
         id: info
         shell: bash
+        env:
+          TAG: ${{ inputs.tag || github.ref_name }}
         run: |
-          TAG="${{ inputs.tag || github.ref_name }}"
-          VERSION="${TAG#v}"
+          VERSION=$(node scripts/version.mjs client --tag "$TAG")
           PRERELEASE="false"
           if [[ "$VERSION" == *-* ]]; then PRERELEASE="true"; fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -80,6 +84,8 @@ jobs:
           targets: ${{ matrix.rust_target }}
 
       - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: apps/desktop
 
       - name: Install Linux system dependencies
         if: runner.os == 'Linux'

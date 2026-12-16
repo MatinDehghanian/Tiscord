@@ -178,7 +178,7 @@ pub async fn call_token(
         .fetch_one(&s.db)
         .await?;
 
-    let token = AccessToken::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret)
+    let token = AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
         .with_identity(&me)
         .with_name(&username)
         .with_grants(VideoGrants {
@@ -194,7 +194,7 @@ pub async fn call_token(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(Json(json!({
-        "url": s.config.livekit_url,
+        "url": s.config.media.default.public_url,
         "token": token,
         "room": row.room,
         "video": row.video != 0,
@@ -235,7 +235,7 @@ async fn finish_call(s: &AppState, row: &CallRow) -> ApiResult<()> {
             s.hub.send(uid, "call.ended", json!({ "id": row.id })).await;
         }
         record_call_summary_dm(s, row, ended_ts, row.status == "ringing").await;
-        crate::livekit::delete_room(&s.config, &row.room).await;
+        crate::livekit::delete_room(&s.config.media.default, &row.room).await;
     }
     Ok(())
 }

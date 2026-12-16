@@ -156,9 +156,10 @@ export function guildAvatarUrl(key?: string | null, nodeId?: string): string | n
   return key ? `${getServer(nodeId)}/api/guild-avatars/${encodeURIComponent(key)}` : null;
 }
 
-export function avatarUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
+export function avatarUrl(userId?: string, updatedAt?: number | "unknown" | null, nodeId?: string | null): string | null {
   if (!userId || !updatedAt) return null;
-  return `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/avatar?v=${updatedAt}`;
+  const url = `${getServer(nodeId)}/api/users/${encodeURIComponent(userId)}/avatar`;
+  return updatedAt === "unknown" ? url : `${url}?v=${updatedAt}`;
 }
 
 export function userBannerUrl(userId?: string, updatedAt?: number | null, nodeId?: string | null): string | null {
@@ -339,6 +340,7 @@ export interface Guild {
   afk_timeout_secs?: number;
   verification_level?: number;
   invites_paused?: boolean;
+  hide_members?: boolean;
   is_primary?: boolean;
   is_encrypted?: boolean;
   e2ee_suite?: string | null;
@@ -387,10 +389,12 @@ export interface Channel {
   bitrate?: number;
   slowmode_secs?: number;
   has_password?: boolean;
+  is_private?: boolean;
 }
 export interface ChannelOverride {
   channel_id: string;
-  role_id: string;
+  role_id?: string;
+  user_id?: string;
   allow_perms: number;
   deny_perms: number;
 }
@@ -660,7 +664,22 @@ export interface VoiceMember {
   server_deafened?: boolean;
   priority?: boolean;
 }
+export interface VoiceRegion {
+  id: string;
+  region: string;
+  audio_only: boolean;
+  available: boolean;
+}
+export interface VoicePolicy {
+  admin: boolean;
+  allowed: string[];
+  options: VoiceRegion[];
+  current: VoiceRegion | null;
+}
 export interface VoiceToken {
+  audio_only?: boolean;
+  backend_id?: string;
+  region?: string;
   url: string;
   token: string;
   room: string;

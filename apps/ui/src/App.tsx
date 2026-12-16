@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 
 import { AuthScreen, ConnectScreen, Offline, Splash } from "./components/AuthScreens";
+import { HybridSwitch } from "./components/Hybrid";
 import { ContextMenuHost } from "./components/ContextMenu";
 import { Shell } from "./components/Shell";
 import { Toasts } from "./components/Toasts";
@@ -159,8 +160,13 @@ export default function App() {
     if (phase === "boot") void boot();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const selected = nodes.find(n => n.id === activeNodeId);
   return (
     <div className="app-root">
+      {(phase === "app" || phase === "offline") && selected?.serverNodeId && selected.token &&
+        selected.user && selected.capabilities.includes("hybrid-discovery-v1") &&
+        <HybridSwitch key={JSON.stringify([selected.id, selected.user.id, selected.serverNodeId, selected.url])}
+          node={selected} onReturn={() => { if (phase === "offline") void boot(); }} />}
       {phase === "boot" && <Splash />}
       {phase === "connect" && <ConnectScreen onDone={() => nodeManager.getActiveNode()?.token ? void boot() : setPhase("auth")} />}
       {phase === "auth" && <AuthScreen onAuthed={enter} canChangeServer={isDesktop} onChangeServer={() => setPhase("connect")} />}

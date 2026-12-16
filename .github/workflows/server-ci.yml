@@ -1,0 +1,26 @@
+name: Server CI
+on:
+  push:
+    branches: ["**"]
+    paths: &server
+      - Cargo.toml
+      - Cargo.lock
+      - crates/server/**
+      - crates/crypto/**
+      - scripts/version.mjs
+      - .github/workflows/server-ci.yml
+  pull_request:
+    paths: *server
+
+jobs:
+  server:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: node scripts/version.mjs server
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --locked --all-targets -- -D warnings

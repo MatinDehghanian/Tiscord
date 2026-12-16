@@ -1,6 +1,5 @@
 // 1-on-1 Direct Message voice & video call engine powered by LiveKit.
 import {
-  type LocalAudioTrack,
   type Participant,
   type RemoteTrack,
   Room,
@@ -15,7 +14,7 @@ import { onAnyNode } from "./events";
 import { nodeManager } from "./nodes";
 import { notificationMode } from "./notificationPreferences";
 import { pushEnabled } from "./pwa";
-import { MicProcessor, chainFor, preloadNoiseSuppression, publishProcessedMicrophone } from "./noise";
+import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone } from "./noise";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
@@ -75,7 +74,6 @@ class CallEngine {
   private audioHost: HTMLDivElement;
   private streams?: Streams;
   private micQueue = Promise.resolve();
-  private processor?: MicProcessor;
   private outputs = new Map<RemoteTrack, ReturnType<typeof voice.createOutput>>();
   private speaking = new SpeakingMonitor(() => this.refresh());
   private connected = false;
@@ -232,7 +230,7 @@ class CallEngine {
     nodeId?: string,
   ) {
     this.connectingId = id;
-    preloadNoiseSuppression();
+    preloadMicProcessing(getSettings());
     try {
       // Leave guild voice channel first so mics don't collide.
       if (voice.getSnapshot().status !== "idle") await voice.leave();
@@ -342,17 +340,9 @@ class CallEngine {
     if (s.outputVolume !== previous.outputVolume) this.updateOutputs();
     if (s.pttEnabled !== previous.pttEnabled || s.pttKey !== previous.pttKey) void this.syncMic();
     if (s.outputDeviceId !== previous.outputDeviceId) await room.switchActiveDevice("audiooutput", s.outputDeviceId);
-    if (room !== this.room) return;
-    if (s.inputVolume !== previous.inputVolume || s.sensitivity !== previous.sensitivity ||
-        s.noiseSuppression !== previous.noiseSuppression) {
-      await this.processor?.configure(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-    }
-    if (room === this.room && (s.inputDeviceId !== previous.inputDeviceId ||
-        s.echoCancellation !== previous.echoCancellation || s.autoGainControl !== previous.autoGainControl ||
-        (s.noiseSuppression === "standard") !== (previous.noiseSuppression === "standard"))) {
-      const track = room.localParticipant.getTrackPublication(Track.Source.Microphone)?.track as LocalAudioTrack | undefined;
-      await track?.restartTrack(voice.captureOptions());
-    }
+    if (!micSettingsChanged(s, previous)) return;
+    await this.micQueue;
+    if (room === this.room) await applyMicSettings(room.localParticipant, getSettings());
   }
 
   private micEnabled() {
@@ -391,10 +381,7 @@ class CallEngine {
       const on = this.micEnabled();
       if (lp.isMicrophoneEnabled === on) return;
       if (on && !lp.getTrackPublication(Track.Source.Microphone)) {
-        const s = getSettings();
-        const processor = new MicProcessor(chainFor(s.noiseSuppression, s.inputVolume, s.sensitivity));
-        this.processor = processor;
-        await publishProcessedMicrophone(lp, voice.captureOptions(), processor, () => this.room === room && this.micEnabled());
+        await publishProcessedMicrophone(lp, getSettings(), () => this.room === room && this.micEnabled(), voice.getMicPlayback());
       } else {
         await lp.setMicrophoneEnabled(on);
       }
@@ -449,7 +436,6 @@ class CallEngine {
     this.streams = undefined;
     this.connected = false;
     for (const track of this.outputs.keys()) this.removeOutput(track);
-    this.processor = undefined;
     this.audioHost.replaceChildren();
     this.set({ active: null, outgoing: null, notice: notice ?? this.snap.notice });
     if (hadActive) {

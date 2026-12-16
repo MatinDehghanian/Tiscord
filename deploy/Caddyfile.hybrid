@@ -1,0 +1,9 @@
+{$LIVEKIT_DOMAIN} {
+    redir /hybrid /hybrid/
+    handle /hybrid/* {
+        reverse_proxy 127.0.0.1:8791
+    }
+    handle {
+        reverse_proxy 127.0.0.1:7880
+    }
+}

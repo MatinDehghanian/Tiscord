@@ -51,13 +51,13 @@ The full feature list is in the main [README](README.md#key-features).
 **You need:** a Linux VPS (Ubuntu 22.04+/Debian 12 recommended, x86_64 or arm64) with **1 vCPU, 2 GB RAM and 10 GB disk**, plus root access.
 You don't need a domain: the installer can give you a free HTTPS domain automatically.
 
-SSH into the server and run:
+For the [stable installation](README.md#install-the-stable-release), use `main`. For a preview, connect over SSH and set `TISCORD_BRANCH=dev` explicitly. The installer defaults to `main` even when downloaded from a different branch.
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo bash
+curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh | sudo TISCORD_BRANCH=dev bash
 ```
 
-That's it. The installer will:
+Choose **Standalone Server** for the steps below. See [deployment roles](README.md#deployment-roles) for the other choices. To inspect the roles implemented by a particular branch, run `bash install.sh --plan` from that checkout.
 
 1. Check your OS, RAM and disk, and add a swap file on small VPSes so the build doesn't run out of memory.
 2. Install **git, curl, openssl and Docker + Compose**. If `get.docker.com` is unreachable, it uses your distro's packages instead.
@@ -72,7 +72,7 @@ That's it. The installer will:
 6. Open the firewall ports (ufw or firewalld), then build and start **Tiscord + LiveKit + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
 7. Print your URL and owner login, and install a `tiscord` management command.
 
-The installer pulls the prebuilt multi-arch server image from GitHub Container Registry (`ghcr.io/matindehghanian/tiscord:dev`), so installation and updates take **seconds**. If the prebuilt image isn't reachable (or you pass `TISCORD_BUILD_LOCAL=1`), it automatically falls back to building from source (~5–15 minutes).
+The installer pulls separate multi-arch images for the server and web client. If a branch image is unavailable, the installer builds only that component from source. Use `TISCORD_BUILD_LOCAL=1` to force a local build of the selected components.
 
 ### Using your own domain
 
@@ -87,7 +87,7 @@ If you use Cloudflare, set both records to **DNS only** (grey cloud). Then pick 
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
-  | sudo TISCORD_DOMAIN=chat.example.com LIVEKIT_DOMAIN=lk.chat.example.com bash
+  | sudo TISCORD_BRANCH=dev TISCORD_DOMAIN=chat.example.com LIVEKIT_DOMAIN=lk.chat.example.com bash
 ```
 
 ### Ports
@@ -108,27 +108,31 @@ Every question can be answered in advance with an environment variable. This is 
 
 ```sh
 curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
-  | sudo TISCORD_ADMIN_USER=matin TISCORD_YES=1 bash
+  | sudo TISCORD_BRANCH=dev TISCORD_ADMIN_USER=matin TISCORD_YES=1 bash
 ```
 
 | Variable | Default | Meaning |
 |---|---|---|
-| `TISCORD_BRANCH` | `dev` | Branch to deploy (for example `main`, or a feature branch) |
+| `TISCORD_BRANCH` | `main` | Set to `dev` for preview builds |
+| `TISCORD_ROLE` | `standalone` | `standalone`, `primary`, [`replica`](docs/NODE_ARCHITECTURE.md#full-replica), `edge` or [`hybrid`](docs/NODE_ARCHITECTURE.md#hybrid-outage-room). |
+| `TISCORD_PRIMARY_URL` | required for edge | HTTPS origin receiving LiveKit webhooks, e.g. `https://chat.example.com` |
+| `TISCORD_NODE_NAME`, `TISCORD_NODE_REGION`, `TISCORD_NODE_COUNTRY` | empty | Fresh full server labels, e.g. `Germany`, `Frankfurt`, `DE` |
 | `TISCORD_DIR` | `/opt/tiscord` | Install directory |
 | `TISCORD_MODE` | `tls` | `tls` (HTTPS via Caddy) or `http` (direct IP and port, testing only) |
 | `TISCORD_PORT` | `8080` | HTTP/WebSocket port on the host, saved in `deploy/.env` |
 | `TISCORD_DOMAIN` | *(empty → `<ip>.sslip.io`)* | Domain for the web app |
-| `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice |
+| `LIVEKIT_DOMAIN` | `lk.<TISCORD_DOMAIN>` | Domain for voice. Supply a separate DNS name explicitly on an edge. |
 | `TISCORD_ADMIN_USER` | `admin` | Owner account created on first boot |
 | `TISCORD_ADMIN_PASS` | *(random)* | Owner password (8+ characters) |
 | `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:<branch>` | Prebuilt server Docker image to pull |
+| `TISCORD_WEB_IMAGE` | `ghcr.io/matindehghanian/tiscord-web:<branch>` | Prebuilt web client image to pull |
 | `TISCORD_BUILD_LOCAL` | `0` | Set to `1` to build from source instead of pulling |
 | `DOCKER_MIRROR` | *(none)* | Docker Hub mirror, for example `https://docker.arvancloud.ir` |
 | `TISCORD_SKIP_SWAP` | `0` | Set to `1` to skip creating a swap file |
 | `TISCORD_YES` | `0` | Set to `1` to never ask and always use defaults |
 
 > [!NOTE]
-> Re-running the installer on a server that already has Tiscord **updates** it: it pulls the latest commit and rebuilds.
+> Run `sudo tiscord backup` and then `sudo tiscord update` once when migrating from the combined image. This mounts the web volume and installs the component update commands.
 > Your `deploy/.env`, database and uploads are kept.
 
 If the default port is occupied, run `sudo TISCORD_PORT=8090 tiscord update` on an existing installer-managed server. Future updates reuse the saved port. If you run your own reverse proxy, point its Tiscord upstream at `127.0.0.1:8090`.
@@ -137,12 +141,16 @@ If the default port is occupied, run `sudo TISCORD_PORT=8090 tiscord update` on 
 
 ## Managing your test server
 
-The installer adds a `tiscord` command:
+The installer adds a `tiscord` command. Run these commands as root or prefix them with `sudo`.
 
 ```sh
 tiscord status        # container status
+tiscord node          # saved role and endpoints
 tiscord logs          # follow all logs   (tiscord logs tiscord | livekit | caddy)
-tiscord update        # pull the latest dev commit and rebuild
+tiscord update        # refresh the full stack on the current branch (same as update all)
+tiscord update both   # update the server and web client together, leaving LiveKit and Caddy running
+tiscord update web    # replace the web client without restarting the server
+tiscord update server # update just the Rust server
 tiscord backup        # archive the database + uploads to /opt/tiscord/backup-*.tar.gz
 tiscord restart       # apply edits to /opt/tiscord/deploy/.env
 tiscord info          # show the URL and owner login again
@@ -153,7 +161,7 @@ tiscord uninstall     # remove everything (asks first)
 **Mobile and web:** just open the URL in a browser.
 
 > [!TIP]
-> **Cutting a release (maintainers):** pushing any `v*` tag (e.g. `git tag v0.2.0-dev.1 && git push origin v0.2.0-dev.1`) automatically builds and publishes the multi-arch Docker image to GHCR and all Desktop installers to GitHub Releases. Tags containing `-` are marked as prereleases.
+> **Independent releases** — use `client-vX.Y.Z` for the desktop installers and web image, or `server-vX.Y.Z` for the Rust server image. See [the release guide](CONTRIBUTING.md#independent-releases).
 
 ---
 
@@ -166,11 +174,11 @@ If Docker Hub or `get.docker.com` is blocked or rate-limited where your server i
 
   ```sh
   curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install.sh \
-    | sudo DOCKER_MIRROR=https://docker.arvancloud.ir bash
+    | sudo TISCORD_BRANCH=dev DOCKER_MIRROR=https://docker.arvancloud.ir bash
   ```
 
 - If UDP is throttled, voice falls back to TCP port 7881. For very restrictive networks, enable LiveKit's TURN/TLS server. See the comments in [`deploy/livekit.yaml`](deploy/livekit.yaml).
-- For blackout resilience, run a second node in another country and add both in the client's **Node Manager**.
+- A second full installation gives you a separate community with its own data. A dedicated media edge still needs a reachable Tiscord server. See the [regional outage design and test plan](docs/NODE_ARCHITECTURE.md) before deploying a second host. On an edge use `tiscord update all` and `tiscord logs livekit`. There is no owner account or database to back up.
 
 ---
 
@@ -183,6 +191,7 @@ git clone -b dev https://github.com/MatinDehghanian/Tiscord.git
 cd Tiscord/deploy
 cp .env.example .env      # set TISCORD_JWT_SECRET and LIVEKIT_API_SECRET
 # also put the same LiveKit key/secret into deploy/livekit.yaml
+printf '\nTISCORD_IMAGE=ghcr.io/matindehghanian/tiscord:dev\nTISCORD_WEB_IMAGE=ghcr.io/matindehghanian/tiscord-web:dev\n' >> .env
 docker compose up -d --build                  # http://localhost:8080
 docker compose --profile tls up -d --build    # with HTTPS (set TISCORD_DOMAIN / LIVEKIT_DOMAIN)
 ```
@@ -200,6 +209,16 @@ LIVEKIT_API_SECRET=secret cargo run -p tiscord-server  # terminal 2 → http://l
 cd apps/ui && npm run dev                              # optional: hot-reload UI on :5173
 ```
 
+The UI ships a prebuilt Sonora WebAssembly module. To regenerate it after changing the Rust wrapper or its dependencies, run these commands from the repository root.
+
+```sh
+rustup target add wasm32-unknown-unknown
+cargo build --locked --release --target wasm32-unknown-unknown --target-dir target/sonora-wasm --manifest-path apps/ui/sonora-wasm/Cargo.toml
+node -e "require('node:fs').copyFileSync('target/sonora-wasm/wasm32-unknown-unknown/release/tiscord_sonora.wasm', 'apps/ui/sonora-wasm/sonora.wasm')"
+```
+
+Update the [Sonora license notices](apps/ui/public/sonora-licenses.txt) when changing its bundled dependencies.
+
 ### Desktop app
 
 ```sh
@@ -213,8 +232,11 @@ On Windows you also need the Visual Studio **C++ Build Tools** (MSVC linker).
 ### Tests
 
 ```sh
-cargo test -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop
-cargo clippy -p tiscord-crypto -p tiscord-server -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
+cargo test --locked --workspace
+cargo clippy --locked --workspace --all-targets -- -D warnings
+cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
+cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-remote --all-targets -- -D warnings
+cargo build --locked -p tiscord-server
 cd apps/ui && npm run build && npm run test:voice && npm run test:protocol
 ```
 

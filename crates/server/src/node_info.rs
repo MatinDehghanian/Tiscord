@@ -19,6 +19,9 @@ pub const NODE_CAPABILITIES: &[&str] = &[
     "ws-msgpack-v1",
     "text-in-voice-v1",
     "voice-ingress-v1",
+    "media-registry-v1",
+    "room-policy-v1",
+    "channel-members-v1",
     "group-dms-v1",
     "saved-messages-v1",
     "webhooks-v1",
@@ -30,6 +33,7 @@ pub const NODE_CAPABILITIES: &[&str] = &[
 #[derive(Serialize, Clone, Debug)]
 pub struct NodeInfo {
     pub node_id: String,
+    pub community_id: String,
     pub name: String,
     pub region: String,
     pub country_code: String,
@@ -40,6 +44,7 @@ pub struct NodeInfo {
 
 #[derive(sqlx::FromRow)]
 struct NodeSettingsRow {
+    community_id: String,
     node_id: String,
     node_name: String,
     node_region: String,
@@ -59,6 +64,8 @@ fn sanitize_country(raw: &str) -> String {
 
 /// Ensure this server instance has a persistent `node_id` and apply explicit env overrides on boot.
 pub async fn init_node_info(pool: &SqlitePool, config: &Config) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE app_settings SET community_id=? WHERE id=1 AND community_id IS NULL")
+        .bind(new_id()).execute(pool).await?;
     let row: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT node_id, node_name, node_region, node_country FROM app_settings WHERE id = 1",
     )
@@ -114,13 +121,19 @@ pub async fn init_node_info(pool: &SqlitePool, config: &Config) -> Result<(), sq
 
 pub async fn load_node_info(s: &AppState) -> ApiResult<NodeInfo> {
     let row: NodeSettingsRow = sqlx::query_as(
-        "SELECT node_id, node_name, node_region, node_country, registration_mode
+        "SELECT community_id, node_id, node_name, node_region, node_country, registration_mode
          FROM app_settings WHERE id = 1",
     )
     .fetch_one(&s.db)
     .await?;
 
+    let mut capabilities: Vec<_> = NODE_CAPABILITIES.iter().map(|c| (*c).to_string()).collect();
+    if s.authority.is_some() {
+        capabilities.push("peer-enrollment-v1".into());
+        capabilities.push("hybrid-discovery-v1".into());
+    }
     Ok(NodeInfo {
+        community_id: row.community_id,
         node_id: row.node_id,
         name: if row.node_name.trim().is_empty() {
             "Tiscord Node".to_string()
@@ -131,7 +144,7 @@ pub async fn load_node_info(s: &AppState) -> ApiResult<NodeInfo> {
         country_code: row.node_country,
         version: env!("CARGO_PKG_VERSION").to_string(),
         registration_mode: row.registration_mode,
-        capabilities: NODE_CAPABILITIES.iter().map(|c| (*c).to_string()).collect(),
+        capabilities,
     })
 }
 

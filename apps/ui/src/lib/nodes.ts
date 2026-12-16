@@ -7,6 +7,7 @@ import { useSyncExternalStore } from "react";
 import type { Guild, User } from "./api";
 
 export interface NodeInfo {
+  community_id?: string;
   node_id: string;
   name: string;
   region: string;

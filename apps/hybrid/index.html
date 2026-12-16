@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Tiscord · Regional chat</title>
+<link rel="stylesheet" href="style.css">
+<script defer src="livekit.js"></script>
+<script defer src="app.js"></script>
+</head>
+<body>
+<main>
+<header><strong>Tiscord</strong><span>Regional chat</span><a id="primary">Open primary ↗</a></header>
+<section id="banner" role="status">Checking the regional connection…</section>
+<section id="access" hidden>
+<h2>Authorize this browser</h2>
+<p>Give this public key to your server operator over a trusted channel. Approval must happen while the primary is reachable. Keep this browser profile for local access.</p>
+<code id="key"></code><button id="copy">Copy public key</button>
+</section>
+<section id="room" hidden>
+<div class="bar"><h2 id="title"></h2><button id="call" hidden>Join local audio</button></div>
+<div id="messages" role="log"></div>
+<form><textarea dir="auto" rows="2" placeholder="Write locally…" aria-label="Message"></textarea>
+<div class="bar"><input type="file" aria-label="Attachment"><button>Queue message</button></div></form>
+</section>
+<footer id="info"></footer><p role="alert" id="error"></p>
+</main>
+</body></html>

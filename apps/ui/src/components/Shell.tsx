@@ -85,6 +85,7 @@ import {
   type User,
   type UserServerQuota,
   type VoiceMember,
+  type VoicePolicy,
 } from "../lib/api";
 import { callEngine } from "../lib/call";
 import { e2eeManager } from "../lib/crypto/e2eeManager";
@@ -102,12 +103,17 @@ import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar, GuildAvatars } from "./Avatar";
 import { CallLayer } from "./CallLayer";
+import { AccessPicker, type Target } from "./ChannelAccess";
 import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
 import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMessage, UploadLimit } from "./ChatView";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
+import { joinRegions } from "../lib/voicePolicy";
 import { InviteDialog, copyInvite } from "./InviteDialog";
+import { LinkDirectory, lookupProfile } from "./InternalLinkCard";
+import { copyInternalLink, parseInternalLink, profileLink, serverLink, type InternalLink } from "../lib/internalLinks";
+import { MessageReferences } from "./MessageReferences";
 import { ServerPreview } from "./ServerPreview";
 import { FriendsPanel } from "./FriendsPanel";
 import { MiniProfile, type MiniProfileData } from "./MiniProfile";
@@ -166,6 +172,7 @@ export function Shell({
   onChangeServer: () => void;
 }) {
   const [guilds, setGuilds] = useState<Guild[]>([]);
+  const [guildsReady, setGuildsReady] = useState(false);
   const [preview, setPreview] = useState<{ guild: Guild; anchor: HTMLElement } | null>(null);
   const previewTimer = useRef<number | undefined>(undefined);
   const hidePreview = useCallback(() => {
@@ -197,7 +204,7 @@ export function Shell({
   const [channels, setChannels] = useState<Channel[]>([]);
   const [categories, setCategories] = useState<ChannelCategory[]>([]);
   const [collapsedCats, setCollapsedCats] = useState<Record<string, boolean>>({});
-  const [members, setMembers] = useState<Member[]>([]);
+  const [roster, setMembers] = useState<Member[]>([]);
   const [roles, setRoles] = useState<GuildRole[]>([]);
   const [emojis, setEmojis] = useState<GuildEmoji[]>([]);
   const [stickers, setStickers] = useState<GuildSticker[]>([]);
@@ -242,7 +249,7 @@ export function Shell({
 
   const [inviteTarget, setInviteTarget] = useState<{ channel?: Channel } | null>(null);
   const [inviteInput, setInviteInput] = useState("");
-  const [destination, setDestination] = useState<{ guildId: string; channelId: string; asText?: boolean } | null>(null);
+  const [destination, setDestination] = useState<{ guildId: string; channelId: string; asText?: boolean; message?: string } | null>(null);
   const [notification, setNotification] = useState<NotificationLink | null>(() => parseNotificationLink(new URL(location.href)));
   const [notificationMessage, setNotificationMessage] = useState<MessageDestination | null>(null);
   const [loadedGuild, setLoadedGuild] = useState<string | null>(null);
@@ -305,6 +312,10 @@ export function Shell({
   useEffect(() => setRename(null), [guildId]);
   const [miniProfile, setMiniProfile] = useState<MiniProfileData | null>(null);
   const [pokeTarget, setPokeTarget] = useState<{ id: string; username: string; guildId?: string | null } | null>(null);
+  const regionRequest = useRef(0);
+  const [regionPicker, setRegionPicker] = useState<{
+    channel: Channel; password?: string; watch?: string; policy: VoicePolicy; node: string;
+  } | null>(null);
   const [pwChannel, setPwChannel] = useState<{ channel: Channel; watch?: string } | null>(null);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
   const [whisperOpen, setWhisperOpen] = useState(false);
@@ -341,10 +352,21 @@ export function Shell({
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
   const guild = guilds.find((g) => g.id === guildId) ?? null;
+  useEffect(() => {
+    regionRequest.current++;
+    setRegionPicker(null);
+  }, [guildId, guild?._nodeId]);
   const textChannels = channels.filter((c) => c.kind === "text");
   const voiceChannels = channels.filter((c) => c.kind === "voice");
   const textChannel = channels.find((c) => c.id === textId) ?? textChannels[0] ?? null;
-  const myMember = members.find((m) => m.id === user.id);
+  const myMember = roster.find((m) => m.id === user.id);
+  const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
+  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
+  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
+  const canListMembers = !guild?.hide_members || canManageServer;
+  // Drop cached names from mentions and search immediately, even during a slow refresh.
+  const members = useMemo(() => canListMembers ? roster : myMember ? [myMember] : [],
+    [canListMembers, roster, myMember]);
   const guildAvatars = useMemo(() => new Map(members.flatMap(member => member.guild_avatar_key
     ? [[member.id, member.guild_avatar_key] as const] : [])), [members]);
   function applyGuildAvatar(id: string, userId: string, key: string | null) {
@@ -355,9 +377,6 @@ export function Shell({
     applyGuildAvatar(event.guild_id, event.user_id, event.guild_avatar_key);
   });
   useEffect(() => on("guild.avatar", event => receiveGuildAvatar(event)), []);
-  const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
-  const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
-  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canManageRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
   const canManageChannels = hasPerm(myPerms, PERM.MANAGE_CHANNELS);
   const canManageMessages = hasPerm(myPerms, PERM.MANAGE_MESSAGES);
@@ -378,11 +397,9 @@ export function Shell({
   );
   const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
   const canOpenServerSettings =
-    canNickname ||
+    (canListMembers && (canNickname || canBanPerm || canKickPerm)) ||
     canManageServer ||
     canManageRoles ||
-    canBanPerm ||
-    canKickPerm ||
     canCreateInvites ||
     canManageExpressions ||
     canViewAudit ||
@@ -398,6 +415,7 @@ export function Shell({
     if (allNodes.length === 0) {
       const gs = await api<Guild[]>("/guilds");
       setGuilds(gs);
+      setGuildsReady(true);
       if (gs.length === 0) {
         setGuildId(null);
         setSection("home");
@@ -424,6 +442,7 @@ export function Shell({
 
     const combined = perNode.flat();
     setGuilds(combined);
+    setGuildsReady(true);
     if (combined.length === 0) {
       setGuildId(null);
       setSection("home");
@@ -488,7 +507,10 @@ export function Shell({
   const loadInstancePolicy = useCallback(() => {
     const nodeId = nodeManager.getActiveNodeId();
     api<InstancePolicyResponse>("/instance/policy").then(policy => {
-      if (nodeId === nodeManager.getActiveNodeId()) setScopedPolicy({ nodeId, policy });
+      // An interrupted response must not replace the last usable policy.
+      if (policy?.settings && policy.quota && nodeId === nodeManager.getActiveNodeId()) {
+        setScopedPolicy({ nodeId, policy });
+      }
     }).catch(() => {});
   }, []);
 
@@ -783,11 +805,11 @@ export function Shell({
           shortcut: "Ctrl+F",
           onSelect: () => setSearchOpen(true),
         },
-        {
+        ...(canListMembers && section === "guild" ? [{
           label: showMembers ? "Hide Members List" : "Show Members List",
           icon: <Users size={14} strokeWidth={1.8} />,
           onSelect: () => setShowMembers((m) => !m),
-        },
+        }] : []),
         "separator",
         {
           label: theme === "dark" ? "Switch to Light Theme" : "Switch to Dark Theme",
@@ -808,7 +830,7 @@ export function Shell({
       return items;
     });
     return () => setContextMenuFallback(null);
-  }, [showMembers]);
+  }, [showMembers, canListMembers, section]);
 
   useEffect(
     () =>
@@ -837,9 +859,12 @@ export function Shell({
         setGuilds((prev) => prev.map(x => x.id === g.id
           ? { ...x, ...g, invite_code: x.invite_code ? g.invite_code : "" }
           : x));
+        if (g.id === guildId && g.hide_members !== guild?.hide_members) {
+          loadChannels(g.id).catch(() => {});
+        }
         loadInstancePolicy();
       }),
-    [loadInstancePolicy],
+    [loadInstancePolicy, guildId, guild?.hide_members, loadChannels],
   );
   useEffect(
     () =>
@@ -876,6 +901,7 @@ export function Shell({
       on("guild.channel_deleted", (d: { guild_id: string; id: string }) => {
         if (d.guild_id === guildId) {
           setChannels((prev) => prev.filter((x) => x.id !== d.id));
+          setEditingChannel(prev => prev?.id === d.id ? null : prev);
           if (v.channel?.id === d.id) void voice.leave();
         }
       }),
@@ -1232,9 +1258,25 @@ export function Shell({
     void ackChannel(c.id).catch(() => {});
   }
 
-  function openVoice(c: Channel, password?: string, watch?: string) {
+  function openVoice(c: Channel, password?: string, watch?: string, backendId?: string) {
+    const request = ++regionRequest.current;
     if (c.has_password && !password && !hasPerm(myPerms, PERM.ADMINISTRATOR)) {
       setPwChannel({ channel: c, watch });
+      return;
+    }
+    const nodeId = guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
+    if (!backendId && nodeId && nodeManager.getNode(nodeId)?.capabilities.includes("room-policy-v1")) {
+      void nodeApi<VoicePolicy>(nodeId, `/channels/${c.id}/voice-policy`).then(policy => {
+        if (request !== regionRequest.current) return;
+        const options = joinRegions(policy);
+        if (options.length === 1 && options[0].id === "default" && !policy.allowed.length) {
+          openVoice(c, password, watch, "default");
+          return;
+        }
+        setRegionPicker({ channel: c, password, watch, policy: { ...policy, options }, node: nodeId });
+      }).catch(e => {
+        if (request === regionRequest.current) toast((e as Error).message, "error");
+      });
       return;
     }
     const currentCall = callEngine.getSnapshot().active;
@@ -1245,7 +1287,7 @@ export function Shell({
         confirmLabel: "End Call & Join",
         run: async () => {
           if (callEngine.getSnapshot().active?.id === currentCall.id) await callEngine.end();
-          openVoice(c, password, watch);
+          openVoice(c, password, watch, backendId);
         },
       });
       return;
@@ -1255,8 +1297,7 @@ export function Shell({
     setGuildView("voice");
     setSearchOpen(false);
     setMobileNav(false);
-    const nodeId = guild?._nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
-    void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted)).then(() => {
+    void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted), backendId).then(() => {
       const current = voice.getSnapshot();
       if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch);
     });
@@ -1270,6 +1311,7 @@ export function Shell({
       toast("Channel unavailable or you don't have access", "error");
     } else if (c.kind === "text" || destination.asText) {
       openText(c);
+      if (destination.message) requestMessageJump(c.id, destination.message);
     } else if (v.channel?.id === c.id) {
       setGuildView("voice");
     } else {
@@ -1281,6 +1323,66 @@ export function Shell({
       });
     }
   }, [destination, loadedGuild, guildId, channels, guild]);
+
+  const profileRequest = useRef(0);
+  function openInternalLink(link: InternalLink, href: string, rect?: DOMRect) {
+    const request = ++profileRequest.current;
+    if (link.invite) {
+      setInviteInput(href);
+      setDialog("guild");
+      return;
+    }
+    const node = nodeManager.findNodeByUrl(link.nodeUrl);
+    if (link.profile) {
+      if (!node?.token) {
+        toast("Sign in to this node to open the profile", "error");
+        return;
+      }
+      const anchor = rect ? { x: rect.left, y: rect.bottom + 6 } :
+        { x: window.innerWidth / 2 - 150, y: window.innerHeight / 2 - 180 };
+      const person = node.id === activeNodeId ? profiles.get(link.profile) : undefined;
+      if (person) {
+        openProfileFor(person.id, person.username, anchor, person);
+        return;
+      }
+      void lookupProfile(node.id, link.profile).then(p => {
+        if (request !== profileRequest.current || nodeManager.getActiveNodeId() !== activeNodeId ||
+            nodeManager.getNode(node.id)?.user?.id !== node.user?.id) return;
+        if (node.id !== activeNodeId) {
+          nodeManager.setActiveNode(node.id);
+          setSection("home");
+          setHomeTab("friends");
+          setGuildId(null);
+        }
+        setMiniProfile({ id: p.id, username: p.username, avatarUpdatedAt: p.avatar_updated_at,
+          isSelf: p.id === node.user?.id, anchor });
+      }).catch(() => {
+        if (request === profileRequest.current) toast("Profile unavailable on this node", "error");
+      });
+      return;
+    }
+    const target = node && guilds.find(g => g.id === link.guild && (g._nodeId ?? activeNodeId) === node.id);
+    if (!node?.token || !target || node.status === "offline") {
+      toast(node?.status === "offline" ? "Server is offline" : "Sign in and join this server to open the link", "error");
+      return;
+    }
+    setNotificationMessage(null);
+    selectGuild(target.id, node.id);
+    if (link.channel) setDestination({
+      guildId: target.id, channelId: link.channel, message: link.message, asText: !!link.message,
+    });
+  }
+
+  const openInitialLink = useEffectEvent(openInternalLink);
+  useEffect(() => {
+    if (!guildsReady) return;
+    const url = new URL(location.href);
+    const link = parseInternalLink(url.href);
+    if (!link?.guild && !link?.profile) return;
+    openInitialLink(link, url.href);
+    for (const key of ["tiscord", "tiscord-user", "channel", "message"]) url.searchParams.delete(key);
+    history.replaceState(history.state, "", url);
+  }, [guildsReady]);
 
   function openDm(peer: User) {
     setDmPeer(peer);
@@ -1314,15 +1416,16 @@ export function Shell({
     void ackGroup(grp.id).catch(() => {});
   }
 
+  function requestMessageJump(target: string, message: string) {
+    const request: MessageDestination = {
+      target, message,
+      consume: () => setNotificationMessage(current => current === request ? null : current),
+    };
+    setNotificationMessage(request);
+  }
+
   const openNotification = useEffectEvent((link: NotificationLink, nodeId: string) => {
-    if (link.message) {
-      const request: MessageDestination = {
-        target: link.target,
-        message: link.message,
-        consume: () => setNotificationMessage(current => current === request ? null : current),
-      };
-      setNotificationMessage(request);
-    }
+    if (link.message) requestMessageJump(link.target, link.message);
     if (link.scope === "channel" && link.guild) {
       selectGuild(link.guild, nodeId);
       setDestination({ guildId: link.guild, channelId: link.target, asText: true });
@@ -1376,6 +1479,28 @@ export function Shell({
   const homeBadge = totalUnreadDms + totalUnreadGroups + friends.incoming.length;
   const activeGroup = dmGroups.find((g) => g.id === activeGroupId) ?? null;
 
+  const profiles = useMemo(() => {
+    const people = new Map<string, User>();
+    if (homeTab === "group" && activeGroup) {
+      for (const m of activeGroup.members) people.set(m.id, m);
+    }
+    if (homeTab === "dm" && dmPeer) people.set(dmPeer.id, dmPeer);
+    for (const f of friends.friends) people.set(f.id, f);
+    if (guild?._nodeId === activeNodeId && loadedGuild === guildId) {
+      for (const m of members) people.set(m.id, m);
+    }
+    people.set(user.id, user);
+    for (const blocked of friends.blocked) people.delete(blocked.id);
+    return people;
+  }, [homeTab, activeGroup?.members, dmPeer, friends.friends, friends.blocked, guild?._nodeId, activeNodeId, loadedGuild, guildId, members, user]);
+  const linkDirectory = useMemo(() => ({ guilds, channels, profiles }), [guilds, channels, profiles]);
+  const inGuildChat = section === "guild" && loadedGuild === guildId && !!guildId;
+  const referencePeople = useMemo(() => {
+    if (inGuildChat) return members;
+    if (homeTab === "group" && activeGroup) return [user, ...activeGroup.members];
+    return homeTab === "dm" && dmPeer ? [user, dmPeer] : [user];
+  }, [inGuildChat, members, homeTab, activeGroup, user, dmPeer]);
+
   const sortedFriends = useMemo(
     () => [...friends.friends].sort((a, b) => Number(b.online) - Number(a.online) || a.username.localeCompare(b.username)),
     [friends.friends],
@@ -1415,6 +1540,11 @@ export function Shell({
     if (!guild) return [];
     const items: MenuItem[] = [
       {
+        label: "Copy Server Link",
+        icon: <Copy size={14} />,
+        onSelect: () => void copyInternalLink(serverLink(guild.id, guild._nodeId)),
+      },
+      {
         label: "Mark Server as Read",
         icon: <CheckCheck size={14} strokeWidth={1.8} />,
         onSelect: () => {
@@ -1453,7 +1583,7 @@ export function Shell({
                       ? "emojis"
                       : canBanPerm
                         ? "bans"
-                        : canKickPerm || canNickname ? "members" : "audit",
+                        : canListMembers && (canKickPerm || canNickname) ? "members" : "audit",
           ),
       });
     }
@@ -1536,7 +1666,7 @@ export function Shell({
       });
     }
     return items;
-  }, [canBanPerm, canKickPerm, canNickname, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
+  }, [canListMembers, canBanPerm, canKickPerm, canNickname, canCreateInvites, canManageChannels, canManageExpressions, canManageRoles, canManageServer, canOpenSecurity, canOpenServerSettings, guild, user.id]);
 
   const activeDmFriend = dmPeer ? friends.friends.find((f) => f.id === dmPeer.id) : null;
 
@@ -1548,7 +1678,8 @@ export function Shell({
   }, [friends.friends, members, user.avatar_updated_at, user.id]);
 
   const openProfileFor = useCallback(
-    (targetId: string, fallbackName: string, anchor: { x: number; y: number }) => {
+    (targetId: string, fallbackName: string, anchor: { x: number; y: number }, fallback?: User) => {
+      ++profileRequest.current;
       const isSelf = targetId === user.id;
       const mem = members.find((m) => m.id === targetId);
       const fr = friends.friends.find((f) => f.id === targetId);
@@ -1569,7 +1700,7 @@ export function Shell({
         canVoiceDeafen: canTarget && canVoiceDeafen,
         canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
         statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
-        avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+        avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at ?? fallback?.avatar_updated_at),
         bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
         bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
         activity: isSelf ? act.current : (mem ? mem.online && mem.activity || null : fr?.online ? fr.activity : null),
@@ -1605,7 +1736,7 @@ export function Shell({
       canVoiceDeafen: canTarget && canVoiceDeafen,
       canPoke: Boolean(!isSelf && (fr || (mem && canPokeGuild))),
       statusText: isSelf ? user.status_text : (mem?.status_text ?? fr?.status_text),
-      avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at),
+      avatarUpdatedAt: isSelf ? user.avatar_updated_at : (mem?.avatar_updated_at ?? fr?.avatar_updated_at ?? miniProfile.avatarUpdatedAt),
       guildAvatarKey: section === "guild" ? mem?.guild_avatar_key : null,
       bio: isSelf ? user.bio : (mem?.bio ?? fr?.bio),
       bannerUpdatedAt: isSelf ? user.banner_updated_at : (mem?.banner_updated_at ?? fr?.banner_updated_at),
@@ -1800,6 +1931,7 @@ export function Shell({
                     : []),
                 ]
               : []),
+            profileLinkItem(m.id),
             {
               label: "Copy Username",
               icon: <Copy size={14} strokeWidth={1.8} />,
@@ -2009,6 +2141,16 @@ export function Shell({
   }
 
   const allowInvite = guild?.invite_code && !guild.invites_paused && (canCreateInvites || canManageServer);
+  const profileLinkItem = (id: string) => ({
+    label: "Copy Profile Link",
+    icon: <Copy size={14} />,
+    onSelect: () => void copyInternalLink(profileLink(id)),
+  });
+  const channelLinkItem = (c: Channel) => ({
+    label: "Copy Channel Link",
+    icon: <Copy size={14} />,
+    onSelect: () => void copyInternalLink(serverLink(c.guild_id, guild?._nodeId, c.id)),
+  });
   const channelInvites = (c: Channel) => allowInvite ? [{
     label: "Invite Friends",
     icon: <UserPlus size={14} />,
@@ -2045,6 +2187,7 @@ export function Shell({
         onContextMenu={(e) =>
           openContextMenu(e, [
             { kind: "header", label: `#${c.name}` },
+            channelLinkItem(c),
             ...channelInvites(c),
             { label: "Open Channel", icon: <Hash size={14} strokeWidth={1.8} />, onSelect: () => openText(c) },
             ...(unread > 0 || (mentionChannels[c.id] ?? 0) > 0
@@ -2106,7 +2249,7 @@ export function Shell({
         }
       >
         <button type="button" className="chan-btn" onClick={() => openText(c)}>
-          <Hash size={16} strokeWidth={1.8} />
+          {c.is_private ? <Lock size={15} aria-label="Private channel"/> : <Hash size={16} strokeWidth={1.8} />}
           <span className="nav-label">{c.name}</span>
           {(mentionChannels[c.id] ?? 0) > 0 ? (
             <span className="badge" title={`${mentionChannels[c.id]} mention(s)`}>
@@ -2190,6 +2333,7 @@ export function Shell({
           onContextMenu={(e) =>
             openContextMenu(e, [
               { kind: "header", label: c.name },
+              channelLinkItem(c),
               ...channelInvites(c),
               {
                 label: here ? "View Voice Room" : "Join Voice Channel",
@@ -2269,7 +2413,7 @@ export function Shell({
             className="chan-btn"
             onClick={() => (here ? (setGuildView("voice"), setMobileNav(false)) : openVoice(c))}
           >
-            {c.has_password ? <Lock size={14} strokeWidth={2} /> : <Volume2 size={16} strokeWidth={1.8} />}
+            {c.is_private || c.has_password ? <Lock size={14} aria-label={c.is_private ? "Private channel" : "Password required"} /> : <Volume2 size={16} strokeWidth={1.8} />}
             <span className="nav-label">{c.name}</span>
             {isAfk && <span className="chan-mini-tag">AFK</span>}
             {c.user_limit && c.user_limit > 0 ? (
@@ -2363,6 +2507,7 @@ export function Shell({
                     icon: <UserIcon size={14} strokeWidth={1.8} />,
                     onSelect: () => openProfileFor(p.user_id, p.username, { x: e.clientX, y: e.clientY }),
                   },
+                  profileLinkItem(p.user_id),
                 ];
                 if (mem && canNickname && canActOn(mem)) {
                   ctx.push({ label: "Set Nickname", onSelect: () => editNickname(mem) });
@@ -2479,11 +2624,12 @@ export function Shell({
   return (
     <div className={"shell" + (mobileNav ? " mobile-nav-open" : "")} onClickCapture={e => {
       if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
-      const link = e.target.closest<HTMLAnchorElement>("a.msg-link");
-      if (!link || !new URL(link.href).searchParams.has("invite")) return;
+      const anchor = e.target.closest<HTMLAnchorElement>("a.msg-link, a.internal-card");
+      if (!anchor) return;
+      const link = parseInternalLink(anchor.href);
+      if (!link) return;
       e.preventDefault();
-      setInviteInput(link.href);
-      setDialog("guild");
+      openInternalLink(link, anchor.href, anchor.getBoundingClientRect());
     }}>
       {/* 1. Server Rail */}
       <nav className="rail" aria-label="Navigation">
@@ -2503,7 +2649,10 @@ export function Shell({
         <div className="rail-sep" />
 
         {preview && !dragging && preview.anchor.isConnected &&
-          <ServerPreview key={preview.guild.id} guild={preview.guild} anchor={preview.anchor} />}
+          <ServerPreview key={preview.guild.id} guild={preview.guild} anchor={preview.anchor}
+            roster={preview.guild.id === guildId && loadedGuild === guildId &&
+              (preview.guild._nodeId ?? activeNodeId) === activeNodeId ? presence : undefined}
+            members={members} />}
         <div className="rail-guilds" onScroll={hidePreview}>
           {orderedGuilds.map((g) => {
             const gNode = g._nodeId ? nodes.find((n) => n.id === g._nodeId) : activeNode;
@@ -2549,6 +2698,11 @@ export function Shell({
                         label:
                           (g.is_primary ? `${g.name} (Main Hub)` : g.name) +
                           (gNode && nodes.length > 1 ? ` · ${nodeManager.nodeDisplayName(gNode)}` : ""),
+                      },
+                      {
+                        label: "Copy Server Link",
+                        icon: <Copy size={14} />,
+                        onSelect: () => void copyInternalLink(serverLink(g.id, g._nodeId)),
                       },
                       ...(copyableInvite
                         ? [
@@ -2891,6 +3045,7 @@ export function Shell({
                                 .catch((err) => toast((err as Error).message, "error"));
                             },
                           },
+                          profileLinkItem(f.id),
                           {
                             label: "Copy Username",
                             icon: <Copy size={14} strokeWidth={1.8} />,
@@ -3142,6 +3297,7 @@ export function Shell({
                 icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
                 title={(v.cameraOn ? "Turn off camera" : "Turn on camera") + shortcutHint("camera")}
                 aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
+                disabled={v.audioOnly}
                 onClick={() => void voice.toggleCamera()}
               />
               <Button
@@ -3150,6 +3306,7 @@ export function Shell({
                 icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
                 title={v.sharing ? "Stop screen share" : "Share screen (choose quality & audio)"}
                 aria-label={v.sharing ? "Stop screen share" : "Share screen"}
+                disabled={v.audioOnly}
                 onClick={() => (v.sharing ? void voice.toggleShare() : setStreamPickerOpen(true))}
               />
               <Button
@@ -3190,6 +3347,7 @@ export function Shell({
                 icon: <UserIcon size={14} strokeWidth={1.8} />,
                 onSelect: () => openProfileFor(user.id, user.username, { x: e.clientX, y: e.clientY - 220 }),
               },
+              profileLinkItem(user.id),
               {
                 label: "Copy Username",
                 icon: <Copy size={14} strokeWidth={1.8} />,
@@ -3295,6 +3453,10 @@ export function Shell({
       <main className="main">
         <NotificationMessage.Provider value={notificationMessage}>
         <UploadLimit.Provider value={instancePolicy?.settings.max_upload_mb ?? null}>
+        <LinkDirectory.Provider value={linkDirectory}>
+        <MessageReferences people={referencePeople} guildMembers={inGuildChat ? members : undefined}
+          channels={inGuildChat ? channels : undefined} roles={inGuildChat ? roles : undefined}
+          onProfile={openProfileFor} onChannel={setDestination}>
         <GuildAvatars.Provider value={section === "guild" && loadedGuild === guildId ? guildAvatars : null}>
         {section === "home" ? (
           homeTab === "group" && activeGroup ? (
@@ -3627,7 +3789,7 @@ export function Shell({
                   aria-label="Search messages"
                   onClick={() => setSearchOpen((o) => !o)}
                 />
-                <Button
+                {canListMembers && <Button
                   size="sm"
                   variant={showMembers ? "secondary" : "ghost"}
                   icon={<Users size={15} strokeWidth={1.8} />}
@@ -3636,7 +3798,7 @@ export function Shell({
                   onClick={() => { setActiveThread(null); setShowMembers(activeThread ? true : !showMembers); }}
                 >
                   {members.length}
-                </Button>
+                </Button>}
               </div>
             </header>
             <div className="guild-split">
@@ -3673,7 +3835,7 @@ export function Shell({
                   onClose={() => setActiveThread(null)}
                 />
               ) : (
-                showMembers && (
+                canListMembers && showMembers && (
                   <aside className="members-pane" aria-label="Server members">
                     <button type="button" className="ui-close members-dismiss" aria-label="Close members"
                       onClick={() => setShowMembers(false)}>✕</button>
@@ -3714,6 +3876,8 @@ export function Shell({
           </>
         )}
         </GuildAvatars.Provider>
+        </MessageReferences>
+        </LinkDirectory.Provider>
         </UploadLimit.Provider>
         </NotificationMessage.Provider>
       </main>
@@ -3769,6 +3933,10 @@ export function Shell({
         voiceEpochCode={v.e2eeActive ? v.e2eeCode : null}
       />
       <ChannelDialog
+        roles={roles}
+        members={canListMembers ? members : []}
+        selfId={user.id}
+        supportsPrivate={!!activeNode?.capabilities.includes("channel-members-v1")}
         open={dialog === "channel"}
         guild={guild}
         categories={categories}
@@ -3854,7 +4022,8 @@ export function Shell({
         onClose={() => setBanTarget(null)}
       />
       <ChannelSettingsModal
-        channel={editingChannel}
+        channel={editingChannel?.guild_id === guild?.id && canManageChannels ? editingChannel : null}
+        members={canListMembers && activeNode?.capabilities.includes("channel-members-v1") ? members : []}
         guild={guild}
         categories={categories}
         roles={roles}
@@ -3892,6 +4061,27 @@ export function Shell({
         voiceChannels={voiceChannels}
         onClose={() => setWhisperOpen(false)}
       />
+      <Modal open={!!regionPicker} onClose={() => setRegionPicker(null)} title="Voice region" size="sm">
+        {regionPicker && <div className="region-picker">
+          <p>{regionPicker.channel.name} · {regionPicker.policy.current
+            ? "Everyone joins the active region."
+            : "Your choice applies to everyone until this call ends."}</p>
+          {regionPicker.policy.options.map(o => (
+            <button type="button" className="region-option" key={o.id}
+              disabled={!o.available && !regionPicker.policy.current}
+              onClick={() => {
+                setRegionPicker(null);
+                if (regionPicker.node === (guild?._nodeId ?? nodeManager.getActiveNodeId()))
+                  openVoice(regionPicker.channel, regionPicker.password, regionPicker.watch, o.id);
+              }}>
+              <span><b>{o.region}</b> · {o.id === "default" ? "Primary" : o.id}
+                <small>{o.audio_only ? "Microphone only · No camera or screen sharing · Extra traffic costs may apply" : "Standard traffic · Camera and screen sharing supported"}</small>
+              </span>
+              <strong>{regionPicker.policy.current ? "Join" : o.available ? "Select" : "Unavailable"}</strong>
+            </button>
+          ))}
+        </div>}
+      </Modal>
       <ChannelPasswordModal
         channel={pwChannel?.channel ?? null}
         onClose={() => setPwChannel(null)}
@@ -4635,7 +4825,7 @@ function GuildDialog({
 }
 
 function ChannelDialog({
-  open,
+  open, roles, members, selfId, supportsPrivate,
   guild,
   categories,
   defaultKind,
@@ -4644,6 +4834,10 @@ function ChannelDialog({
   onDone,
 }: {
   open: boolean;
+  roles: GuildRole[];
+  members: Member[];
+  selfId: string;
+  supportsPrivate: boolean;
   guild: Guild | null;
   categories: ChannelCategory[];
   defaultKind: "text" | "voice";
@@ -4651,6 +4845,8 @@ function ChannelDialog({
   onClose: () => void;
   onDone: () => void;
 }) {
+  const [privateChannel, setPrivateChannel] = useState(false);
+  const [access, setAccess] = useState<Target[]>([]);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<string>(defaultKind);
   const [catId, setCatId] = useState<string>(defaultCategoryId);
@@ -4658,16 +4854,21 @@ function ChannelDialog({
 
   useEffect(() => {
     if (open) {
+      setPrivateChannel(false);
+      setAccess([]);
       setKind(defaultKind);
       setCatId(defaultCategoryId);
     }
-  }, [defaultCategoryId, defaultKind, open]);
+  }, [defaultCategoryId, defaultKind, open, guild?.id]);
 
   async function create() {
-    if (!guild || !name.trim()) return;
+    if (!guild || !name.trim() || busy || (privateChannel && !supportsPrivate)) return;
     setBusy(true);
     try {
-      await api(`/guilds/${guild.id}/channels`, "POST", {
+      const route = privateChannel ? "private-channels" : "channels";
+      await api(`/guilds/${guild.id}/${route}`, "POST", {
+        role_ids: privateChannel ? access.filter(t => t.type === "role").map(t => t.id) : undefined,
+        user_ids: privateChannel ? access.filter(t => t.type === "member").map(t => t.id) : undefined,
         name: name.trim(),
         kind,
         category_id: catId || undefined,
@@ -4682,7 +4883,7 @@ function ChannelDialog({
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="Create Channel" size="sm">
+    <Modal open={open} onClose={onClose} title="Create Channel" size="md">
       <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void create(); }}>
         <Segmented
           block
@@ -4709,6 +4910,18 @@ function ChannelDialog({
             />
           </div>
         )}
+        {supportsPrivate && <div className="set-toggle access-privacy">
+          <div>
+            <div className="set-title"><Lock size={15}/> Private Channel</div>
+            <div className="set-hint">Only you, administrators and the roles or members you select can see this channel.</div>
+          </div>
+          <Switch aria-label="Private Channel" disabled={busy} checked={privateChannel} onCheckedChange={setPrivateChannel}/>
+        </div>}
+        {privateChannel && <AccessPicker roles={roles} members={members.filter(m => m.id !== selfId)}
+          selected={access} disabled={busy} onPick={t => setAccess(prev => {
+            const rest = prev.filter(item => item.id !== t.id || item.type !== t.type);
+            return rest.length === prev.length ? [...prev, t] : rest;
+          })}/>}
         <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Channel</Button>
       </form>
     </Modal>

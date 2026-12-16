@@ -205,7 +205,7 @@ export function ServerSettingsModal({
   const canKick = hasPerm(myPerms, PERM.KICK_MEMBERS);
   const canBans = hasPerm(myPerms, PERM.BAN_MEMBERS);
   const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
-  const canMembers = canNickname || canServer || canRoles || canKick || canBans;
+  const canMembers = canServer || (!guild?.hide_members && (canNickname || canRoles || canKick || canBans));
   const canAudit = canServer || hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
   const isOwner = guild?.owner_id === selfId;
   const isPrimaryAdmin = Boolean(guild?.is_primary && instancePolicy?.quota.is_instance_admin);
@@ -240,6 +240,7 @@ export function ServerSettingsModal({
 
   // Security & Instance Policy state
   const [verLevel, setVerLevel] = useState("0");
+  const [hideMembers, setHideMembers] = useState(false);
   const [invitesPaused, setInvitesPaused] = useState(false);
   const [regMode, setRegMode] = useState<"open" | "closed">("open");
   const [autoJoinPrimary, setAutoJoinPrimary] = useState(false);
@@ -340,6 +341,7 @@ export function ServerSettingsModal({
     setAfkSecs(String(guild.afk_timeout_secs ?? 300));
     setVerLevel(String(guild.verification_level ?? 0));
     setInvitesPaused(Boolean(guild.invites_paused));
+    setHideMembers(Boolean(guild.hide_members));
     setMemberSearch("");
     setMemberRoleFilter("__all__");
     setTransferTarget("");
@@ -367,7 +369,8 @@ export function ServerSettingsModal({
     setAfkSecs(String(guild.afk_timeout_secs ?? 300));
     setVerLevel(String(guild.verification_level ?? 0));
     setInvitesPaused(Boolean(guild.invites_paused));
-  }, [guild?.name, guild?.description, guild?.afk_channel_id, guild?.afk_timeout_secs, guild?.verification_level, guild?.invites_paused]); // eslint-disable-line react-hooks/exhaustive-deps
+    setHideMembers(Boolean(guild.hide_members));
+  }, [guild?.name, guild?.description, guild?.afk_channel_id, guild?.afk_timeout_secs, guild?.verification_level, guild?.invites_paused, guild?.hide_members]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const selectedRole = roles.find((r) => r.id === selectedRoleId) ?? roles[0] ?? null;
 
@@ -554,6 +557,7 @@ export function ServerSettingsModal({
       await api(`/guilds/${guild.id}`, "PATCH", {
         verification_level: Number.parseInt(verLevel, 10) || 0,
         invites_paused: invitesPaused,
+        hide_members: hideMembers,
       });
       onReloadAll();
       toast("Server security settings saved");
@@ -1363,6 +1367,15 @@ export function ServerSettingsModal({
                     />
                     <div className="set-hint">Blocks brand-new raid accounts from posting in channels or threads. Moderators bypass.</div>
                   </div>
+                  {guild.hide_members !== undefined && (
+                    <div className="set-toggle">
+                      <div>
+                        <div className="set-title">Hide Members</div>
+                        <div className="set-hint">Only people with Manage Server can browse the member list. Message authors and voice participants remain visible.</div>
+                      </div>
+                      <Switch aria-label="Hide Members" checked={hideMembers} onCheckedChange={setHideMembers} />
+                    </div>
+                  )}
                   <div className="set-toggle">
                     <div>
                       <div className="set-title">Pause All Invites (Emergency Lockdown)</div>

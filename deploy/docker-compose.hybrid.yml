@@ -1,0 +1,45 @@
+# The local gateway has no Primary database, JWT signing key or account API.
+services:
+  livekit:
+    image: livekit/livekit-server:latest
+    command: --config /etc/livekit.yaml
+    network_mode: host
+    volumes:
+      - ./livekit.generated.yaml:/etc/livekit.yaml:ro
+    restart: unless-stopped
+
+  regional:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile.hybrid
+    network_mode: host
+    environment:
+      TISCORD_PRIMARY_URL: ${TISCORD_PRIMARY_URL:?set primary HTTPS origin}
+      LIVEKIT_URL: ${LIVEKIT_URL:?set regional WSS origin}
+      LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:?set LiveKit credentials}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set LiveKit credentials}
+    volumes:
+      - /etc/tiscord/peer:/etc/tiscord/peer:ro
+      - regional-data:/var/lib/tiscord/hybrid
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    restart: unless-stopped
+
+  caddy:
+    image: caddy:2-alpine
+    profiles: ["tls"]
+    network_mode: host
+    environment:
+      LIVEKIT_DOMAIN: ${LIVEKIT_DOMAIN:?set regional DNS name}
+    volumes:
+      - ./Caddyfile.hybrid:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    depends_on: [livekit, regional]
+    restart: unless-stopped
+
+volumes:
+  caddy-data:
+  caddy-config:
+  regional-data:

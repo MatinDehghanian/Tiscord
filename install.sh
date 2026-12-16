@@ -17,13 +17,21 @@
 #    TISCORD_BRANCH        git branch to deploy                (default: main)
 #    TISCORD_REPO          git repository                      (default: GitHub repo)
 #    TISCORD_DIR           install directory                   (default: /opt/tiscord)
+#    TISCORD_ROLE          standalone | primary | replica | edge | hybrid
+#    TISCORD_PRIMARY_URL   HTTPS origin of Tiscord for edge webhooks
+#    TISCORD_NODE_NAME     optional server display name
+#    TISCORD_NODE_REGION   optional region label
+#    TISCORD_NODE_COUNTRY  optional two-letter country code
 #    TISCORD_MODE          tls | http                          (default: tls)
 #    TISCORD_PORT          Tiscord HTTP/WS port                 (default: 8080)
-#    TISCORD_DOMAIN        your domain; empty = free <ip>.sslip.io domain
+#    TISCORD_DOMAIN        domain with optional :TLS-port (also use on LIVEKIT_DOMAIN); empty = free <ip>.sslip.io domain
+#    LIVEKIT_METRICS_PORT optional loopback-only Prometheus port for tiscord traffic
+#    LIVEKIT_UDP_START     first of 101 consecutive UDP ports (default: 50000)
 #    LIVEKIT_DOMAIN        voice domain                        (default: lk.<TISCORD_DOMAIN>)
 #    TISCORD_ADMIN_USER    first owner account                 (default: admin)
 #    TISCORD_ADMIN_PASS    owner password                      (default: random)
-#    TISCORD_IMAGE         prebuilt Docker image               (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
+#    TISCORD_IMAGE         server image                        (default: <GHCR_MIRROR>/matindehghanian/tiscord:<branch>)
+#    TISCORD_WEB_IMAGE     web client image                    (default: <GHCR_MIRROR>/matindehghanian/tiscord-web:<branch>)
 #    GHCR_MIRROR           GitHub registry host or mirror      (default: ghcr.io; Iran: ghcr-mirror.liara.ir or focker.ir/ghcr.io)
 #    TISCORD_BUILD_LOCAL=1 force building from source instead of pulling the prebuilt image
 #    DOCKER_MIRROR         Docker Hub mirror, e.g. https://docker.arvancloud.ir
@@ -35,6 +43,8 @@ set -Eeuo pipefail
 TISCORD_REPO="${TISCORD_REPO:-https://github.com/MatinDehghanian/Tiscord.git}"
 TISCORD_BRANCH="${TISCORD_BRANCH:-main}"
 TISCORD_DIR="${TISCORD_DIR:-/opt/tiscord}"
+TISCORD_ROLE="${TISCORD_ROLE:-}"
+TISCORD_PRIMARY_URL="${TISCORD_PRIMARY_URL:-}"
 TISCORD_MODE="${TISCORD_MODE:-}"
 TISCORD_PORT="${TISCORD_PORT:-}"
 TISCORD_DOMAIN="${TISCORD_DOMAIN:-}"
@@ -42,8 +52,7 @@ LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-}"
 TISCORD_ADMIN_USER="${TISCORD_ADMIN_USER:-}"
 TISCORD_ADMIN_PASS="${TISCORD_ADMIN_PASS:-}"
 GHCR_MIRROR="${GHCR_MIRROR:-}"; GHCR_MIRROR="${GHCR_MIRROR#https://}"; GHCR_MIRROR="${GHCR_MIRROR#http://}"; GHCR_MIRROR="${GHCR_MIRROR%/}"
-TISCORD_IMAGE_EXPLICIT=0; [ -n "${TISCORD_IMAGE:-}" ] && TISCORD_IMAGE_EXPLICIT=1
-TISCORD_IMAGE="${TISCORD_IMAGE:-${GHCR_MIRROR:-ghcr.io}/matindehghanian/tiscord:${TISCORD_BRANCH}}"
+TISCORD_UPDATE="${TISCORD_UPDATE:-all}"
 TISCORD_BUILD_LOCAL="${TISCORD_BUILD_LOCAL:-0}"
 DOCKER_MIRROR="${DOCKER_MIRROR:-}"
 TISCORD_SKIP_SWAP="${TISCORD_SKIP_SWAP:-0}"
@@ -55,12 +64,13 @@ if [ -t 1 ]; then
 else
   C_R=; C_G=; C_Y=; C_B=; C_C=; C_BOLD=; C_0=
 fi
-step()  { printf '\n%s==>%s %s%s%s\n' "$C_B" "$C_0" "$C_BOLD" "$*" "$C_0"; }
+STAGE="Startup"
+step()  { STAGE="$*"; printf '\n%s==>%s %s%s%s\n' "$C_B" "$C_0" "$C_BOLD" "$*" "$C_0"; }
 info()  { printf '    %s\n' "$*"; }
 ok()    { printf '    %s✔%s %s\n' "$C_G" "$C_0" "$*"; }
 warn()  { printf '    %s!%s %s\n' "$C_Y" "$C_0" "$*" >&2; }
 die()   { printf '\n%s✖ %s%s\n' "$C_R" "$*" "$C_0" >&2; exit 1; }
-trap 'die "Installer failed on line $LINENO. Fix the error above and re-run the same command (it is safe to re-run)."' ERR
+trap 'die "Failed during $STAGE (line $LINENO). Check the error above, then retry with the same settings."' ERR
 
 HAS_TTY=0
 if [ "$TISCORD_YES" != "1" ] && { : </dev/tty; } 2>/dev/null; then HAS_TTY=1; fi
@@ -71,24 +81,22 @@ ask() {
   if [ "$HAS_TTY" = "1" ]; then
     if [ -n "$def" ]; then printf '    %s?%s %s [%s]: ' "$C_C" "$C_0" "$q" "$def" >/dev/tty
     else printf '    %s?%s %s: ' "$C_C" "$C_0" "$q" >/dev/tty; fi
-    IFS= read -r ans </dev/tty || true
+    if [ "${3:-}" = secret ]; then
+      IFS= read -rs ans </dev/tty || true
+      printf '\n' >/dev/tty
+    else
+      IFS= read -r ans </dev/tty || true
+    fi
   fi
   printf '%s' "${ans:-$def}"
 }
-# confirm "Question" y|n -> exit status
-confirm() {
-  local def="${2:-n}" ans
-  ans="$(ask "$1 (y/n)" "$def")"
-  case "$ans" in [Yy]*) return 0 ;; *) return 1 ;; esac
-}
-
 have() { command -v "$1" >/dev/null 2>&1; }
 rand_hex() { openssl rand -hex "$1"; }
 rand_pass() { local s; s="$(openssl rand -base64 32 | tr -dc 'A-Za-z0-9')"; printf '%s' "${s:0:20}"; }
 
 # ------------------------------------------------------------------- preflight
 preflight() {
-  step "Checking your system"
+  step "Host checks"
   [ "$(id -u)" -eq 0 ] || die "Please run as root, e.g.:  curl -fsSL <url>/install.sh | sudo bash"
   [ "$(uname -s)" = "Linux" ] || die "This installer supports Linux only (on Windows use WSL2 or a Linux VPS)."
 
@@ -138,9 +146,9 @@ pkg_install() {
 }
 
 install_base() {
-  step "Installing prerequisites (git, curl, openssl)"
+  step "Prerequisites"
   local need=()
-  for b in git curl openssl; do have "$b" || need+=("$b"); done
+  for b in git curl openssl python3; do have "$b" || need+=("$b"); done
   if [ "${#need[@]}" -gt 0 ]; then
     [ "$PKG" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
     pkg_install "${need[@]}" ca-certificates || die "Could not install: ${need[*]}"
@@ -192,7 +200,7 @@ PY
 }
 
 install_docker() {
-  step "Installing Docker"
+  step "Docker and Compose"
   if have docker && docker compose version >/dev/null 2>&1; then
     ok "Docker $(docker --version | awk '{print $3}' | tr -d ,) with Compose is already installed"
   else
@@ -261,6 +269,181 @@ resolve_ip() { (getent ahostsv4 "$1" 2>/dev/null || true) | awk 'NR==1 {print $1
 
 env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
 
+describe_role() {
+  case "$1" in
+    standalone) info "Standalone Server — web, API, local database, uploads and LiveKit." ;;
+    primary) info "Primary Server — full stack with local LiveKit. Replication and regional routing are not enabled." ;;
+    replica) info "Full Replica Node — fenced standby with verified uploads and manual handoff." ;;
+    edge) info "Edge Node — dedicated LiveKit and HTTPS only. No chat, files, web client or database. Use tiscord peer init for enrollment." ;;
+    hybrid) info "Hybrid Node — regional chat, files and audio for approved devices during an outage." ;;
+    *) die "Use TISCORD_ROLE=standalone, primary, replica, edge or hybrid." ;;
+  esac
+}
+
+select_role() {
+  local saved="" choice
+  LIVEKIT_METRICS_PORT="${LIVEKIT_METRICS_PORT:-}"
+  LIVEKIT_UDP_START="${LIVEKIT_UDP_START:-50000}"
+  if [ -f "$DEPLOY/.env" ]; then
+    LIVEKIT_UDP_START="$(env_get LIVEKIT_UDP_START)"
+    LIVEKIT_UDP_START="${LIVEKIT_UDP_START:-50000}"
+    LIVEKIT_METRICS_PORT="$(env_get LIVEKIT_METRICS_PORT)"
+    saved="$(env_get TISCORD_ROLE)"
+    saved="${saved:-standalone}"
+    TISCORD_ROLE="${TISCORD_ROLE:-$saved}"
+    if [ "$saved" != "$TISCORD_ROLE" ]; then
+      [[ "$saved/$TISCORD_ROLE/$TISCORD_UPDATE" = standalone/primary/all ]] ||
+        die "Existing role is $saved. Use a separate host for a different deployment."
+    fi
+  elif [ -e "$DEPLOY/livekit.generated.yaml" ]; then
+    die "Missing deploy/.env for an existing installation. Restore it from backup before continuing."
+  elif [ -z "$TISCORD_ROLE" ]; then
+    step "Choose a deployment role"
+    info "1   Standalone  ·  complete server with local voice (default)"
+    info "2   Primary     ·  full server, local voice, optional replication"
+    info "3   Replica     ·  standby copy with controlled handoff"
+    info "4   Edge        ·  media only, requires a separate API host"
+    info "5   Hybrid      ·  regional outage room for approved devices"
+    choice="$(ask "Role" 1)"
+    case "$choice" in
+      1) TISCORD_ROLE=standalone ;; 2) TISCORD_ROLE=primary ;;
+      3) TISCORD_ROLE=replica ;; 4) TISCORD_ROLE=edge ;;
+      5) TISCORD_ROLE=hybrid ;; *) die "Pick a role from 1 to 5." ;;
+    esac
+  fi
+  if [ -n "$LIVEKIT_METRICS_PORT" ]; then
+    [[ "$LIVEKIT_METRICS_PORT" =~ ^[1-9][0-9]{3,4}$ ]] && (( LIVEKIT_METRICS_PORT >= 1024 && LIVEKIT_METRICS_PORT <= 65535 )) ||
+      die "LIVEKIT_METRICS_PORT must be 1024–65535."
+  fi
+  [[ "$LIVEKIT_UDP_START" =~ ^[1-9][0-9]{3,4}$ ]] && (( LIVEKIT_UDP_START >= 1024 && LIVEKIT_UDP_START <= 65435 )) ||
+    die "LIVEKIT_UDP_START must be 1024–65435 (101 consecutive UDP ports)."
+  describe_role "$TISCORD_ROLE"
+  case "$TISCORD_ROLE" in
+    replica)
+      [ "$TISCORD_UPDATE" = all ] || die "Use the full installer for replica preparation."
+      [ -z "$saved" ] || die "Replica already configured. Manage writer changes with replica.py."
+      ;;
+    edge|hybrid)
+      [ "$TISCORD_UPDATE" = all ] || die "An edge has no server or web client. Use tiscord update all."
+      [ "${TISCORD_MODE:-tls}" = tls ] || die "Edge requires TLS."
+      TISCORD_MODE=tls
+      if [ -n "$saved" ]; then
+        TISCORD_PRIMARY_URL="$(env_get TISCORD_PRIMARY_URL)"
+        LIVEKIT_DOMAIN="$(env_get LIVEKIT_DOMAIN)"
+        [ "$(env_get COMPOSE_FILE)" = "docker-compose.$TISCORD_ROLE.yml" ] &&
+          [ "$(env_get COMPOSE_PROJECT_NAME)" = "tiscord-$TISCORD_ROLE" ] &&
+          [ -n "$(env_get LIVEKIT_API_KEY)" ] && [ -n "$(env_get LIVEKIT_API_SECRET)" ] &&
+          [ -n "$LIVEKIT_DOMAIN" ] && [ -n "$TISCORD_PRIMARY_URL" ] ||
+          die "Incomplete edge config. Restore deploy/.env from backup."
+      fi
+      TISCORD_PRIMARY_URL="${TISCORD_PRIMARY_URL:-$(ask "Primary HTTPS origin (https://chat.example.com)")}"
+      TISCORD_PRIMARY_URL="${TISCORD_PRIMARY_URL%/}"
+      LIVEKIT_DOMAIN="${LIVEKIT_DOMAIN:-$(ask "DNS name for this LiveKit edge (lk.example.com)")}"
+      [[ "$TISCORD_PRIMARY_URL" = https://* ]] && valid_endpoint "${TISCORD_PRIMARY_URL#https://}" ||
+        die "TISCORD_PRIMARY_URL must be https:// followed by a DNS name."
+      valid_endpoint "$LIVEKIT_DOMAIN" || die "Use a DNS name with optional :port for LIVEKIT_DOMAIN."
+      local primary_host="${TISCORD_PRIMARY_URL#https://}" media_host="${LIVEKIT_DOMAIN%%:*}"
+      primary_host="${primary_host%%:*}"
+      [[ "${primary_host,,}" != "${media_host,,}" ]] || die "Use distinct primary and edge domains."
+      export COMPOSE_FILE="docker-compose.$TISCORD_ROLE.yml" COMPOSE_PROJECT_NAME="tiscord-$TISCORD_ROLE"
+      ;;
+    *)
+      [ "$(env_get COMPOSE_FILE)" != docker-compose.edge.yml ] || die "Edge Compose file in deploy/.env. Check the deployment role."
+      ;;
+  esac
+}
+
+valid_domain() {
+  local LC_ALL=C label='[a-zA-Z0-9]([a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?'
+  [[ ${#1} -le 253 && "$1" =~ ^($label\.)+[a-zA-Z]{2,63}$ ]]
+}
+
+valid_endpoint() {
+  valid_domain "${1%%:*}" || return 1
+  [[ "$1" == *:* ]] || return 0
+  local port="${1#*:}"
+  [[ "$port" =~ ^[1-9][0-9]{0,4}$ ]] && (( port <= 65535 && port != 80 && port != 7880 && port != 7881 ))
+}
+
+tls_port() {
+  if [[ "$LIVEKIT_DOMAIN" = *:* ]]; then printf '%s' "${LIVEKIT_DOMAIN##*:}"; else printf 443; fi
+}
+
+# Offer an alternate port before persisting a fresh install. Never take over another service.
+choose_tls_listener() {
+  [ "$HAS_TTY" = 1 ] && [[ "$LIVEKIT_DOMAIN" != *:* ]] && have ss || return 0
+  [ -n "$(ss -ltnH 'sport = :443' 2>/dev/null)" ] || return 0
+  warn "Port 443 is busy. Keep the existing service and use another HTTPS port, or use your own proxy."
+  local port
+  port="$(ask "HTTPS port (enter 443 for an existing proxy)" 8443)"
+  [ "$port" != 443 ] || return 0
+  valid_endpoint "$LIVEKIT_DOMAIN:$port" || die "Invalid HTTPS port."
+  [ -z "$(ss -ltnH "sport = :$port" 2>/dev/null)" ] || die "TCP $port is already in use."
+  LIVEKIT_DOMAIN="$LIVEKIT_DOMAIN:$port"
+  if [[ "$TISCORD_ROLE" != edge && "$TISCORD_ROLE" != hybrid ]]; then TISCORD_DOMAIN="$TISCORD_DOMAIN:$port"; fi
+}
+
+configure_edge() {
+  if [ -f "$DEPLOY/.env" ]; then
+    ok "Keeping existing LiveKit credentials and endpoints"
+    return
+  fi
+  choose_tls_listener
+  local key secret
+  key="tiscord$(rand_hex 4)"
+  secret="$(rand_hex 32)"
+  umask 077
+  cat > "$DEPLOY/.env" <<EOF
+TISCORD_ROLE=$TISCORD_ROLE
+COMPOSE_FILE=docker-compose.$TISCORD_ROLE.yml
+COMPOSE_PROJECT_NAME=tiscord-$TISCORD_ROLE
+COMPOSE_PROFILES=tls
+TISCORD_MODE=tls
+TISCORD_PRIMARY_URL=$TISCORD_PRIMARY_URL
+LIVEKIT_DOMAIN=$LIVEKIT_DOMAIN
+TISCORD_LOOPBACK=1
+LIVEKIT_UDP_START=$LIVEKIT_UDP_START
+LIVEKIT_METRICS_PORT=$LIVEKIT_METRICS_PORT
+LIVEKIT_URL=wss://$LIVEKIT_DOMAIN
+LIVEKIT_HTTP_URL=https://$LIVEKIT_DOMAIN
+LIVEKIT_API_KEY=$key
+LIVEKIT_API_SECRET=$secret
+EOF
+  umask 022
+  ok "Wrote $DEPLOY/.env for $TISCORD_ROLE"
+}
+
+# Follow the deployment branch for managed tags. Preserve custom images and version pins.
+configure_images() {
+  local registry="${GHCR_MIRROR:-ghcr.io}" saved key repo image
+  saved="$(env_get TISCORD_IMAGE)"
+  if [ -z "$GHCR_MIRROR" ] && [[ "$saved" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
+    registry="${BASH_REMATCH[1]}"
+  fi
+  for key in TISCORD_IMAGE TISCORD_WEB_IMAGE; do
+    repo=matindehghanian/tiscord
+    if [ "$key" = TISCORD_WEB_IMAGE ]; then repo=matindehghanian/tiscord-web; fi
+    saved="$(env_get "$key")"
+    image="${!key:-}"
+    if [ -z "$image" ]; then
+      case "$saved" in
+        "") image="$registry/$repo:$TISCORD_BRANCH" ;;
+        */"$repo":main|*/"$repo":dev) image="${GHCR_MIRROR:-${saved%/$repo:*}}/$repo:$TISCORD_BRANCH" ;;
+        *) image="$saved" ;;
+      esac
+    fi
+    printf -v "$key" '%s' "$image"
+    if [ "$FRESH" = 0 ] && [ "$saved" != "$image" ]; then
+      if grep -q "^$key=" "$DEPLOY/.env"; then
+        sed -i "s|^$key=.*|$key=$image|" "$DEPLOY/.env"
+      else
+        printf '\n%s=%s\n' "$key" "$image" >> "$DEPLOY/.env"
+      fi
+      ok "$key set to $image"
+    fi
+  done
+}
+
 configure_port() {
   local saved_port="${1:-8080}"
   TISCORD_PORT="${TISCORD_PORT:-$saved_port}"
@@ -271,7 +454,16 @@ configure_port() {
 }
 
 configure() {
-  step "Configuring"
+  step "Deployment settings"
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then
+    configure_edge
+    local expected actual
+    expected="$(public_ip)"
+    actual="$(resolve_ip "${LIVEKIT_DOMAIN%%:*}")"
+    if [ -n "$expected" ] && [ "$actual" = "$expected" ]; then ok "$LIVEKIT_DOMAIN → $actual"
+    else warn "Check edge DNS. Expected ${expected:-this host}, resolved ${actual:-nothing}."; fi
+    return
+  fi
   if [ -f "$DEPLOY/.env" ] && grep -q '^LIVEKIT_API_KEY=' "$DEPLOY/.env"; then
     ok "Existing configuration found ($DEPLOY/.env) — keeping it"
     TISCORD_MODE="$(env_get TISCORD_MODE)"; TISCORD_MODE="${TISCORD_MODE:-tls}"
@@ -280,29 +472,16 @@ configure() {
     TISCORD_ADMIN_USER="$(env_get TISCORD_ADMIN_USER)"
     TISCORD_ADMIN_PASS="$(env_get TISCORD_ADMIN_PASS)"
     PUBLIC_IP="$(env_get TISCORD_SERVER_IP)"
-    # Keep the prebuilt image tag in sync with the branch being deployed (e.g. dev -> main),
-    # preserving a previously chosen GHCR mirror unless a new one / an explicit image is given.
-    local saved_image
-    saved_image="$(env_get TISCORD_IMAGE)"
-    if [ "$TISCORD_IMAGE_EXPLICIT" != 1 ] && [ -z "$GHCR_MIRROR" ] &&
-      [[ "$saved_image" =~ ^(.+)/matindehghanian/tiscord:[^:/]+$ ]]; then
-      TISCORD_IMAGE="${BASH_REMATCH[1]}/matindehghanian/tiscord:${TISCORD_BRANCH}"
-    fi
-    if [ -z "$saved_image" ]; then
-      printf '\nTISCORD_IMAGE=%s\n' "$TISCORD_IMAGE" >> "$DEPLOY/.env"
-      ok "Image set to ${TISCORD_IMAGE}"
-    elif [ "$saved_image" != "$TISCORD_IMAGE" ]; then
-      if [[ "$saved_image" =~ /matindehghanian/tiscord:[^:/]+$ ]] || [ "$TISCORD_IMAGE_EXPLICIT" = 1 ] || [ -n "$GHCR_MIRROR" ]; then
-        sed -i "s|^TISCORD_IMAGE=.*|TISCORD_IMAGE=${TISCORD_IMAGE}|" "$DEPLOY/.env"
-        ok "Switched image ${saved_image} → ${TISCORD_IMAGE}"
-      else
-        TISCORD_IMAGE="$saved_image"
-        ok "Keeping custom image ${TISCORD_IMAGE}"
-      fi
-    fi
+    FRESH=0
+    configure_images
     local saved_port
     saved_port="$(env_get TISCORD_PORT)"
     configure_port "$saved_port"
+    if grep -q '^TISCORD_ROLE=' "$DEPLOY/.env"; then
+      sed -i "s/^TISCORD_ROLE=.*/TISCORD_ROLE=$TISCORD_ROLE/" "$DEPLOY/.env"
+    else
+      printf '\nTISCORD_ROLE=%s\n' "$TISCORD_ROLE" >> "$DEPLOY/.env"
+    fi
     if [ "$TISCORD_PORT" != "$saved_port" ]; then
       if grep -q '^TISCORD_PORT=' "$DEPLOY/.env"; then
         sed -i "s/^TISCORD_PORT=.*/TISCORD_PORT=${TISCORD_PORT}/" "$DEPLOY/.env"
@@ -314,10 +493,15 @@ configure() {
         sed -i "s|^TISCORD_PUBLIC_URL=.*|TISCORD_PUBLIC_URL=http://${PUBLIC_IP}:${TISCORD_PORT}|" "$DEPLOY/.env"
       fi
     fi
-    FRESH=0
     return 0
   fi
   FRESH=1
+  local field
+  for field in "${TISCORD_NODE_NAME:-}" "${TISCORD_NODE_REGION:-}"; do
+    [[ "$field" =~ ^[[:alnum:]\ ._-]*$ ]] || die "Use letters, numbers, spaces, dots, _ or - in node labels."
+  done
+  [[ "${TISCORD_NODE_COUNTRY:-}" =~ ^([A-Za-z]{2})?$ ]] || die "Use a two-letter node country code."
+  configure_images
   configure_port
 
   PUBLIC_IP="$(public_ip)"
@@ -346,10 +530,12 @@ configure() {
     else
       TISCORD_DOMAIN="${TISCORD_DOMAIN#http://}"; TISCORD_DOMAIN="${TISCORD_DOMAIN#https://}"; TISCORD_DOMAIN="${TISCORD_DOMAIN%%/*}"
       [ -n "$LIVEKIT_DOMAIN" ] || LIVEKIT_DOMAIN="$(ask "Domain for voice (LiveKit)" "lk.${TISCORD_DOMAIN}")"
+      valid_endpoint "$TISCORD_DOMAIN" && valid_endpoint "$LIVEKIT_DOMAIN" ||
+        die "Use DNS names with an optional :port for HTTPS."
       info "Both names need a DNS A record pointing to $PUBLIC_IP (if using Cloudflare: DNS only, grey cloud)."
       local d r
       for d in "$TISCORD_DOMAIN" "$LIVEKIT_DOMAIN"; do
-        r="$(resolve_ip "$d")"
+        r="$(resolve_ip "${d%%:*}")"
         if [ "$r" = "$PUBLIC_IP" ]; then ok "$d → $r"
         else warn "$d resolves to '${r:-nothing}', expected $PUBLIC_IP. HTTPS certificates will fail until DNS is fixed."
         fi
@@ -357,14 +543,30 @@ configure() {
     fi
   fi
 
-  if [ -z "$TISCORD_ADMIN_USER" ]; then TISCORD_ADMIN_USER="$(ask "Owner (admin) username" "admin")"; fi
-  [[ "$TISCORD_ADMIN_USER" =~ ^[A-Za-z0-9_.-]{2,32}$ ]] || die "Username must be 2-32 chars: letters, digits, _ . -"
-  if [ -z "$TISCORD_ADMIN_PASS" ]; then
-    TISCORD_ADMIN_PASS="$(ask "Owner password (leave empty to generate a strong one)" "")"
-    [ -n "$TISCORD_ADMIN_PASS" ] || TISCORD_ADMIN_PASS="$(rand_pass)"
+  if [ "$TISCORD_MODE" = tls ]; then
+    if [[ "$TISCORD_DOMAIN" != *:* ]]; then choose_tls_listener; fi
+    local web_port=443
+    if [[ "$TISCORD_DOMAIN" = *:* ]]; then web_port="${TISCORD_DOMAIN##*:}"; fi
+    [ "$web_port" = "$(tls_port)" ] || die "Use the same TLS port on the API and LiveKit domains."
+    [ "$web_port" != "$TISCORD_PORT" ] || die "TLS and API listener ports must differ."
+    [ "${TISCORD_DOMAIN,,}" != "${LIVEKIT_DOMAIN,,}" ] || die "Use separate API and LiveKit domains."
   fi
-  [ "${#TISCORD_ADMIN_PASS}" -ge 8 ] || die "Password must be at least 8 characters"
-  case "$TISCORD_ADMIN_PASS" in *[[:space:]\"\'\$\`\\]*) die "Password must not contain spaces, quotes, \$, \` or \\" ;; esac
+
+  local seed=true
+  if [ "$TISCORD_ROLE" = replica ]; then
+    seed=false
+    TISCORD_ADMIN_USER=""
+    TISCORD_ADMIN_PASS=""
+  else
+    if [ -z "$TISCORD_ADMIN_USER" ]; then TISCORD_ADMIN_USER="$(ask "Owner (admin) username" "admin")"; fi
+    [[ "$TISCORD_ADMIN_USER" =~ ^[A-Za-z0-9_.-]{2,32}$ ]] || die "Username must be 2-32 chars: letters, digits, _ . -"
+    if [ -z "$TISCORD_ADMIN_PASS" ]; then
+      TISCORD_ADMIN_PASS="$(ask "Owner password (leave empty to generate a strong one)" "" secret "")"
+      [ -n "$TISCORD_ADMIN_PASS" ] || TISCORD_ADMIN_PASS="$(rand_pass)"
+    fi
+    [ "${#TISCORD_ADMIN_PASS}" -ge 8 ] || die "Password must be at least 8 characters"
+    case "$TISCORD_ADMIN_PASS" in *[[:space:]\"\'\$\`\\]*) die "Password must not contain spaces, quotes, \$, \` or \\" ;; esac
+  fi
 
   local lk_key lk_secret livekit_url public_url profiles
   lk_key="tiscord$(rand_hex 4)"
@@ -380,10 +582,12 @@ configure() {
 # Generated by install.sh on $(date -u +%Y-%m-%dT%H:%M:%SZ). Keep this file secret.
 # After editing, apply with:  tiscord restart
 # To change TISCORD_PORT, run:  TISCORD_PORT=8090 tiscord update
+TISCORD_ROLE=$TISCORD_ROLE
 TISCORD_MODE=${TISCORD_MODE}
 TISCORD_PORT=${TISCORD_PORT}
 COMPOSE_PROFILES=${profiles}
 TISCORD_IMAGE=${TISCORD_IMAGE}
+TISCORD_WEB_IMAGE=${TISCORD_WEB_IMAGE}
 TISCORD_SERVER_IP=${PUBLIC_IP}
 
 TISCORD_JWT_SECRET=$(rand_hex 32)
@@ -394,12 +598,15 @@ LIVEKIT_HTTP_URL=http://127.0.0.1:7880
 
 TISCORD_DOMAIN=${TISCORD_DOMAIN}
 LIVEKIT_DOMAIN=${LIVEKIT_DOMAIN}
+TISCORD_LOOPBACK=1
+LIVEKIT_UDP_START=$LIVEKIT_UDP_START
+LIVEKIT_METRICS_PORT=$LIVEKIT_METRICS_PORT
 TISCORD_PUBLIC_URL=${public_url}
 
-TISCORD_NODE_NAME=
-TISCORD_NODE_REGION=
-TISCORD_NODE_COUNTRY=
-TISCORD_SEED_DEFAULT_GUILD=true
+TISCORD_NODE_NAME=${TISCORD_NODE_NAME:-}
+TISCORD_NODE_REGION=${TISCORD_NODE_REGION:-}
+TISCORD_NODE_COUNTRY=${TISCORD_NODE_COUNTRY:-}
+TISCORD_SEED_DEFAULT_GUILD=$seed
 
 # Only used on the very first boot (empty database) to create the owner account.
 TISCORD_ADMIN_USER=${TISCORD_ADMIN_USER}
@@ -411,27 +618,43 @@ EOF
 
 # Regenerated on every run from .env so LiveKit's key always matches tiscord-server.
 write_livekit_config() {
-  local key secret
+  local key secret origin binding="" metrics=""
+  # Preserve older external proxy deployments that may reach the backend over a private network.
+  if [ "$TISCORD_MODE" = tls ] && { [ "${EXTERNAL_PROXY:-0}" = 0 ] || [ "$(env_get TISCORD_LOOPBACK)" = 1 ]; }; then
+    binding='bind_addresses: ["127.0.0.1"]'
+  fi
+  if [ -n "${LIVEKIT_METRICS_PORT:-}" ]; then
+    [ -n "$binding" ] || die "LiveKit metrics require loopback binding."
+    metrics="prometheus: {port: $LIVEKIT_METRICS_PORT}"
+  fi
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then origin="$TISCORD_PRIMARY_URL"
+  else origin="http://127.0.0.1:${TISCORD_PORT}"; fi
   key="$(env_get LIVEKIT_API_KEY)"; secret="$(env_get LIVEKIT_API_SECRET)"
   [ -n "$key" ] && [ -n "$secret" ] || die "LIVEKIT_API_KEY / LIVEKIT_API_SECRET missing in $DEPLOY/.env"
   umask 077
   cat > "$DEPLOY/livekit.generated.yaml" <<EOF
 # Generated by install.sh from deploy/.env — do not edit (edit deploy/livekit.yaml for reference only).
 port: 7880
+$binding
+$metrics
 rtc:
   tcp_port: 7881
-  port_range_start: 50000
-  port_range_end: 50100
+  port_range_start: $LIVEKIT_UDP_START
+  port_range_end: $((LIVEKIT_UDP_START + 100))
   use_external_ip: true
 keys:
   ${key}: ${secret}
 webhook:
   api_key: ${key}
   urls:
-    - http://127.0.0.1:${TISCORD_PORT}/api/livekit/webhook
+    - ${origin}/api/livekit/webhook
 EOF
   umask 022
-  chmod 644 "$DEPLOY/livekit.generated.yaml"   # read by the livekit container user
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then
+    chmod 600 "$DEPLOY/livekit.generated.yaml"
+    return
+  fi
+  chmod 600 "$DEPLOY/livekit.generated.yaml"
   cat > "$DEPLOY/docker-compose.override.yml" <<'EOF'
 # Generated by install.sh — uses the LiveKit config generated from deploy/.env.
 services:
@@ -439,6 +662,13 @@ services:
     volumes:
       - ./livekit.generated.yaml:/etc/livekit.yaml:ro
 EOF
+  if [ -n "$binding" ]; then
+    cat >> "$DEPLOY/docker-compose.override.yml" <<'EOF'
+  tiscord:
+    environment:
+      TISCORD_BIND: "127.0.0.1:${TISCORD_PORT:-8080}"
+EOF
+  fi
   ok "LiveKit config generated"
 }
 
@@ -452,57 +682,120 @@ check_ports() {
   fi
   have ss || return 0
   local p owner
-  for p in 80 443; do
+  for p in 80 "$(tls_port)"; do
     owner="$(ss -ltnpH "sport = :$p" 2>/dev/null | grep -o 'users:(("[^"]*' | head -n1 | cut -d'"' -f2 || true)"
     if [ -n "$owner" ] && [ "$owner" != caddy ] && [ "$owner" != docker-proxy ]; then
-      warn "Port $p is already used by '$owner'. Caddy needs ports 80 and 443 for HTTPS."
-      if confirm "Stop and disable '$owner' now?" n; then
-        systemctl disable --now "$owner" >/dev/null 2>&1 || warn "Could not stop $owner — stop it manually."
-      else
-        warn "Keeping '$owner'. Disabling bundled Caddy — point '$owner' to 127.0.0.1:${TISCORD_PORT} ($TISCORD_DOMAIN) and 127.0.0.1:7880 ($LIVEKIT_DOMAIN)."
-        sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$DEPLOY/.env"
-        EXTERNAL_PROXY=1
-        return 0
-      fi
+      warn "Port $p is already used by '$owner'. Caddy needs TCP 80 and $(tls_port). For a shared host, use a free TLS port on both DNS names."
+      warn "Keeping '$owner'. Disabling bundled Caddy. Proxy $LIVEKIT_DOMAIN to 127.0.0.1:7880."
+      if [[ "$TISCORD_ROLE" != edge && "$TISCORD_ROLE" != hybrid ]]; then warn "Proxy $TISCORD_DOMAIN to 127.0.0.1:${TISCORD_PORT}."; fi
+      sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$DEPLOY/.env"
+      EXTERNAL_PROXY=1
+      return 0
     fi
   done
 }
 
 open_firewall() {
-  step "Opening firewall ports"
-  local tcp=(7881) udp="50000:50100"
-  if [ "$TISCORD_MODE" = tls ]; then tcp+=(80 443); else tcp+=("$TISCORD_PORT" 7880); fi
+  step "Firewall and provider rules"
+  local tcp=(7881) udp="$LIVEKIT_UDP_START:$((LIVEKIT_UDP_START + 100))"
+  if [ "$TISCORD_MODE" = tls ]; then tcp+=(80 "$(tls_port)"); else tcp+=("$TISCORD_PORT" 7880); fi
   if have ufw && [[ "$(ufw status 2>/dev/null || true)" == *"Status: active"* ]]; then
     local p; for p in "${tcp[@]}"; do ufw allow "$p/tcp" >/dev/null; done
     ufw allow "$udp/udp" >/dev/null
-    ok "ufw: allowed tcp ${tcp[*]} and udp 50000-50100"
+    ok "ufw: allowed tcp ${tcp[*]} and udp ${udp/:/-}"
   elif have firewall-cmd && firewall-cmd --state >/dev/null 2>&1; then
     local p; for p in "${tcp[@]}"; do firewall-cmd -q --permanent --add-port="$p/tcp"; done
-    firewall-cmd -q --permanent --add-port=50000-50100/udp
+    firewall-cmd -q --permanent --add-port="${udp/:/-}/udp"
     firewall-cmd -q --reload
-    ok "firewalld: allowed tcp ${tcp[*]} and udp 50000-50100"
+    ok "firewalld: allowed tcp ${tcp[*]} and udp ${udp/:/-}"
   else
     ok "No active host firewall detected"
   fi
-  info "If your provider has a cloud firewall / security group, allow: tcp ${tcp[*]} and udp 50000-50100"
+  info "If your provider has a cloud firewall / security group, allow: tcp ${tcp[*]} and udp ${udp/:/-}"
 }
 
 # ---------------------------------------------------------------- management
-install_cli() {
-  cat > /usr/local/bin/tiscord <<EOF
+render_cli() {
+  cat <<EOF
 #!/usr/bin/env bash
 # Tiscord management helper (installed by install.sh)
 set -euo pipefail
 DIR="${TISCORD_DIR}"
 cd "\$DIR/deploy"
+ROLE="$TISCORD_ROLE"
+if [ "\${1:-}" = replica ]; then
+  [ "\$ROLE" = primary ] || [ "\$ROLE" = replica ] || exit 1
+  exec python3 "\$DIR/scripts/replica.py" agent "\$(docker compose ps -aq tiscord)" status
+fi
+if [ "\$ROLE" = replica ]; then
+  case "\${1:-}" in
+    status|node|logs|stop) ;;
+    *) echo "Use tiscord replica for writer status. Use replica.py handoff to switch hosts." >&2; exit 1 ;;
+  esac
+fi
+if [ "\${1:-}" = peer ]; then
+  shift
+  if [[ "\$ROLE" = edge || "\$ROLE" = hybrid ]]; then
+    if [ "\${1:-}" = sync ]; then
+      shift
+      exec python3 "\$DIR/scripts/channel_sync.py" "\$@"
+    fi
+    exec python3 "\$DIR/scripts/peer.py" "\$@"
+  fi
+  if [ "\${1:-}" = invite ] && [ -t 1 ]; then
+    echo "Pipe the invitation directly to the intended Edge." >&2
+    exit 1
+  fi
+  exec docker compose exec -T -e RUST_LOG=off tiscord tiscord-server peer "\$@"
+fi
+if [ "\${1:-}" = traffic ]; then
+  port="\$(sed -n 's/^LIVEKIT_METRICS_PORT=//p' .env)"
+  [[ "\$port" =~ ^[1-9][0-9]{3,4}\$ ]] || { echo "Set LIVEKIT_METRICS_PORT in deploy/.env and reconfigure LiveKit first." >&2; exit 1; }
+  curl --noproxy '*' -fsS --max-time 4 "http://127.0.0.1:\$port/metrics" |
+    awk -v role="\$ROLE" '
+      /^# HELP livekit_/ { livekit=1 }
+      /^livekit_packet_bytes[{]/ && /direction="incoming"/ { rx += \$NF }
+      /^livekit_packet_bytes[{]/ && /direction="outgoing"/ { tx += \$NF }
+      END {
+        if (!livekit) exit 1
+        printf "%s · LiveKit media since startup · received %.0f B · sent %.0f B\n", role, rx, tx
+      }'
+  exit
+fi
+if [[ "\$ROLE" = edge || "\$ROLE" = hybrid ]]; then
+  grep -Fxq "TISCORD_ROLE=\$ROLE" .env && grep -Fxq "COMPOSE_FILE=docker-compose.\$ROLE.yml" .env ||
+    { echo "Missing or inconsistent edge configuration. Restore deploy/.env first." >&2; exit 1; }
+  export COMPOSE_FILE="docker-compose.\$ROLE.yml" COMPOSE_PROJECT_NAME="tiscord-\$ROLE"
+  if [ "\$ROLE" = hybrid ] && [ "\${1:-}" = hybrid ]; then
+    case "\${2:-status}" in
+      auto|pause|isolate|status|review) exec docker compose exec -T regional python3 -B hybrid.py "\${2:-status}" ;;
+      *) echo "Use tiscord hybrid [status|review|auto|pause|isolate]" >&2; exit 1 ;;
+    esac
+  fi
+  case "\${1:-help}" in
+    update) [ "\${2:-all}" = all ] || { echo "Edge supports only update all." >&2; exit 1; } ;;
+    info|node) grep -E '^(TISCORD_ROLE|LIVEKIT_URL|TISCORD_PRIMARY_URL)=' .env; exit ;;
+    status|start|stop|restart|logs|uninstall) ;;
+    backup) echo "Edge has no Tiscord database or uploads." >&2; exit 1 ;;
+    *) echo "Usage: tiscord status | node | traffic | peer | info | logs [livekit|caddy] | start | stop | restart | update all | uninstall"; exit ;;
+  esac
+fi
 case "\${1:-help}" in
+  node)     grep -E '^(TISCORD_ROLE|TISCORD_NODE_NAME|TISCORD_NODE_REGION|TISCORD_NODE_COUNTRY|TISCORD_PUBLIC_URL|LIVEKIT_URL)=' .env ;;
   status)   docker compose ps ;;
   logs)     shift; docker compose logs -f --tail=200 "\$@" ;;
   restart)  docker compose up -d --force-recreate ;;
   stop)     docker compose stop ;;
   start)    docker compose up -d ;;
-  update)   curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)/install.sh" \\
-              | TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)" TISCORD_YES=1 bash ;;
+  update)   branch="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)"
+            installer="\$(mktemp)"
+            trap 'rm -f "\$installer"' EXIT
+            curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$branch/install.sh" > "\$installer"
+            if [ -f .env ] && grep -q '^LIVEKIT_UDP_START=' .env && ! grep -q 'LIVEKIT_UDP_START' "\$installer"; then
+              echo "Update stopped. Published installer lacks support for this deployment's network settings." >&2
+              exit 1
+            fi
+            TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$branch" TISCORD_UPDATE="\${2:-all}" TISCORD_YES=1 bash "\$installer" ;;
   backup)   out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
             docker compose stop tiscord
             docker run --rm -v deploy_tiscord-data:/data -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
@@ -516,11 +809,21 @@ case "\${1:-help}" in
             echo "Tiscord removed." ;;
   *) cat <<'H'
 Usage: tiscord <command>
+  replica     inspect writer epoch and last snapshot
+  node        show deployment role and endpoints
+  peer        invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND
+  peer        sync-grant BACKEND CHANNEL | sync-revoke BACKEND
+  peer        hybrid-grant BACKEND TEXT VOICE_OR_DASH USER PUBLIC_KEY
+  peer        hybrid-revoke DEVICE | hybrid-disable BACKEND
+  traffic     show local LiveKit media byte counters
   status      show containers
-  logs [svc]  follow logs (svc: tiscord | livekit | caddy)
+  logs [svc]  follow logs (svc: tiscord | web | livekit | caddy)
   restart     apply .env changes / restart everything
   start|stop  start or stop the stack
-  update      pull the latest code from the same branch and rebuild
+  update         refresh the full stack and installer (same as update all)
+  update both    update the server and web client together, keeping LiveKit and Caddy running
+  update web     replace the web client without restarting the server
+  update server  update only the API and WebSocket server
   backup      archive the database + uploads
   info        print URL and owner login
   uninstall   remove everything (asks first)
@@ -528,32 +831,127 @@ H
   ;;
 esac
 EOF
-  chmod 755 /usr/local/bin/tiscord
+}
+
+install_cli() {
+  local target="${1:-/usr/local/bin/tiscord}" tmp
+  # Replace atomically via a new inode so a running `tiscord update` does not
+  # read past its old EOF into the rewritten script.
+  tmp="$(mktemp "${target}.XXXXXX")"
+  if ! render_cli > "$tmp" || ! chmod 755 "$tmp" || ! mv -f "$tmp" "$target"; then
+    rm -f "$tmp"
+    die "Failed to install $target"
+  fi
   ok "Installed the 'tiscord' command (try: tiscord help)"
 }
 
 # --------------------------------------------------------------------- start
+prepare_images() {
+  local service key image i
+  local -a services=("$@") pulls=() builds=()
+  if [ "$TISCORD_BUILD_LOCAL" != 1 ]; then
+    # Fetch both images in parallel. Keep local builds sequential on small hosts.
+    for service in "${services[@]}"; do
+      docker compose pull --quiet "$service" &
+      pulls+=("$!")
+    done
+    for i in "${!pulls[@]}"; do
+      if ! wait "${pulls[$i]}"; then builds+=("${services[$i]}"); fi
+    done
+  else
+    builds=("${services[@]}")
+  fi
+  for service in "${builds[@]}"; do
+    key=TISCORD_IMAGE
+    if [ "$service" = web ]; then key=TISCORD_WEB_IMAGE; fi
+    image="${!key:-$(env_get "$key")}"
+    if [ -n "$image" ] && [[ "$image" != *":$TISCORD_BRANCH" ]]; then
+      die "Refusing to replace a pinned image ($image) with a branch build."
+    fi
+    step "Building $service from source"
+    docker compose build "$service" || die "Could not build $service."
+  done
+}
+
+update_component() {
+  cd "$DEPLOY"
+  local -a services=()
+  if [ "$TISCORD_UPDATE" != web ]; then
+    configure_port "$(env_get TISCORD_PORT)"
+    services+=(tiscord)
+  fi
+  if [ "$TISCORD_UPDATE" != server ]; then services+=(web); fi
+  prepare_images "${services[@]}"
+
+  # Keep the existing web bundle live until the updated API is ready.
+  if [ "$TISCORD_UPDATE" != web ]; then
+    docker compose up -d --no-build --no-deps tiscord
+    wait_for_server
+    ok "Server updated"
+  fi
+  if [ "$TISCORD_UPDATE" != server ]; then
+    docker compose run --rm --no-deps web
+    ok "Web client updated"
+  fi
+}
+
 start_stack() {
   cd "$DEPLOY"
-  if [ "$TISCORD_BUILD_LOCAL" != "1" ]; then
-    step "Pulling prebuilt images (${TISCORD_IMAGE})"
-    if docker compose pull 2>/dev/null; then
-      ok "Prebuilt images downloaded"
-      docker compose up -d --no-build --remove-orphans \
-        || die "docker compose failed to start."
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then
+    step "Starting $TISCORD_ROLE"
+    if [ "$TISCORD_ROLE" = hybrid ]; then
+      install -d -m 700 /etc/tiscord/peer
+      docker compose build regional
+      docker compose pull --quiet --ignore-buildable
     else
-      warn "Prebuilt image not available yet — falling back to building from source (~5-15 minutes)."
-      docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-      docker compose up -d --build --remove-orphans \
-        || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+      docker compose pull --quiet
     fi
-  else
-    step "Building and starting Tiscord from source (~5-15 minutes)"
-    docker compose pull --quiet --ignore-buildable 2>/dev/null || true
-    docker compose up -d --build --remove-orphans \
-      || die "docker compose failed. If image downloads are blocked, re-run with DOCKER_MIRROR=https://docker.arvancloud.ir (or another mirror)."
+    docker compose up -d --no-build --force-recreate
+    local attempt
+    for ((attempt = 1; attempt <= 30; attempt++)); do
+      if docker compose ps --status running --services | grep -Fxq livekit &&
+          curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:7880/ 2>/dev/null; then
+        if [ "$TISCORD_ROLE" = hybrid ] && ! curl --noproxy '*' -fsS --max-time 3 -H "Host: $LIVEKIT_DOMAIN" http://127.0.0.1:8791/hybrid/status >/dev/null; then
+          sleep 2
+          continue
+        fi
+        ok "LiveKit is responding locally"
+        if [ "${EXTERNAL_PROXY:-0}" = 0 ]; then wait_for_https "$LIVEKIT_DOMAIN"; fi
+        return
+      fi
+      sleep 2
+    done
+    die "LiveKit did not start. Check tiscord logs livekit."
   fi
+  step "Preparing application images"
+  info "API     $TISCORD_IMAGE"
+  info "Web     $TISCORD_WEB_IMAGE"
+  prepare_images tiscord web
+  docker compose pull --quiet --ignore-buildable 2>/dev/null || true
+  docker compose up -d --no-build --remove-orphans || die "docker compose failed to start."
 
+  wait_for_server
+  if [ "$TISCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
+    wait_for_https "$TISCORD_DOMAIN"
+    wait_for_https "$LIVEKIT_DOMAIN"
+  fi
+}
+
+wait_for_https() {
+  local host="$1" attempt
+  info "Checking public HTTPS · $host"
+  for ((attempt = 1; attempt <= 20; attempt++)); do
+    if curl -fsS -o /dev/null --max-time 5 "https://$host/" 2>/dev/null; then
+      ok "HTTPS ready · $host"
+      return
+    fi
+    sleep 3
+  done
+  TLS_PENDING=1
+  warn "Certificate pending for $host. Check DNS and TCP 80/$(tls_port), then run tiscord logs caddy."
+}
+
+wait_for_server() {
   info "Waiting for the server to come up…"
   local attempt
   for ((attempt = 1; attempt <= 90; attempt++)); do
@@ -564,26 +962,30 @@ start_stack() {
   done
   (( attempt <= 90 )) || die "Tiscord did not start on :${TISCORD_PORT}. Check:  tiscord logs tiscord"
   ok "Tiscord is responding on :${TISCORD_PORT}"
-
-  if [ "$TISCORD_MODE" = tls ] && [ "${EXTERNAL_PROXY:-0}" = "0" ]; then
-    info "Waiting for the HTTPS certificate for $TISCORD_DOMAIN…"
-    for ((attempt = 1; attempt <= 30; attempt++)); do
-      curl -fsS -o /dev/null --max-time 5 "https://$TISCORD_DOMAIN/" 2>/dev/null && { ok "HTTPS is live"; return 0; }
-      sleep 4
-    done
-    warn "HTTPS isn't ready yet. Check DNS, ports 80/443, then:  tiscord logs caddy"
-  fi
 }
 
 summary() {
+  local state="Ready"
+  if [ "${EXTERNAL_PROXY:-0}" = 1 ]; then state="Local services ready · check your proxy"
+  elif [ "${TLS_PENDING:-0}" = 1 ]; then state="Local services ready · HTTPS pending"; fi
+  printf '\n%s%s  Tiscord  /  %s  ·  %s%s\n' "$C_BOLD" "$C_C" "$TISCORD_ROLE" "$state" "$C_0"
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then
+    if [ "$TISCORD_ROLE" = hybrid ]; then
+      info "Regional chat    https://$LIVEKIT_DOMAIN/hybrid/"
+      info "Check access     tiscord hybrid status | review"
+      warn "Enroll this peer and approve devices on the Primary. Proxy /hybrid/* to 127.0.0.1:8791."
+    fi
+    info "Media     wss://$LIVEKIT_DOMAIN"
+    info "Manage    tiscord node | status | logs livekit | logs caddy"
+    info "Webhook destination: $TISCORD_PRIMARY_URL"
+    info "Keep LiveKit credentials in $DEPLOY/.env. For regional voice, follow Peer enrollment in docs/NODE_ARCHITECTURE.md."
+    warn "Use tiscord peer init with Python 3 and python3-cryptography. Replacing the default LiveKit affects all calls."
+    return
+  fi
   local url
   if [ "$TISCORD_MODE" = tls ]; then url="https://${TISCORD_DOMAIN}"; else url="http://${PUBLIC_IP}:${TISCORD_PORT}"; fi
-  printf '\n%s' "$C_G"
-  printf '  ┌────────────────────────────────────────────────────────────┐\n'
-  printf '  │  Tiscord is up!                                            │\n'
-  printf '  └────────────────────────────────────────────────────────────┘%s\n' "$C_0"
   printf '    Open:        %s%s%s\n' "$C_BOLD" "$url" "$C_0"
-  if [ "$FRESH" = 1 ]; then
+  if [ "$FRESH" = 1 ] && [ -t 1 ] && [ "$TISCORD_YES" != 1 ]; then
     printf '    Owner login: %s / %s\n' "$TISCORD_ADMIN_USER" "$TISCORD_ADMIN_PASS"
     printf '    %s(saved in %s/.env — run "tiscord info" to see it again)%s\n' "$C_Y" "$DEPLOY" "$C_0"
   else
@@ -591,21 +993,64 @@ summary() {
   fi
   printf '    Desktop app: enter %s as the server URL on the login screen\n' "$url"
   [ "$TISCORD_MODE" = http ] && warn "HTTP mode: voice/screen-share only work from http://localhost. Re-run with TISCORD_MODE=tls for real use."
-  printf '\n    Manage:  tiscord status | logs | update | backup | restart | uninstall\n\n'
+  printf '\n    Manage:  tiscord status | logs | update [both|web|server|all] | backup | restart | uninstall\n\n'
 }
 
 main() {
-  printf '%s%s  Tiscord ez-mode installer  %s(branch: %s)\n' "$C_BOLD" "$C_C" "$C_0" "$TISCORD_BRANCH"
+  printf '%s%s  Tiscord  /  Deployment  %s·  %s\n' "$C_BOLD" "$C_C" "$C_0" "$TISCORD_BRANCH"
+  if [ "${1:-}" = --plan ]; then
+    if [ -n "$TISCORD_ROLE" ]; then describe_role "$TISCORD_ROLE"
+    else
+      local role
+      for role in standalone primary replica edge hybrid; do describe_role "$role"; done
+    fi
+    return
+  fi
+  [ "$#" = 0 ] || die "Usage: bash install.sh [--plan]"
+  DEPLOY="$TISCORD_DIR/deploy"
+  select_role
+  case "$TISCORD_UPDATE" in
+    web|server|both)
+      [ -f "$TISCORD_DIR/deploy/.env" ] || die "Run the full installer first."
+      fetch_code
+      update_component
+      return ;;
+    all) ;;
+    *) die "Use tiscord update [both|web|server|all]" ;;
+  esac
   preflight
   install_base
-  ensure_swap
+  if [ "$TISCORD_ROLE" = hybrid ]; then
+    python3 -c 'import cryptography' 2>/dev/null || pkg_install python3-cryptography
+  fi
+  if [[ "$TISCORD_ROLE" != edge && "$TISCORD_ROLE" != hybrid ]]; then ensure_swap; fi
   install_docker
   fetch_code
   configure
-  write_livekit_config
+  step "Network plan · $TISCORD_ROLE"
+  if [ "$TISCORD_MODE" = tls ]; then
+    if [[ "$TISCORD_ROLE" != edge && "$TISCORD_ROLE" != hybrid ]]; then info "Web     https://$TISCORD_DOMAIN"; fi
+    info "Media   wss://$LIVEKIT_DOMAIN"
+    info "TLS     TCP 80 (certificate) · TCP $(tls_port) (HTTPS/WSS)"
+  fi
+  if [[ "$TISCORD_ROLE" = edge || "$TISCORD_ROLE" = hybrid ]]; then info "API     $TISCORD_PRIMARY_URL"; fi
+  info "RTC     TCP 7881 · UDP $LIVEKIT_UDP_START–$((LIVEKIT_UDP_START + 100))"
   check_ports
-  open_firewall
+  write_livekit_config
+  if [ "$TISCORD_ROLE" != replica ]; then open_firewall; fi
   install_cli
+  if [ "$TISCORD_ROLE" = replica ]; then
+    cd "$DEPLOY"
+    step "Preparing a fenced standby"
+    prepare_images tiscord web
+    [ "$(timeout 30 docker run --rm --network none --entrypoint tiscord-server "$TISCORD_IMAGE" replica-version)" = tiscord-replica-v1 ] ||
+      die "Use a server build with replica fencing."
+    docker compose up --no-build --no-start --no-deps tiscord
+    python3 "$TISCORD_DIR/scripts/replica.py" agent "$(docker compose ps -aq tiscord)" init
+    docker compose run --rm --no-deps web
+    ok "Standby prepared. API stopped. Provision credentials and run replica.py sync before handoff."
+    return
+  fi
   start_stack
   summary
 }

@@ -33,7 +33,7 @@ const KNOWN_TLDS = new Set([
 ]);
 
 const CANDIDATE_RE =
-  /https?:\/\/[^\s<>"'`،؛؟«»]+|www\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"'`،؛؟«»]*)?|(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"'`،؛؟«»]*)?/g;
+  /(?:https?|tiscord):\/\/[^\s<>"'`،؛؟«»]+|www\.(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"'`،؛؟«»]*)?|(?:[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?\.)+[a-zA-Z]{2,24}(?::\d{1,5})?(?:[/?#][^\s<>"'`،؛؟«»]*)?/g;
 
 const PREV_BLOCK_RE = /[a-zA-Z0-9@._/-]/;
 const SIMPLE_TRAIL_RE = /[.,!?;:'"،؛؟«»]$/;
@@ -85,7 +85,7 @@ export function findLinks(text: string): LinkMatch[] {
     if (!raw) continue;
     const end = start + raw.length;
 
-    const hasScheme = /^https?:\/\//i.test(raw);
+    const hasScheme = /^(?:https?|tiscord):\/\//i.test(raw);
     const hasWww = !hasScheme && /^www\./i.test(raw);
 
     // Avoid matching the local part of an email address (e.g. "first.ir@gmail.com").
@@ -99,7 +99,8 @@ export function findLinks(text: string): LinkMatch[] {
       continue;
     }
 
-    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") continue;
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:" &&
+        !(parsed.protocol === "tiscord:" && parsed.hostname === "join" && parsed.searchParams.has("code"))) continue;
     if (!parsed.hostname) continue;
 
     if (!hasScheme) {
@@ -130,7 +131,7 @@ export function normalizeLinksInText(text: string): string {
   return out;
 }
 
-/** Extract up to `limit` unique normalized http(s) URLs for link previews. */
+/** Extract up to `limit` unique normalized URLs for link previews. */
 export function extractUrls(text: string, limit = 2): string[] {
   const found: string[] = [];
   const seen = new Set<string>();

@@ -367,16 +367,32 @@ export function Segmented({
   "aria-label": string;
   block?: boolean;
 }) {
+  const selectedIndex = items.findIndex(it => it.value === value);
   return (
     <div className={"ui-seg" + (block ? " block" : "")} role="tablist" aria-label={ariaLabel}>
-      {items.map((it) => (
+      {items.map((it, index) => (
         <button
           key={it.value}
           type="button"
           role="tab"
           aria-selected={value === it.value}
+          tabIndex={index === Math.max(0, selectedIndex) ? 0 : -1}
           className={"ui-seg-item" + (value === it.value ? " active" : "")}
           onClick={() => onValueChange(it.value)}
+          onKeyDown={(e) => {
+            if (e.altKey || e.ctrlKey || e.metaKey) return;
+            let next: number;
+            switch (e.key) {
+              case "ArrowLeft": next = (index + items.length - 1) % items.length; break;
+              case "ArrowRight": next = (index + 1) % items.length; break;
+              case "Home": next = 0; break;
+              case "End": next = items.length - 1; break;
+              default: return;
+            }
+            e.preventDefault();
+            e.currentTarget.parentElement?.querySelectorAll("button")[next]?.focus();
+            if (next !== index) onValueChange(items[next].value);
+          }}
         >
           {it.label}
         </button>

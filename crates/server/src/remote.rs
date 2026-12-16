@@ -83,7 +83,7 @@ async fn close_sessions(state: &AppState, rows: Vec<(String, String, String, Str
         for who in [&controller_id, &host_id] {
             state.hub.send(who, "remote.ended", json!({ "id": id })).await;
         }
-        crate::livekit::delete_room(&state.config, &room).await;
+        crate::livekit::delete_room(&state.config.media.default, &room).await;
     }
     Ok(())
 }
@@ -220,7 +220,7 @@ pub async fn end(
     for who in [&s.controller_id, &s.host_id] {
         state.hub.send(who, "remote.ended", json!({ "id": id })).await;
     }
-    crate::livekit::delete_room(&state.config, &s.room).await;
+    crate::livekit::delete_room(&state.config.media.default, &s.room).await;
     Ok(Json(json!({ "id": id, "status": "ended" })))
 }
 
@@ -271,14 +271,14 @@ pub async fn token(
             ..Default::default()
         }
     };
-    let jwt = AccessToken::with_api_key(&state.config.livekit_api_key, &state.config.livekit_api_secret)
+    let jwt = AccessToken::with_api_key(&state.config.media.default.key, &state.config.media.default.secret)
         .with_identity(&me)
         .with_grants(grants)
         .with_ttl(std::time::Duration::from_secs(300))
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(TokenResponse {
-        url: state.config.livekit_url.clone(),
+        url: state.config.media.default.public_url.clone(),
         token: jwt,
         room: s.room,
         role: if is_host { "host" } else { "controller" },

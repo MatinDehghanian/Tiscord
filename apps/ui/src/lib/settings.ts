@@ -2,7 +2,8 @@ import { defaults, type Bindings } from "./keybinds";
 import { defaultPalette, type ThemeFont, type ThemePalette } from "./appearance";
 import { useSyncExternalStore } from "react";
 
-export type NoiseMode = "off" | "standard" | "strong";
+export type NoiseMode = "off" | "standard" | "strong" | "sonora";
+export type AudioEffectMode = "off" | "built-in" | "sonora";
 export type ThemeMode = "dark" | "light" | "custom";
 
 export const alertLabels = {
@@ -26,9 +27,9 @@ export interface Settings {
   outputDeviceId: string;
   inputVolume: number; // 0..200 (%)
   outputVolume: number; // 0..100 (%)
-  noiseSuppression: NoiseMode; // standard = browser DSP, strong = RNNoise
-  echoCancellation: boolean;
-  autoGainControl: boolean;
+  noiseSuppression: NoiseMode;
+  echoCancellation: AudioEffectMode;
+  autoGainControl: AudioEffectMode;
   /** Voice gate: mic is silent below this level. 0 = off. */
   sensitivity: number; // 0..100
   pttEnabled: boolean;
@@ -56,8 +57,8 @@ const DEFAULTS: Settings = {
   inputVolume: 100,
   outputVolume: 100,
   noiseSuppression: "strong",
-  echoCancellation: true,
-  autoGainControl: true,
+  echoCancellation: "built-in",
+  autoGainControl: "built-in",
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",
@@ -87,7 +88,20 @@ function save() {
 window.addEventListener("pagehide", () => { if (pendingSave) save(); });
 
 function safeParse(s: string | null): Partial<Settings> {
-  try { return s ? JSON.parse(s) : {}; } catch { return {}; }
+  try {
+    if (!s) return {};
+    const { autoGainControl, echoCancellation, ...rest } = JSON.parse(s);
+    return {
+      ...rest,
+      autoGainControl: audioEffectMode(autoGainControl) ?? DEFAULTS.autoGainControl,
+      echoCancellation: audioEffectMode(echoCancellation) ?? DEFAULTS.echoCancellation,
+    };
+  } catch { return {}; }
+}
+
+function audioEffectMode(value: unknown): AudioEffectMode | undefined {
+  if (typeof value === "boolean") return value ? "built-in" : "off";
+  if (value === "off" || value === "built-in" || value === "sonora") return value;
 }
 
 export const getSettings = () => current;
