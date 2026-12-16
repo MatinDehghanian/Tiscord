@@ -313,6 +313,7 @@ pub struct Channel {
     pub(crate) bitrate: i64,
     pub(crate) slowmode_secs: i64,
     pub(crate) has_password: bool,
+    pub(crate) is_private: bool,
 }
 
 #[derive(sqlx::FromRow)]
@@ -327,6 +328,7 @@ struct ChannelRow {
     bitrate: i64,
     slowmode_secs: i64,
     password_hash: Option<String>,
+    everyone_deny: i64,
 }
 
 impl ChannelRow {
@@ -342,6 +344,7 @@ impl ChannelRow {
             bitrate: self.bitrate,
             slowmode_secs: self.slowmode_secs,
             has_password: self.password_hash.is_some(),
+            is_private: self.everyone_deny & crate::roles::PERM_VIEW_CHANNEL != 0,
         }
     }
 }
@@ -766,7 +769,9 @@ pub async fn join_guild(
 
 pub(crate) async fn load_guild_channels(s: &AppState, guild_id: &str) -> ApiResult<Vec<Channel>> {
     let rows: Vec<ChannelRow> = sqlx::query_as(
-        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash,
+                COALESCE((SELECT o.deny_perms FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+                          WHERE o.channel_id = channels.id AND r.is_default = 1), 0) AS everyone_deny
          FROM channels WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
     )
     .bind(guild_id)
@@ -813,6 +818,36 @@ pub async fn create_channel(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
     Json(b): Json<NewChannel>,
+) -> ApiResult<Json<Channel>> {
+    create_channel_inner(s, me, guild, b, None).await
+}
+
+#[derive(Deserialize)]
+pub struct PrivateChannel {
+    #[serde(flatten)]
+    channel: NewChannel,
+    #[serde(default)]
+    role_ids: Vec<String>,
+    #[serde(default)]
+    user_ids: Vec<String>,
+}
+
+// A separate route prevents older servers from silently creating a public channel.
+pub async fn create_private_channel(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+    Json(b): Json<PrivateChannel>,
+) -> ApiResult<Json<Channel>> {
+    if !b.user_ids.is_empty() && !can_list_members(&s, &guild, &me).await? {
+        return Err(ApiError::Forbidden("member list is hidden"));
+    }
+    create_channel_inner(s, me, guild, b.channel, Some((b.role_ids, b.user_ids))).await
+}
+
+async fn create_channel_inner(
+    s: AppState, me: String, guild: String, b: NewChannel,
+    audience: Option<(Vec<String>, Vec<String>)>,
 ) -> ApiResult<Json<Channel>> {
     s.action_limiter.check_create(&me)?;
     let exists: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM guilds WHERE id = ?")
@@ -877,6 +912,7 @@ pub async fn create_channel(
     .unwrap_or(0);
 
     let id = new_id();
+    let mut tx = s.db.begin().await?;
     sqlx::query(
         "INSERT INTO channels (id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash, created_at)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -892,8 +928,41 @@ pub async fn create_channel(
     .bind(slowmode_secs)
     .bind(&password_hash)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    let is_private = audience.is_some();
+    if let Some((mut roles, mut users)) = audience {
+        roles.sort_unstable();
+        roles.dedup();
+        let view = crate::roles::PERM_VIEW_CHANNEL;
+        let everyone: String = sqlx::query_scalar(
+            "SELECT id FROM guild_roles WHERE guild_id = ? AND is_default = 1",
+        ).bind(&guild).fetch_one(&mut *tx).await?;
+        sqlx::query("INSERT INTO channel_overrides (channel_id, role_id, allow_perms, deny_perms) VALUES (?, ?, 0, ?)")
+            .bind(&id).bind(everyone).bind(view).execute(&mut *tx).await?;
+        for role in roles {
+            let result = sqlx::query(
+                "INSERT INTO channel_overrides (channel_id, role_id, allow_perms, deny_perms)
+                 SELECT ?, id, ?, 0 FROM guild_roles WHERE guild_id = ? AND id = ? AND is_default = 0",
+            ).bind(&id).bind(view).bind(&guild).bind(role).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(ApiError::BadRequest("invalid private channel role"));
+            }
+        }
+        users.push(me.clone());
+        users.sort_unstable();
+        users.dedup();
+        for user in users {
+            let result = sqlx::query(
+                "INSERT INTO channel_member_overrides (channel_id, guild_id, user_id, allow_perms, deny_perms)
+                 SELECT ?, guild_id, user_id, ?, 0 FROM guild_members WHERE guild_id = ? AND user_id = ?",
+            ).bind(&id).bind(view).bind(&guild).bind(user).execute(&mut *tx).await?;
+            if result.rows_affected() != 1 {
+                return Err(ApiError::BadRequest("invalid private channel member"));
+            }
+        }
+    }
+    tx.commit().await?;
     let ch = Channel {
         id: id.clone(),
         guild_id: guild.clone(),
@@ -905,6 +974,7 @@ pub async fn create_channel(
         bitrate,
         slowmode_secs,
         has_password: password_hash.is_some(),
+        is_private,
     };
     crate::roles::log_audit(&s, &guild, &me, "channel.created", Some(&id), &ch.name).await;
     crate::roles::broadcast_channel_viewers(&s, &guild, &id, "guild.channel_created", &ch).await;
@@ -932,8 +1002,12 @@ pub async fn update_channel(
     Json(b): Json<ChannelUpdateBody>,
 ) -> ApiResult<Json<Channel>> {
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    crate::roles::require_channel_perm(&s, &guild, &cid, &me,
+        crate::roles::PERM_VIEW_CHANNEL, "cannot view this channel").await?;
     let existing: ChannelRow = sqlx::query_as(
-        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash,
+                COALESCE((SELECT o.deny_perms FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+                          WHERE o.channel_id = channels.id AND r.is_default = 1), 0) AS everyone_deny
          FROM channels WHERE id = ? AND guild_id = ?",
     )
     .bind(&cid)
@@ -1035,6 +1109,7 @@ pub async fn update_channel(
         bitrate,
         slowmode_secs,
         has_password: password_hash.is_some(),
+        is_private: existing.everyone_deny & crate::roles::PERM_VIEW_CHANNEL != 0,
     };
     crate::roles::log_audit(&s, &guild, &me, "channel.updated", Some(&cid), &ch.name).await;
     crate::roles::broadcast_channel_viewers(&s, &guild, &cid, "guild.channel_updated", &ch).await;
@@ -1047,6 +1122,8 @@ pub async fn delete_channel(
     Path((guild, cid)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    crate::roles::require_channel_perm(&s, &guild, &cid, &me,
+        crate::roles::PERM_VIEW_CHANNEL, "cannot view this channel").await?;
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT name FROM channels WHERE id = ? AND guild_id = ?")
             .bind(&cid)
@@ -1089,6 +1166,10 @@ pub async fn reorder_channels(
     crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
     if b.items.is_empty() || b.items.len() > 250 {
         return Err(ApiError::BadRequest("invalid channel reorder payload"));
+    }
+    for item in &b.items {
+        crate::roles::require_channel_perm(&s, &guild, &item.id, &me,
+            crate::roles::PERM_VIEW_CHANNEL, "cannot move a hidden channel").await?;
     }
     let mut tx = s.db.begin().await?;
     for item in &b.items {
@@ -1474,16 +1555,17 @@ pub async fn voice_snapshot(
 
 async fn channel_row_info(s: &AppState, channel: &str, user: &str) -> ApiResult<ChannelRow> {
     let c: ChannelRow = sqlx::query_as(
-        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash
+        "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash,
+                COALESCE((SELECT o.deny_perms FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+                          WHERE o.channel_id = channels.id AND r.is_default = 1), 0) AS everyone_deny
          FROM channels WHERE id = ?",
     )
     .bind(channel)
     .fetch_optional(&s.db)
     .await?
     .ok_or(ApiError::NotFound)?;
-    if !is_member(s, &c.guild_id, user).await? {
-        return Err(ApiError::Forbidden("not a member"));
-    }
+    crate::roles::require_channel_perm(s, &c.guild_id, channel, user,
+        crate::roles::PERM_VIEW_CHANNEL, "cannot view this channel").await?;
     Ok(c)
 }
 

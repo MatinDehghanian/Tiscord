@@ -231,7 +231,7 @@ pub async fn require_perm(s: &AppState, guild_id: &str, user_id: &str, perm: i64
 }
 
 /// Computes effective permissions inside a specific channel, applying per-channel
-/// `@everyone` and custom role allow/deny overrides on top of guild role permissions.
+/// `@everyone` then role and individual allow/deny overrides on top of guild role permissions.
 pub async fn effective_channel_permissions(
     s: &AppState,
     guild_id: &str,
@@ -245,44 +245,31 @@ pub async fn effective_channel_permissions(
         return Ok(Some(PERM_ALL));
     }
 
-    let mut mask = base;
-
-    // 1. Apply @everyone override first (if any).
-    let everyone_ov: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT o.allow_perms, o.deny_perms
-         FROM channel_overrides o
-         JOIN guild_roles r ON r.id = o.role_id
-         WHERE o.channel_id = ? AND r.guild_id = ? AND r.is_default = 1
-         LIMIT 1",
-    )
-    .bind(channel_id)
-    .bind(guild_id)
-    .fetch_optional(&s.db)
-    .await?;
-    if let Some((allow, deny)) = everyone_ov {
-        mask = (mask & !deny) | allow;
-    }
-
-    // 2. Apply union of member's custom role overrides (allow beats deny within role tier).
-    let role_ovs: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT o.allow_perms, o.deny_perms
-         FROM channel_overrides o
-         JOIN member_roles mr ON mr.role_id = o.role_id
-         WHERE o.channel_id = ? AND mr.guild_id = ? AND mr.user_id = ?",
+    // Resolve all three tiers in one read. Within a tier, allow wins over deny.
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN r.is_default = 1 THEN 0 ELSE 1 END, o.allow_perms, o.deny_perms
+         FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+         WHERE o.channel_id = ?1 AND r.guild_id = ?2 AND (r.is_default = 1 OR EXISTS (
+             SELECT 1 FROM member_roles mr WHERE mr.guild_id = ?2 AND mr.user_id = ?3 AND mr.role_id = r.id
+         ))
+         UNION ALL
+         SELECT 2, allow_perms, deny_perms FROM channel_member_overrides
+         WHERE channel_id = ?1 AND guild_id = ?2 AND user_id = ?3",
     )
     .bind(channel_id)
     .bind(guild_id)
     .bind(user_id)
     .fetch_all(&s.db)
     .await?;
-    let mut allow_union = 0i64;
-    let mut deny_union = 0i64;
-    for (a, d) in role_ovs {
-        allow_union |= a;
-        deny_union |= d;
+    let mut tiers = [(0i64, 0i64); 3];
+    for (tier, allow, deny) in rows {
+        tiers[tier as usize].0 |= allow;
+        tiers[tier as usize].1 |= deny;
     }
-    mask = (mask & !deny_union) | allow_union;
-
+    let mut mask = base;
+    for (allow, deny) in tiers {
+        mask = (mask & !deny) | allow;
+    }
     Ok(Some(mask))
 }
 
@@ -297,7 +284,7 @@ pub async fn require_channel_perm(
     let perms = effective_channel_permissions(s, guild_id, channel_id, user_id)
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
-    if !has_perm(perms, perm) {
+    if !has_perm(perms, perm | PERM_VIEW_CHANNEL) {
         return Err(ApiError::Forbidden(msg));
     }
     Ok(perms)
@@ -463,7 +450,7 @@ pub(crate) async fn broadcast_channel_viewers<T: Serialize>(
     }
 }
 
-pub(crate) type VisibilitySnapshot = HashMap<String, std::collections::HashSet<String>>;
+pub(crate) type VisibilitySnapshot = HashMap<String, HashMap<String, i64>>;
 
 pub(crate) async fn snapshot_connected_visibility(
     s: &AppState,
@@ -506,15 +493,15 @@ pub(crate) async fn snapshot_connected_visibility(
     };
 
     for uid in targets {
-        let mut vis = std::collections::HashSet::new();
+        let mut vis = HashMap::new();
         for (cid,) in &channel_ids {
-            if effective_channel_permissions(s, guild_id, cid, &uid)
+            if let Some(perms) = effective_channel_permissions(s, guild_id, cid, &uid)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
+                .filter(|p| has_perm(*p, PERM_VIEW_CHANNEL))
             {
-                vis.insert(cid.clone());
+                vis.insert(cid.clone(), perms);
             }
         }
         snap.insert(uid, vis);
@@ -537,25 +524,30 @@ pub(crate) async fn apply_visibility_diffs(
         if !s.hub.is_connected(&uid).await {
             continue;
         }
-        let mut new_set = std::collections::HashSet::new();
+        let mut new_set = HashMap::new();
         for ch in &channels {
-            let can_view = effective_channel_permissions(s, guild_id, &ch.id, &uid)
+            let perms = effective_channel_permissions(s, guild_id, &ch.id, &uid)
                 .await
                 .ok()
                 .flatten()
-                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL));
-            if can_view {
-                new_set.insert(ch.id.clone());
-                if !old_set.contains(&ch.id) {
+                .unwrap_or(0);
+            if has_perm(perms, PERM_VIEW_CHANNEL) {
+                new_set.insert(ch.id.clone(), perms);
+                if !old_set.contains_key(&ch.id) {
                     s.hub.send(&uid, "guild.channel_created", ch).await;
                 }
             }
         }
-        for old_cid in old_set {
-            if !new_set.contains(&old_cid) {
+        for (old_cid, old) in old_set {
+            if !new_set.contains_key(&old_cid) {
                 s.hub
                     .send(&uid, "guild.channel_deleted", json!({ "guild_id": guild_id, "id": old_cid }))
                     .await;
+            }
+            // Existing media tokens retain their grants. End a session that lost access.
+            let current = new_set.get(&old_cid).copied().unwrap_or(0);
+            let lost = old & !current;
+            if lost & (PERM_VIEW_CHANNEL | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK) != 0 {
                 if let Some(vs) = s.hub.voice_get(&uid).await
                     && vs.guild_id == guild_id
                     && vs.channel_id == old_cid

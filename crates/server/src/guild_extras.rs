@@ -13,7 +13,7 @@ use crate::{
     error::{ApiError, ApiResult},
     new_id, now,
     roles::{
-        PERM_ADMINISTRATOR, PERM_ALL, PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_KICK_MEMBERS,
+        PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_KICK_MEMBERS,
         PERM_MANAGE_CHANNELS, PERM_MANAGE_ROLES, PERM_MANAGE_SERVER, PERM_VIEW_AUDIT_LOG,
         broadcast_guild_event, can_act_on, effective_permissions, has_perm, log_audit, require_perm,
     },
@@ -210,9 +210,24 @@ pub async fn reorder_categories(
 #[derive(Serialize, sqlx::FromRow)]
 pub struct ChannelOverrideOut {
     pub channel_id: String,
-    pub role_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub user_id: Option<String>,
     pub allow_perms: i64,
     pub deny_perms: i64,
+}
+
+async fn check_channel_editor(s: &AppState, guild: &str, channel: &str, me: &str) -> ApiResult<String> {
+    let perms = effective_permissions(s, guild, me).await?.unwrap_or(0);
+    if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
+        return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
+    }
+    let name = sqlx::query_scalar("SELECT name FROM channels WHERE id = ? AND guild_id = ?")
+        .bind(channel).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+    crate::roles::require_channel_perm(s, guild, channel, me, crate::roles::PERM_VIEW_CHANNEL,
+        "cannot manage a hidden channel").await?;
+    Ok(name)
 }
 
 pub async fn list_overrides(
@@ -220,122 +235,128 @@ pub async fn list_overrides(
     AuthUser(me): AuthUser,
     Path((guild, channel_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Vec<ChannelOverrideOut>>> {
-    let perms = effective_permissions(&s, &guild, &me)
-        .await?
-        .ok_or(ApiError::Forbidden("not a member"))?;
-    if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
-        return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
-    }
-    let ch: Option<(i64,)> = sqlx::query_as("SELECT 1 FROM channels WHERE id = ? AND guild_id = ?")
-        .bind(&channel_id)
-        .bind(&guild)
-        .fetch_optional(&s.db)
-        .await?;
-    if ch.is_none() {
-        return Err(ApiError::NotFound);
-    }
-    let rows: Vec<ChannelOverrideOut> = sqlx::query_as(
-        "SELECT channel_id, role_id, allow_perms, deny_perms FROM channel_overrides WHERE channel_id = ?",
+    check_channel_editor(&s, &guild, &channel_id, &me).await?;
+    let full = crate::api::can_list_members(&s, &guild, &me).await?;
+    let rows = sqlx::query_as(
+        "SELECT channel_id, role_id, NULL AS user_id, allow_perms, deny_perms
+         FROM channel_overrides WHERE channel_id = ?1
+         UNION ALL
+         SELECT channel_id, NULL, user_id, allow_perms, deny_perms
+         FROM channel_member_overrides WHERE channel_id = ?1 AND ?2",
     )
     .bind(&channel_id)
+    .bind(full)
     .fetch_all(&s.db)
     .await?;
     Ok(Json(rows))
 }
 
-#[derive(Deserialize)]
+#[derive(Default, Deserialize)]
 pub struct OverrideBody {
     allow_perms: i64,
     deny_perms: i64,
 }
 
+enum OverrideTarget {
+    Member(String),
+    Role(String),
+}
+
+async fn write_override(
+    s: &AppState, me: &str, guild: &str, channel_id: String, target: OverrideTarget, b: OverrideBody,
+) -> ApiResult<ChannelOverrideOut> {
+    use crate::roles::*;
+    let name = check_channel_editor(s, guild, &channel_id, me).await?;
+    let allowed = PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES | PERM_MANAGE_MESSAGES | PERM_ATTACH_FILES
+        | PERM_ADD_REACTIONS | PERM_CREATE_THREADS | PERM_MENTION_EVERYONE | PERM_MANAGE_WEBHOOKS
+        | PERM_MASQUERADE | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK | PERM_USE_SOUNDBOARD | PERM_PRIORITY_SPEAKER;
+    let allow = b.allow_perms;
+    let deny = b.deny_perms;
+    if (allow | deny) & !allowed != 0 || allow & deny != 0 {
+        return Err(ApiError::BadRequest("invalid channel permission masks"));
+    }
+    let clear = allow == 0 && deny == 0;
+    let (role_id, user_id, label) = match target {
+        OverrideTarget::Member(id) => {
+            if !crate::api::can_list_members(s, guild, me).await? {
+                return Err(ApiError::Forbidden("member list is hidden"));
+            }
+            if effective_permissions(s, guild, &id).await?.is_none() {
+                return Err(ApiError::NotFound);
+            }
+            (None, Some(id.clone()), format!("member {id}"))
+        }
+        OverrideTarget::Role(id) => {
+            let role = sqlx::query_scalar("SELECT name FROM guild_roles WHERE id = ? AND guild_id = ?")
+                .bind(&id).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+            (Some(id), None, role)
+        }
+    };
+    let before = snapshot_connected_visibility(s, guild, user_id.as_deref()).await;
+    if let Some(user) = &user_id {
+        if clear {
+            sqlx::query("DELETE FROM channel_member_overrides WHERE channel_id = ? AND user_id = ?")
+                .bind(&channel_id).bind(user).execute(&s.db).await?;
+        } else {
+            sqlx::query(
+                "INSERT INTO channel_member_overrides (channel_id,guild_id,user_id,allow_perms,deny_perms)
+                 VALUES (?1,?2,?3,?4,?5) ON CONFLICT(channel_id,user_id)
+                 DO UPDATE SET allow_perms = ?4, deny_perms = ?5",
+            ).bind(&channel_id).bind(guild).bind(user).bind(allow).bind(deny).execute(&s.db).await?;
+        }
+    } else if clear {
+        sqlx::query("DELETE FROM channel_overrides WHERE channel_id = ? AND role_id = ?")
+            .bind(&channel_id).bind(&role_id).execute(&s.db).await?;
+    } else {
+        sqlx::query(
+            "INSERT INTO channel_overrides (channel_id,role_id,allow_perms,deny_perms)
+             VALUES (?1,?2,?3,?4) ON CONFLICT(channel_id,role_id)
+             DO UPDATE SET allow_perms = ?3, deny_perms = ?4",
+        ).bind(&channel_id).bind(&role_id).bind(allow).bind(deny).execute(&s.db).await?;
+    }
+    apply_visibility_diffs(s, guild, before).await;
+    log_audit(s, guild, me, "channel.override_updated", Some(&channel_id), &format!("#{name} / {label}")).await;
+    if let Some(user) = &user_id {
+        s.hub.send(user, "guild.roles_updated", json!({ "guild_id": guild })).await;
+    } else {
+        broadcast_guild_event(s, guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    }
+    Ok(ChannelOverrideOut { channel_id, role_id, user_id, allow_perms: allow, deny_perms: deny })
+}
+
 pub async fn set_override(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
-    Path((guild, channel_id, role_id)): Path<(String, String, String)>,
-    Json(b): Json<OverrideBody>,
+    Path((guild, channel, id)): Path<(String, String, String)>,
+    Json(body): Json<OverrideBody>,
 ) -> ApiResult<Json<ChannelOverrideOut>> {
-    let perms = effective_permissions(&s, &guild, &me)
-        .await?
-        .ok_or(ApiError::Forbidden("not a member"))?;
-    if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
-        return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
-    }
-    let ch: Option<(String,)> = sqlx::query_as("SELECT name FROM channels WHERE id = ? AND guild_id = ?")
-        .bind(&channel_id)
-        .bind(&guild)
-        .fetch_optional(&s.db)
-        .await?;
-    let (ch_name,) = ch.ok_or(ApiError::NotFound)?;
-    let role: Option<(String,)> = sqlx::query_as("SELECT name FROM guild_roles WHERE id = ? AND guild_id = ?")
-        .bind(&role_id)
-        .bind(&guild)
-        .fetch_optional(&s.db)
-        .await?;
-    let (role_name,) = role.ok_or(ApiError::NotFound)?;
-
-    let before_vis = crate::roles::snapshot_connected_visibility(&s, &guild, None).await;
-    let allow = b.allow_perms & PERM_ALL;
-    let deny = (b.deny_perms & PERM_ALL) & !allow;
-    if allow == 0 && deny == 0 {
-        sqlx::query("DELETE FROM channel_overrides WHERE channel_id = ? AND role_id = ?")
-            .bind(&channel_id)
-            .bind(&role_id)
-            .execute(&s.db)
-            .await?;
-    } else {
-        sqlx::query(
-            "INSERT INTO channel_overrides (channel_id, role_id, allow_perms, deny_perms)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(channel_id, role_id) DO UPDATE SET allow_perms = ?3, deny_perms = ?4",
-        )
-        .bind(&channel_id)
-        .bind(&role_id)
-        .bind(allow)
-        .bind(deny)
-        .execute(&s.db)
-        .await?;
-    }
-    crate::roles::apply_visibility_diffs(&s, &guild, before_vis).await;
-
-    log_audit(
-        &s,
-        &guild,
-        &me,
-        "channel.override_updated",
-        Some(&channel_id),
-        &format!("#{ch_name} / {role_name}"),
-    )
-    .await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
-    Ok(Json(ChannelOverrideOut { channel_id, role_id, allow_perms: allow, deny_perms: deny }))
+    write_override(&s, &me, &guild, channel, OverrideTarget::Role(id), body).await.map(Json)
 }
 
 pub async fn delete_override(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
-    Path((guild, channel_id, role_id)): Path<(String, String, String)>,
+    Path((guild, channel, id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let perms = effective_permissions(&s, &guild, &me)
-        .await?
-        .ok_or(ApiError::Forbidden("not a member"))?;
-    if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
-        return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
-    }
-    let before_vis = crate::roles::snapshot_connected_visibility(&s, &guild, None).await;
-    sqlx::query(
-        "DELETE FROM channel_overrides
-         WHERE channel_id = ? AND role_id = ?
-           AND EXISTS (SELECT 1 FROM channels WHERE id = ? AND guild_id = ?)",
-    )
-    .bind(&channel_id)
-    .bind(&role_id)
-    .bind(&channel_id)
-    .bind(&guild)
-    .execute(&s.db)
-    .await?;
-    crate::roles::apply_visibility_diffs(&s, &guild, before_vis).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    write_override(&s, &me, &guild, channel, OverrideTarget::Role(id), OverrideBody::default()).await?;
+    Ok(Json(json!({ "deleted": true })))
+}
+
+pub async fn set_member_override(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path((guild, channel, id)): Path<(String, String, String)>,
+    Json(body): Json<OverrideBody>,
+) -> ApiResult<Json<ChannelOverrideOut>> {
+    write_override(&s, &me, &guild, channel, OverrideTarget::Member(id), body).await.map(Json)
+}
+
+pub async fn delete_member_override(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path((guild, channel, id)): Path<(String, String, String)>,
+) -> ApiResult<Json<Value>> {
+    write_override(&s, &me, &guild, channel, OverrideTarget::Member(id), OverrideBody::default()).await?;
     Ok(Json(json!({ "deleted": true })))
 }
 

@@ -168,6 +168,9 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/categories/reorder", put(guild_extras::reorder_categories))
         .route("/api/guilds/{id}/categories/{cat}", patch(guild_extras::update_category).delete(guild_extras::delete_category))
         .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
+        .route("/api/guilds/{id}/private-channels", post(api::create_private_channel))
+        .route("/api/guilds/{id}/channels/{cid}/member-overrides/{uid}",
+            put(guild_extras::set_member_override).delete(guild_extras::delete_member_override))
         .route("/api/guilds/{id}/channels/reorder", put(api::reorder_channels))
         .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
         .route("/api/guilds/{id}/channels/{cid}/overrides", get(guild_extras::list_overrides))
@@ -1066,6 +1069,69 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let req_gone = Request::builder().method("GET").uri(format!("/api/users/{ida}/avatar")).body(Body::empty()).unwrap();
         assert_eq!(app.clone().oneshot(req_gone).await.unwrap().status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn private_channels_and_member_overrides() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (owner, _) = register(&app, "private_owner").await;
+        let (alice, aid) = register(&app, "private_alice").await;
+        let (bob, bid) = register(&app, "private_bob").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&owner), json!({"name":"Access"})).await;
+        let guild = g["id"].as_str().unwrap();
+        let base = format!("/api/guilds/{guild}");
+        let create = format!("{base}/private-channels");
+        let join = json!({"code":g["invite_code"]});
+        for token in [&alice, &bob] {
+            call(&app, "POST", "/api/guilds/join", Some(token), join.clone()).await;
+        }
+        let (_, role) = call(&app, "POST", &format!("{base}/roles"), Some(&owner),
+            json!({"name":"Team", "color":"#5865f2", "permissions":0})).await;
+        let team = role["id"].as_str().unwrap();
+        assert_eq!(call(&app, "PUT", &format!("{base}/members/{aid}/roles"), Some(&owner),
+            json!({"role_ids":[team]})).await.0, StatusCode::OK);
+        let invalid = json!({"name":"rollback","kind":"voice","user_ids":[aid,"not-a-member"]});
+        assert_eq!(call(&app, "POST", &create, Some(&owner), invalid).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call(&app, "GET", &format!("{base}/channels"), Some(&owner), Value::Null).await;
+        assert!(!list.as_array().unwrap().iter().any(|c| c["name"] == "rollback"));
+        let mut ws = state.hub.register(&bid).await;
+        let req = json!({"name":"private","kind":"text","role_ids":[team]});
+        assert_eq!(call(&app, "POST", &create, Some(&alice), req.clone()).await.0, StatusCode::FORBIDDEN);
+        let (status, channel) = call(&app, "POST", &create, Some(&owner), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = channel["id"].as_str().unwrap();
+        assert_eq!(channel["is_private"], true);
+        assert!(ws.try_recv().is_err(), "creation must not be announced to outsiders");
+        let messages = format!("/api/channels/{id}/messages");
+        let target = |uid: &str| format!("{base}/channels/{id}/member-overrides/{uid}");
+        let send = json!({"content":"test"});
+        assert_eq!(call(&app, "POST", &messages, Some(&alice), send.clone()).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &messages, Some(&bob), send.clone()).await.0, StatusCode::FORBIDDEN);
+        let view = roles::PERM_VIEW_CHANNEL;
+        let read_only = json!({"allow_perms":view, "deny_perms":roles::PERM_SEND_MESSAGES});
+        assert_eq!(call(&app, "PUT", &target(&bid), Some(&bob), read_only.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", &target(&bid), Some(&owner), read_only).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&bob), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &messages, Some(&bob), send).await.0, StatusCode::FORBIDDEN);
+        let hide = json!({"allow_perms":0,"deny_perms":view});
+        assert_eq!(call(&app, "PUT", &target(&aid), Some(&owner), hide).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&alice), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "DELETE", &target(&aid), Some(&owner), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&alice), Value::Null).await.0, StatusCode::OK);
+        let (_, vc) = call(&app, "POST", &create, Some(&owner),
+            json!({"name":"private-call","kind":"voice","user_ids":[bid]})).await;
+        let vc_id = vc["id"].as_str().unwrap();
+        let token = format!("/api/channels/{vc_id}/voice-token");
+        assert_eq!(call(&app, "POST", &token, Some(&alice), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &token, Some(&bob), Value::Null).await.0, StatusCode::OK);
+        let voice_access = format!("{base}/channels/{vc_id}/member-overrides/{bid}");
+        let no_join = json!({"allow_perms":view, "deny_perms":roles::PERM_VOICE_CONNECT});
+        assert_eq!(call(&app, "PUT", &voice_access, Some(&owner), no_join).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &token, Some(&bob), Value::Null).await.0, StatusCode::FORBIDDEN);
+        call(&app, "POST", &format!("{base}/leave"), Some(&bob), Value::Null).await;
+        call(&app, "POST", "/api/guilds/join", Some(&bob), join).await;
+        assert_eq!(call(&app, "GET", &messages, Some(&bob), Value::Null).await.0, StatusCode::FORBIDDEN);
     }
 
     #[tokio::test]
