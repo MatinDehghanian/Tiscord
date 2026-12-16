@@ -4243,3 +4243,19 @@ body.sorting .chan-acts { display: none; }
   .hy-room { width: 100vw; height: var(--app-viewport-height, 100dvh); padding: 12px; border-radius: 0; }
   .hy-room form { gap: 4px; }
 }
+
+/* Channel access */
+.access-picker { display: grid; gap: 8px; min-width: 0; grid-template-columns: minmax(0, 1fr); }
+.access-picker .ov-role-strip { max-height: 78px; overflow: auto; }
+.access-picker .ov-role-chip { overflow-wrap: anywhere; }
+.access-results { max-height: min(185px, 26vh); overflow: auto; border: 1px solid var(--border); background: var(--bg-input); border-radius: 10px; padding: 5px; }
+.access-row { display: flex; width: 100%; gap: 9px; align-items: center; border: 0; border-radius: 6px; background: transparent; padding: 7px 10px; color: var(--txt); cursor: pointer; font: inherit; text-align: start; }
+.access-row > span:not(.avatar) { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.access-row small { color: var(--mut); margin-inline-start: auto; }
+.access-row:hover { background: var(--bg-hover); }
+.access-row[aria-pressed=true] { background: var(--acc-soft); }
+.access-row:disabled { cursor: default; }
+.access-privacy .set-title, .access-bar { display: flex; align-items: center; gap: 8px; }
+.access-privacy.perm-group { flex-direction: row; align-items: center; }
+.access-bar { position: sticky; top: 0; z-index: 1; padding: 10px 0; background: var(--bg-main); }
+.access-bar strong { flex: 1; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }

@@ -389,10 +389,12 @@ export interface Channel {
   bitrate?: number;
   slowmode_secs?: number;
   has_password?: boolean;
+  is_private?: boolean;
 }
 export interface ChannelOverride {
   channel_id: string;
-  role_id: string;
+  role_id?: string;
+  user_id?: string;
   allow_perms: number;
   deny_perms: number;
 }

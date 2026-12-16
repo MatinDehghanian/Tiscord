@@ -103,6 +103,7 @@ import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar, GuildAvatars } from "./Avatar";
 import { CallLayer } from "./CallLayer";
+import { AccessPicker, type Target } from "./ChannelAccess";
 import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
 import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMessage, UploadLimit } from "./ChatView";
@@ -900,6 +901,7 @@ export function Shell({
       on("guild.channel_deleted", (d: { guild_id: string; id: string }) => {
         if (d.guild_id === guildId) {
           setChannels((prev) => prev.filter((x) => x.id !== d.id));
+          setEditingChannel(prev => prev?.id === d.id ? null : prev);
           if (v.channel?.id === d.id) void voice.leave();
         }
       }),
@@ -2247,7 +2249,7 @@ export function Shell({
         }
       >
         <button type="button" className="chan-btn" onClick={() => openText(c)}>
-          <Hash size={16} strokeWidth={1.8} />
+          {c.is_private ? <Lock size={15} aria-label="Private channel"/> : <Hash size={16} strokeWidth={1.8} />}
           <span className="nav-label">{c.name}</span>
           {(mentionChannels[c.id] ?? 0) > 0 ? (
             <span className="badge" title={`${mentionChannels[c.id]} mention(s)`}>
@@ -2411,7 +2413,7 @@ export function Shell({
             className="chan-btn"
             onClick={() => (here ? (setGuildView("voice"), setMobileNav(false)) : openVoice(c))}
           >
-            {c.has_password ? <Lock size={14} strokeWidth={2} /> : <Volume2 size={16} strokeWidth={1.8} />}
+            {c.is_private || c.has_password ? <Lock size={14} aria-label={c.is_private ? "Private channel" : "Password required"} /> : <Volume2 size={16} strokeWidth={1.8} />}
             <span className="nav-label">{c.name}</span>
             {isAfk && <span className="chan-mini-tag">AFK</span>}
             {c.user_limit && c.user_limit > 0 ? (
@@ -3931,6 +3933,10 @@ export function Shell({
         voiceEpochCode={v.e2eeActive ? v.e2eeCode : null}
       />
       <ChannelDialog
+        roles={roles}
+        members={canListMembers ? members : []}
+        selfId={user.id}
+        supportsPrivate={!!activeNode?.capabilities.includes("channel-members-v1")}
         open={dialog === "channel"}
         guild={guild}
         categories={categories}
@@ -4016,7 +4022,8 @@ export function Shell({
         onClose={() => setBanTarget(null)}
       />
       <ChannelSettingsModal
-        channel={editingChannel}
+        channel={editingChannel?.guild_id === guild?.id && canManageChannels ? editingChannel : null}
+        members={canListMembers && activeNode?.capabilities.includes("channel-members-v1") ? members : []}
         guild={guild}
         categories={categories}
         roles={roles}
@@ -4818,7 +4825,7 @@ function GuildDialog({
 }
 
 function ChannelDialog({
-  open,
+  open, roles, members, selfId, supportsPrivate,
   guild,
   categories,
   defaultKind,
@@ -4827,6 +4834,10 @@ function ChannelDialog({
   onDone,
 }: {
   open: boolean;
+  roles: GuildRole[];
+  members: Member[];
+  selfId: string;
+  supportsPrivate: boolean;
   guild: Guild | null;
   categories: ChannelCategory[];
   defaultKind: "text" | "voice";
@@ -4834,6 +4845,8 @@ function ChannelDialog({
   onClose: () => void;
   onDone: () => void;
 }) {
+  const [privateChannel, setPrivateChannel] = useState(false);
+  const [access, setAccess] = useState<Target[]>([]);
   const [name, setName] = useState("");
   const [kind, setKind] = useState<string>(defaultKind);
   const [catId, setCatId] = useState<string>(defaultCategoryId);
@@ -4841,16 +4854,21 @@ function ChannelDialog({
 
   useEffect(() => {
     if (open) {
+      setPrivateChannel(false);
+      setAccess([]);
       setKind(defaultKind);
       setCatId(defaultCategoryId);
     }
-  }, [defaultCategoryId, defaultKind, open]);
+  }, [defaultCategoryId, defaultKind, open, guild?.id]);
 
   async function create() {
-    if (!guild || !name.trim()) return;
+    if (!guild || !name.trim() || busy || (privateChannel && !supportsPrivate)) return;
     setBusy(true);
     try {
-      await api(`/guilds/${guild.id}/channels`, "POST", {
+      const route = privateChannel ? "private-channels" : "channels";
+      await api(`/guilds/${guild.id}/${route}`, "POST", {
+        role_ids: privateChannel ? access.filter(t => t.type === "role").map(t => t.id) : undefined,
+        user_ids: privateChannel ? access.filter(t => t.type === "member").map(t => t.id) : undefined,
         name: name.trim(),
         kind,
         category_id: catId || undefined,
@@ -4865,7 +4883,7 @@ function ChannelDialog({
   }
 
   return (
-    <Modal open={open} onClose={onClose} title="Create Channel" size="sm">
+    <Modal open={open} onClose={onClose} title="Create Channel" size="md">
       <form className="modal-stack" onSubmit={(e) => { e.preventDefault(); void create(); }}>
         <Segmented
           block
@@ -4892,6 +4910,18 @@ function ChannelDialog({
             />
           </div>
         )}
+        {supportsPrivate && <div className="set-toggle access-privacy">
+          <div>
+            <div className="set-title"><Lock size={15}/> Private Channel</div>
+            <div className="set-hint">Only you, administrators and the roles or members you select can see this channel.</div>
+          </div>
+          <Switch aria-label="Private Channel" disabled={busy} checked={privateChannel} onCheckedChange={setPrivateChannel}/>
+        </div>}
+        {privateChannel && <AccessPicker roles={roles} members={members.filter(m => m.id !== selfId)}
+          selected={access} disabled={busy} onPick={t => setAccess(prev => {
+            const rest = prev.filter(item => item.id !== t.id || item.type !== t.type);
+            return rest.length === prev.length ? [...prev, t] : rest;
+          })}/>}
         <Button type="submit" variant="primary" loading={busy} disabled={!name.trim()} block>Create Channel</Button>
       </form>
     </Modal>

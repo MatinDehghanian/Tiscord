@@ -1,6 +1,6 @@
-// Channel Settings (name, category, voice user_limit/bitrate/password, per-role permission overrides)
+// Channel Settings (name, category, voice user_limit/bitrate/password, role and member permissions)
 // + Channel Category create/rename dialog.
-import { Check, Copy, Eye, EyeOff, Link2, Lock, Minus, Plus, Shield, SlidersHorizontal, Trash2, X } from "lucide-react";
+import { Copy, Eye, EyeOff, Link2, Lock, Plus, Shield, SlidersHorizontal, Trash2 } from "lucide-react";
 import { useEffect, useState } from "react";
 
 import {
@@ -8,12 +8,12 @@ import {
   type Channel,
   type VoicePolicy,
   type ChannelCategory,
-  type ChannelOverride,
+  type Member,
   type ChannelWebhook,
   type Guild,
   type GuildRole,
 } from "../lib/api";
-import { CHANNEL_OVERRIDE_PERMS, clearPermBit, hasPermBit, setPermBit } from "../lib/permissions";
+import { ChannelAccess } from "./ChannelAccess";
 import { getServer } from "../lib/session";
 import { toast } from "../lib/toast";
 import { Button, Input, LimitSlider, Modal, Select } from "./ui";
@@ -44,6 +44,7 @@ export function ChannelSettingsModal({
   guild,
   categories,
   roles,
+  members,
   onSaved,
   onClose,
 }: {
@@ -51,6 +52,7 @@ export function ChannelSettingsModal({
   guild: Guild | null;
   categories: ChannelCategory[];
   roles: GuildRole[];
+  members: Member[];
   onSaved: () => void;
   onClose: () => void;
 }) {
@@ -66,12 +68,6 @@ export function ChannelSettingsModal({
   const [password, setPassword] = useState("");
   const [clearPassword, setClearPassword] = useState(false);
   const [busy, setBusy] = useState(false);
-
-  // Per-role permission overrides
-  const [overrides, setOverrides] = useState<ChannelOverride[]>([]);
-  const [selectedRoleId, setSelectedRoleId] = useState<string>("");
-  const [allowMask, setAllowMask] = useState(0);
-  const [denyMask, setDenyMask] = useState(0);
 
   // Channel Webhooks
   const [webhooks, setWebhooks] = useState<ChannelWebhook[]>([]);
@@ -92,10 +88,6 @@ export function ChannelSettingsModal({
     setClearPassword(false);
     setWhName("");
     setWhAvatar("");
-    setSelectedRoleId(roles[0]?.id ?? "");
-    api<ChannelOverride[]>(`/guilds/${guild.id}/channels/${channel.id}/overrides`)
-      .then(setOverrides)
-      .catch(() => setOverrides([]));
     if (!guild.is_encrypted) {
       api<ChannelWebhook[]>(`/channels/${channel.id}/webhooks`)
         .then(setWebhooks)
@@ -103,13 +95,7 @@ export function ChannelSettingsModal({
     } else {
       setWebhooks([]);
     }
-  }, [channel, guild, roles]);
-
-  useEffect(() => {
-    const ov = overrides.find((o) => o.role_id === selectedRoleId);
-    setAllowMask(ov?.allow_perms ?? 0);
-    setDenyMask(ov?.deny_perms ?? 0);
-  }, [overrides, selectedRoleId]);
+  }, [channel?.id, guild?.id]);
 
   useEffect(() => {
     let stale = false;
@@ -152,38 +138,6 @@ export function ChannelSettingsModal({
     }
   }
 
-  async function saveOverride() {
-    if (!channel || !guild || !selectedRoleId || busy) return;
-    setBusy(true);
-    try {
-      await api(`/guilds/${guild.id}/channels/${channel.id}/overrides/${selectedRoleId}`, "PUT", {
-        allow_perms: allowMask,
-        deny_perms: denyMask,
-      });
-      const fresh = await api<ChannelOverride[]>(`/guilds/${guild.id}/channels/${channel.id}/overrides`);
-      setOverrides(fresh);
-      onSaved();
-      toast("Channel permissions updated");
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  function setTri(bit: number, mode: "deny" | "inherit" | "allow") {
-    if (mode === "allow") {
-      setAllowMask((a) => setPermBit(a, bit));
-      setDenyMask((d) => clearPermBit(d, bit));
-    } else if (mode === "deny") {
-      setDenyMask((d) => setPermBit(d, bit));
-      setAllowMask((a) => clearPermBit(a, bit));
-    } else {
-      setAllowMask((a) => clearPermBit(a, bit));
-      setDenyMask((d) => clearPermBit(d, bit));
-    }
-  }
-
   async function createWebhook() {
     if (!channel || !whName.trim() || whBusy) return;
     setWhBusy(true);
@@ -216,8 +170,6 @@ export function ChannelSettingsModal({
       setWhBusy(false);
     }
   }
-
-  const relevantPerms = CHANNEL_OVERRIDE_PERMS.filter((p) => !p.kind || p.kind === channel?.kind);
 
   return (
     <Modal open={!!channel && !!guild} onClose={onClose} title={channel ? `Channel Settings — ${channel.name}` : "Channel Settings"} size="lg">
@@ -340,76 +292,7 @@ export function ChannelSettingsModal({
                 </div>
               </div>
             ) : tab === "overrides" ? (
-              <div className="set-section">
-                <div className="ov-role-strip">
-                  {roles.map((r) => {
-                    const hasOv = overrides.some((o) => o.role_id === r.id && (o.allow_perms !== 0 || o.deny_perms !== 0));
-                    return (
-                      <button
-                        key={r.id}
-                        type="button"
-                        className={"ov-role-chip" + (selectedRoleId === r.id ? " active" : "")}
-                        onClick={() => setSelectedRoleId(r.id)}
-                      >
-                        <span className="role-dot" style={{ background: r.color }} />
-                        <span>{r.name}</span>
-                        {hasOv && <i className="ov-dot" title="Has overrides" />}
-                      </button>
-                    );
-                  })}
-                </div>
-
-                <div className="perm-group">
-                  {relevantPerms.map((p) => {
-                    const state: "deny" | "inherit" | "allow" =
-                      hasPermBit(allowMask, p.bit) ? "allow" : hasPermBit(denyMask, p.bit) ? "deny" : "inherit";
-                    return (
-                      <div className="set-toggle" key={p.bit}>
-                        <div>
-                          <div className="set-title">{p.label}</div>
-                          <div className="set-hint">{p.desc}</div>
-                        </div>
-                        <div className="tri-toggle" role="group" aria-label={p.label}>
-                          <button
-                            type="button"
-                            className={"tri-btn deny" + (state === "deny" ? " active" : "")}
-                            title="Deny"
-                            aria-label={`Deny ${p.label}`}
-                            onClick={() => setTri(p.bit, "deny")}
-                          >
-                            <X size={13} strokeWidth={2.4} />
-                          </button>
-                          <button
-                            type="button"
-                            className={"tri-btn inherit" + (state === "inherit" ? " active" : "")}
-                            title="Inherit from Role"
-                            aria-label={`Inherit ${p.label}`}
-                            onClick={() => setTri(p.bit, "inherit")}
-                          >
-                            <Minus size={13} strokeWidth={2.4} />
-                          </button>
-                          <button
-                            type="button"
-                            className={"tri-btn allow" + (state === "allow" ? " active" : "")}
-                            title="Allow"
-                            aria-label={`Allow ${p.label}`}
-                            onClick={() => setTri(p.bit, "allow")}
-                          >
-                            <Check size={13} strokeWidth={2.4} />
-                          </button>
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-
-                <div className="ui-dialog-actions">
-                  <Button variant="ghost" onClick={onClose}>Close</Button>
-                  <Button variant="primary" loading={busy} disabled={!selectedRoleId} onClick={() => void saveOverride()}>
-                    Save Overrides
-                  </Button>
-                </div>
-              </div>
+              <ChannelAccess key={channel.id} channel={channel} roles={roles} members={members} onSaved={onSaved}/>
             ) : (
               <div className="set-section">
                 {guild?.is_encrypted ? (
