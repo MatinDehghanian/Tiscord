@@ -175,7 +175,7 @@ mod tests {
         INSERT INTO media_peers(backend,node,endpoint,public_key,protocol,updated) VALUES('edge','n','wss://example.org','key',1,0);
         INSERT INTO messages(id,channel_id,author_id,content,created_at,encryption_version) VALUES('a','c','u','ciphertext',0,1);
         ").execute(&s.db).await.unwrap();
-        let info = grant(&mut *s.db.acquire().await.unwrap(), "edge", "c")
+        let info = grant(&mut s.db.acquire().await.unwrap(), "edge", "c")
             .await
             .unwrap();
         let stream = info["stream"].as_str().unwrap();

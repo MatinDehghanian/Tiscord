@@ -547,17 +547,16 @@ pub(crate) async fn apply_visibility_diffs(
             // Existing media tokens retain their grants. End a session that lost access.
             let current = new_set.get(&old_cid).copied().unwrap_or(0);
             let lost = old & !current;
-            if lost & (PERM_VIEW_CHANNEL | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK) != 0 {
-                if let Some(vs) = s.hub.voice_get(&uid).await
-                    && vs.guild_id == guild_id
-                    && vs.channel_id == old_cid
-                {
-                    if let Some(left) = s.hub.voice_leave(&uid, None).await {
-                        crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
-                    }
-                    crate::media::evict(s, &old_cid, &uid).await;
-                    s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
+            if lost & (PERM_VIEW_CHANNEL | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK) != 0
+                && let Some(vs) = s.hub.voice_get(&uid).await
+                && vs.guild_id == guild_id
+                && vs.channel_id == old_cid
+            {
+                if let Some(left) = s.hub.voice_leave(&uid, None).await {
+                    crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
                 }
+                crate::media::evict(s, &old_cid, &uid).await;
+                s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
             }
         }
     }
