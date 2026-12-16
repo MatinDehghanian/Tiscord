@@ -6,7 +6,7 @@
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. نسخهٔ محدود Hybrid برای یک کانال متنی و یک اتاق صوتی اختیاری با دو قطعی و بازگشت آزمایش شد. اتصال خودکار کلاینت اصلی و چت رمزنگاری‌شدهٔ آفلاین هنوز آماده نیستند. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. نسخهٔ محدود Hybrid برای یک کانال متنی و یک اتاق صوتی اختیاری با دو قطعی و بازگشت آزمایش شد. سوییچ خودکار کلاینت اصلی و بازگشت آن در Chrome روی دو میزبان آزمایش شد. صدای دوطرفه در زمان قطعی هنوز آزمایش نشده و چت رمزنگاری‌شدهٔ آفلاین پشتیبانی نمی‌شود. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
@@ -279,7 +279,7 @@ On 2026-12-16 two isolated Compose projects ran the same Linux API build on the 
 
 ## Hybrid outage room
 
-A dedicated hybrid host adds a local web room to the media role. It can accept signed operations while the primary remains writable elsewhere. The normal client stays on the primary. Users bookmark `https://REGIONAL_DOMAIN/hybrid/` before an outage and open that page manually. A client-only connection failure does not enable regional writes.
+A dedicated hybrid host adds a local web room to the media role. It can accept signed operations while the primary remains writable elsewhere. The main client opens the delegated room automatically for the selected, approved account. The separate page at `https://REGIONAL_DOMAIN/hybrid/` remains available for manual use with its own grant. A client-only connection failure does not enable regional writes.
 
 | Setting | Default |
 |---|---|
@@ -301,7 +301,7 @@ sudo TISCORD_BRANCH=feat/new-node-types TISCORD_ROLE=hybrid \
 
 The installer builds the regional UI and service, starts local LiveKit and serves both via Caddy. For an external proxy forward `/hybrid/*` to `127.0.0.1:8791` with the original Host and all other paths to LiveKit. Keep the listener private. Provision the [registry](#backend-registry) and [enroll the host](#peer-enrollment) as a media peer. Keep `/etc/tiscord/peer` private. No primary database, user password, JWT signing key or encrypted chat keys are needed locally.
 
-1. Open the regional URL on each approved browser while online. The browser generates a non-exportable Ed25519 signing key in IndexedDB. Verify the displayed public key with the account owner over a trusted channel. Clearing site storage requires reapproval.
+1. While online, select the primary in **Manage Network Nodes → Automatic regional access → Copy device key**. For the standalone page, open the regional URL instead. Each origin and installation needs separate approval. The browser generates a non-exportable Ed25519 signing key in IndexedDB. Verify the displayed public key with the account owner over a trusted channel. Clearing site storage requires reapproval.
 2. On the primary, set the backend ID, text channel UUID, user UUID and browser public key. Set `VOICE=-` for text only. Otherwise choose a voice UUID in the same guild and enable the backend in both the registry and [room policy](#room-policy). Password-protected and capacity-limited rooms are unavailable locally. Use the same channel settings for every device on that backend.
 3. Run the first command for each browser. Record the returned device ID for revocation. Peer enrollment and read-only sync grants alone never authorize writes.
 
@@ -310,17 +310,23 @@ sudo tiscord peer hybrid-grant "$BACKEND" "$TEXT" "$VOICE" "$USER_ID" "$PUBLIC_K
 sudo tiscord peer list
 ```
 
+In the main client click **Check approval** and wait for **Ready** with the correct region. Allow the gateway to sync before disconnecting. Use matching API, gateway and client builds. Browsers need HTTPS, IndexedDB and Ed25519 support. The service worker prepares the root page and public JS and CSS for offline reload on the primary origin. It excludes API responses, tokens and message history.
+
+The client pins the regional endpoint and peer key from authenticated `GET /api/me/hybrid?key=…`. After two failed primary checks it verifies a fresh, nonce-bound signed status. Only an isolated peer with an unexpired matching grant may open the room. Regional login uses a device signature and a separate session. The primary token stays on the primary. During recovery the room becomes read-only. Once the gateway reports connected after reconciliation and the stability interval, the client reconnects to the primary.
+
 On the primary, `sudo tiscord peer hybrid-revoke "$DEVICE_ID"` removes one grant and `sudo tiscord peer hybrid-disable "$BACKEND"` removes the entire delegation. Remote revocation cannot reach an isolated host until it reconnects. Access can therefore remain valid for up to 24 hours. An untrusted host must be isolated separately. A session-version change or leaving the guild removes the corresponding browser grants. Recheck permissions before extending any lease.
 
 ### Operation and limitations
 
 - On the regional host use `sudo tiscord hybrid status` for state, last sync, lease expiry, queue, failed operations and payload counters. Counters estimate serialized application bytes and exclude transport overhead. `sudo tiscord hybrid review` lists quarantined IDs. Preserve the regional data volume for manual review. There is no automatic conflict overwrite.
 - `sudo tiscord hybrid pause` locks access. `sudo tiscord hybrid isolate` simulates an outage using existing grants without renewing them. `sudo tiscord hybrid auto` resumes health checks. Allow one polling cycle for control changes. Root access is required.
-- The local page supports new messages, edits and deletions of cached own messages, queued downloads and microphone-only audio in a separate regional room. Users see local delivery states. Existing calls do not migrate. The gateway stops issuing tokens and requests room deletion on recovery or lease loss. Camera, screen sharing, offline account creation, administration, direct messages and encrypted rooms are excluded. The main client has no automatic regional redirect.
+- The local page supports new messages, edits and deletions of cached own messages, queued downloads and microphone-only audio in a separate regional room. Users see local delivery states. Existing calls do not migrate. The gateway stops issuing tokens and requests room deletion on recovery or lease loss. Camera, screen sharing, offline account creation, administration, direct messages and encrypted rooms are excluded.
 - The primary signs topology and grants through the existing peer protocol. Unchanged history uses a cursor. When that changes the peers exchange an index of SHA-256 hashes, send missing records and atomically replace the bounded history. A signed operation carries the device grant, stream, stable ID and edit base revision. The primary rechecks access, applies normal message validation and commits the receipt with the message. Conflicts and revoked writes remain local. The gateway resumes 128 KiB chunks and clears local file bytes only after a signed receipt covering the digest. Files arrive as opaque downloads.
 - Use encrypted storage. The queue budget is separate from SQLite journals, cached history and temporary storage. Leave additional free space. A local acknowledgement is not evidence of delivery to the primary. Keep independent backups. Device and permission changes made during isolation can invalidate queued operations.
 
 ### Hybrid lab verification
+
+On 2026-12-16 Chrome ran the main web client against separate test services on both hosts. After approval, stopping the test primary proxy triggered automatic entry in about 58 seconds. A queued message survived offline reload. Chrome returned to the same node 134 seconds after proxy restart. The primary stored exactly one copy and no regional request carried the primary token. Run `node --test tests/hybrid.test.mjs` in `apps/ui` for the identity and challenge checks. Desktop and two-way regional audio still need verification.
 
 On 2026-12-16 isolated services on the Amsterdam and London hosts used an HTTPS test origin through a loopback SSH tunnel. The original installations and public routes stayed in service. Stopping only the test proxy kept the primary writable. Five failed probes enabled regional writes with four cached messages. A real SDK client published local microphone audio and reported outbound RTP packets.
 
@@ -367,8 +373,9 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
 - [x] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
 - [x] **Verify full replica restore and writer fencing.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
+- [x] **Connect the main web client to Hybrid.** Verify signed discovery, offline reload, queued delivery and automatic return on two hosts.
 - [x] **Verify a delegated hybrid room under partition.** See [defaults](#hybrid-outage-room) and [two-host results](#hybrid-lab-verification).
-- [ ] **Next — integrate regional discovery into the main client.** Verify identity pins, client reachability, connection recovery and two-way audio. Keep encrypted rooms disabled until epoch and device recovery tests pass.
+- [ ] **Next — verify desktop switching and two-way regional audio.** Exercise partition and recovery with two clients. Keep encrypted rooms disabled until epoch and device recovery tests pass.
 
 ## Code map and verification
 
