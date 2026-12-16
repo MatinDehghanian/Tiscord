@@ -13,6 +13,7 @@ mod governance;
 mod groups;
 mod guild_extras;
 mod hub;
+mod hybrid;
 mod key_auth;
 mod livekit;
 mod media;
@@ -80,7 +81,7 @@ pub fn router(state: AppState) -> Router {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
     Router::new()
-        .route("/api/peers/exchange", post(peers::exchange).layer(DefaultBodyLimit::max(8192)))
+        .route("/api/peers/exchange", post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)))
         .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))

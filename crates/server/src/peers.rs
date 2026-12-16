@@ -111,6 +111,20 @@ pub async fn command(
             json!({"community":community,"primary":primary,"authority":authority,"node":node,
                 "backend":backend,"key":key,"endpoint":endpoint,"expires":expires,"token":token})
         }
+        [op, backend, channel, voice, user, public] if op == "hybrid-grant" => {
+            registry.backend(backend).map_err(|_| "unknown backend")?;
+            crate::hybrid::grant(&mut tx,backend,channel,voice,user,public).await?
+        }
+        [op, device] if op == "hybrid-revoke" => {
+            let removed=sqlx::query("DELETE FROM hybrid_devices WHERE id=?")
+                .bind(device).execute(&mut *tx).await?;
+            json!({"removed":removed.rows_affected()})
+        }
+        [op, backend] if op == "hybrid-disable" => {
+            let removed=sqlx::query("DELETE FROM hybrid_rooms WHERE backend=?")
+                .bind(backend).execute(&mut *tx).await?;
+            json!({"removed":removed.rows_affected()})
+        }
         [op, backend, channel] if op == "sync-grant" => {
             registry.backend(backend).map_err(|_| "unknown backend")?;
             crate::channel_sync::grant(&mut tx,backend,channel).await?
@@ -147,7 +161,10 @@ pub async fn command(
             let streams=streams.into_iter().map(|(backend,channel,stream,seq,closed)|
                 json!({"backend":backend,"channel":channel,"stream":stream,"seq":seq,"closed":closed}))
                 .collect::<Vec<_>>();
-            json!({"community":community,"primary":primary,"authority":pin,"peers":peers,"streams":streams})
+            let devices:Vec<(String,String,String)>=sqlx::query_as(
+                "SELECT backend,id,user_id FROM hybrid_devices ORDER BY backend"
+            ).fetch_all(&mut *tx).await?;
+            json!({"community":community,"primary":primary,"authority":pin,"peers":peers,"streams":streams,"hybrid":devices})
         }
         _ => return Err("peer invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND | sync-grant BACKEND CHANNEL | sync-revoke BACKEND".into()),
     };
@@ -181,6 +198,7 @@ struct Request {
     next: Option<String>,
     stream: Option<String>,
     pull: Option<crate::channel_sync::Pull>,
+    hybrid: Option<crate::hybrid::Request>,
 }
 
 pub async fn exchange(
@@ -212,12 +230,16 @@ pub async fn exchange(
         return Err(ApiError::Conflict("unsupported peer protocol"));
     }
     let syncing = r.op == "sync";
-    let scope = if syncing {
+    let hybrid = r.op == "hybrid";
+    let scope = if hybrid {
+        "hybrid_v1"
+    } else if syncing {
         crate::channel_sync::SCOPE
     } else {
         SCOPE
     };
-    if syncing != r.pull.is_some()
+    if hybrid != r.hybrid.is_some()
+        || syncing != r.pull.is_some()
         || syncing != r.stream.is_some()
         || r.capabilities != [scope]
         || r.backend == media::DEFAULT
@@ -239,7 +261,7 @@ pub async fn exchange(
             .map_err(|_| ApiError::Unauthorized)?;
             next
         }
-        "sync" | "check" | "enroll"
+        "hybrid" | "sync" | "check" | "enroll"
             if r.next.is_none()
                 && body.proof.is_none()
                 && (r.op == "enroll") == r.token.is_some() =>
@@ -304,6 +326,9 @@ pub async fn exchange(
         receipt["page"] =
             crate::channel_sync::read(&s, &r.backend, &r.node, key, &stream, pull).await?;
         receipt["stream"] = json!(stream);
+    }
+    if let Some(hybrid) = r.hybrid {
+        receipt["hybrid"] = crate::hybrid::handle(&s, &r.backend, key, hybrid).await?;
     }
     let payload = b64u_encode(receipt.to_string().as_bytes());
     let signature = ed25519_sign(

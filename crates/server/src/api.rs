@@ -1814,7 +1814,7 @@ pub async fn post_message(
         crate::unreads::IdempCheck::NoKey => None,
     };
 
-    let res = post_message_inner(&s, &me, channel, b).await;
+    let res = post_message_inner(&s, &me, channel, b, None).await;
     if let Some(ref k) = idemp_key {
         match &res {
             Ok(msg) => s.idempotency.complete(&me, &scope_key, k, msg).await,
@@ -1824,11 +1824,12 @@ pub async fn post_message(
     Ok(Json(res?))
 }
 
-async fn post_message_inner(
+pub(crate) async fn post_message_inner(
     s: &AppState,
     me: &str,
     channel: String,
     b: NewMessage,
+    receipt: Option<&crate::hybrid::Commit>,
 ) -> ApiResult<MessageOut> {
     let c = channel_info(s, &channel, me).await?;
     if c.kind != "text" && c.kind != "voice" {
@@ -1920,7 +1921,7 @@ async fn post_message_inner(
             return Err(ApiError::Forbidden("missing Masquerade permission"));
         }
     }
-    let id = new_id();
+    let id = receipt.map(|r| r.op.clone()).unwrap_or_else(new_id);
     let created_at = now();
     let enc_ver = if is_enc { 1 } else { b.encryption_version.clamp(0, 1) };
     let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
@@ -1928,6 +1929,7 @@ async fn post_message_inner(
     let mentions_json =
         serde_json::to_string(&resolved_mentions.mentioned_user_ids).unwrap_or_else(|_| "[]".to_string());
     let mut tx = crate::e2ee::message_write(s, me, &channel, enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
+    if let Some(r) = receipt { r.record(&mut tx).await?; }
     sqlx::query(
         "INSERT INTO messages (id, channel_id, author_id, content, created_at, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id, mentions_json, mentions_everyone, masquerade_name, masquerade_avatar, masquerade_color)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -2021,6 +2023,13 @@ pub async fn edit_message(
     Path((channel, msg_id)): Path<(String, String)>,
     Json(b): Json<NewMessage>,
 ) -> ApiResult<Json<MessageOut>> {
+    edit_inner(s, me, channel, msg_id, b, None).await
+}
+
+pub(crate) async fn edit_inner(
+    s: AppState, me: String, channel: String, msg_id: String, b: NewMessage,
+    receipt: Option<&crate::hybrid::Commit>,
+) -> ApiResult<Json<MessageOut>> {
     let c = channel_info(&s, &channel, &me).await?;
     let is_enc = guild_is_encrypted(&s, &c.guild_id).await?;
     let content = b.content.trim();
@@ -2066,6 +2075,7 @@ pub async fn edit_message(
     let next_epoch = if is_enc { b.e2ee_epoch.or(r.e2ee_epoch) } else { r.e2ee_epoch };
     let next_dev = if is_enc { b.sender_device_id.or(r.sender_device_id) } else { r.sender_device_id };
     let mut tx = crate::e2ee::message_write(&s, &me, &channel, is_enc, next_epoch, next_dev.as_deref(), content).await?;
+    if let Some(r) = receipt { r.record(&mut tx).await?; }
     sqlx::query("UPDATE messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?")
         .bind(content)
         .bind(edited_at)
@@ -2141,6 +2151,13 @@ pub async fn delete_message(
     AuthUser(me): AuthUser,
     Path((channel, msg_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
+    delete_inner(s, me, channel, msg_id, None).await
+}
+
+pub(crate) async fn delete_inner(
+    s: AppState, me: String, channel: String, msg_id: String,
+    receipt: Option<&crate::hybrid::Commit>,
+) -> ApiResult<Json<Value>> {
     let c = channel_info(&s, &channel, &me).await?;
     let row: Option<(String, Option<String>)> =
         sqlx::query_as("SELECT author_id, attachment_id FROM messages WHERE id = ? AND channel_id = ?")
@@ -2152,7 +2169,10 @@ pub async fn delete_message(
     if author_id != me {
         crate::roles::require_channel_perm(&s, &c.guild_id, &channel, &me, crate::roles::PERM_MANAGE_MESSAGES, "you can only delete your own messages").await?;
     }
-    sqlx::query("DELETE FROM messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
+    let mut tx = s.db.begin().await?;
+    if let Some(r) = receipt { r.record(&mut tx).await?; }
+    sqlx::query("DELETE FROM messages WHERE id = ?").bind(&msg_id).execute(&mut *tx).await?;
+    tx.commit().await?;
     crate::uploads::cleanup_message_attachments(&s, "channel", &msg_id, att_id.as_deref()).await;
     if author_id != me {
         crate::roles::log_audit(&s, &c.guild_id, &me, "message.deleted", Some(&author_id), &format!("#{}", c.name)).await;
