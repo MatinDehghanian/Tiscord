@@ -127,7 +127,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 ### Post-Quantum End-to-End Encrypted Servers (iMessage PQ3 / Discord DAVE Grade)
 - **One-Click Encrypted Servers**: check **Enable Post-Quantum E2EE** when creating a server to permanently enable zero-knowledge encryption (immutable — cannot be downgraded)
 - **Hybrid Post-Quantum Cryptography (`X-Wing`)**: combines NIST FIPS 203 **ML-KEM-768** + **X25519** + **SHA3-256** (`crates/crypto` natively on Desktop / Server + byte-for-byte compatible `@noble/post-quantum` on Web) with **AES-256-GCM** and **Ed25519** signed epoch commits
-- **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with JPEG, PNG and WebP metadata removal, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice/video/screen-share**, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
+- **Full Coverage**: messages, edits, replies, pins, threads, multi-file attachments (up to 10 per message, encrypted client-side with JPEG, PNG and WebP metadata removal, ThumbHash blur previews, `blob.enc` metadata stripping + SHA-256 verification), **Text-in-Voice**, **256-bit SFrame LiveKit voice, camera and shared audio**, RustDesk screen frames bound to the encrypted room epoch, and optional **PQ-E2EE 1-on-1 DMs, Group DMs &amp; Saved Messages**
 - **Key verification** uses signed device bindings, signed epoch transitions, owner-signed admission, safety numbers and local encryption pins. See [the security model](SECURITY.md) for key retention, trust assumptions and recovery limits.
 
 ### Independent servers in one client
@@ -137,7 +137,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 - **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, node selector when creating servers, live RTT latency probes, and cross-node invite codes (`CODE@host`)
 
 ### Voice & TeamSpeak-Grade Audio
-- Ultra-low-latency voice, video, and screen sharing powered by **LiveKit SFU**
+- Voice and camera use **LiveKit SFU**. [Screen sharing in voice channels and direct calls](docs/RUSTDESK_SCREEN_SHARE.md) uses the **RustDesk hbbr** relay for video.
 - On-device **RNNoise** neural noise suppression, **Push-to-Talk**, and custom audio input/output selection
 - **Per-user volume (0–200% boost)** and **Local Mute** (mute someone just for yourself)
 - **Server Mute / Server Deafen**, **Disconnect**, **Priority Speaker**, **Whisper Lists**, **Poke**, **Soundboard**, **Password-Protected Voice Channels**, and automatic **AFK Channel** movement
@@ -166,7 +166,8 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 | Concern | Component | License |
 |---|---|---|
-| Voice, video, screen share, TURN | [LiveKit server](https://github.com/livekit/livekit) + `livekit-client` (256-bit SFrame E2EE) | Apache-2.0 |
+| Screen video | [RustDesk relay](https://github.com/rustdesk/rustdesk-server), WebCodecs and [desktop capture adapters](apps/desktop/src-tauri/src/screen/NOTICE.md) | AGPL-3.0, MIT |
+| Voice, camera, shared audio, TURN | [LiveKit server](https://github.com/livekit/livekit) + `livekit-client` (256-bit SFrame E2EE) | Apache-2.0 |
 | Post-Quantum E2EE core | `crates/crypto` (`x-wing` ML-KEM-768+X25519, `ed25519-dalek`, `aes-gcm`) & `@noble/post-quantum` | MIT / Apache-2.0 |
 | API + realtime WebSockets | `axum`, `tokio`, `sqlx` (SQLite WAL) | MIT / Apache-2.0 |
 | Authentication & key storage | Ed25519 Key Auth, `argon2` (Argon2id), JWT, `keyring` OS Keychain (Desktop) | MIT / Apache-2.0 |

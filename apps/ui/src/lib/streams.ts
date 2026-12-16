@@ -1,85 +1,350 @@
-import { Room, RoomEvent, Track, type Participant, type LocalParticipant, ScreenSharePresets } from "livekit-client";
+import { Room, RoomEvent, Track, type Participant, type RemoteParticipant } from "livekit-client";
 import { notifyDesktop, playStreamSound } from "./sound";
+import { NativeScreen } from "./nativeScreen";
+import {
+  AVC, ephemeral, frameCipher, RelayLeg, screenDecoder, ScreenEncoder, videoConfig,
+  type Codec, type ScreenRoute,
+} from "./rustdesk";
 
 export interface StreamShareOptions {
   resolution: "720p" | "1080p" | "source";
   fps: 5 | 15 | 30 | 60;
   audio: boolean;
+  display?: string;
 }
 
-function captureScreen({ resolution, fps, audio }: StreamShareOptions = { resolution: "1080p", fps: 30, audio: true }) {
-  const [width, height] = resolution === "720p" ? [1280, 720] : resolution === "1080p" ? [1920, 1080] : [2560, 1440];
-  return { audio, resolution: { width, height, frameRate: fps } };
+export async function captureBrowser({ resolution, fps, audio }: StreamShareOptions) {
+  const size = resolution === "720p" ? [1280, 720] : resolution === "1080p" ? [1920, 1080] : [2560, 1440];
+  const stream = await navigator.mediaDevices.getDisplayMedia({
+    video: { width: { max: size[0] }, height: { max: size[1] }, frameRate: { max: fps } }, audio,
+  });
+  const stop = () => stream.getTracks().forEach(track => track.stop());
+  const [video] = stream.getVideoTracks();
+  if (!video) { stop(); throw Error("No display selected."); }
+  return { video, audio: audio ? stream.getAudioTracks()[0] : undefined, stop };
 }
 
-export function startScreenShare(participant: LocalParticipant, options?: StreamShareOptions) {
-  const capture = captureScreen(options);
-  // A capture frame rate is only a request to the browser. Cap the sender as well.
-  const preset = capture.resolution.width === 1280 ? ScreenSharePresets.h720fps5 : ScreenSharePresets.h1080fps15;
-  return participant.setScreenShareEnabled(true, capture, options?.fps === 5
-    ? { screenShareEncoding: { ...preset.encoding, maxFramerate: 5 } }
-    : undefined);
-}
+const topic = "tiscord.rustdesk.v1";
+type Live = { id: string; codec: Codec };
+type Signal = { type: "hello" } | ({ type: "live"; existing?: boolean } & Live) |
+  { type: "end"; id: string } | { type: "leave"; id: string; pair: string } |
+  { type: "watch" | "offer"; id: string; pair: string; pub: string };
+type Capture = { video: MediaStreamTrack; audio?: MediaStreamTrack; stop: () => void };
+type Host = Live & { encoder: ScreenEncoder; capture: Capture };
+type Selection = Live & {
+  peer: string;
+  pair: string;
+  secret: Uint8Array;
+  timer: number;
+  retry: number;
+  leg?: RelayLeg;
+  decoder?: ReturnType<typeof screenDecoder>;
+  track?: MediaStreamTrack;
+};
 
-// One selection per room. Bind it to the publication so restarting a share needs a fresh Watch.
 export class Streams {
-  private selected?: string;
-  private known = new Set<string>();
+  private live = new Map<string, Live>();
+  private selected?: Selection;
+  private host?: Host;
+  private waiting?: { peer: string; timer: number };
+  private pending?: { stop?: () => void };
   private ready = false;
 
-  constructor(private room: Room, private refresh: () => void, private deafened: () => boolean) {
+  constructor(private room: Room, private refresh: () => void, private deafened: () => boolean,
+              private route?: ScreenRoute) {
     const update = () => this.sync();
     room.on(RoomEvent.TrackPublished, update)
       .on(RoomEvent.TrackUnpublished, update)
-      .on(RoomEvent.ParticipantConnected, update)
-      .on(RoomEvent.ParticipantDisconnected, update)
-      .on(RoomEvent.Reconnected, update)
-      .on(RoomEvent.TrackSubscribed, (track, pub, peer) => {
-        if (pub.source === Track.Source.ScreenShareAudio) track.mediaStreamTrack.enabled = this.watching(peer);
+      .on(RoomEvent.Disconnected, () => this.dispose())
+      .on(RoomEvent.ParticipantPermissionsChanged, (_, peer) => {
+        if (peer === room.localParticipant && !this.canPublish()) void this.stopShare();
+        if (peer.permissions?.canSubscribe === false && peer === room.localParticipant) this.watch(null);
+        if (peer.permissions?.canPublish === false) this.forget(peer.identity);
       })
-      .on(RoomEvent.LocalTrackPublished, pub => {
-        if (pub.source === Track.Source.ScreenShare && !this.deafened()) playStreamSound();
+      .on(RoomEvent.ParticipantConnected, peer => this.announce(true, peer.identity))
+      .on(RoomEvent.ParticipantDisconnected, peer => {
+        this.host?.encoder.remove(peer.identity);
+        this.forget(peer.identity);
+      })
+      .on(RoomEvent.Reconnected, () => {
+        this.live.clear();
+        this.watch(null);
+        this.connected();
+        this.announce(true);
+      })
+      .on(RoomEvent.DataReceived, (data, peer, _, channel) => {
+        if (!this.route || !this.ready || channel !== topic || !peer || data.length > 1024 ||
+            room.remoteParticipants.get(peer.identity) !== peer) return;
+        try { this.signal(peer, JSON.parse(new TextDecoder().decode(data))); }
+        catch { /* malformed or stale peer messages have no effect */ }
+      })
+      .on(RoomEvent.TrackSubscribed, (track, pub, peer) => {
+        if (pub.source === Track.Source.ScreenShareAudio) track.mediaStreamTrack.enabled = this.watching(peer) && pub.trackName === this.selected?.id;
       });
   }
 
-  // Existing streams on join are listed silently.
+  private send(message: Signal, to?: string) {
+    return this.room.localParticipant.publishData(new TextEncoder().encode(JSON.stringify(message)), {
+      topic, reliable: true, destinationIdentities: to ? [to] : undefined,
+    });
+  }
+
+  private announce(existing: boolean, to?: string) {
+    if (!this.host) return;
+    const { id, codec } = this.host;
+    void this.send({ type: "live", id, codec, existing }, to).catch(() => {});
+  }
+
   connected() {
-    this.sync();
     this.ready = true;
+    this.sync();
+    if (this.route) void this.send({ type: "hello" }).catch(() => {});
+  }
+
+  rotateKeys(keys: Map<string, Uint8Array>) {
+    if (!this.route) return;
+    this.route.keys = keys;
+    this.watch(null);
+    void this.stopShare();
+  }
+
+  dispose() {
+    this.ready = false;
+    this.clearSelection();
+    this.live.clear();
+    void this.stopShare();
+  }
+
+  private canPublish() {
+    const p = this.room.localParticipant.permissions;
+    // LiveKit's SCREEN_SHARE_AUDIO is source 4. Microphone-only routes cannot send.
+    return !!p?.canPublish && !!p.canPublishData && (!p.canPublishSources.length || p.canPublishSources.includes(4));
+  }
+
+  private epoch(host: string) {
+    const key = this.route?.keys?.get(host);
+    if (!key && (this.route?.keys || this.room.isE2EEEnabled || this.room.localParticipant.isE2EEEnabled)) {
+      throw Error("Missing encrypted screen key.");
+    }
+    return key;
+  }
+
+  private async stopShare() {
+    this.pending?.stop?.();
+    this.pending = undefined;
+    const host = this.host;
+    if (!host) return;
+    this.host = undefined;
+    host.encoder.stop();
+    host.capture.stop();
+    if (this.ready) {
+      this.sync();
+      void this.send({ type: "end", id: host.id }).catch(() => {});
+    }
+    if (host.capture.audio) await this.room.localParticipant.unpublishTrack(host.capture.audio).catch(() => {});
+  }
+
+  async toggleShare(options: StreamShareOptions | undefined, report: (message: string) => void) {
+    if (!this.ready) return;
+    if (this.host || this.pending) {
+      if (!this.pending || !options) await this.stopShare();
+      return;
+    }
+    if (!this.route || !this.canPublish()) throw Error("RustDesk screen sharing is unavailable in this room.");
+    const lp = this.room.localParticipant;
+    this.epoch(lp.identity);
+    const opts = options ?? { resolution: "1080p", fps: 30, audio: true };
+    if (opts.display && (this.room.isE2EEEnabled || lp.isE2EEEnabled)) throw Error("Use the system picker in encrypted rooms.");
+    const id = crypto.randomUUID();
+    const pending: { stop?: () => void } = this.pending = {};
+    const failure = (message: string) => {
+      if (this.host?.id !== id && this.pending !== pending) return;
+      void this.stopShare();
+      report(message);
+    };
+    let capture: Capture | undefined;
+    try {
+      if (opts.display !== undefined) {
+        const native = new NativeScreen(failure);
+        pending.stop = () => native.stop();
+        capture = await native.capture(opts);
+      } else {
+        capture = await captureBrowser(opts);
+      }
+      if (!capture || this.pending !== pending) { capture?.stop(); return; }
+      pending.stop = capture.stop;
+      capture.video.addEventListener("ended", () => {
+        if (this.host?.id === id || this.pending === pending) void this.stopShare();
+      }, { once: true });
+      const { codec, config } = await videoConfig(capture.video, opts.fps,
+        { "720p": 2_500_000, "1080p": 5_000_000, source: 8_000_000 }[opts.resolution]);
+      if (this.pending !== pending) return;
+      if (capture.audio) {
+        await lp.publishTrack(capture.audio, { source: Track.Source.ScreenShareAudio, name: id });
+        if (this.pending !== pending) { await lp.unpublishTrack(capture.audio); return; }
+      }
+      const encoder = new ScreenEncoder(capture.video, codec, config, () => failure("RustDesk encoding failed."));
+      this.host = { id, codec, encoder, capture };
+      this.pending = undefined;
+      await this.send({ type: "live", id, codec });
+      if (this.host?.id !== id) return;
+      if (!this.deafened()) playStreamSound();
+      this.sync();
+    } catch (error) {
+      if (this.host?.id === id) await this.stopShare();
+      else if (this.pending === pending) {
+        this.pending = undefined;
+        pending.stop?.();
+        if (capture?.audio) await lp.unpublishTrack(capture.audio).catch(() => {});
+      }
+      throw error;
+    } finally {
+      if (this.pending === pending) this.pending = undefined;
+    }
+  }
+
+  sharing(peer: Participant) {
+    return peer === this.room.localParticipant ? !!this.host : this.live.has(peer.identity);
+  }
+
+  screen(peer: Participant) {
+    if (peer === this.room.localParticipant) return this.host?.capture.video;
+    return this.watching(peer) ? this.selected?.track : undefined;
   }
 
   watching(peer: Participant) {
-    return !!this.selected && peer.getTrackPublication(Track.Source.ScreenShare)?.trackSid === this.selected;
+    return !!this.selected && this.selected.peer === peer.identity;
   }
 
-  watch(identity: string | null) {
-    const peer = identity ? this.room.remoteParticipants.get(identity) : undefined;
-    this.selected = peer?.getTrackPublication(Track.Source.ScreenShare)?.trackSid;
+  private forget(peer: string) {
+    this.live.delete(peer);
+    if (this.selected?.peer === peer || this.waiting?.peer === peer) this.clearSelection();
+    this.sync();
+  }
+
+  private clearSelection() {
+    clearTimeout(this.waiting?.timer);
+    this.waiting = undefined;
+    const selection = this.selected;
+    if (!selection) return;
+    this.selected = undefined;
+    clearTimeout(selection.timer);
+    clearInterval(selection.retry);
+    selection.leg?.stop();
+    selection.decoder?.stop();
+    selection.secret.fill(0);
+    if (this.ready) void this.send({ type: "leave", id: selection.id, pair: selection.pair }, selection.peer).catch(() => {});
+  }
+
+  private failed(pair: string) {
+    if (this.selected?.pair !== pair) return;
+    this.watch(null);
+    this.route?.report("RustDesk screen connection failed. Try Watch again.");
+  }
+
+  watch(identity: string | null, joining = false) {
+    this.clearSelection();
+    const live = identity && this.live.get(identity);
+    // A user can press Watch in the channel list before the room has delivered LIVE.
+    if (joining && identity && !live && this.route && this.ready) {
+      this.waiting = { peer: identity, timer: window.setTimeout(() => {
+        this.waiting = undefined;
+        this.route?.report("This stream has ended.");
+      }, 5000) };
+      void this.send({ type: "hello" }, identity).catch(() => {});
+      return true;
+    }
+    if (identity && live && this.route && this.ready) {
+      const pair = crypto.randomUUID();
+      const { pub, secret } = ephemeral();
+      // LiveKit can deliver a reliable packet before it resolves the sender's
+      // participant. Retry the same request until the host acknowledges it.
+      const request = () => {
+        if (this.selected?.pair !== pair || this.selected.leg) return;
+        void this.send({ type: "watch", pair, pub, id: live.id }, identity).catch(() => this.failed(pair));
+      };
+      this.selected = { ...live, peer: identity, pair, secret,
+        timer: window.setTimeout(() => this.failed(pair), 20000), retry: window.setInterval(request, 1500) };
+      request();
+    }
     this.sync();
     return !!this.selected;
   }
 
-  private sync() {
-    const live = new Set<string>();
-    for (const peer of this.room.remoteParticipants.values()) {
-      const sid = peer.getTrackPublication(Track.Source.ScreenShare)?.trackSid;
-      if (sid) {
-        live.add(sid);
-        if (this.ready && !this.known.has(sid) && !this.deafened()) {
-          playStreamSound();
-          notifyDesktop(peer.name || peer.identity, "Started sharing their screen", undefined, "stream");
-        }
+  private signal(peer: RemoteParticipant, msg: Signal) {
+    const route = this.route!;
+    const who = peer.identity;
+    if (msg.type === "hello") return this.announce(true, who);
+    if (typeof msg.id !== "string" || msg.id.length !== 36) return;
+    if (msg.type === "live") {
+      if (peer.permissions?.canPublish === false || (msg.codec !== AVC && msg.codec !== "vp8") ||
+          this.live.get(who)?.id === msg.id) return;
+      if (this.selected?.peer === who) this.clearSelection();
+      this.live.set(who, { id: msg.id, codec: msg.codec });
+      if (this.waiting?.peer === who) { this.watch(who); return; }
+      if (!msg.existing && !this.deafened()) {
+        playStreamSound();
+        notifyDesktop(peer.name || who, "Started sharing their screen", undefined, "stream");
       }
+      return this.sync();
+    }
+    if (msg.type === "end") {
+      if (this.live.get(who)?.id === msg.id) this.forget(who);
+      return;
+    }
+    const host = this.host;
+    if (msg.type === "leave") {
+      if (host && host.id === msg.id && host.encoder.viewers.get(who)?.pair === msg.pair) host.encoder.remove(who);
+      return;
+    }
+    if (typeof msg.pair !== "string" || msg.pair.length !== 36 || typeof msg.pub !== "string" || msg.pub.length !== 44) return;
+    const lp = this.room.localParticipant;
+    if (msg.type === "watch" && host?.id === msg.id && this.canPublish()) {
+      const existing = host.encoder.viewers.get(who);
+      if (existing?.pair === msg.pair) {
+        void this.send({ type: "offer", id: msg.id, pair: msg.pair, pub: existing.publicKey }, who).catch(() => {});
+        return;
+      }
+      const { pub, secret } = ephemeral();
+      const cipher = frameCipher(secret, msg.pub, msg.id, msg.pair, this.epoch(lp.identity));
+      secret.fill(0);
+      host.encoder.remove(who);
+      const fail = () => {
+        if (host.encoder.viewers.get(who)?.pair !== msg.pair) return;
+        host.encoder.remove(who);
+        if (this.host === host) route.report("RustDesk relay disconnected.");
+      };
+      host.encoder.viewers.set(who, new RelayLeg(route, lp.sid, who, msg.pair, cipher, fail, pub));
+      void this.send({ type: "offer", id: msg.id, pair: msg.pair, pub }, who).catch(fail);
+    }
+    const s = this.selected;
+    if (msg.type === "offer" && s && s.peer === who && s.id === msg.id && s.pair === msg.pair && !s.leg) {
+      clearInterval(s.retry);
+      const fail = () => this.failed(s.pair);
+      try {
+        const cipher = frameCipher(s.secret, msg.pub, s.id, s.pair, this.epoch(who));
+        s.secret.fill(0);
+        s.decoder = screenDecoder(s.codec, track => {
+          if (this.selected !== s) return;
+          clearTimeout(s.timer);
+          s.track = track;
+          this.sync();
+        }, fail);
+        s.leg = new RelayLeg(route, lp.sid, who, s.pair, cipher, fail, msg.pub, s.decoder.receive);
+      } catch { fail(); }
+    }
+  }
+
+  private sync() {
+    for (const peer of this.room.remoteParticipants.values()) {
       for (const pub of peer.trackPublications.values()) {
-        const screen = pub.source === Track.Source.ScreenShare || pub.source === Track.Source.ScreenShareAudio;
-        const want = screen ? this.watching(peer) : pub.source === Track.Source.Camera || pub.source === Track.Source.Microphone;
+        const audio = pub.source === Track.Source.ScreenShareAudio;
+        const want = audio ? this.watching(peer) && pub.trackName === this.selected?.id :
+          pub.source === Track.Source.Camera || pub.source === Track.Source.Microphone;
         if (pub.isDesired !== want) pub.setSubscribed(want);
-        // Gate audio immediately while subscription signaling is in flight.
-        if (pub.source === Track.Source.ScreenShareAudio && pub.track) pub.track.mediaStreamTrack.enabled = want;
+        if (audio && pub.track) pub.track.mediaStreamTrack.enabled = want;
       }
     }
-    if (this.selected && !live.has(this.selected)) this.selected = undefined;
-    this.known = live;
     this.refresh();
   }
 }

@@ -1,7 +1,7 @@
 {
   "name": "tiscord-ui",
   "private": true,
-  "version": "0.4.0-dev.1",
+  "version": "0.4.0-dev.2",
   "type": "module",
   "scripts": {
     "dev": "vite",
@@ -11,6 +11,7 @@
     "test:protocol": "node --test tests/protocol.test.mjs"
   },
   "dependencies": {
+    "@bufbuild/protobuf": "1.10.1",
     "@fontsource-variable/inter": "^5.3.1",
     "@fontsource-variable/vazirmatn": "^5.3.1",
     "@msgpack/msgpack": "^3.1.3",
@@ -23,7 +24,8 @@
     "lucide-react": "^1.89.0",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "thumbhash": "^0.1.1"
+    "thumbhash": "^0.1.1",
+    "tweetnacl": "1.0.3"
   },
   "devDependencies": {
     "@types/katex": "^0.16.8",

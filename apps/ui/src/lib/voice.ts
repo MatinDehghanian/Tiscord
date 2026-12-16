@@ -19,9 +19,10 @@ import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProc
 import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
-import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
+import { screenTicket } from "./rustdesk";
+import { Streams, type StreamShareOptions } from "./streams";
 export type { StreamShareOptions } from "./streams";
-import { tauri } from "./session";
+import { tauri, wsUrl } from "./session";
 import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 
 export interface Peer {
@@ -33,7 +34,7 @@ export interface Peer {
   sharing: boolean;
   watching: boolean;
   cameraOn: boolean;
-  screen?: Track;
+  screen?: MediaStreamTrack;
   camera?: Track;
 }
 
@@ -142,8 +143,8 @@ class VoiceEngine {
   private micQueue = Promise.resolve();
   private speaking = new SpeakingMonitor(() => this.refresh());
   getRoom = () => this.room;
-  watch(identity: string | null) {
-    const watching = this.streams?.watch(identity);
+  watch(identity: string | null, joining = false) {
+    const watching = this.streams?.watch(identity, joining);
     if (identity && !watching) this.set({ notice: "This stream has ended" });
   }
   private e2eeKeyProvider: PqVoiceKeyProvider | null = null;
@@ -419,7 +420,7 @@ class VoiceEngine {
       if (request !== this.connectionId) return;
       const s = getSettings();
 
-      // Post-Quantum E2EE Voice/Video/Screen Share via LiveKit SFrame 256-bit AES-GCM!
+      // Voice and camera use SFrame. RustDesk binds its session keys to this epoch too.
       let e2eeActive = false;
       let e2eeEpoch: number | null = null;
       let e2eeCode: string | null = null;
@@ -466,6 +467,7 @@ class VoiceEngine {
               if (!res || !res.keys.has(selfId)) throw new Error("Device access revoked");
               if (res.epoch === this.snap.e2eeEpoch) return;
               await keyProvider.applyParticipantKeys(res.epoch, res.keys);
+              this.streams?.rotateKeys(res.keys);
               this.set({ e2eeEpoch: res.epoch, e2eeCode: res.verificationCode });
             } catch {
               if (this.e2eeKeyProvider === keyProvider) {
@@ -491,7 +493,13 @@ class VoiceEngine {
         ...(e2eeActive && keyProvider && worker ? { encryption: { keyProvider, worker } } : {}),
       });
       this.room = room;
-      this.streams = new Streams(room, () => this.refresh(), () => this.snap.deafened || this.snap.serverDeafened);
+      this.streams = new Streams(room, () => this.refresh(), () => this.snap.deafened || this.snap.serverDeafened,
+        t.screen_ticket ? {
+          url: wsUrl(targetNodeId) + "/screen",
+          ticket: screenTicket(t.screen_ticket, body => this.voiceApi<string>(targetNodeId, "/screen/renew", "POST", body)),
+          keys: derived?.keys,
+          report: error => { if (this.room === room) this.set({ error }); },
+        } : undefined);
       this.wire(room);
 
       if (encrypted) {
@@ -548,6 +556,7 @@ class VoiceEngine {
   }
 
   private async disconnect() {
+    this.streams?.dispose();
     window.clearInterval(this.keyCheck);
     await this.stopReceivingWhisper();
     if (this.afkTimer) {
@@ -795,13 +804,13 @@ class VoiceEngine {
       speaking: speakers.has(p),
       micMuted: !p.isMicrophoneEnabled,
       isLocal: p === room.localParticipant,
-      sharing: p.isScreenShareEnabled,
+      sharing: !!this.streams?.sharing(p),
       watching: !!this.streams?.watching(p),
       cameraOn: p.isCameraEnabled,
-      screen: p.isLocal || this.streams?.watching(p) ? p.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
+      screen: this.streams?.screen(p),
       camera: p.isCameraEnabled ? p.getTrackPublication(Track.Source.Camera)?.track : undefined,
     }));
-    const sharing = room.localParticipant.isScreenShareEnabled;
+    const sharing = !!this.streams?.sharing(room.localParticipant);
     const cameraOn = room.localParticipant.isCameraEnabled;
     if (this.snap.status === "connected" && (sharing !== this.snap.sharing || cameraOn !== this.snap.cameraOn)) {
       sendToNode(this.snap.nodeId, "voice.self_state", { sharing, camera_on: cameraOn });
@@ -993,17 +1002,16 @@ class VoiceEngine {
 
   // ---- sharing (with quality/FPS/system-audio picker) & camera ----
   async toggleShare(opts?: StreamShareOptions) {
-    if (this.snap.audioOnly) return;
-    const lp = this.room?.localParticipant;
-    if (!lp) return;
+    const streams = this.streams;
+    if (!streams || this.snap.audioOnly || this.snap.status !== "connected") return;
+    if (!this.snap.sharing && (!this.snap.canSpeak || (opts?.display && this.snap.e2eeActive))) return;
+    const report = (error: string) => {
+      if (this.streams === streams) this.set({ error });
+    };
     try {
-      if (lp.isScreenShareEnabled) {
-        await lp.setScreenShareEnabled(false);
-      } else {
-        await startScreenShare(lp, opts);
-      }
+      await streams.toggleShare(opts, report);
     } catch (e) {
-      this.set({ error: e instanceof Error ? e.message : "Screen share failed" });
+      report(e instanceof Error ? e.message : "Screen share failed");
     }
     this.refresh();
   }

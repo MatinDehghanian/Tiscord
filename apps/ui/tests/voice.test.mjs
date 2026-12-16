@@ -26,7 +26,7 @@ globalThis.AudioWorkletNode = class extends TestAudioNode {
 };
 const commands = [];
 globalThis.window = {
-  addEventListener() {}, clearInterval, clearTimeout, setInterval,
+  addEventListener() {}, clearInterval, clearTimeout, setInterval, setTimeout,
   __TAURI__: {
     event: { listen: async () => () => {} },
     core: { invoke: async (name, args) => {
@@ -46,7 +46,7 @@ const vite = await createServer({
 });
 after(() => vite.close());
 
-const { Streams, startScreenShare } = await vite.ssrLoadModule("/src/lib/streams.ts");
+const { Streams, captureBrowser } = await vite.ssrLoadModule("/src/lib/streams.ts");
 const { SpeechActivity, SpeakingMonitor } = await vite.ssrLoadModule("/src/lib/speaking.ts");
 
 test("enabling RNNoise keeps the published mic audible while the worklet loads", async t => {
@@ -480,7 +480,12 @@ test("room meter isolates published mics, clears mute immediately and releases r
   assert.equal(tick, undefined);
 });
 
-test("screen and system audio require Watch, including when a share restarts", () => {
+const route = { ticket: async () => "ticket", url: "ws://localhost/ws/screen", report: assert.fail };
+const announce = (room, who, id, existing = false) => room.emit(RoomEvent.DataReceived,
+  new TextEncoder().encode(JSON.stringify({ type: "live", codec: "vp8", id, existing })),
+  room.remoteParticipants.get(who), undefined, "tiscord.rustdesk.v1");
+
+test("Watch gates audio, rejects legacy video and expires on restart", () => {
   const room = new EventEmitter();
   function peer(id) {
     const trackPublications = new Map();
@@ -490,36 +495,284 @@ test("screen and system audio require Watch, including when a share restarts", (
         setSubscribed(value) { this.isDesired = value; },
       });
     }
-    return { trackPublications, getTrackPublication: source => trackPublications.get(source) };
+    return { identity: id, trackPublications, getTrackPublication: source => trackPublications.get(source) };
   }
   const a = peer("a"), b = peer("b");
   room.remoteParticipants = new Map([["a", a], ["b", b]]);
-  const streams = new Streams(room, () => {}, () => false);
+  room.localParticipant = { async publishData() {} };
+  const streams = new Streams(room, () => {}, () => true, route);
   streams.connected();
+  for (const p of [a, b]) {
+    const id = crypto.randomUUID();
+    p.getTrackPublication(Track.Source.ScreenShareAudio).trackName = id;
+    announce(room, p.identity, id);
+  }
   const state = p => Array.from(p.trackPublications.values(), pub => pub.isDesired);
   assert.deepEqual(state(a), [true, true, false, false]);
   streams.watch("a");
-  assert.deepEqual(state(a), [true, true, true, true]);
+  assert.deepEqual(state(a), [true, true, false, true]);
   streams.watch("b");
   assert.deepEqual(state(a), [true, true, false, false]);
-  assert.deepEqual(state(b), [true, true, true, true]);
-  b.getTrackPublication(Track.Source.ScreenShare).trackSid = "replacement";
-  room.emit(RoomEvent.TrackPublished);
+  assert.deepEqual(state(b), [true, true, false, true]);
+  announce(room, "b", crypto.randomUUID());
   assert.deepEqual(state(b), [true, true, false, false]);
   streams.watch("b");
   streams.watch(null);
   assert.deepEqual(state(b), [true, true, false, false]);
 });
 
-test("5 FPS reaches the capture options at every resolution", () => {
-  for (const resolution of ["720p", "1080p", "source"]) {
-    const participant = { setScreenShareEnabled: (...args) => args };
-    const [enabled, capture, publish] = startScreenShare(participant, { resolution, audio: false, fps: 5 });
-    assert.equal(enabled, true);
-    assert.equal(capture.resolution.frameRate, 5);
-    assert.equal(publish.screenShareEncoding.maxFramerate, 5);
+const nativeOptions = { display: "display-1", resolution: "720p", fps: 5, audio: false };
+
+function nativeRoom(t, overrides = {}) {
+  const events = [];
+  const room = new EventEmitter();
+  const next = Promise.withResolvers();
+  let first = true;
+  const track = { readyState: "live", getSettings: () => ({width:1280, height:720}), addEventListener() {}, stop() { this.readyState = "ended"; } };
+  const lp = room.localParticipant = {
+    identity: "local",
+    permissions: { canPublish: true, canPublishData: true, canPublishSources: [] },
+    async publishData(data) {
+      const msg = JSON.parse(new TextDecoder().decode(data));
+      if (msg.type !== "hello") events.push([msg.type, msg.id]);
+    },
+    async publishTrack(video, options) {
+      events.push(["publish", video, options]);
+
+      return { trackSid: "share-1" };
+    },
+    async unpublishTrack(video) { events.push(["unpublish", video]); },
+
+  };
+  const oldInvoke = window.__TAURI__.core.invoke;
+  const oldCreate = document.createElement;
+  const oldRemove = window.removeEventListener;
+  const oldBitmap = globalThis.createImageBitmap;
+  const encoder = globalThis.VideoEncoder, stream = globalThis.MediaStream;
+  globalThis.VideoEncoder = class {
+    static async isConfigSupported() { return { supported: true }; }
+    configure(opts) { events.push(["encoder", opts.framerate]); }
+    close() {}
+  };
+  globalThis.MediaStream = class {};
+  t.after(() => { globalThis.VideoEncoder = encoder; globalThis.MediaStream = stream; });
+  t.after(() => {
+    window.__TAURI__.core.invoke = oldInvoke;
+    document.createElement = oldCreate;
+    window.removeEventListener = oldRemove;
+    globalThis.createImageBitmap = oldBitmap;
+  });
+  window.removeEventListener = () => {};
+  window.__TAURI__.core.invoke = async (name, args) => {
+    events.push([name, args]);
+    if (overrides[name]) return overrides[name](args);
+    if (name === "screen_frame") {
+      if (!first) return next.promise;
+      first = false;
+      return new ArrayBuffer(16);
+    }
+  };
+  document.createElement = name => name === "video" ? { async play() {} } : name !== "canvas" ? oldCreate(name) : {
+    getContext: () => ({ drawImage() { events.push(["draw"]); } }),
+    captureStream: fps => {
+      events.push(["capture", fps]);
+      return { getVideoTracks: () => [track] };
+    },
+  };
+  globalThis.createImageBitmap = async () => ({ width: 1280, height: 720, close() { events.push(["close"]); } });
+  room.remoteParticipants = new Map();
+  const streams = new Streams(room, () => {}, () => true, { ...route });
+  t.after(() => streams.dispose());
+  streams.connected();
+  const toggle = () => streams.toggleShare(nativeOptions, message => events.push(["error", message]));
+  return { room, streams, events, track, toggle, next, lp };
+}
+
+test("native capture announces only after a frame, skips LiveKit video and stops once", async t => {
+  const { room, events, toggle, track, next } = nativeRoom(t);
+  await toggle();
+  assert.deepEqual(events.map(([name]) => name), ["screen_start", "screen_frame", "draw", "close", "capture", "screen_frame", "encoder", "live"]);
+  const { session, ...args } = events[0][1];
+  assert.deepEqual(args, nativeOptions);
+  assert.equal(events[4][1], 5);
+  assert.deepEqual(events[6], ["encoder", 5]);
+  await toggle();
+  room.emit(RoomEvent.Disconnected);
+  next.resolve(new ArrayBuffer(16));
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(track.readyState, "ended");
+  assert.deepEqual(events.slice(8), [["screen_stop", { session }], ["end", events[7][1]]]);
+});
+
+test("cancelled native consent never falls back to browser capture", async t => {
+  const { events, toggle } = nativeRoom(t, { screen_start: () => Promise.reject("Cancelled") });
+  await assert.rejects(toggle(), /Cancelled/);
+  assert.deepEqual(events.map(([name]) => name), ["screen_start", "screen_stop"]);
+});
+
+test("disconnect during consent invalidates late approval and ignores double start", async t => {
+  const pending = Promise.withResolvers();
+  const { events, toggle, room } = nativeRoom(t, { screen_start: () => pending.promise });
+  const start = toggle();
+  await toggle();
+  room.emit(RoomEvent.Disconnected);
+  pending.resolve();
+  await start;
+  assert.deepEqual(events.map(([name]) => name), ["screen_start", "screen_stop"]);
+});
+
+test("encrypted room rejects native capture before asking the shell", async t => {
+  const { events, toggle, room } = nativeRoom(t);
+  room.isE2EEEnabled = true;
+  await assert.rejects(toggle(), /encrypted screen key/);
+  assert.deepEqual(events, []);
+});
+
+test("microphone-only grants block capture and lost publish permission cancels it", async t => {
+  const { events, toggle, room, lp, track } = nativeRoom(t);
+  lp.permissions.canPublishSources = [2];
+  await assert.rejects(toggle(), /unavailable in this room/);
+  assert.deepEqual(events, []);
+  lp.permissions.canPublishSources = [];
+  await toggle();
+  lp.permissions.canPublish = false;
+  room.emit(RoomEvent.ParticipantPermissionsChanged, undefined, lp);
+  assert.equal(track.readyState, "ended");
+  assert.equal(events.at(-1)[0], "end");
+});
+
+test("failed publication releases the captured display and canvas", async t => {
+  const { events, toggle, track, lp } = nativeRoom(t);
+  lp.publishData = async () => { throw new Error("Permission denied"); };
+  await assert.rejects(toggle(), /Permission denied/);
+  assert.equal(events.at(-1)[0], "screen_stop");
+  assert.equal(track.readyState, "ended");
+});
+
+test("capture failure unpublishes only the affected screen", async t => {
+  const { events, toggle, track, next } = nativeRoom(t);
+  await toggle();
+  next.reject("Display removed");
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(track.readyState, "ended");
+  assert.deepEqual(events.at(-1), ["error", "Display removed"]);
+  assert.equal(events.at(-2)[0], "end");
+});
+
+test("legacy unpublish cannot stop a RustDesk share and rotating epoch closes it", async t => {
+  const { room, toggle, track, streams } = nativeRoom(t);
+  await toggle();
+  room.emit(RoomEvent.LocalTrackUnpublished, { source: Track.Source.ScreenShare, trackSid: "old" });
+  assert.equal(track.readyState, "live");
+  streams.rotateKeys(new Map());
+  assert.equal(track.readyState, "ended");
+});
+
+test("native system audio shares the screen lifecycle, including a static desktop", async t => {
+  const saved = globalThis.AudioContext;
+  const sound = { stopped: false, stop() { this.stopped = true; } };
+  const scheduled = [];
+  globalThis.AudioContext = class {
+    currentTime = 0;
+    createMediaStreamDestination() { return { stream: { getAudioTracks: () => [sound] } }; }
+    createBuffer(channels, count, rate) {
+      assert.deepEqual([channels, count, rate], [1, 2, 48000]);
+      return { duration: count / rate, copyToChannel: data => scheduled.push([...data]) };
+    }
+    createBufferSource() { return { connect() {}, start() {} }; }
+    async resume() {}
+    async close() {}
+  };
+  t.after(() => { globalThis.AudioContext = saved; });
+  const pcm = new ArrayBuffer(12);
+  new DataView(pcm).setUint32(0, 8, true);
+  new Float32Array(pcm, 4).set([0.25, -0.5]);
+  const packets = [[0, 0, 0, 0, 255, 216, 255, 217], pcm];
+  const pending = Promise.withResolvers();
+  const { streams, events, track, toggle } = nativeRoom(t, {
+    screen_frame: () => packets.shift() ?? pending.promise,
+  });
+  await streams.toggleShare({ ...nativeOptions, audio: true }, assert.fail);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(events.filter(([name]) => name === "publish").map(([, , opts]) => opts.source),
+    [Track.Source.ScreenShareAudio]);
+  assert.deepEqual(scheduled, [[0.25, -0.5]]);
+  await toggle();
+  pending.resolve(new ArrayBuffer(0));
+  assert.equal(sound.stopped, true);
+  assert.equal(track.readyState, "ended");
+});
+
+test("5 FPS reaches the capture options at every resolution", async t => {
+  const saved = navigator.mediaDevices;
+  t.after(() => { navigator.mediaDevices = saved; });
+  navigator.mediaDevices = { async getDisplayMedia(capture) {
+    assert.equal(capture.video.frameRate.max, 5);
     assert.equal(capture.audio, false);
+    return { getVideoTracks: () => [{}] };
+  }};
+  for (const resolution of ["720p", "1080p", "source"]) {
+    await captureBrowser({ resolution, audio: false, fps: 5 });
   }
+});
+
+test("RustDesk wire fields, key agreement, frame authentication and replay", async () => {
+  const { ephemeral, frameCipher, pack, unpack } = await vite.ssrLoadModule("/src/lib/rustdesk.ts");
+  const a = ephemeral(), b = ephemeral();
+  const sender = frameCipher(a.secret, b.pub, "stream", "pair");
+  const viewer = frameCipher(b.secret, a.pub, "stream", "pair");
+  const wrong = frameCipher(b.secret, a.pub, "stream", "other");
+  const bytes = pack("vp8", { byteLength: 2, copyTo: buf => buf.set([7, 9]), type: "key", timestamp: 3000 });
+  assert.deepEqual([...bytes], [50, 12, 98, 10, 10, 8, 10, 2, 7, 9, 16, 1, 24, 3]);
+  const box = sender.seal(bytes);
+  assert.equal(wrong.open(box), null);
+  assert.deepEqual(unpack("vp8", viewer.open(box)), { type: "key", data: Uint8Array.of(7, 9), timestamp: 3000 });
+  assert.equal(viewer.open(box), null);
+  assert.throws(() => unpack("vp8", Uint8Array.of(42, 0)));
+});
+
+test("concurrent Watch requests renew one screen ticket after a long call", async t => {
+  const { screenTicket } = await vite.ssrLoadModule("/src/lib/rustdesk.ts");
+  let time = 0, calls = 0;
+  t.mock.method(Date, "now", () => time);
+  const ticket = screenTicket("first", async body => {
+    assert.deepEqual(body, { sid: "PA_a", ticket: "first" });
+    calls++;
+    return "renewed";
+  });
+  assert.equal(await ticket("PA_a"), "first");
+  time = 61 * 60_000;
+  assert.deepEqual(await Promise.all([ticket("PA_a"), ticket("PA_a")]), ["renewed", "renewed"]);
+  assert.equal(await ticket("PA_a"), "renewed");
+  assert.equal(calls, 1);
+});
+
+test("Watch while joining waits for the selected peer, and cancellation prevents a late start", () => {
+  const room = new EventEmitter();
+  room.localParticipant = { async publishData() {} };
+  const host = { identity: "host", trackPublications: new Map() };
+  room.remoteParticipants = new Map([["host", host]]);
+  const streams = new Streams(room, () => {}, () => true, route);
+  streams.connected();
+  assert(streams.watch("host", true));
+  streams.watch(null);
+  announce(room, "host", crypto.randomUUID(), true);
+  assert(!streams.watching(host));
+  room.emit(RoomEvent.ParticipantDisconnected, host);
+  assert(streams.watch("host", true));
+  announce(room, "host", crypto.randomUUID(), true);
+  assert(streams.watching(host));
+  streams.dispose();
+});
+
+test("an encrypted screen frame cannot be opened with a different epoch", async () => {
+  const { ephemeral, frameCipher } = await vite.ssrLoadModule("/src/lib/rustdesk.ts");
+  const a = ephemeral(), b = ephemeral();
+  const key = new Uint8Array(32).fill(1);
+  const box = frameCipher(a.secret, b.pub, "stream", "pair", key).seal(Uint8Array.of(42));
+  assert.deepEqual(frameCipher(b.secret, a.pub, "stream", "pair", key).open(box), Uint8Array.of(42));
+  assert.equal(frameCipher(b.secret, a.pub, "stream", "pair", new Uint8Array(32).fill(2)).open(box), null);
+  assert.equal(frameCipher(b.secret, a.pub, "stream", "pair").open(box), null);
 });
 
 test("personal mute survives deafen, disconnect and a new engine", async () => {
@@ -657,20 +910,20 @@ test("a new stream chimes once, existing streams and deafened listeners stay qui
   installAudioMock();
   let deafened = false;
   const room = new EventEmitter();
-  let trackSid = "existing";
-  room.remoteParticipants = new Map([["a", { trackPublications: new Map(), getTrackPublication: () => ({ trackSid }) }]]);
-  const streams = new Streams(room, () => {}, () => deafened);
+  room.localParticipant = { async publishData() {} };
+  room.remoteParticipants = new Map([["a", { identity: "a", trackPublications: new Map() }]]);
+  const streams = new Streams(room, () => {}, () => deafened, route);
   streams.connected();
+  announce(room, "a", crypto.randomUUID(), true);
   assert.equal(sounds, 0);
-  trackSid = "new";
-  room.emit(RoomEvent.TrackPublished);
+  const id = crypto.randomUUID();
+  announce(room, "a", id);
   const once = sounds;
   assert.ok(once > 0);
-  room.emit(RoomEvent.TrackPublished);
+  announce(room, "a", id);
   assert.equal(sounds, once);
   deafened = true;
-  trackSid = "muted";
-  room.emit(RoomEvent.TrackPublished);
+  announce(room, "a", crypto.randomUUID());
   assert.equal(sounds, once);
 });
 

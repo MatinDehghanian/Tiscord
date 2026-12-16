@@ -43,18 +43,20 @@ export function TrackView({
   className,
   onReady,
 }: {
-  track: Track;
+  track: Track | MediaStreamTrack;
   className?: string;
   onReady?: (el: HTMLVideoElement) => (() => void) | void;
 }) {
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const el = ref.current!;
-    track.attach(el);
+    if ("attach" in track) track.attach(el);
+    else el.srcObject = new MediaStream([track]);
     el.muted = true; // screen-share audio plays through voice engine audioHost
     const cleanup = onReady?.(el);
     return () => {
-      track.detach(el);
+      if ("detach" in track) track.detach(el);
+      else el.srcObject = null;
       cleanup?.();
     };
   }, [track]); // eslint-disable-line react-hooks/exhaustive-deps
@@ -357,7 +359,7 @@ export function VoiceView({
             title={v.sharing ? "Stop Stream" : "Stream"}
             aria-label={v.sharing ? "Stop Stream" : "Stream"}
             icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
-            disabled={v.audioOnly}
+            disabled={v.audioOnly || (!v.sharing && !v.canSpeak)}
             onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
           >
             {v.sharing ? "Stop Stream" : "Stream"}

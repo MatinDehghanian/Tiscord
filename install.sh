@@ -885,7 +885,7 @@ update_component() {
 
   # Keep the existing web bundle live until the updated API is ready.
   if [ "$TISCORD_UPDATE" != web ]; then
-    docker compose up -d --no-build --no-deps tiscord
+    docker compose up -d --no-build --no-deps hbbr tiscord
     wait_for_server
     ok "Server updated"
   fi

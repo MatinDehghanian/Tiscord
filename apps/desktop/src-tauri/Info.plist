@@ -8,5 +8,7 @@
   <string>Tiscord needs the camera for video chat.</string>
   <key>NSScreenCaptureUsageDescription</key>
   <string>Tiscord shares your screen when you start screen share or accept a remote session.</string>
+  <key>NSAudioCaptureUsageDescription</key>
+  <string>Tiscord shares other apps’ audio only when you include system audio in a screen share.</string>
 </dict>
 </plist>

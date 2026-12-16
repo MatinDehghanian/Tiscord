@@ -16,6 +16,7 @@ mod hub;
 mod hybrid;
 mod key_auth;
 mod livekit;
+mod screen;
 mod media;
 #[cfg(test)]
 mod media_tests;
@@ -275,6 +276,8 @@ pub fn router(state: AppState) -> Router {
         .route("/api/remote/{id}/token", post(remote::token))
         .route("/api/remote/{id}/end", post(remote::end))
         .route("/ws", get(api::ws))
+        .route("/ws/screen", get(screen::upgrade))
+        .route("/api/screen/renew", post(screen::renew))
         .fallback_service(web)
         .layer(CorsLayer::permissive())
         .layer(trace)

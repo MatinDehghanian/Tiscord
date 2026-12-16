@@ -3714,7 +3714,7 @@ dependencies = [
 
 [[package]]
 name = "tiscord-server"
-version = "0.4.0-dev.1"
+version = "0.4.0-dev.2"
 dependencies = [
  "argon2",
  "axum",
@@ -3729,6 +3729,7 @@ dependencies = [
  "livekit-api",
  "logos",
  "password-hash",
+ "prost",
  "reqwest 0.13.5",
  "rmp-serde",
  "rustls",
@@ -3739,6 +3740,7 @@ dependencies = [
  "thumbhash",
  "tiscord-crypto",
  "tokio",
+ "tokio-tungstenite",
  "tokio-util",
  "tower",
  "tower-http 0.7.1",

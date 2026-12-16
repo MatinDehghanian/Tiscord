@@ -44,6 +44,8 @@ Compared to `main`, the `dev` branch currently adds:
 
 The full feature list is in the main [README](README.md#key-features).
 
+**Screen sharing** · [RustDesk video transport](docs/RUSTDESK_SCREEN_SHARE.md) is required for voice channels and direct calls. Both the standard screen picker and the optional desktop capture adapter use the private RustDesk `hbbr` relay. LiveKit carries audio, camera and room signaling. Update server and client together.
+
 ---
 
 ## Ez-mode install (one command)
@@ -69,7 +71,7 @@ Choose **Standalone Server** for the steps below. See [deployment roles](README.
      - Plain HTTP (LAN testing only)
    - **Owner username and password.** If you leave the password empty, a strong one is generated for you.
 5. Generate all secrets (JWT, LiveKit key/secret) and write `deploy/.env`.
-6. Open the firewall ports (ufw or firewalld), then build and start **Tiscord + LiveKit + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
+6. Open the firewall ports (ufw or firewalld), then build and start **Tiscord + LiveKit + RustDesk hbbr + Caddy**. Caddy gets a Let's Encrypt certificate automatically.
 7. Print your URL and owner login, and install a `tiscord` management command.
 
 The installer pulls separate multi-arch images for the server and web client. If a branch image is unavailable, the installer builds only that component from source. Use `TISCORD_BUILD_LOCAL=1` to force a local build of the selected components.
@@ -96,7 +98,7 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 |---|---|---|
 | 80, 443 | TCP | HTTPS and certificates (Caddy) |
 | 7881 | TCP | WebRTC over TCP (fallback) |
-| 50000–50100 | UDP | Voice, video and screen-share media |
+| 50000–50100 | UDP | Voice, camera and shared audio |
 
 The installer opens these on the host firewall. If your provider also has a **cloud firewall or security group** (Hetzner, AWS, Oracle, …), allow them there too.
 
@@ -203,6 +205,8 @@ Prerequisites: **Rust (stable)**, **Node.js 22**, and [`livekit-server`](https:/
 ```sh
 git clone -b dev https://github.com/MatinDehghanian/Tiscord.git && cd Tiscord
 
+# Screen video needs the private relay. Only the API connects to this port.
+docker run -d --rm --name tiscord-hbbr -p 127.0.0.1:21119:21119 rustdesk/rustdesk-server:1.1.14 hbbr
 livekit-server --dev                                   # terminal 1 (key: devkey, secret: secret)
 cd apps/ui && npm ci && npm run build && cd ../..      # build the web UI once
 LIVEKIT_API_SECRET=secret cargo run -p tiscord-server  # terminal 2 → http://localhost:8080
@@ -253,6 +257,7 @@ These are the areas where feedback helps most:
 - [ ] **Voice.** Push-to-talk, noise suppression, per-user volume, moving users by drag and drop, screen share, AFK move.
 - [ ] **Voice preferences.** Mute, deafen, restart and join another server or a direct call. Undeafening should preserve the earlier mute. Click the signal icon to inspect connection quality.
 - [ ] **Screen sharing.** Start a 5 FPS share with audio. Check that another participant hears one chime and sees LIVE beside the name. Picture and shared audio should start only after LIVE → Watch and stop together when viewing ends.
+- [ ] **RustDesk capture preview.** In an unencrypted voice channel or a direct call, select a display on macOS 12.3+, Windows or local Linux X11. Cancel the confirmation once, then start a new share and check Watch from a browser. System audio is opt-in on macOS 13+. Closing the main window or pressing Ctrl/Cmd+Alt+Shift+Q should stop native capture. Reopen the picker and verify that the standard source is selected.
 - [ ] **Desktop settings.** Check Settings → Startup on an installed build. In Notifications, send a test alert and verify background DMs with the window hidden.
 - [ ] **Password recovery.** On a test account, save a code from Settings → Password. Log out and use Forgot password. Confirm the old password and used code no longer work.
 - [ ] **Group DMs and calls.** Create a group, add and remove members, start a group call.
@@ -284,7 +289,7 @@ Open an issue with the title prefixed `[dev]` and include:
 | Build killed / `exit code 137` | Out of memory. Make sure swap exists (`swapon --show`) or use a 2 GB+ VPS, then re-run the installer. |
 | `HTTPS isn't ready` / certificate errors | DNS must point to the server and ports 80/443 must be open (check the cloud firewall too). See `tiscord logs caddy`. |
 | Page loads but **voice doesn't connect** | Allow UDP 50000–50100 and TCP 7881. Check that `lk.` resolves to the server. See `tiscord logs livekit`. |
-| Mic or screen share unavailable | Browsers only allow them on `https://` or `localhost`. Use TLS mode, not HTTP mode. |
+| Mic or screen share unavailable | Use HTTPS or localhost. Screen sharing requires WebCodecs, a working LiveKit control URL, WebSocket upgrades at `/ws/screen` and a running `hbbr` service on Primary. |
 | `unconfigured key origin` on key sign-in | `TISCORD_PUBLIC_URL` in `deploy/.env` must exactly match the URL you open (scheme + host + port). Then run `tiscord restart`. |
 | Image pulls fail / `toomanyrequests` | Re-run with `DOCKER_MIRROR=…` (see [Restricted networks](#restricted-networks-iran-etc)). |
 | Want a clean slate | `tiscord uninstall`, then run the installer again. |

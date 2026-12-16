@@ -297,6 +297,7 @@ export interface GameActivity {
 }
 
 export interface CallToken {
+  screen_ticket?: string | null;
   url: string;
   token: string;
   room: string;
@@ -677,6 +678,7 @@ export interface VoicePolicy {
   current: VoiceRegion | null;
 }
 export interface VoiceToken {
+  screen_ticket?: string | null;
   audio_only?: boolean;
   backend_id?: string;
   region?: string;

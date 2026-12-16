@@ -3,6 +3,7 @@
 mod crypto_store;
 mod games;
 mod ptt;
+mod screen;
 mod updater;
 
 use std::sync::mpsc::{Sender, channel};
@@ -281,8 +282,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(spawn_agent())
         .manage(ptt::PttMonitor::default())
+        .manage(screen::Capture::default())
         .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
+            screen::screen_displays,
+            screen::screen_start,
+            screen::screen_frame,
+            screen::screen_stop,
             remote_grant,
             remote_revoke,
             remote_input,
@@ -311,6 +317,7 @@ pub fn run() {
                 && let WindowEvent::CloseRequested { api, .. } = event
             {
                 api.prevent_close();
+                window.state::<screen::Capture>().revoke(None);
                 let _ = window.hide();
             }
         })
@@ -321,6 +328,7 @@ pub fn run() {
             let handle = app.handle().clone();
             app.global_shortcut().on_shortcuts([kill, kill_mac], move |_app, _sc, ev| {
                 if ev.state == ShortcutState::Pressed {
+                    handle.state::<screen::Capture>().revoke(None);
                     let _ = handle.state::<Agent>().tx.send(Cmd::Revoke);
                     let _ = handle.emit("remote-revoked", ());
                 }
