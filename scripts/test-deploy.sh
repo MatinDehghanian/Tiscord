@@ -46,9 +46,11 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   }
   curl() { echo "curl $*" >> "$DEPLOY/calls"; }
   [[ $(main --plan) == *"Hybrid Node (planned)"* ]]
-  for role in replica hybrid unknown; do
+  for role in hybrid unknown; do
     if (TISCORD_ROLE=$role; main) >/dev/null 2>&1; then exit 1; fi
   done
+  (TISCORD_ROLE=replica; select_role; [[ "$TISCORD_ROLE" = replica ]])
+  if (TISCORD_ROLE=replica; TISCORD_UPDATE=server; select_role) >/dev/null 2>&1; then exit 1; fi
   TISCORD_PRIMARY_URL=https://chat.example.com/
   LIVEKIT_DOMAIN=lk.example.com
   for bad in http://chat.example.com https://user@chat.example.com https://chat.example.com/path https://lk.example.com; do
@@ -62,6 +64,27 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   done
   [[ ! -e "$DEPLOY/calls" && ! -e "$DEPLOY/.env" ]]
   if (TISCORD_ROLE=edge; LIVEKIT_METRICS_PORT=99999; main) >/dev/null 2>&1; then exit 1; fi
+  (
+    TISCORD_ROLE=replica
+    configure() { TISCORD_IMAGE=test; TISCORD_MODE=http; }
+    write_livekit_config() { :; }
+    open_firewall() { exit 1; }
+    timeout() { shift; "$@"; }
+    prepare_images() { [[ "$*" = "tiscord web" ]]; }
+    docker() {
+      echo "$*" >> "$DEPLOY/calls"
+      case "$*" in
+        *replica-version) echo tiscord-replica-v1 ;;
+        "compose ps -aq tiscord") echo stopped-container ;;
+      esac
+    }
+    python3() { [[ "$*" = "$TISCORD_DIR/scripts/replica.py agent stopped-container init" ]]; }
+    main
+    grep -Fxq 'compose up --no-build --no-start --no-deps tiscord' "$DEPLOY/calls"
+    if grep -Eq 'compose (start|up -d)' "$DEPLOY/calls"; then exit 1; fi
+    if bash "$DEPLOY/tiscord" start; then exit 1; fi
+  )
+  : > "$DEPLOY/calls"
   (LIVEKIT_METRICS_PORT=16789; ask() { echo 4; }; main) > "$DEPLOY/output"
   [[ $(env_get TISCORD_ROLE) = edge && $(env_get LIVEKIT_URL) = wss://lk.example.com ]]
   [[ $(stat -c %a "$DEPLOY/.env") = 600 && $(stat -c %a "$DEPLOY/livekit.generated.yaml") = 600 ]]

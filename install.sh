@@ -17,7 +17,7 @@
 #    TISCORD_BRANCH        git branch to deploy                (default: main)
 #    TISCORD_REPO          git repository                      (default: GitHub repo)
 #    TISCORD_DIR           install directory                   (default: /opt/tiscord)
-#    TISCORD_ROLE          standalone | primary | edge (use --plan for replica or hybrid)
+#    TISCORD_ROLE          standalone | primary | replica | edge (use --plan for hybrid)
 #    TISCORD_PRIMARY_URL   HTTPS origin of Tiscord for edge webhooks
 #    TISCORD_NODE_NAME     optional server display name
 #    TISCORD_NODE_REGION   optional region label
@@ -148,7 +148,7 @@ pkg_install() {
 install_base() {
   step "Prerequisites"
   local need=()
-  for b in git curl openssl; do have "$b" || need+=("$b"); done
+  for b in git curl openssl python3; do have "$b" || need+=("$b"); done
   if [ "${#need[@]}" -gt 0 ]; then
     [ "$PKG" = apt ] && DEBIAN_FRONTEND=noninteractive apt-get update -qq >/dev/null
     pkg_install "${need[@]}" ca-certificates || die "Could not install: ${need[*]}"
@@ -273,7 +273,7 @@ describe_role() {
   case "$1" in
     standalone) info "Standalone Server — web, API, local database, uploads and LiveKit." ;;
     primary) info "Primary Server — full stack with local LiveKit. Replication and regional routing are not enabled." ;;
-    replica) info "Full Replica Node (planned) — complete standby with verified media and controlled promotion." ;;
+    replica) info "Full Replica Node — fenced standby with verified uploads and manual handoff." ;;
     edge) info "Edge Node — dedicated LiveKit and HTTPS only. No chat, files, web client or database. Use tiscord peer init for enrollment." ;;
     hybrid) info "Hybrid Node (planned) — minimal sync, local chat/files/voice during outages, then reconciliation." ;;
     *) die "Use TISCORD_ROLE=standalone, primary, replica, edge or hybrid." ;;
@@ -300,8 +300,8 @@ select_role() {
   elif [ -z "$TISCORD_ROLE" ]; then
     step "Choose a deployment role"
     info "1   Standalone  ·  complete server with local voice (default)"
-    info "2   Primary     ·  full server, local voice, no replication yet"
-    info "3   Replica     ·  standby copy (preview only)"
+    info "2   Primary     ·  full server, local voice, optional replication"
+    info "3   Replica     ·  standby copy with controlled handoff"
     info "4   Edge        ·  media only, requires a separate API host"
     info "5   Hybrid      ·  regional operation (preview only)"
     choice="$(ask "Role" 1)"
@@ -319,7 +319,11 @@ select_role() {
     die "LIVEKIT_UDP_START must be 1024–65435 (101 consecutive UDP ports)."
   describe_role "$TISCORD_ROLE"
   case "$TISCORD_ROLE" in
-    replica|hybrid) die "Preview only. Sync is unavailable. See docs/NODE_ARCHITECTURE.md. Nothing installed." ;;
+    replica)
+      [ "$TISCORD_UPDATE" = all ] || die "Use the full installer for replica preparation."
+      [ -z "$saved" ] || die "Replica already configured. Manage writer changes with replica.py."
+      ;;
+    hybrid) die "Preview only. Sync is unavailable. See docs/NODE_ARCHITECTURE.md. Nothing installed." ;;
     edge)
       [ "$TISCORD_UPDATE" = all ] || die "An edge has no server or web client. Use tiscord update all."
       [ "${TISCORD_MODE:-tls}" = tls ] || die "Edge requires TLS."
@@ -549,14 +553,21 @@ configure() {
     [ "${TISCORD_DOMAIN,,}" != "${LIVEKIT_DOMAIN,,}" ] || die "Use separate API and LiveKit domains."
   fi
 
-  if [ -z "$TISCORD_ADMIN_USER" ]; then TISCORD_ADMIN_USER="$(ask "Owner (admin) username" "admin")"; fi
-  [[ "$TISCORD_ADMIN_USER" =~ ^[A-Za-z0-9_.-]{2,32}$ ]] || die "Username must be 2-32 chars: letters, digits, _ . -"
-  if [ -z "$TISCORD_ADMIN_PASS" ]; then
-    TISCORD_ADMIN_PASS="$(ask "Owner password (leave empty to generate a strong one)" "" secret "")"
-    [ -n "$TISCORD_ADMIN_PASS" ] || TISCORD_ADMIN_PASS="$(rand_pass)"
+  local seed=true
+  if [ "$TISCORD_ROLE" = replica ]; then
+    seed=false
+    TISCORD_ADMIN_USER=""
+    TISCORD_ADMIN_PASS=""
+  else
+    if [ -z "$TISCORD_ADMIN_USER" ]; then TISCORD_ADMIN_USER="$(ask "Owner (admin) username" "admin")"; fi
+    [[ "$TISCORD_ADMIN_USER" =~ ^[A-Za-z0-9_.-]{2,32}$ ]] || die "Username must be 2-32 chars: letters, digits, _ . -"
+    if [ -z "$TISCORD_ADMIN_PASS" ]; then
+      TISCORD_ADMIN_PASS="$(ask "Owner password (leave empty to generate a strong one)" "" secret "")"
+      [ -n "$TISCORD_ADMIN_PASS" ] || TISCORD_ADMIN_PASS="$(rand_pass)"
+    fi
+    [ "${#TISCORD_ADMIN_PASS}" -ge 8 ] || die "Password must be at least 8 characters"
+    case "$TISCORD_ADMIN_PASS" in *[[:space:]\"\'\$\`\\]*) die "Password must not contain spaces, quotes, \$, \` or \\" ;; esac
   fi
-  [ "${#TISCORD_ADMIN_PASS}" -ge 8 ] || die "Password must be at least 8 characters"
-  case "$TISCORD_ADMIN_PASS" in *[[:space:]\"\'\$\`\\]*) die "Password must not contain spaces, quotes, \$, \` or \\" ;; esac
 
   local lk_key lk_secret livekit_url public_url profiles
   lk_key="tiscord$(rand_hex 4)"
@@ -596,7 +607,7 @@ TISCORD_PUBLIC_URL=${public_url}
 TISCORD_NODE_NAME=${TISCORD_NODE_NAME:-}
 TISCORD_NODE_REGION=${TISCORD_NODE_REGION:-}
 TISCORD_NODE_COUNTRY=${TISCORD_NODE_COUNTRY:-}
-TISCORD_SEED_DEFAULT_GUILD=true
+TISCORD_SEED_DEFAULT_GUILD=$seed
 
 # Only used on the very first boot (empty database) to create the owner account.
 TISCORD_ADMIN_USER=${TISCORD_ADMIN_USER}
@@ -713,6 +724,16 @@ set -euo pipefail
 DIR="${TISCORD_DIR}"
 cd "\$DIR/deploy"
 ROLE="$TISCORD_ROLE"
+if [ "\${1:-}" = replica ]; then
+  [ "\$ROLE" = primary ] || [ "\$ROLE" = replica ] || exit 1
+  exec python3 "\$DIR/scripts/replica.py" agent "\$(docker compose ps -aq tiscord)" status
+fi
+if [ "\$ROLE" = replica ]; then
+  case "\${1:-}" in
+    status|node|logs|stop) ;;
+    *) echo "Use tiscord replica for writer status. Use replica.py handoff to switch hosts." >&2; exit 1 ;;
+  esac
+fi
 if [ "\${1:-}" = peer ]; then
   shift
   if [ "\$ROLE" = edge ]; then
@@ -783,6 +804,7 @@ case "\${1:-help}" in
             echo "Tiscord removed." ;;
   *) cat <<'H'
 Usage: tiscord <command>
+  replica     inspect writer epoch and last snapshot
   node        show deployment role and endpoints
   peer        invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND
   peer        sync-grant BACKEND CHANNEL | sync-revoke BACKEND
@@ -990,8 +1012,20 @@ main() {
   info "RTC     TCP 7881 · UDP $LIVEKIT_UDP_START–$((LIVEKIT_UDP_START + 100))"
   check_ports
   write_livekit_config
-  open_firewall
+  if [ "$TISCORD_ROLE" != replica ]; then open_firewall; fi
   install_cli
+  if [ "$TISCORD_ROLE" = replica ]; then
+    cd "$DEPLOY"
+    step "Preparing a fenced standby"
+    prepare_images tiscord web
+    [ "$(timeout 30 docker run --rm --network none --entrypoint tiscord-server "$TISCORD_IMAGE" replica-version)" = tiscord-replica-v1 ] ||
+      die "Use a server build with replica fencing."
+    docker compose up --no-build --no-start --no-deps tiscord
+    python3 "$TISCORD_DIR/scripts/replica.py" agent "$(docker compose ps -aq tiscord)" init
+    docker compose run --rm --no-deps web
+    ok "Standby prepared. API stopped. Provision credentials and run replica.py sync before handoff."
+    return
+  fi
   start_stack
   summary
 }
