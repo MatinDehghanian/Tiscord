@@ -26,6 +26,7 @@ services:
       dockerfile: deploy/Dockerfile
     network_mode: host
     environment:
+      TISCORD_ROLE: ${TISCORD_ROLE:-standalone}
       TISCORD_BIND: "0.0.0.0:${TISCORD_PORT:-8080}"
       TISCORD_WEB_DIR: /srv/web/current
       DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc

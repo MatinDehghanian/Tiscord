@@ -33,6 +33,7 @@ mod unreads;
 mod uploads;
 mod voice_ingress;
 mod webhooks;
+mod writer;
 
 use std::{
     net::SocketAddr,
@@ -301,7 +302,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         config.media.load(std::path::Path::new(&path))?;
     }
     let args: Vec<_> = std::env::args().skip(1).collect();
-    if args.first().is_some_and(|arg| arg == "peer") {
+    if args.as_slice() == ["replica-version"] {
+        println!("tiscord-replica-v1");
+        return Ok(());
+    }
+    let admin = args.first().is_some_and(|arg| arg == "peer");
+    let options = SqliteConnectOptions::from_str(&config.database_url)?;
+    let _lease = writer::acquire(options.get_filename(), admin)?;
+    if admin {
         let db = SqlitePool::connect(&config.database_url).await?;
         println!("{}", peers::command(&db, &config.media, &args[1..]).await?);
         return Ok(());
