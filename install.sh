@@ -716,6 +716,10 @@ ROLE="$TISCORD_ROLE"
 if [ "\${1:-}" = peer ]; then
   shift
   if [ "\$ROLE" = edge ]; then
+    if [ "\${1:-}" = sync ]; then
+      shift
+      exec python3 "\$DIR/scripts/channel_sync.py" "\$@"
+    fi
     exec python3 "\$DIR/scripts/peer.py" "\$@"
   fi
   if [ "\${1:-}" = invite ] && [ -t 1 ]; then
@@ -781,6 +785,7 @@ case "\${1:-help}" in
 Usage: tiscord <command>
   node        show deployment role and endpoints
   peer        invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND
+  peer        sync-grant BACKEND CHANNEL | sync-revoke BACKEND
   traffic     show local LiveKit media byte counters
   status      show containers
   logs [svc]  follow logs (svc: tiscord | web | livekit | caddy)

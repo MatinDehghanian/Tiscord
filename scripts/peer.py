@@ -27,6 +27,10 @@ class Rejected(Exception):
     pass
 
 
+class Missing(Rejected):
+    pass
+
+
 def require(ok, message):
     if not ok:
         raise Rejected(message)
@@ -62,10 +66,12 @@ def save(path, state):
         os.close(directory)
 
 
-def envelope(binding, seed, op, token=None, candidate=None):
+def envelope(binding, seed, op, token=None, candidate=None, sync=None):
     fields = {k: binding[k] for k in ("primary", "community", "node", "backend", "endpoint")}
     fields.update(op=op, key=public(seed), nonce=secrets.token_hex(16),
                   issued=int(time.time()), versions=[1], capabilities=["guild_voice"])
+    if sync is not None:
+        fields.update(capabilities=["channel_sync_v1"], stream=sync[0], pull=sync[1])
     if token:
         fields["token"] = token
     if candidate:
@@ -85,16 +91,23 @@ def post(origin, body):
     try:
         conn.request("POST", "/api/peers/exchange", json.dumps(body), {"Content-Type": "application/json"})
         response = conn.getresponse()
+        if response.status in (429, 502, 503, 504):
+            raise ConnectionError("Temporary peer failure")
+        if response.status == 404:
+            raise Missing("Peer resource unavailable (HTTP 404)")
         if response.status == 401:
             raise PermissionError("Unrecognized credential")
         require(response.status == 200, f"Peer request rejected (HTTP {response.status})")
-        return json.loads(response.read(8192))
+        limit = 8 * 1024 * 1024
+        data = response.read(limit + 1)
+        require(len(data) <= limit, "Oversized peer response")
+        return json.loads(data)
     finally:
         conn.close()
 
 
-def exchange(origin, binding, seed, op, token=None, candidate=None):
-    request = envelope(binding, seed, op, token, candidate)
+def exchange(origin, binding, seed, op, token=None, candidate=None, sync=None):
+    request = envelope(binding, seed, op, token, candidate, sync)
     reply = post(origin, request)
     signed = ("tiscord-peer-response-v1\n" + reply["payload"]).encode()
     Ed25519PublicKey.from_public_bytes(decode(binding["authority"])).verify(decode(reply["signature"]), signed)
@@ -102,6 +115,8 @@ def exchange(origin, binding, seed, op, token=None, candidate=None):
     expected = {k: binding[k] for k in ("community", "primary", "node", "backend", "endpoint")}
     expected.update(request=encode(hashlib.sha256(request["payload"].encode()).digest()),
                     key=public(candidate or seed), protocol=1, capabilities=["guild_voice"])
+    if sync is not None:
+        expected.update(capabilities=["channel_sync_v1"], stream=sync[0])
     require(all(receipt[k] == v for k, v in expected.items()), "Mismatched signed receipt")
     now = int(time.time())
     require(abs(now - receipt["issued"]) <= 60 and now <= receipt["expires"] == receipt["issued"] + 60,
@@ -171,15 +186,20 @@ def main():
     parser.add_argument("op", choices=("init", "enroll", "rotate", "check", "prepare"))
     args = parser.parse_args()
     os.umask(0o077)
-    env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
-               if line.startswith(("TISCORD_PRIMARY_URL=", "LIVEKIT_URL=", "TISCORD_ROLE=")))
-    require(env["TISCORD_ROLE"] == "edge", "Edge deployment required")
+    env = config()
     directory = Path("/etc/tiscord/peer")
     directory.mkdir(mode=0o700, parents=True, exist_ok=True)
     require(directory.stat().st_mode & 0o077 == 0, "Protect the peer directory with mode 0700")
     with (directory / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
         run(args.op, directory / "identity.json", env["TISCORD_PRIMARY_URL"], env["LIVEKIT_URL"])
+
+
+def config():
+    env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
+               if line.startswith(("TISCORD_PRIMARY_URL=", "LIVEKIT_URL=", "TISCORD_ROLE=")))
+    require(env["TISCORD_ROLE"] == "edge", "Edge deployment required")
+    return env
 
 
 if __name__ == "__main__":
