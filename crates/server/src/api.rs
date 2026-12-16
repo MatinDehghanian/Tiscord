@@ -236,6 +236,7 @@ pub struct Guild {
     pub afk_timeout_secs: i64,
     pub verification_level: i64,
     pub invites_paused: bool,
+    pub hide_members: bool,
     pub is_primary: bool,
     pub is_encrypted: bool,
     pub e2ee_suite: Option<String>,
@@ -255,6 +256,7 @@ struct GuildRow {
     afk_timeout_secs: i64,
     verification_level: i64,
     invites_paused: i64,
+    hide_members: i64,
     is_primary: i64,
     is_encrypted: i64,
     e2ee_suite: Option<String>,
@@ -275,6 +277,7 @@ impl From<GuildRow> for Guild {
             afk_timeout_secs: r.afk_timeout_secs,
             verification_level: r.verification_level,
             invites_paused: r.invites_paused != 0,
+            hide_members: r.hide_members != 0,
             is_primary: r.is_primary != 0,
             is_encrypted: r.is_encrypted != 0,
             e2ee_suite: r.e2ee_suite,
@@ -286,7 +289,7 @@ impl From<GuildRow> for Guild {
 pub(crate) async fn fetch_guild(s: &AppState, guild_id: &str) -> ApiResult<Guild> {
     let row: GuildRow = sqlx::query_as(
         "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
-                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused, g.hide_members,
                 CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
                 g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
          FROM guilds g WHERE g.id = ?",
@@ -361,6 +364,7 @@ pub struct GuildUpdateBody {
     afk_timeout_secs: Option<i64>,
     verification_level: Option<i64>,
     invites_paused: Option<bool>,
+    hide_members: Option<bool>,
 }
 
 async fn member_role(s: &AppState, guild: &str, user: &str) -> ApiResult<Option<String>> {
@@ -517,7 +521,7 @@ pub async fn update_guild(
     let invites_paused = b.invites_paused.unwrap_or(existing.invites_paused);
 
     sqlx::query(
-        "UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ?, verification_level = ?, invites_paused = ? WHERE id = ?",
+        "UPDATE guilds SET name = ?, description = ?, afk_channel_id = ?, afk_timeout_secs = ?, verification_level = ?, invites_paused = ?, hide_members = COALESCE(?, hide_members) WHERE id = ?",
     )
     .bind(&name)
     .bind(&description)
@@ -525,6 +529,7 @@ pub async fn update_guild(
     .bind(afk_timeout_secs)
     .bind(verification_level)
     .bind(invites_paused as i64)
+    .bind(b.hide_members)
     .bind(&guild)
     .execute(&s.db)
     .await?;
@@ -612,7 +617,7 @@ pub async fn regenerate_invite(
 pub(crate) async fn load_user_guilds(s: &AppState, user_id: &str) -> ApiResult<Vec<Guild>> {
     let rows: Vec<GuildRow> = sqlx::query_as(
         "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
-                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused, g.hide_members,
                 CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
                 g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
          FROM guilds g
@@ -687,7 +692,7 @@ async fn resolve_invite(s: &AppState, me: &str, code: &str) -> ApiResult<(Guild,
     } else {
         let row: GuildRow = sqlx::query_as(
             "SELECT g.id, g.name, g.owner_id, g.invite_code, g.description, g.icon_updated_at, g.banner_updated_at,
-                    g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused,
+                    g.afk_channel_id, g.afk_timeout_secs, g.verification_level, g.invites_paused, g.hide_members,
                     CASE WHEN g.id = (SELECT primary_guild_id FROM app_settings WHERE id = 1) THEN 1 ELSE 0 END AS is_primary,
                     g.is_encrypted, g.e2ee_suite, g.e2ee_admission_mode
              FROM guilds g WHERE g.invite_code = ?",
@@ -1168,25 +1173,43 @@ pub async fn set_nickname(
     Ok(Json(event))
 }
 
+/// Keep the caller's own membership available for permission checks and profile settings.
+pub(crate) async fn can_list_members(s: &AppState, guild: &str, me: &str) -> ApiResult<bool> {
+    let hidden: bool = sqlx::query_scalar(
+        "SELECT g.hide_members FROM guilds g JOIN guild_members m ON m.guild_id = g.id
+         WHERE g.id = ? AND m.user_id = ?",
+    )
+    .bind(guild)
+    .bind(me)
+    .fetch_optional(&s.db)
+    .await?
+    .ok_or(ApiError::Forbidden("not a member"))?;
+    if !hidden {
+        return Ok(true);
+    }
+    let perms = crate::roles::effective_permissions(s, guild, me).await?.unwrap_or(0);
+    Ok(crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_SERVER))
+}
+
 pub async fn list_members(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    if !is_member(&s, &guild, &me).await? {
-        return Err(ApiError::Forbidden("not a member"));
-    }
+    let full = can_list_members(&s, &guild, &me).await?;
+    let only_user = (!full).then_some(me.as_str());
     let rows: Vec<MemberRow> = sqlx::query_as(
         "SELECT u.id, u.username, m.nickname, m.avatar_key AS guild_avatar_key, u.is_bot, m.role, u.status_text, u.avatar_updated_at, u.bio, u.banner_updated_at,
                 u.presence_status, m.joined_at, m.server_muted, m.server_deafened, m.timed_out_until
          FROM guild_members m JOIN users u ON u.id = m.user_id
-         WHERE m.guild_id = ?
+         WHERE m.guild_id = ? AND (?2 IS NULL OR m.user_id = ?2)
          ORDER BY CASE m.role WHEN 'owner' THEN 0 WHEN 'admin' THEN 1 ELSE 2 END, u.username",
     )
     .bind(&guild)
+    .bind(only_user)
     .fetch_all(&s.db)
     .await?;
-    let (default_perms, mut role_tags, extra_perms) = crate::roles::load_guild_member_roles(&s, &guild).await?;
+    let (default_perms, mut role_tags, extra_perms) = crate::roles::load_guild_member_roles(&s, &guild, only_user).await?;
     let now_ts = now();
     let mut out = Vec::with_capacity(rows.len());
     for m in rows {
@@ -1396,9 +1419,7 @@ pub async fn online_summary(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    if !is_member(&s, &guild, &me).await? {
-        return Err(ApiError::Forbidden("not a member"));
-    }
+    let full = can_list_members(&s, &guild, &me).await?;
     let rows: Vec<(String, String, Option<i64>, String)> = sqlx::query_as(
         "SELECT u.id, u.username, u.avatar_updated_at, u.presence_status
          FROM guild_members m JOIN users u ON u.id = m.user_id
@@ -1413,7 +1434,7 @@ pub async fn online_summary(
         let status = s.hub.public_presence(id, Some(pref)).await;
         if status != "offline" {
             online += 1;
-            if sample.len() < 6 {
+            if full && sample.len() < 6 {
                 sample.push(json!({"id": id, "username": username, "avatar_updated_at": avatar, "presence_status": status}));
             }
         }

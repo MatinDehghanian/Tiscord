@@ -385,6 +385,7 @@ pub async fn can_act_on(s: &AppState, guild_id: &str, actor: &str, target: &str)
 pub async fn load_guild_member_roles(
     s: &AppState,
     guild_id: &str,
+    only_user: Option<&str>,
 ) -> ApiResult<(i64, HashMap<String, Vec<MemberRoleTag>>, HashMap<String, i64>)> {
     let default_perms: i64 = sqlx::query_scalar::<_, i64>(
         "SELECT permissions FROM guild_roles WHERE guild_id = ? AND is_default = 1 LIMIT 1",
@@ -398,10 +399,11 @@ pub async fn load_guild_member_roles(
         "SELECT mr.user_id, r.id, r.name, r.color, r.position, r.permissions, r.hoist, r.icon
          FROM member_roles mr
          JOIN guild_roles r ON r.id = mr.role_id
-         WHERE mr.guild_id = ?
+         WHERE mr.guild_id = ? AND (?2 IS NULL OR mr.user_id = ?2)
          ORDER BY r.position DESC, r.created_at ASC",
     )
     .bind(guild_id)
+    .bind(only_user)
     .fetch_all(&s.db)
     .await?;
 

@@ -1069,6 +1069,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn hidden_roster_is_enforced_for_members_and_online_previews() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (owner, owner_id) = register(&app, "roster_owner").await;
+        let (member, member_id) = register(&app, "roster_member").await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&owner), json!({"name":"Private"})).await;
+        assert_eq!(g["hide_members"], false);
+        let id = g["id"].as_str().unwrap();
+        let path = format!("/api/guilds/{id}");
+        let roster = format!("{path}/members");
+        let preview = format!("{path}/online");
+        let _ws = state.hub.register(&owner_id).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.0, StatusCode::FORBIDDEN);
+        call(&app, "POST", "/api/guilds/join", Some(&member), json!({"code":g["invite_code"]})).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), 2);
+        let (_, updated) = call(&app, "PATCH", &path, Some(&owner), json!({"hide_members":true})).await;
+        assert_eq!(updated["hide_members"], true);
+        let disable = json!({"hide_members":false});
+        assert_eq!(call(&app, "PATCH", &path, Some(&member), disable.clone()).await.0, StatusCode::FORBIDDEN);
+        let (_, renamed) = call(&app, "PATCH", &path, Some(&owner), json!({"name":"Renamed"})).await;
+        assert_eq!(renamed["hide_members"], true);
+        let (_, visible) = call(&app, "GET", &roster, Some(&member), Value::Null).await;
+        assert_eq!(visible.as_array().unwrap().len(), 1);
+        assert_eq!(visible[0]["id"], member_id);
+        assert!(visible[0]["permissions"].is_number());
+        let (_, counts) = call(&app, "GET", &preview, Some(&member), Value::Null).await;
+        assert_eq!(counts, json!({"total":2, "online":1, "members":[]}));
+        assert_eq!(call(&app, "GET", &preview, Some(&owner), Value::Null).await.1["members"][0]["id"], owner_id);
+        assert_eq!(call(&app, "GET", &roster, Some(&owner), Value::Null).await.1.as_array().unwrap().len(), 2);
+        let role = format!("{roster}/{member_id}/role");
+        for (name, count) in [("admin", 2), ("member", 1)] {
+            assert_eq!(call(&app, "PUT", &role, Some(&owner), json!({"role":name})).await.0, StatusCode::OK);
+            assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), count);
+        }
+        call(&app, "PATCH", &path, Some(&owner), disable).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn friend_voice_and_online_summary_respect_visibility() {
         let state = test_state().await;
         let app = router(state.clone());
@@ -2495,6 +2534,20 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{adm_ok}");
         assert_eq!(adm_ok["status"], "admitted");
+
+        // A hidden guild still distributes the keys needed to encrypt for a shared channel.
+        let base = format!("/api/guilds/{gid}");
+        assert_eq!(call(&app, "PATCH", &base, Some(&ta), json!({"hide_members":true})).await.0, StatusCode::OK);
+        let devices = format!("{base}/e2ee/devices");
+        let (_, own) = call(&app, "GET", &devices, Some(&tb), Value::Null).await;
+        assert_eq!(own.as_array().unwrap().len(), 1);
+        assert_eq!(own[0]["user_id"], idb);
+        let scoped = format!("{devices}?group_id={general}");
+        let (_, keys) = call(&app, "GET", &scoped, Some(&tb), Value::Null).await;
+        let peer = keys.as_array().unwrap().iter().find(|r| r["device_id"] == "dev-a1").unwrap();
+        assert_eq!(peer["username"], "");
+        assert_eq!(peer["device_label"], "");
+        assert_eq!(peer["identity_pubkey"], master_a.public_b64);
 
         assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&ta),
             json!({"content": signed(&env1,&general), "encryption_version":1,"sender_device_id":"dev-a1","e2ee_epoch":1})).await.0,
