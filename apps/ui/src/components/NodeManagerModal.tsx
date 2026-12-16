@@ -24,6 +24,7 @@ import {
   type NodeState,
   useNodes,
 } from "../lib/nodes";
+import { HybridSetup } from "./Hybrid";
 import { toast } from "../lib/toast";
 import { Button, Input, Modal, Segmented } from "./ui";
 
@@ -253,6 +254,8 @@ export function NodeManagerModal({
                     {n.fallbackUrls.length > 0 && <span> · +{n.fallbackUrls.length} fallback</span>}
                   </div>
 
+                  {isActive && n.token && n.user && n.serverNodeId &&
+                    n.capabilities.includes("hybrid-discovery-v1") && <HybridSetup node={n} />}
                   {n.lastError && !isOnline && <p className="node-err-hint">{n.lastError}</p>}
 
                   <div className="node-card-actions">
