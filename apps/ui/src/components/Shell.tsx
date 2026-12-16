@@ -504,7 +504,10 @@ export function Shell({
   const loadInstancePolicy = useCallback(() => {
     const nodeId = nodeManager.getActiveNodeId();
     api<InstancePolicyResponse>("/instance/policy").then(policy => {
-      if (nodeId === nodeManager.getActiveNodeId()) setScopedPolicy({ nodeId, policy });
+      // An interrupted response must not replace the last usable policy.
+      if (policy?.settings && policy.quota && nodeId === nodeManager.getActiveNodeId()) {
+        setScopedPolicy({ nodeId, policy });
+      }
     }).catch(() => {});
   }, []);
 

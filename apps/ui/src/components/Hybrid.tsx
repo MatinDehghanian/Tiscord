@@ -4,8 +4,8 @@ import { CloudOff, Paperclip, Phone, PhoneOff, Send } from "lucide-react";
 import { cached, discover, identity, Regional, saveRoute, scope,
   type HybridMessage, type Timeline, validRoute } from "../lib/hybrid";
 import { nodeManager, type NodeState } from "../lib/nodes";
-import { callEngine } from "../lib/call";
-import { voice } from "../lib/voice";
+import { callEngine, useCall } from "../lib/call";
+import { voice, useVoice } from "../lib/voice";
 import { Button } from "./ui";
 
 export function HybridSetup({ node }: { node: NodeState }) {
@@ -153,18 +153,36 @@ export function HybridSwitch({node, onReturn}: {node: NodeState; onReturn: () =>
       }
     }
     const check = () => { primaryAt = 0; void tick(); };
+    const wake = () => {
+      // WebKit can suspend timers while the desktop window is in the tray.
+      if (!document.hidden && Date.now() >= primaryAt) void tick();
+    };
     refresh.current = () => { version = undefined; void tick(); };
     window.addEventListener("tiscord-check-region", check);
     window.addEventListener("online", check);
+    document.addEventListener("visibilitychange", wake);
     void tick();
     return () => {
       controller.abort();
       window.clearTimeout(timer);
       window.removeEventListener("tiscord-check-region", check);
       window.removeEventListener("online", check);
+      document.removeEventListener("visibilitychange", wake);
     };
   }, [node.id, node.token, node.url, node.serverNodeId, node.user?.id]);
   return active && <RegionalRoom {...active} refresh={() => refresh.current()} />;
+}
+
+function AudioControl({ calling, join }: { calling: boolean; join: () => Promise<void> }) {
+  const { active } = useCall();
+  const { status } = useVoice();
+  // The modal covers the main call controls. Leave explicitly before enabling a new mic.
+  if (!calling && (active || status !== "idle")) {
+    return <Button variant="secondary" icon={<PhoneOff size={16}/>}
+      onClick={() => void (active ? callEngine.end() : voice.leave())}>Leave current call</Button>;
+  }
+  return <Button variant="secondary" onClick={() => void join()}
+    icon={calling ? <PhoneOff size={16}/> : <Phone size={16}/>}>{calling ? "Leave audio" : "Join local audio"}</Button>;
 }
 
 function RegionalRoom({client, page, messages, stale, refresh}: Active & {refresh: () => void}) {
@@ -173,6 +191,7 @@ function RegionalRoom({client, page, messages, stale, refresh}: Active & {refres
   const upload = useRef<HTMLInputElement>(null);
   const audio = useRef<Room | null>(null);
   const [calling,setCalling] = useState(false);
+  const [blocked, setBlocked] = useState(false);
   const [error,setError] = useState("");
   const [busy,setBusy] = useState(false);
   const [file,setFile] = useState<File>();
@@ -185,6 +204,7 @@ function RegionalRoom({client, page, messages, stale, refresh}: Active & {refres
     const session = audio.current;
     audio.current = null;
     setCalling(false);
+    setBlocked(false);
     void session?.disconnect();
   };
   useEffect(() => {
@@ -205,7 +225,11 @@ function RegionalRoom({client, page, messages, stale, refresh}: Active & {refres
     }
     const room = new Room();
     audio.current = room;
+    setError("");
     setCalling(true);
+    room.on(RoomEvent.AudioPlaybackStatusChanged, () => {
+      if (room === audio.current) setBlocked(!room.canPlaybackAudio);
+    });
     room.on(RoomEvent.TrackSubscribed, track => {
       if (track.kind === Track.Kind.Audio && room === audio.current) dialog.current?.append(track.attach());
     });
@@ -242,8 +266,9 @@ function RegionalRoom({client, page, messages, stale, refresh}: Active & {refres
   }
   return <dialog ref={dialog} className="hy-room" aria-label="Regional chat" onCancel={e => e.preventDefault()}>
     <header><CloudOff size={20}/><strong>#{page.title}</strong><span>{client.route.region}</span>
-      {page.grant.voice && writable && <Button variant="secondary" onClick={() => void join()}
-        icon={calling ? <PhoneOff size={16}/> : <Phone size={16}/>}>{calling ? "Leave audio" : "Join local audio"}</Button>}
+      {page.grant.voice && writable && <AudioControl calling={calling} join={join}/>}
+      {blocked && calling && <Button variant="secondary" onClick={() =>
+        void audio.current?.startAudio().catch(() => setError("Audio playback is blocked."))}>Enable sound</Button>}
     </header>
     <p role="status">{stale ? "Rechecking regional access…" : writable
       ? "Regional mode · Changes stay here until the primary verifies them."
