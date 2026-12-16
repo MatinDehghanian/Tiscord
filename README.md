@@ -48,11 +48,11 @@ Run `bash install.sh --plan` in a checkout to see the choices without root or ch
 |---|---|---|
 | 1. Standalone Server | `standalone` | Default. Independent web, API, SQLite, uploads and LiveKit. |
 | 2. Primary Server | `primary` | Same full stack, marked as the intended primary. All traffic stays local by default. |
-| 3. Full Replica Node | `replica` | Preview only. The installer stops before making changes. |
+| 3. Full Replica Node | `replica` | [Full database and uploads standby](docs/NODE_ARCHITECTURE.md#full-replica) with manual handoff. |
 | 4. Edge Node | `edge` | LiveKit with HTTPS on a dedicated host. Optional local channel mirror. No Tiscord login, API or file service. |
 | 5. Hybrid Node | `hybrid` | Preview only. Offline writes and reconciliation are pending. |
 
-For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. Use the [backend registry](docs/NODE_ARCHITECTURE.md#backend-registry), [room policy](docs/NODE_ARCHITECTURE.md#room-policy) and [peer enrollment](docs/NODE_ARCHITECTURE.md#peer-enrollment) for microphone-only regional calls. Replacing the default LiveKit endpoint changes all calls. A separate [durable sync grant](docs/NODE_ARCHITECTURE.md#durable-channel-sync) lets an enrolled Edge pull one text channel. Full replication and automatic failover are pending.
+For a Germany primary and an optional Iran media host, start with the [installation and verification guide](docs/NODE_ARCHITECTURE.md#installation). Keep the primary on its local LiveKit for normal use. Use the [backend registry](docs/NODE_ARCHITECTURE.md#backend-registry), [room policy](docs/NODE_ARCHITECTURE.md#room-policy) and [peer enrollment](docs/NODE_ARCHITECTURE.md#peer-enrollment) for microphone-only regional calls. Replacing the default LiveKit endpoint changes all calls. A separate [durable sync grant](docs/NODE_ARCHITECTURE.md#durable-channel-sync) lets an enrolled Edge pull one text channel. Full replica handoff requires operator access to both hosts.
 
 ## Updates
 

@@ -6,7 +6,7 @@
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. گام بعد آزمون بازیابی و اطمینان از وجود تنها یک نویسنده پیش از فعال‌سازی Full Replica است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. گام بعد آزمون قطع ارتباط برای Hybrid است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
@@ -14,7 +14,7 @@
 |---|---|---|
 | 1 · `standalone` | API, web, LiveKit, optional Caddy | Independent community. Default for unattended installs and older deployments. |
 | 2 · `primary` | Same services as standalone | Optional media peer enrollment with the registry overlay. A separate grant enables one text channel per enrolled backend. |
-| 3 · `replica` | Preview only | Intended for a full copy with controlled promotion. Installation exits before host changes. |
+| 3 · `replica` | Stopped API and local web bundle | Full SQLite and upload standby with [controlled handoff](#full-replica). |
 | 4 · `edge` | LiveKit, optional bundled Caddy | Independent media host. No API, web or account database. Optional local channel mirror via CLI. |
 | 5 · `hybrid` | Preview only | Intended for limited background sync and local writes during a partition. Installation exits before host changes. |
 
@@ -234,6 +234,49 @@ An unknown stream returned 403 and an attachment from another channel returned 4
 
 Run `python3 -B scripts/test_channel_sync.py` for receiver tests and `cargo test --locked --workspace` for server tests.
 
+## Full replica
+
+This mode keeps a cold standby of the entire SQLite database and uploads, including private account records, direct messages and encrypted content. Use a second trusted Linux host with encrypted storage, the same server image ID, local Docker volumes, Python 3.10+ and working backups. An Edge enrollment grants no access. The operator runs the controller over two verified SSH connections. Only the operator machine needs access to both hosts.
+
+### Prepare and follow
+
+1. Use a matching release on both hosts. On a fresh host use `sudo TISCORD_ROLE=replica bash install.sh` with the same branch and a pinned API image. This creates a stopped API container and a fenced volume, publishes the web bundle locally and leaves the firewall closed. Never reuse an Edge volume. Existing primary installs must run the new binary before pairing.
+2. Provision production origins, JWT signing configuration and any media registry and peer authority separately. The transfer excludes environment files and the peer signing file. For a registered primary, install the matching overlay and provision the same protected `/data/peer-authority.key` on the target. Preserve the same public origin for key login. Apply changes to the stopped container with `docker compose up --no-start --no-deps tiscord` in the deployment directory. Prepare LiveKit separately with `docker compose up -d --no-deps livekit`. Route the public proxy only after promotion.
+3. On the operator machine verify SSH host keys and noninteractive sudo, then run the following from the matching checkout. Replace the aliases with your own. The defaults assume `/opt/tiscord` and `deploy-tiscord-1`. See `sync --help` for overrides.
+
+```sh
+python3 scripts/replica.py sync primary standby
+python3 scripts/replica.py sync primary standby --watch 60
+```
+
+Each cycle backs up live SQLite with its WAL, checks database integrity and foreign keys, inventories uploads and verifies SHA-256, attachment sizes and content-addressed paths. A changing inventory fails the cycle. The next cycle retries. The entire database crosses the operator connection each cycle. Verified unchanged media use local hard links. Budget for hashing all files, bandwidth on both legs and two generations of storage. Large or constantly changing upload trees may need a quiet window.
+
+Inspect `sudo tiscord replica` on each host. Compare epoch and snapshot watermark, then check database capture age and media verification age separately. An interrupted or corrupt transfer leaves the prior standby generation available. The watermark counts snapshots, not individual writes. An unplanned loss can cost all changes since the last complete generation. The polling interval alone provides no upper bound.
+
+### Handoff and return
+
+Stop the watch loop, drain traffic and ensure the standby has a successful sync. Run the first command and wait for the local identity probe before switching the proxy. Users reconnect. Active sockets and live calls do not migrate.
+
+```sh
+python3 scripts/replica.py handoff primary standby
+# To return later, resync in reverse before handing back.
+python3 scripts/replica.py sync standby primary
+python3 scripts/replica.py handoff standby primary
+```
+
+The source persists a fence bound to the destination, stops its API and obtains the exclusive writer lock before taking the final snapshot. The destination verifies the data, replaces the database and uploads under lock, persists the next epoch and starts its API. The logical community and API node IDs persist. The two host IDs remain distinct. API and peer CLI startup both check the fence. Installation labels remain unchanged after handoff.
+
+If a handoff breaks, inspect both states. Retry in the same direction only while the original is fenced and the destination is still standby. If the destination is active, repair or restart that writer. Never delete the fence, restore stale control files, downgrade to an unguarded binary or start a cloned active volume. A failed ping cannot authorize promotion. An unreachable primary requires operator recovery and independent fencing. There is no automatic failover or forced promotion. Keep independent backups because deletions replicate too.
+
+### Full replica lab verification
+
+On 2026-12-16 two isolated Compose projects ran the same Linux API build on the existing Amsterdam and London hosts. Both listeners were loopback-only. Public routing and the installed Edge role stayed unchanged. The installer routing tests ran with mocks. The transfer, database restore, Docker stops, startup checks and API requests ran against real containers.
+
+- A 2,711,552-byte database and 600,000-byte attachment took 7.79 seconds to copy. The next cycle sent the database alone. A direct attempt to start the standby failed before opening SQLite.
+- After the second sync, the client deleted one message and added another. The handoff to epoch 2 took 27.86 seconds including SSH startup, Docker stop, final copy and API identity check. The former primary rejected a direct restart. The client signed in again, verified the attachment byte for byte and wrote a third message.
+- Reverse sync and handoff to epoch 3 took 7.78 and 28.48 seconds respectively. The former writer again rejected startup. Both IDs, account ID, all three expected messages and the attachment matched. The deleted message stayed absent. Observed loss was zero committed test writes across both planned switches. This does not measure DNS cutover, in-flight operations, a lost primary or production load.
+- Run `python3 -B scripts/test_replica.py` for generation, corruption, missing attachment, deletion, WAL and replay checks. Run `cargo test --locked --workspace` for the writer guard and `bash scripts/test-deploy.sh` for the installer.
+
 ## Intended routing policy
 
 The following sections describe planned behavior. The preferred arrangement is Germany as primary and Iran as hybrid. A full replica is a separate, higher-bandwidth option for operators who require a complete standby.
@@ -272,12 +315,12 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
 - [x] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
 - [x] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
-- [ ] **Next — enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
-- [ ] **Enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
+- [x] **Verify full replica restore and writer fencing.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
+- [ ] **Next — enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
 
 ## Code map and verification
 
-**Last verification, 2026-12-16.** See [peer enrollment results](#peer-enrollment-lab-verification). See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
+**Last verification, 2026-12-16.** See [full replica results](#full-replica-lab-verification) and [channel sync results](#durable-sync-lab-verification--2026-12-16). See [peer enrollment results](#peer-enrollment-lab-verification). See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
 
 | Start here | Responsibility |
 |---|---|
@@ -287,6 +330,7 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 | `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Default call routes and guild voice tokens |
 | `crates/server/src/peers.rs`, `scripts/peer.py`, `scripts/test_peer.py` | Enrollment authority, signed exchanges and Edge key lifecycle |
 | `crates/server/migrations/0024_channel_sync.sql`, `crates/server/src/channel_sync.rs`, `scripts/channel_sync.py` | Channel grants, transactional changes and durable receiver |
+| `crates/server/src/writer.rs`, `scripts/replica.py`, `scripts/test_replica.py` | Writer locks, full snapshots, verification and handoff |
 | `crates/server/src/media.rs`, `media_tests.rs`, `deploy/docker-compose.media.yml` | Registry, room assignments, reconciliation and integration tests |
 | `crates/server/src/livekit.rs`, `voice_ingress.rs` | RoomService and signed `POST /api/livekit/webhook` events |
 | `apps/ui/src/lib/nodes.ts` | Independent connections, identity checks and fallback handling |
@@ -306,4 +350,4 @@ LIVEKIT_DOMAIN=lk.example.com docker compose -f deploy/docker-compose.edge.yml -
 
 The mock suite checks routing, config persistence, invalid roles, blocked conversions, command scope and web bundle switching. It does not start containers. Run [the project checks](../CONTRIBUTING.md#checks-before-opening-a-pull-request) when changing Rust or UI code.
 
-Before calling regional recovery complete, simulate a one-way partition while Germany continues accepting writes. Exercise two concurrent edits, deletion versus edit, duplicate delivery, clock skew, a revoked device, a missing encryption epoch, disk exhaustion, interrupted upload, restart before acknowledgment and a second outage during reconciliation. Verify both histories converge, deleted content stays deleted, unauthorized data stays inaccessible and every retained attachment matches its digest. Record bytes transferred by region, sync lag, rejected writes and drain time. Keep both preview gates closed until their respective acceptance tests pass.
+Before calling regional recovery complete, simulate a one-way partition while Germany continues accepting writes. Exercise two concurrent edits, deletion versus edit, duplicate delivery, clock skew, a revoked device, a missing encryption epoch, disk exhaustion, interrupted upload, restart before acknowledgment and a second outage during reconciliation. Verify both histories converge, deleted content stays deleted, unauthorized data stays inaccessible and every retained attachment matches its digest. Record bytes transferred by region, sync lag, rejected writes and drain time. Keep the hybrid preview gate closed until its acceptance tests pass.

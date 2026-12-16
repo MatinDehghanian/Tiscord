@@ -114,7 +114,7 @@ curl -fsSL https://raw.githubusercontent.com/MatinDehghanian/Tiscord/dev/install
 | Variable | Default | Meaning |
 |---|---|---|
 | `TISCORD_BRANCH` | `main` | Set to `dev` for preview builds |
-| `TISCORD_ROLE` | `standalone` | `standalone`, `primary` or `edge`. The `replica` and `hybrid` previews exit before installation. |
+| `TISCORD_ROLE` | `standalone` | `standalone`, `primary`, [`replica`](docs/NODE_ARCHITECTURE.md#full-replica) or `edge`. The `hybrid` preview exits before installation. |
 | `TISCORD_PRIMARY_URL` | required for edge | HTTPS origin receiving LiveKit webhooks, e.g. `https://chat.example.com` |
 | `TISCORD_NODE_NAME`, `TISCORD_NODE_REGION`, `TISCORD_NODE_COUNTRY` | empty | Fresh full server labels, e.g. `Germany`, `Frankfurt`, `DE` |
 | `TISCORD_DIR` | `/opt/tiscord` | Install directory |
