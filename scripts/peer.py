@@ -66,12 +66,14 @@ def save(path, state):
         os.close(directory)
 
 
-def envelope(binding, seed, op, token=None, candidate=None, sync=None):
+def envelope(binding, seed, op, token=None, candidate=None, sync=None, hybrid=None):
     fields = {k: binding[k] for k in ("primary", "community", "node", "backend", "endpoint")}
     fields.update(op=op, key=public(seed), nonce=secrets.token_hex(16),
                   issued=int(time.time()), versions=[1], capabilities=["guild_voice"])
     if sync is not None:
         fields.update(capabilities=["channel_sync_v1"], stream=sync[0], pull=sync[1])
+    if hybrid is not None:
+        fields.update(capabilities=["hybrid_v1"], hybrid=hybrid)
     if token:
         fields["token"] = token
     if candidate:
@@ -83,7 +85,7 @@ def envelope(binding, seed, op, token=None, candidate=None, sync=None):
     return body
 
 
-def post(origin, body):
+def post(origin, body, *, limit=8 * 1024 * 1024):
     target = urlsplit(origin)
     require(target.scheme == "https" and target.hostname and not target.username and not target.password
             and target.path in ("", "/") and not target.query and not target.fragment, "Invalid Primary origin")
@@ -98,7 +100,6 @@ def post(origin, body):
         if response.status == 401:
             raise PermissionError("Unrecognized credential")
         require(response.status == 200, f"Peer request rejected (HTTP {response.status})")
-        limit = 8 * 1024 * 1024
         data = response.read(limit + 1)
         require(len(data) <= limit, "Oversized peer response")
         return json.loads(data)
@@ -106,9 +107,9 @@ def post(origin, body):
         conn.close()
 
 
-def exchange(origin, binding, seed, op, token=None, candidate=None, sync=None):
-    request = envelope(binding, seed, op, token, candidate, sync)
-    reply = post(origin, request)
+def exchange(origin, binding, seed, op, token=None, candidate=None, sync=None, hybrid=None):
+    request = envelope(binding, seed, op, token, candidate, sync, hybrid)
+    reply = post(origin, request, limit=40 * 1024 * 1024) if hybrid is not None else post(origin, request)
     signed = ("tiscord-peer-response-v1\n" + reply["payload"]).encode()
     Ed25519PublicKey.from_public_bytes(decode(binding["authority"])).verify(decode(reply["signature"]), signed)
     receipt = json.loads(decode(reply["payload"]))
@@ -117,6 +118,8 @@ def exchange(origin, binding, seed, op, token=None, candidate=None, sync=None):
                     key=public(candidate or seed), protocol=1, capabilities=["guild_voice"])
     if sync is not None:
         expected.update(capabilities=["channel_sync_v1"], stream=sync[0])
+    if hybrid is not None:
+        expected.update(capabilities=["hybrid_v1"])
     require(all(receipt[k] == v for k, v in expected.items()), "Mismatched signed receipt")
     now = int(time.time())
     require(abs(now - receipt["issued"]) <= 60 and now <= receipt["expires"] == receipt["issued"] + 60,
@@ -198,7 +201,7 @@ def main():
 def config():
     env = dict(line.split("=", 1) for line in Path(".env").read_text().splitlines()
                if line.startswith(("TISCORD_PRIMARY_URL=", "LIVEKIT_URL=", "TISCORD_ROLE=")))
-    require(env["TISCORD_ROLE"] == "edge", "Edge deployment required")
+    require(env["TISCORD_ROLE"] in ("edge", "hybrid"), "Edge deployment required")
     return env
 
 
