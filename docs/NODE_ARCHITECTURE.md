@@ -6,7 +6,7 @@
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. گام بعد آزمون قطع ارتباط برای Hybrid است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. نسخهٔ محدود Hybrid برای یک کانال متنی و یک اتاق صوتی اختیاری با دو قطعی و بازگشت آزمایش شد. اتصال خودکار کلاینت اصلی و چت رمزنگاری‌شدهٔ آفلاین هنوز آماده نیستند. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
@@ -16,7 +16,7 @@
 | 2 · `primary` | Same services as standalone | Optional media peer enrollment with the registry overlay. A separate grant enables one text channel per enrolled backend. |
 | 3 · `replica` | Stopped API and local web bundle | Full SQLite and upload standby with [controlled handoff](#full-replica). |
 | 4 · `edge` | LiveKit, optional bundled Caddy | Independent media host. No API, web or account database. Optional local channel mirror via CLI. |
-| 5 · `hybrid` | Preview only | Intended for limited background sync and local writes during a partition. Installation exits before host changes. |
+| 5 · `hybrid` | Regional UI, gateway, LiveKit, optional Caddy | [Delegated outage room](#hybrid-outage-room) with local writes and reconciliation. |
 
 **Are the databases shared?** Each full server has a local SQLite database in WAL mode at `/data/tiscord.db` and local files in `/data/uploads` in the Compose data volume. The server persists `node_id` in `app_settings`. Presence, sockets and live call state are transient. Client key sign-in across servers does not replicate accounts or permissions. A saved fallback URL must represent the same server identity. Never point it at an unrelated regional server. Never copy a live SQLite file between writers.
 
@@ -277,9 +277,60 @@ On 2026-12-16 two isolated Compose projects ran the same Linux API build on the 
 - Reverse sync and handoff to epoch 3 took 7.78 and 28.48 seconds respectively. The former writer again rejected startup. Both IDs, account ID, all three expected messages and the attachment matched. The deleted message stayed absent. Observed loss was zero committed test writes across both planned switches. This does not measure DNS cutover, in-flight operations, a lost primary or production load.
 - Run `python3 -B scripts/test_replica.py` for generation, corruption, missing attachment, deletion, WAL and replay checks. Run `cargo test --locked --workspace` for the writer guard and `bash scripts/test-deploy.sh` for the installer.
 
+## Hybrid outage room
+
+A dedicated hybrid host adds a local web room to the media role. It can accept signed operations while the primary remains writable elsewhere. The normal client stays on the primary. Users bookmark `https://REGIONAL_DOMAIN/hybrid/` before an outage and open that page manually. A client-only connection failure does not enable regional writes.
+
+| Setting | Default |
+|---|---|
+| Delegation | One plaintext guild text channel, up to 32 approved browser keys per backend, one optional voice channel |
+| Cached history | Latest 1,000 plaintext messages, filenames only for historical files |
+| Authorization | 24 hours from the last signed refresh, 15-minute local sessions, one-use 60-second login challenges |
+| Storage | 2 GiB queue including quarantined operations, up to 50,000 pending entries, 64 MiB free-space reserve, one 8 MiB file per message |
+| Detection | Five consecutive transport failures, polling every 10 seconds, backing off to 60 seconds during a prolonged outage |
+| Return | Signed refresh, queue drain and at least 120 seconds of stability, evaluated on the next poll |
+
+### Install and authorize
+
+Use matching builds containing migration 0025. The hybrid host needs trusted local DNS and TLS that remain reachable during isolation. Use a fresh Linux host with Docker and protected storage. Keep the existing Edge in service if it already handles live calls. For this branch run the matching checkout's installer with the correct branch name. Replace both domains.
+
+```sh
+sudo TISCORD_BRANCH=feat/new-node-types TISCORD_ROLE=hybrid \
+  TISCORD_PRIMARY_URL=https://chat.example.com LIVEKIT_DOMAIN=region.example.com bash install.sh
+```
+
+The installer builds the regional UI and service, starts local LiveKit and serves both via Caddy. For an external proxy forward `/hybrid/*` to `127.0.0.1:8791` with the original Host and all other paths to LiveKit. Keep the listener private. Provision the [registry](#backend-registry) and [enroll the host](#peer-enrollment) as a media peer. Keep `/etc/tiscord/peer` private. No primary database, user password, JWT signing key or encrypted chat keys are needed locally.
+
+1. Open the regional URL on each approved browser while online. The browser generates a non-exportable Ed25519 signing key in IndexedDB. Verify the displayed public key with the account owner over a trusted channel. Clearing site storage requires reapproval.
+2. On the primary, set the backend ID, text channel UUID, user UUID and browser public key. Set `VOICE=-` for text only. Otherwise choose a voice UUID in the same guild and enable the backend in both the registry and [room policy](#room-policy). Password-protected and capacity-limited rooms are unavailable locally. Use the same channel settings for every device on that backend.
+3. Run the first command for each browser. Record the returned device ID for revocation. Peer enrollment and read-only sync grants alone never authorize writes.
+
+```sh
+sudo tiscord peer hybrid-grant "$BACKEND" "$TEXT" "$VOICE" "$USER_ID" "$PUBLIC_KEY"
+sudo tiscord peer list
+```
+
+On the primary, `sudo tiscord peer hybrid-revoke "$DEVICE_ID"` removes one grant and `sudo tiscord peer hybrid-disable "$BACKEND"` removes the entire delegation. Remote revocation cannot reach an isolated host until it reconnects. Access can therefore remain valid for up to 24 hours. An untrusted host must be isolated separately. A session-version change or leaving the guild removes the corresponding browser grants. Recheck permissions before extending any lease.
+
+### Operation and limitations
+
+- On the regional host use `sudo tiscord hybrid status` for state, last sync, lease expiry, queue, failed operations and payload counters. Counters estimate serialized application bytes and exclude transport overhead. `sudo tiscord hybrid review` lists quarantined IDs. Preserve the regional data volume for manual review. There is no automatic conflict overwrite.
+- `sudo tiscord hybrid pause` locks access. `sudo tiscord hybrid isolate` simulates an outage using existing grants without renewing them. `sudo tiscord hybrid auto` resumes health checks. Allow one polling cycle for control changes. Root access is required.
+- The local page supports new messages, edits and deletions of cached own messages, queued downloads and microphone-only audio in a separate regional room. Users see local delivery states. Existing calls do not migrate. The gateway stops issuing tokens and requests room deletion on recovery or lease loss. Camera, screen sharing, offline account creation, administration, direct messages and encrypted rooms are excluded. The main client has no automatic regional redirect.
+- The primary signs topology and grants through the existing peer protocol. Unchanged history uses a cursor. When that changes the peers exchange an index of SHA-256 hashes, send missing records and atomically replace the bounded history. A signed operation carries the device grant, stream, stable ID and edit base revision. The primary rechecks access, applies normal message validation and commits the receipt with the message. Conflicts and revoked writes remain local. The gateway resumes 128 KiB chunks and clears local file bytes only after a signed receipt covering the digest. Files arrive as opaque downloads.
+- Use encrypted storage. The queue budget is separate from SQLite journals, cached history and temporary storage. Leave additional free space. A local acknowledgement is not evidence of delivery to the primary. Keep independent backups. Device and permission changes made during isolation can invalidate queued operations.
+
+### Hybrid lab verification
+
+On 2026-12-16 isolated services on the Amsterdam and London hosts used an HTTPS test origin through a loopback SSH tunnel. The original installations and public routes stayed in service. Stopping only the test proxy kept the primary writable. Five failed probes enabled regional writes with four cached messages. A real SDK client published local microphone audio and reported outbound RTP packets.
+
+Two browser-equivalent keys submitted six operations twice. One concurrent edit and one edit against a deleted message conflicted. One revoked device was denied. Three operations committed, including a 600,000-byte attachment. Dropping the receipt after a commit produced no duplicate on retry. Another interruption and restart at byte 131,072 preserved the checkpoint. Both histories converged to the same four messages. The downloaded file matched byte for byte and the primary retained three receipts and zero staging chunks. The regional service returned to connected after 130 seconds. A subsequent refresh reused four hashes and transferred one new message. Switching the test guild to encrypted blocked local access and cleared history.
+
+Run `cargo test --locked --workspace`, `python3 -B scripts/test_hybrid.py` with aiohttp and cryptography installed, and `bash scripts/test-deploy.sh` on Linux. Tests cover clock rollback, expiry, full storage, tampering, duplicate delivery, interrupted transfer, revocation and the stability threshold. Installer routing was mocked. A separate headless browser smoke test used a simulated endpoint. Public TLS cutover, two-way audio under partition and production-scale load remain unverified.
+
 ## Intended routing policy
 
-The following sections describe planned behavior. The preferred arrangement is Germany as primary and Iran as hybrid. A full replica is a separate, higher-bandwidth option for operators who require a complete standby.
+The following sections describe the broader target. The operating guide above lists the supported subset. The preferred arrangement is Germany as primary and Iran as hybrid. A full replica is a separate, higher-bandwidth option for operators who require a complete standby.
 
 | Traffic | Normal operation | Iran isolated from Germany | Link restored |
 |---|---|---|---|
@@ -316,11 +367,12 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
 - [x] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
 - [x] **Verify full replica restore and writer fencing.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
-- [ ] **Next — enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
+- [x] **Verify a delegated hybrid room under partition.** See [defaults](#hybrid-outage-room) and [two-host results](#hybrid-lab-verification).
+- [ ] **Next — integrate regional discovery into the main client.** Verify identity pins, client reachability, connection recovery and two-way audio. Keep encrypted rooms disabled until epoch and device recovery tests pass.
 
 ## Code map and verification
 
-**Last verification, 2026-12-16.** See [full replica results](#full-replica-lab-verification) and [channel sync results](#durable-sync-lab-verification--2026-12-16). See [peer enrollment results](#peer-enrollment-lab-verification). See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
+**Last verification, 2026-12-16.** See [hybrid results](#hybrid-lab-verification). See [full replica results](#full-replica-lab-verification) and [channel sync results](#durable-sync-lab-verification--2026-12-16). See [peer enrollment results](#peer-enrollment-lab-verification). See [room policy results](#room-policy-lab-verification). See [registry results](#registry-lab-verification--2026-12-14) for the working-tree run. Linux installer mocks, installer plans, Compose configuration and real media checks passed. The lab used the local installer with a checkout of `6cea408`. Until the updated installer is published, use the matching local script for custom ports. The CLI rejects an older installer that would lose the configured UDP range.
 
 | Start here | Responsibility |
 |---|---|
@@ -330,6 +382,7 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 | `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Default call routes and guild voice tokens |
 | `crates/server/src/peers.rs`, `scripts/peer.py`, `scripts/test_peer.py` | Enrollment authority, signed exchanges and Edge key lifecycle |
 | `crates/server/migrations/0024_channel_sync.sql`, `crates/server/src/channel_sync.rs`, `scripts/channel_sync.py` | Channel grants, transactional changes and durable receiver |
+| `crates/server/src/hybrid.rs`, `scripts/hybrid.py`, `apps/hybrid`, `deploy/docker-compose.hybrid.yml` | Delegation, outage UI and regional reconciliation |
 | `crates/server/src/writer.rs`, `scripts/replica.py`, `scripts/test_replica.py` | Writer locks, full snapshots, verification and handoff |
 | `crates/server/src/media.rs`, `media_tests.rs`, `deploy/docker-compose.media.yml` | Registry, room assignments, reconciliation and integration tests |
 | `crates/server/src/livekit.rs`, `voice_ingress.rs` | RoomService and signed `POST /api/livekit/webhook` events |
@@ -350,4 +403,4 @@ LIVEKIT_DOMAIN=lk.example.com docker compose -f deploy/docker-compose.edge.yml -
 
 The mock suite checks routing, config persistence, invalid roles, blocked conversions, command scope and web bundle switching. It does not start containers. Run [the project checks](../CONTRIBUTING.md#checks-before-opening-a-pull-request) when changing Rust or UI code.
 
-Before calling regional recovery complete, simulate a one-way partition while Germany continues accepting writes. Exercise two concurrent edits, deletion versus edit, duplicate delivery, clock skew, a revoked device, a missing encryption epoch, disk exhaustion, interrupted upload, restart before acknowledgment and a second outage during reconciliation. Verify both histories converge, deleted content stays deleted, unauthorized data stays inaccessible and every retained attachment matches its digest. Record bytes transferred by region, sync lag, rejected writes and drain time. Keep the hybrid preview gate closed until its acceptance tests pass.
+Before calling regional recovery complete, simulate a one-way partition while Germany continues accepting writes. Exercise two concurrent edits, deletion versus edit, duplicate delivery, clock skew, a revoked device, a missing encryption epoch, disk exhaustion, interrupted upload, restart before acknowledgment and a second outage during reconciliation. Verify both histories converge, deleted content stays deleted, unauthorized data stays inaccessible and every retained attachment matches its digest. Record bytes transferred by region, sync lag, rejected writes and drain time. Do not expand the supported scope until those cases pass for the new features.
