@@ -2,6 +2,7 @@ mod api;
 mod auth;
 mod bots;
 mod calls;
+mod channel_sync;
 mod community;
 mod config;
 mod dm;

@@ -111,6 +111,15 @@ pub async fn command(
             json!({"community":community,"primary":primary,"authority":authority,"node":node,
                 "backend":backend,"key":key,"endpoint":endpoint,"expires":expires,"token":token})
         }
+        [op, backend, channel] if op == "sync-grant" => {
+            registry.backend(backend).map_err(|_| "unknown backend")?;
+            crate::channel_sync::grant(&mut tx,backend,channel).await?
+        }
+        [op, backend] if op == "sync-revoke" => {
+            let removed=sqlx::query("DELETE FROM sync_streams WHERE backend=?")
+                .bind(backend).execute(&mut *tx).await?;
+            json!({"removed":removed.rows_affected()})
+        }
         [op, backend] if op == "revoke" => {
             let pending = sqlx::query("DELETE FROM peer_invites WHERE backend=?")
                 .bind(backend)
@@ -132,9 +141,15 @@ pub async fn command(
             let peers=rows.into_iter().map(|(backend,node,key,protocol,updated,revoked)|
                 json!({"backend":backend,"node":node,"key":key,"protocol":protocol,"updated":updated,"revoked":revoked}))
                 .collect::<Vec<_>>();
-            json!({"community":community,"primary":primary,"authority":pin,"peers":peers})
+            let streams:Vec<(String,String,String,i64,bool)>=sqlx::query_as(
+                "SELECT backend,channel,stream,seq,closed FROM sync_streams ORDER BY backend"
+            ).fetch_all(&mut *tx).await?;
+            let streams=streams.into_iter().map(|(backend,channel,stream,seq,closed)|
+                json!({"backend":backend,"channel":channel,"stream":stream,"seq":seq,"closed":closed}))
+                .collect::<Vec<_>>();
+            json!({"community":community,"primary":primary,"authority":pin,"peers":peers,"streams":streams})
         }
-        _ => return Err("peer invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND".into()),
+        _ => return Err("peer invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND | sync-grant BACKEND CHANNEL | sync-revoke BACKEND".into()),
     };
     tx.commit().await?;
     Ok(result)
@@ -164,6 +179,8 @@ struct Request {
     nonce: String,
     token: Option<String>,
     next: Option<String>,
+    stream: Option<String>,
+    pull: Option<crate::channel_sync::Pull>,
 }
 
 pub async fn exchange(
@@ -194,7 +211,15 @@ pub async fn exchange(
     if !r.versions.contains(&VERSION) {
         return Err(ApiError::Conflict("unsupported peer protocol"));
     }
-    if r.capabilities != [SCOPE]
+    let syncing = r.op == "sync";
+    let scope = if syncing {
+        crate::channel_sync::SCOPE
+    } else {
+        SCOPE
+    };
+    if syncing != r.pull.is_some()
+        || syncing != r.stream.is_some()
+        || r.capabilities != [scope]
         || r.backend == media::DEFAULT
         || s.config.media.backend(&r.backend)?.public_url != r.endpoint
     {
@@ -214,7 +239,7 @@ pub async fn exchange(
             .map_err(|_| ApiError::Unauthorized)?;
             next
         }
-        "check" | "enroll"
+        "sync" | "check" | "enroll"
             if r.next.is_none()
                 && body.proof.is_none()
                 && (r.op == "enroll") == r.token.is_some() =>
@@ -249,7 +274,7 @@ pub async fn exchange(
             return Err(ApiError::Unauthorized);
         }
     }
-    if r.op != "check" {
+    if matches!(r.op.as_str(), "enroll" | "rotate") {
         let added = sqlx::query("INSERT OR IGNORE INTO peer_keys(public_key) VALUES(?)")
             .bind(key)
             .execute(&mut *tx)
@@ -271,16 +296,21 @@ pub async fn exchange(
     if fresh.rows_affected() != 1 {
         return Err(ApiError::Conflict("duplicate peer request"));
     }
-    let receipt = json!({"community":r.community,"primary":r.primary,"node":r.node,
+    tx.commit().await?;
+    let mut receipt = json!({"community":r.community,"primary":r.primary,"node":r.node,
         "backend":r.backend,"endpoint":r.endpoint,"key":key,"request":request,"protocol":VERSION,
-        "capabilities":[SCOPE],"issued":timestamp,"expires":timestamp+60});
+        "capabilities":[scope],"issued":timestamp,"expires":timestamp+60});
+    if let (Some(stream), Some(pull)) = (r.stream, r.pull) {
+        receipt["page"] =
+            crate::channel_sync::read(&s, &r.backend, &r.node, key, &stream, pull).await?;
+        receipt["stream"] = json!(stream);
+    }
     let payload = b64u_encode(receipt.to_string().as_bytes());
     let signature = ed25519_sign(
         &authority.secret_b64,
         format!("tiscord-peer-response-v1\n{payload}").as_bytes(),
     )
     .map_err(|_| ApiError::Internal("peer signing failed".into()))?;
-    tx.commit().await?;
     Ok(Json(json!({"payload":payload,"signature":signature})))
 }
 
