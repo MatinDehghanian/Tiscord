@@ -129,6 +129,7 @@ pub async fn load_node_info(s: &AppState) -> ApiResult<NodeInfo> {
     let mut capabilities: Vec<_> = NODE_CAPABILITIES.iter().map(|c| (*c).to_string()).collect();
     if s.authority.is_some() {
         capabilities.push("peer-enrollment-v1".into());
+        capabilities.push("hybrid-discovery-v1".into());
     }
     Ok(NodeInfo {
         community_id: row.community_id,

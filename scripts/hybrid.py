@@ -367,19 +367,32 @@ def application(store):
     primary = os.environ["TISCORD_PRIMARY_URL"]
     require(origin.startswith("https://") and primary.startswith("https://"), "HTTPS required")
 
+    clients = {primary.rstrip("/"), "tauri://localhost", "https://tauri.localhost", "http://tauri.localhost"}
+
     @web.middleware
     async def guard(request, handler):
         try:
             require(request.host.lower() == origin[8:].lower(), "Wrong host")
-            if request.method == "POST":
-                require(request.headers.get("Origin") == origin, "Wrong origin")
-            response = await handler(request)
+            caller = request.headers.get("Origin")
+            if request.method in ("POST", "OPTIONS") or caller:
+                require(caller == origin or caller in clients, "Wrong origin")
+            if request.method == "OPTIONS":
+                response = web.Response(status=204, headers={
+                    "Access-Control-Allow-Methods": "GET, POST",
+                    "Access-Control-Allow-Headers": "Authorization, Content-Type, X-Payload, X-Signature",
+                    "Access-Control-Max-Age": "600",
+                })
+            else:
+                response = await handler(request)
         except (ValueError, KeyError, TypeError, peer.InvalidSignature, AttributeError):
             with store.db:
                 store.count("rejected")
-            return web.json_response({"error": "Access denied or invalid request"}, status=403)
+            response = web.json_response({"error": "Access denied or invalid request"}, status=403)
         except (sqlite3.Error, OSError):
-            return web.json_response({"error": "Storage unavailable"}, status=503)
+            response = web.json_response({"error": "Storage unavailable"}, status=503)
+        if request.headers.get("Origin") in clients:
+            response.headers["Access-Control-Allow-Origin"] = request.headers["Origin"]
+            response.headers["Vary"] = "Origin"
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
             "Content-Security-Policy": "default-src 'self'; connect-src 'self' " + os.environ["LIVEKIT_URL"] +
             "; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; media-src 'self' blob:"})
@@ -391,6 +404,19 @@ def application(store):
         return web.FileResponse(Path("web") / (request.match_info.get("file") or "index.html"))
 
     async def status(request):
+        nonce = request.query.get("nonce")
+        if nonce is not None:
+            require(len(nonce) == 32 and nonce.isalnum(), "Bad nonce")
+            identity = json.loads(IDENTITY.read_text())
+            binding = identity["binding"]
+            require(binding["endpoint"] == os.environ["LIVEKIT_URL"], "Media endpoint changed")
+            proof = dict(nonce=nonce, primary=binding["primary"], community=binding["community"],
+                         peer=binding["node"], endpoint=binding["endpoint"], issued=now(),
+                         stream=store.page.get("stream"), channel=store.page.get("channel"),
+                         mode=store.mode if store.valid() else "locked", until=store.page.get("until", 0))
+            payload = peer.encode(json.dumps(proof, separators=(",", ":")).encode())
+            return web.json_response(dict(payload=payload, signature=peer.sign(
+                identity["seed"], "tiscord-hybrid-status-v1\n" + payload)))
         return web.json_response(dict(mode=store.mode, last=store.last, primary=primary, failures=store.failures))
 
     async def auth(request):
@@ -461,6 +487,7 @@ def application(store):
             store.put("token_until", until)
         return web.json_response(dict(token=token, url=os.environ["LIVEKIT_URL"]))
 
+    app.router.add_route("OPTIONS", "/hybrid/{path:.*}", status)
     app.router.add_get("/hybrid/", asset)
     app.router.add_get(r"/hybrid/{file:app\.js|style\.css|livekit\.js}", asset)
     app.router.add_get("/hybrid/status", status)

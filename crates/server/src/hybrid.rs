@@ -15,6 +15,63 @@ const LEASE: i64 = 86400;
 const CHUNK: usize = 131072;
 const MAX_FILE: i64 = 8 * 1024 * 1024;
 
+#[derive(Deserialize)]
+pub struct Discovery {
+    key: String,
+}
+
+/// A browser may pin only its own delegated endpoint, never a generic API mirror.
+pub async fn discover(
+    axum::extract::State(s): axum::extract::State<AppState>,
+    crate::auth::AuthUser(user): crate::auth::AuthUser,
+    axum::extract::Query(query): axum::extract::Query<Discovery>,
+) -> ApiResult<axum::Json<Value>> {
+    let absent = axum::Json(Value::Null);
+    if s.authority.is_none() || query.key.len() != 43 {
+        return Ok(absent);
+    }
+    #[derive(sqlx::FromRow)]
+    struct Route {
+        node_id: String,
+        community_id: String,
+        backend: String,
+        endpoint: String,
+        node: String,
+        public_key: String,
+        stream: String,
+        channel: String,
+        guild_id: String,
+        device: String,
+    }
+    let row: Option<Route> = sqlx::query_as(
+        "SELECT a.node_id,a.community_id,p.backend,p.endpoint,p.node,p.public_key,
+                r.stream,r.channel,c.guild_id,d.id AS device
+         FROM hybrid_devices d JOIN users u ON u.id=d.user_id AND u.session_version=d.version
+         JOIN hybrid_rooms r ON r.backend=d.backend JOIN media_peers p ON p.backend=d.backend
+         JOIN channels c ON c.id=r.channel JOIN guilds g ON g.id=c.guild_id
+         CROSS JOIN app_settings a
+         WHERE a.id=1 AND d.user_id=? AND d.public_key=? AND p.revoked IS NULL
+           AND g.is_encrypted=0 AND c.kind='text'",
+    ).bind(&user).bind(&query.key).fetch_optional(&s.db).await?;
+    let Some(r) = row else { return Ok(absent) };
+    let Ok(backend) = s.config.media.backend(&r.backend) else { return Ok(absent) };
+    if backend.public_url != r.endpoint || backend.summary()["available"] != true {
+        return Ok(absent);
+    }
+    let permissions = effective_channel_permissions(&s,&r.guild_id,&r.channel,&user).await?.unwrap_or(0);
+    if !has_perm(permissions,PERM_VIEW_CHANNEL|PERM_SEND_MESSAGES) ||
+       check_not_timed_out(&s,&r.guild_id,&user).await.is_err() ||
+       crate::governance::check_verification_level(&s,&r.guild_id,&user,permissions).await.is_err() {
+        return Ok(absent);
+    }
+    Ok(axum::Json(json!({
+        "primary":r.node_id,"community":r.community_id,"user":user,
+        "endpoint":r.endpoint,"peer":r.node,"peerKey":r.public_key,
+        "device":r.device,"stream":r.stream,"channel":r.channel,"region":backend.region,
+        "expires":now()+LEASE
+    })))
+}
+
 pub async fn grant(
     db: &mut SqliteConnection,
     backend: &str,

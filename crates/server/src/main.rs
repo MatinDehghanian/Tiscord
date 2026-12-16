@@ -102,6 +102,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/e2ee/devices", get(e2ee::guild_e2ee_devices))
         .route("/api/guilds/{id}/e2ee/admission", post(e2ee::request_admission))
         .route("/api/guilds/{id}/e2ee/admissions/{did}", post(e2ee::decide_admission))
+        .route("/api/me/hybrid", get(hybrid::discover))
         .route("/api/me", get(api::me).patch(rich::update_profile))
         .route(
             "/api/me/avatar",
