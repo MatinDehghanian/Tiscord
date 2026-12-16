@@ -6,16 +6,16 @@
 
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
-نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. مرحلهٔ بعد همگام‌سازی پایدار یک کانال بین دو دیتابیس با آزمون قطع ارتباط و راه‌اندازی دوباره است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
+نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. گام بعد آزمون بازیابی و اطمینان از وجود تنها یک نویسنده پیش از فعال‌سازی Full Replica است. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
 
 ## What works today
 
 | Installer choice | Deployed services | Data and limits |
 |---|---|---|
 | 1 · `standalone` | API, web, LiveKit, optional Caddy | Independent community. Default for unattended installs and older deployments. |
-| 2 · `primary` | Same services as standalone | Optional media peer enrollment with the registry overlay. Durable sync is pending. |
+| 2 · `primary` | Same services as standalone | Optional media peer enrollment with the registry overlay. A separate grant enables one text channel per enrolled backend. |
 | 3 · `replica` | Preview only | Intended for a full copy with controlled promotion. Installation exits before host changes. |
-| 4 · `edge` | LiveKit, optional bundled Caddy | Independent media host. No API, web, account database, stored messages or attachments. |
+| 4 · `edge` | LiveKit, optional bundled Caddy | Independent media host. No API, web or account database. Optional local channel mirror via CLI. |
 | 5 · `hybrid` | Preview only | Intended for limited background sync and local writes during a partition. Installation exits before host changes. |
 
 **Are the databases shared?** Each full server has a local SQLite database in WAL mode at `/data/tiscord.db` and local files in `/data/uploads` in the Compose data volume. The server persists `node_id` in `app_settings`. Presence, sockets and live call state are transient. Client key sign-in across servers does not replicate accounts or permissions. A saved fallback URL must represent the same server identity. Never point it at an unrelated regional server. Never copy a live SQLite file between writers.
@@ -165,7 +165,7 @@ On 2026-12-15 the two existing lab hosts tested the working-tree API and web bui
 
 ## Peer enrollment
 
-This revision supports media peers only. Each installation keeps its physical node ID. The primary also persists a logical community ID in migration 0023. Discovery exposes both IDs. Trust comes from an out-of-band public key exchange and proof of possession. An Edge runs the CLI on demand and keeps no user database.
+Enrollment starts with media access only. Each installation keeps its physical node ID. The primary also persists a logical community ID in migration 0023. Discovery exposes both IDs. Trust comes from an out-of-band public key exchange and proof of possession. An Edge runs the CLI on demand and keeps no user database.
 
 ### Pair a registered Edge
 
@@ -192,7 +192,7 @@ The invitation expires in ten minutes. It binds a random 256-bit secret to one n
 
 ### Protocol and lifecycle
 
-- The Edge signs the exact base64url payload of `POST /api/peers/exchange` using Ed25519. The primary checks the community, physical IDs, credential, endpoint, timestamp and scope. Both peers must support version 1. The sole capability is `guild_voice`. The Edge validates a signed 60-second response bound to the request digest and negotiated capability. The primary rejects duplicate signed payloads across restarts. Neither message grants chat, file, account or synchronization privileges.
+- The Edge signs the exact base64url payload of `POST /api/peers/exchange` using Ed25519. The primary checks the community, physical IDs, credential, endpoint, timestamp and scope. Both peers must support version 1. The enrollment capability is `guild_voice`. The Edge validates a signed 60-second response bound to the request digest and negotiated capability. The primary rejects duplicate signed payloads across restarts. Enrollment alone grants no chat, file, account or synchronization privileges.
 - Run `sudo tiscord peer rotate` on the Edge. The current and proposed keys both sign the transition under distinct domain tags. The Edge stages the new key before sending. If the reply is lost, run `sudo tiscord peer check` to reconcile. The Edge identity lives under `/etc/tiscord/peer`, outside the checkout. Preserve it across updates and retire it separately on decommission.
 - Run `sudo tiscord peer revoke edge1` on the primary. This cancels pending invitations, blocks the peer protocol, hides availability and denies new media tokens and webhook effects. Drain calls first when possible. Existing LiveKit sessions and already signed access tokens have their own lifetime. If a host is compromised, isolate it and replace its LiveKit credentials separately. Peer rotation covers the Edge signing key. Changing the primary authority requires a separate coordinated trust reset.
 - To re-enroll the same revoked Edge, use `sudo tiscord peer prepare` to stage a fresh public key, update `NODE` and `KEY` and repeat the invitation pipe. Retired keys cannot be reused. Keep the original authority, community, backend and endpoint pins.
@@ -200,6 +200,39 @@ The invitation expires in ten minutes. It binds a random 256-bit secret to one n
 ### Peer enrollment lab verification
 
 On 2026-12-16 the existing primary and London Edge negotiated v1 over HTTPS. Both peers rejected invalid credentials in the lifecycle tests. The primary rejected replay, an altered signature, unknown versions, excessive scope, a different community and expired requests. The Edge rotated its signing key and the prior key stopped working. Following revocation and API recreation, the Edge received 401 and the primary refused a new regional reservation. A fresh key restored the same Edge identity and replaying its invitation failed. Both clients then decoded 50 non-silent frames each over UDP and both hosts cleared the test room. Run `python3 -B scripts/test_peer.py` for client receipt and interrupted rotation tests and `cargo test --locked --workspace` for the server suite.
+
+## Durable channel sync
+
+Use the API with migration 0024 and the matching CLI on both hosts. The primary remains the only writer. An enrolled Edge can pull one text channel into a local SQLite mirror. No sync runs by default. The mirror has no client API, offline writes or automatic promotion.
+
+**Grant only to a trusted host.** The signed `channel_sync_v1` grant gives the host access to existing and future messages and linked attachment bytes for the channel. The primary can retain earlier message versions in the last 2,048 events until eviction or revocation. Ciphertext stays opaque. The projection excludes account credentials, private identity keys and recovery secrets.
+
+On the primary, replace `edge1` and set `CHANNEL` to the text channel UUID. Copy the returned stream UUID to the Edge as `STREAM`.
+
+```sh
+sudo tiscord peer sync-grant edge1 "$CHANNEL"
+sudo tiscord peer list
+```
+
+On the Edge, run once for messages and attachment manifests. Use the second command to include file contents and poll in the foreground every 15 seconds.
+
+```sh
+sudo tiscord peer sync "$STREAM"
+sudo tiscord peer sync "$STREAM" --blobs --watch
+```
+
+- Rerun after interruption. Each cycle processes up to `--budget` pages or chunks (default 256, range 1–4096). Allow at least two for file progress. Transient failures retry up to four total attempts with backoff. The file flag controls bandwidth only.
+- Monitor `phase`, `cursor` and `head` for message progress. Check `pending` separately for incomplete files. The root-only mirror lives at `/var/lib/tiscord/sync/<stream>.sqlite3`. Monitor free space for staged snapshots and downloaded files.
+- SQLite triggers record changes in the message transaction. The Edge stages 16-message pages, catches up from the initial watermark and switches snapshots atomically. It commits inbox entries, tombstones and cursor together. A gap beyond the retained window requires a new snapshot. Downloads checkpoint 128 KiB chunks and verify SHA-256 before marking files complete.
+- To propagate channel deletion, let the receiver reach `closed` before removing the grant. Run `sudo tiscord peer sync-revoke edge1` on the primary to stop future pulls and remove its outbox. Peer revocation also removes the grant. Revocation cannot erase previously copied data. Retire local files and backups separately.
+
+### Durable sync lab verification · 2026-12-16
+
+The primary and London Edge ran revisions `f82ffaa` and `f5a6d19` together with a temporary test guild. The receiver copied three messages and stopped at byte 131,072 of 459,000. Isolating its network namespace exhausted retries without losing progress. After an edit, deletion, insertion and primary API restart, a fresh receiver caught up and resumed at byte 131,072. SHA-256 matched and replaying the changes twice produced no duplicates.
+
+An unknown stream returned 403 and an attachment from another channel returned 404. A second 350,000-byte file stayed pending until requested. Both downloads totaled 809,000 bytes. Removing the second attachment cleared its chunks. Deleting the guild closed the stream at cursor 8 with zero messages and files. Revoking the grant returned subsequent pulls to 403 while the media peer check succeeded. SQLite sufficed for this recovery test. Throughput and maximum sustainable backlog remain unmeasured.
+
+Run `python3 -B scripts/test_channel_sync.py` for receiver tests and `cargo test --locked --workspace` for server tests.
 
 ## Intended routing policy
 
@@ -238,8 +271,8 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Introduce a backend registry.** Model endpoint ID, region, capabilities, public WSS, private control URL, credential reference, status and limits. Migrate existing single-backend settings to a default entry. Store room-to-backend assignments atomically. Bind token issuance, webhook verification, moderation and room cleanup to that assignment. Reject events from the wrong backend. Keep old clients on the default route.
 - [x] **Expose room policy.** Add admin allowlists, audio-only enforcement, room choice, a region badge and per-host traffic counters. Prove that selecting Iran does not move uploads, voice notes or unrelated rooms. Keep DM, group and remote routes on the default until each is explicitly covered.
 - [x] **Enroll peers.** Separate logical community identity from physical node ID. Define signed capabilities, one-use enrollment, scoped credentials, rotation and revocation. Negotiate protocol versions. Never use public `node_id` or a shared database path as proof of trust.
-- [ ] **Next — build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
-- [ ] **Enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
+- [x] **Build durable sync.** Implement snapshot plus cursor, transactional outbox, inbox uniqueness, retries, replay bounds, tombstones and resumable blob manifests. Start with one channel, two databases and restart tests. Keep ciphertext opaque. Exclude plaintext identity keys and recovery secrets. Decide storage based on measurements. PostgreSQL and object storage remain options.
+- [ ] **Next — enable full replica only after restore and fencing tests.** Measure recovery time and maximum data loss, verify identity continuity, rehearse promotion and rollback.
 - [ ] **Enable hybrid only after partition tests.** Add local boot and device auth, authorization leases, local file storage, regional call handling, outage banner, reconciliation, metrics and manual controls. Require explicit defaults for history length, stale permissions, quotas, failure thresholds and failback delay before rollout.
 
 ## Code map and verification
@@ -253,6 +286,7 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 | `crates/server/src/api.rs`, `uploads.rs` | Message writes, media storage and authorization |
 | `crates/server/src/calls.rs`, `groups.rs`, `community.rs`, `remote.rs`, `api.rs` | Default call routes and guild voice tokens |
 | `crates/server/src/peers.rs`, `scripts/peer.py`, `scripts/test_peer.py` | Enrollment authority, signed exchanges and Edge key lifecycle |
+| `crates/server/migrations/0024_channel_sync.sql`, `crates/server/src/channel_sync.rs`, `scripts/channel_sync.py` | Channel grants, transactional changes and durable receiver |
 | `crates/server/src/media.rs`, `media_tests.rs`, `deploy/docker-compose.media.yml` | Registry, room assignments, reconciliation and integration tests |
 | `crates/server/src/livekit.rs`, `voice_ingress.rs` | RoomService and signed `POST /api/livekit/webhook` events |
 | `apps/ui/src/lib/nodes.ts` | Independent connections, identity checks and fallback handling |
