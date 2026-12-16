@@ -45,8 +45,8 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
     if [[ "$*" = "compose ps --status running --services" ]]; then echo livekit; fi
   }
   curl() { echo "curl $*" >> "$DEPLOY/calls"; }
-  [[ $(main --plan) == *"Hybrid Node (planned)"* ]]
-  for role in hybrid unknown; do
+  [[ $(main --plan) == *"Hybrid Node"* ]]
+  for role in unknown; do
     if (TISCORD_ROLE=$role; main) >/dev/null 2>&1; then exit 1; fi
   done
   (TISCORD_ROLE=replica; select_role; [[ "$TISCORD_ROLE" = replica ]])
@@ -130,6 +130,19 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
     LIVEKIT_UDP_START=50000
     main >/dev/null
     grep -Fq 'port_range_end: 30100' "$DEPLOY/livekit.generated.yaml"
+    rm "$DEPLOY/.env" "$DEPLOY/livekit.generated.yaml"
+  )
+  (
+    TISCORD_ROLE=hybrid
+    python3() { :; }
+    install() { [[ "$*" = "-d -m 700 /etc/tiscord/peer" ]]; }
+    main > "$DEPLOY/output"
+    [[ $(env_get TISCORD_ROLE) = hybrid && $(env_get COMPOSE_FILE) = docker-compose.hybrid.yml ]]
+    grep -Fq 'https://lk.example.com/hybrid/' "$DEPLOY/output"
+    grep -Fxq 'docker-compose.hybrid.yml compose build regional' "$DEPLOY/calls"
+    if grep -Eq 'TISCORD_(ADMIN|JWT|IMAGE)' "$DEPLOY/.env"; then exit 1; fi
+    if bash "$DEPLOY/tiscord" hybrid unknown; then exit 1; fi
+    main >/dev/null
     rm "$DEPLOY/.env" "$DEPLOY/livekit.generated.yaml"
   )
   TISCORD_DOMAIN=chat.example.com

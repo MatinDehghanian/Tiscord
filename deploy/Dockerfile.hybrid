@@ -1,0 +1,12 @@
+FROM node:22-bookworm-slim AS assets
+WORKDIR /ui
+COPY apps/ui/package*.json ./
+RUN npm ci --omit=dev --ignore-scripts --no-audit --no-fund
+
+FROM debian:bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends python3-cryptography python3-aiohttp ca-certificates && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY --from=assets /ui/node_modules/livekit-client/dist/livekit-client.umd.js web/livekit.js
+COPY apps/hybrid/ web/
+COPY scripts/peer.py scripts/hybrid.py ./
+CMD ["python3","-B","hybrid.py","serve"]
