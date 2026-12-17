@@ -6,7 +6,6 @@ import { useEffect, useState } from "react";
 import {
   api,
   type Channel,
-  type VoicePolicy,
   type ChannelCategory,
   type Member,
   type ChannelWebhook,
@@ -60,8 +59,6 @@ export function ChannelSettingsModal({
   const [name, setName] = useState("");
   const [categoryId, setCategoryId] = useState("");
   const [userLimit, setUserLimit] = useState("0");
-  const [policy, setPolicy] = useState<VoicePolicy | null>(null);
-  const [allowed, setAllowed] = useState<string[] | null>(null);
   const [bitrate, setBitrate] = useState("64000");
   const [slowmodeSecs, setSlowmodeSecs] = useState("0");
   const [showPassword, setShowPassword] = useState(false);
@@ -97,18 +94,6 @@ export function ChannelSettingsModal({
     }
   }, [channel?.id, guild?.id]);
 
-  useEffect(() => {
-    let stale = false;
-    setPolicy(null);
-    setAllowed(null);
-    if (channel?.kind === "voice") {
-      api<VoicePolicy>(`/channels/${channel.id}/voice-policy`).then(p => {
-        if (!stale && p.admin) setPolicy(p);
-      }).catch(() => {}); // Older servers have no policy endpoint.
-    }
-    return () => { stale = true; };
-  }, [channel?.id, channel?.kind, guild?._nodeId]);
-
   async function saveGeneral() {
     if (!channel || !guild || !name.trim() || busy) return;
     setBusy(true);
@@ -122,7 +107,6 @@ export function ChannelSettingsModal({
       }
       if (channel.kind === "voice") {
         body.user_limit = Math.max(0, Math.min(99, Number.parseInt(userLimit, 10) || 0));
-        if (allowed && policy?.admin) body.voice_backends = allowed;
         body.bitrate = Number.parseInt(bitrate, 10) || 64000;
         if (clearPassword) body.password = "";
         else if (password.trim()) body.password = password.trim();
@@ -239,20 +223,6 @@ export function ChannelSettingsModal({
                       </div>
                     </div>
 
-                    {policy && policy.options.length > 1 && (
-                      <div className="field">
-                        <label>Allowed voice regions</label>
-                        <small>Primary is always available. Changes apply to the next call. Regional traffic may cost extra.</small>
-                        {policy.options.filter(o => o.id !== "default").map(o => {
-                          const ids = allowed ?? policy.allowed;
-                          return <label className="region-option" key={o.id}>
-                            <input type="checkbox" checked={ids.includes(o.id)}
-                              onChange={e => setAllowed(e.target.checked ? [...ids, o.id] : ids.filter(id => id !== o.id))} />
-                            <span>{o.region} · {o.id}<small>Microphone only{o.available ? "" : " · Unavailable"}</small></span>
-                          </label>;
-                        })}
-                      </div>
-                    )}
                     <div className="field channel-password">
                       <label htmlFor="ch-pw">
                         <Lock size={15} /> Channel Password

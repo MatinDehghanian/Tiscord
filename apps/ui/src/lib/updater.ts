@@ -74,6 +74,12 @@ class DesktopUpdater {
     this.set({ dismissed: true });
   }
 
+  resetChannel() {
+    if (this.snap.status !== "checking" && this.snap.status !== "downloading") {
+      this.set({ status: "idle", available: null, error: null });
+    }
+  }
+
   async check(interactive = true) {
     const bridge = tauri();
     if (!bridge) return;
@@ -84,6 +90,10 @@ class DesktopUpdater {
       const info = await bridge.core.invoke<UpdateInfo | null>("updater_check", {
         includePrerelease,
       });
+      if (includePrerelease !== getSettings().updateIncludePrerelease) {
+        this.set({ status: "idle", available: null });
+        return;
+      }
       if (info) {
         this.set({ status: "available", available: info, dismissed: false, error: null });
         if (interactive) toast(`Update available: v${info.version}`, "info");
@@ -100,7 +110,7 @@ class DesktopUpdater {
 
   async install() {
     const bridge = tauri();
-    if (!bridge || this.snap.status === "downloading") return;
+    if (!bridge || this.snap.status !== "available" || !this.snap.available) return;
     this.set({ status: "downloading", downloaded: 0, total: null, error: null, dismissed: false });
     try {
       await bridge.core.invoke("updater_install");

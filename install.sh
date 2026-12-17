@@ -243,6 +243,16 @@ install_docker() {
 fetch_code() {
   step "Getting Tiscord ($TISCORD_BRANCH branch) into $TISCORD_DIR"
   if [ -d "$TISCORD_DIR/.git" ]; then
+    # The host agent runs an operator-approved, already staged commit. Never
+    # resolve a moving branch or discard local changes during this operation.
+    if [ -n "${TISCORD_APPROVED_COMMIT:-}" ]; then
+      [[ "$TISCORD_APPROVED_COMMIT" =~ ^[0-9a-f]{40}$ ]] || die "Invalid release"
+      [ "$(git -C "$TISCORD_DIR" rev-parse "$TISCORD_APPROVED_COMMIT^{commit}")" = "$TISCORD_APPROVED_COMMIT" ] || die "Missing release"
+      [ -z "$(git -C "$TISCORD_DIR" status --porcelain --untracked-files=no)" ] || die "Modified checkout"
+      git -C "$TISCORD_DIR" merge --ff-only "$TISCORD_APPROVED_COMMIT"
+      [ "$(git -C "$TISCORD_DIR" rev-parse HEAD)" = "$TISCORD_APPROVED_COMMIT" ] || die "Wrong revision"
+      return
+    fi
     git -C "$TISCORD_DIR" fetch --depth 1 origin "$TISCORD_BRANCH" -q
     git -C "$TISCORD_DIR" checkout -q -B "$TISCORD_BRANCH" FETCH_HEAD
     git -C "$TISCORD_DIR" reset -q --hard FETCH_HEAD

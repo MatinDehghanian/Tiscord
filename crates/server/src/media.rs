@@ -79,6 +79,22 @@ impl Backend {
         self.id != DEFAULT
     }
 
+    pub fn status_label(&self) -> &'static str {
+        match self.status {
+            Status::Active => "Active",
+            Status::Draining => "Draining",
+            Status::Disabled => "Disabled",
+        }
+    }
+
+    pub fn is_active(&self) -> bool {
+        self.status == Status::Active
+    }
+
+    pub fn max_rooms(&self) -> u32 {
+        self.max_rooms
+    }
+
     // A revoked binding must never revert to the pre-enrollment registry behavior.
     pub async fn require_trusted(&self, conn: &mut sqlx::SqliteConnection) -> ApiResult<()> {
         let blocked: bool = sqlx::query_scalar(
@@ -208,6 +224,16 @@ impl Registry {
             .ok_or(ApiError::Unauthorized)
     }
 
+    // Whitelist the public fields. Backend also contains LiveKit credentials.
+    pub fn inventory(&self) -> Vec<serde_json::Value> {
+        let mut backends: Vec<_> = self.extras.values().collect();
+        backends.sort_by_key(|b| &b.id);
+        std::iter::once(&self.default).chain(backends).map(|b| {
+            serde_json::json!({"id":b.id, "region":b.region, "status":b.status_label(),
+                "capacity":(b.id != DEFAULT).then_some(b.max_rooms)})
+        }).collect()
+    }
+
     pub fn candidates(&self, channel: &str) -> &[String] {
         self.routes.get(channel).map(Vec::as_slice).unwrap_or_default()
     }
@@ -248,12 +274,33 @@ impl Registry {
             (backend, room)
         } else {
             let requested = choice.unwrap_or(DEFAULT);
+            let draining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_jobs j JOIN managed_hosts h ON j.host=h.id WHERE h.backend=? AND j.closed IS NULL AND j.component!='web')")
+                .bind(requested).fetch_one(&mut *tx).await?;
+            if draining { return Err(ApiError::Conflict("backend draining for maintenance")); }
             if requested != DEFAULT {
                 let allowed: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM voice_channel_backends WHERE channel_id=? AND backend_id=?)"
                 ).bind(channel).bind(requested).fetch_one(&mut *tx).await?;
                 if !aware || !allowed || !self.candidates(channel).iter().any(|id| id == requested) {
                     return Err(ApiError::Forbidden("voice region not allowed"));
+                }
+                let budget_row: Option<(f64, i64, i64, String, i64)> = sqlx::query_as(
+                    "SELECT monthly_limit_gb, hard_pct, auto_block, period_month, accumulated_bytes
+                     FROM regional_budgets WHERE backend=?",
+                )
+                .bind(requested)
+                .fetch_optional(&mut *tx)
+                .await?;
+                if let Some((limit_gb, hard_pct, auto_block, period, acc_bytes)) = budget_row
+                    && auto_block != 0
+                    && limit_gb > 0.0
+                    && period == crate::operations::current_month_utc(now())
+                {
+                    let used_gb = (acc_bytes as f64) / (1024.0 * 1024.0 * 1024.0);
+                    let threshold_gb = limit_gb * ((hard_pct.max(1) as f64) / 100.0);
+                    if used_gb >= threshold_gb {
+                        return Err(ApiError::Conflict("regional traffic budget reached"));
+                    }
                 }
             }
             let backend = self.backend(requested)?;

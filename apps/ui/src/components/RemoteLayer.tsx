@@ -4,7 +4,7 @@ import { useEffect } from "react";
 import { captureInput, remote, useRemote } from "../lib/remote";
 import { isDesktop } from "../lib/session";
 import { toast } from "../lib/toast";
-import { TrackView } from "./VoiceView";
+import { TrackView } from "./TrackView";
 import { Button, ConfirmDialog } from "./ui";
 
 export function RemoteLayer() {

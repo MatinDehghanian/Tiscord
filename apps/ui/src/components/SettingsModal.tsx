@@ -1,19 +1,22 @@
-import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, Keyboard, KeyRound, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, Keyboard, KeyRound, Laptop, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
 import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, uploadGuildAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { readTheme, type ThemeFont } from "../lib/appearance";
+import { useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
 import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
+import { startMicTest } from "../lib/micTest";
 import { toast } from "../lib/toast";
 import { desktopUpdater, useUpdater } from "../lib/updater";
+import { HybridSetup } from "./Hybrid";
 import { KeybindSettings } from "./KeybindSettings";
 import { Avatar } from "./Avatar";
 import { AvatarCropModal } from "./AvatarCropModal";
-import { Button, Input, Modal, Progress, Segmented, Select, Slider, Switch } from "./ui";
+import { Button, ConfirmDialog, Input, Modal, Progress, Segmented, Select, Slider, Switch } from "./ui";
 
 function useDevices(open: boolean) {
   const [devices, setDevices] = useState<MediaDeviceInfo[]>([]);
@@ -31,61 +34,38 @@ function useDevices(open: boolean) {
   return { inputs: items("audioinput", "Microphone"), outputs: items("audiooutput", "Speakers") };
 }
 
-function MicMeter({ deviceId }: { deviceId: string }) {
+function MicMeter() {
   const [testing, setTesting] = useState(false);
   const [level, setLevel] = useState(0);
   const [err, setErr] = useState("");
-  const raf = useRef(0);
+  const stop = useRef<(() => void) | null>(null);
+  useEffect(() => () => stop.current?.(), []);
 
-  useEffect(() => {
-    if (!testing) {
-      setLevel(0);
-      setErr("");
+  function toggle() {
+    setErr("");
+    setLevel(0);
+    if (stop.current) {
+      stop.current();
+      stop.current = null;
+      setTesting(false);
       return;
     }
-    let stream: MediaStream | undefined;
-    let ctx: AudioContext | undefined;
-    let dead = false;
-    navigator.mediaDevices
-      ?.getUserMedia({ audio: { deviceId: deviceId === "default" ? undefined : { exact: deviceId } } })
-      .then((s) => {
-        if (dead) return s.getTracks().forEach((t) => t.stop());
-        stream = s;
-        ctx = new AudioContext();
-        const an = ctx.createAnalyser();
-        an.fftSize = 512;
-        ctx.createMediaStreamSource(s).connect(an);
-        const buf = new Uint8Array(an.fftSize);
-        const tick = () => {
-          an.getByteTimeDomainData(buf);
-          let peak = 0;
-          for (const b of buf) peak = Math.max(peak, Math.abs(b - 128));
-          setLevel((l) => Math.max(peak / 128, l * 0.85));
-          raf.current = requestAnimationFrame(tick);
-        };
-        tick();
-      })
-      .catch(() => {
-        if (!dead) {
-          setErr("Microphone unavailable");
-          setTesting(false);
-        }
-      });
-    return () => {
-      dead = true;
-      cancelAnimationFrame(raf.current);
-      stream?.getTracks().forEach((t) => t.stop());
-      void ctx?.close();
-    };
-  }, [deviceId, testing]);
+    setTesting(true);
+    stop.current = startMicTest(setLevel, message => {
+      stop.current = null;
+      setTesting(false);
+      setLevel(0);
+      setErr(message);
+    });
+  }
 
   return (
     <div className="mic-test">
-      <Button size="sm" variant={testing ? "primary" : "secondary"} onClick={() => setTesting((t) => !t)}>
+      <Button size="sm" variant={testing ? "primary" : "secondary"} onClick={toggle}>
         {testing ? "Stop test" : "Test mic"}
       </Button>
-      <Progress aria-label="Microphone level" value={Math.min(100, Math.round(level * 140))} max={100} />
-      {err && <small className="err-msg">{err}</small>}
+      <Progress aria-label="Processed microphone level" value={Math.round(level * 100)} max={100} />
+      {err && <small role="alert" className="err-msg">{err}</small>}
     </div>
   );
 }
@@ -143,7 +123,16 @@ export function SettingsModal({
   const s = useSettings();
   const act = useActivity();
   const upd = useUpdater();
-  const [settingsTab, setTab] = useState<"account" | "server" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "keybinds" | "remote" | "bots" | "updates">("account");
+  const { nodes, activeNodeId } = useNodes();
+  const activeNode = nodes.find(n => n.id === activeNodeId) ?? null;
+  const [devWarning, setDevWarning] = useState(false);
+  useEffect(() => { if (!open) setDevWarning(false); }, [open]);
+  function setDevUpdates(enabled: boolean) {
+    updateSettings({ updateIncludePrerelease: enabled });
+    desktopUpdater.resetChannel();
+    setDevWarning(false);
+  }
+  const [settingsTab, setTab] = useState<"account" | "devices" | "server" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "keybinds" | "remote" | "bots" | "updates">("account");
 
   const tab = editProfile ? "account" : settingsTab;
 
@@ -179,7 +168,7 @@ export function SettingsModal({
     if (!open || tab !== "bots") return;
     api<BotAccount[]>("/bots").then(setBots).catch(() => setBots([]));
     api<Guild[]>("/guilds")
-      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_encrypted)))
+      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_primary && !g.is_encrypted)))
       .catch(() => setMyGuilds([]));
   }, [open, tab]);
 
@@ -365,6 +354,9 @@ export function SettingsModal({
           <button type="button" className={"set-nav-item" + (tab === "account" ? " active" : "")} onClick={() => setTab("account")}>
             <UserIcon size={16} strokeWidth={1.8} /> Edit Profile
           </button>
+          <button type="button" className={"set-nav-item" + (tab === "devices" ? " active" : "")} onClick={() => setTab("devices")}>
+            <Laptop size={16} strokeWidth={1.8} /> Devices
+          </button>
           <button type="button" className={"set-nav-item" + (tab === "password" ? " active" : "")} onClick={() => setTab("password")}>
             <KeyRound size={16} strokeWidth={1.8} /> Password
           </button>
@@ -546,7 +538,28 @@ export function SettingsModal({
                   </div>
                 </form>
               </SettingRow>
-              {!editProfile && <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>}
+              {!editProfile && <div className="settings-inline">
+                <Button variant="secondary" onClick={() => setTab("password")}>Password &amp; recovery</Button>
+                <Button variant="secondary" onClick={() => setTab("devices")}>Devices</Button>
+              </div>}
+            </div>
+          )}
+
+          {open && tab === "devices" && (
+            <div className="set-section">
+              <SettingRow
+                title="This device"
+                hint="Your private device key stays on this device. Regional outage grants and revocations are managed in the installation admin panel."
+              >
+                {activeNode && activeNode.token && activeNode.user && activeNode.serverNodeId &&
+                activeNode.capabilities.includes("hybrid-discovery-v1") ? (
+                  <HybridSetup node={activeNode} />
+                ) : (
+                  <p className="set-hint">
+                    Automatic regional outage switching is not enabled on this installation.
+                  </p>
+                )}
+              </SettingRow>
             </div>
           )}
 
@@ -695,8 +708,8 @@ export function SettingsModal({
               <SettingRow title="Output volume" value={`${s.outputVolume}%`}>
                 <Slider aria-label="Output volume" min={0} max={100} value={s.outputVolume} onValueChange={(v) => updateSettings({ outputVolume: v })} />
               </SettingRow>
-              <SettingRow title="Microphone test">
-                <MicMeter deviceId={s.inputDeviceId} />
+              <SettingRow title="Microphone test" hint="Hear your processed voice locally. Calls are muted and deafened during the test. Use headphones to avoid feedback.">
+                <MicMeter />
               </SettingRow>
               <div className="mic-effects">
                 <SettingRow title="Noise suppression" hint="Reduces keyboard clicks and fan noise.">
@@ -931,12 +944,23 @@ export function SettingsModal({
                 title="Include dev pre-releases"
                 hint="Receive preview builds (e.g. v0.2.0-dev.x) in addition to stable releases."
                 checked={s.updateIncludePrerelease}
-                onChange={(v) => updateSettings({ updateIncludePrerelease: v })}
+                disabled={upd.status === "checking" || upd.status === "downloading"}
+                onChange={(v) => v ? setDevWarning(true) : setDevUpdates(false)}
               />
             </div>
           )}
         </div>
       </div>
+      <ConfirmDialog
+        open={open && devWarning}
+        onClose={() => setDevWarning(false)}
+        title="Enable dev pre-releases?"
+        description="Development builds are unstable. They may crash or break features you rely on. Keep stable updates for everyday use."
+        actions={<>
+          <Button variant="secondary" onClick={() => setDevWarning(false)}>Keep stable</Button>
+          <Button variant="danger" onClick={() => setDevUpdates(true)}>Enable dev builds</Button>
+        </>}
+      />
       <AvatarCropModal
         file={cropFile}
         busy={uploadingMedia}

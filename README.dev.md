@@ -143,6 +143,8 @@ If the default port is occupied, run `sudo TISCORD_PORT=8090 tiscord update` on 
 
 ## Managing your test server
 
+**Owner panel.** Build this branch's server and client together. Open `/admin/` on the API host over HTTPS (locally, `http://127.0.0.1:8080/admin/`). Use the installation owner's credentials. For a passwordless owner, run `docker compose exec -T tiscord tiscord-server admin-code` privately from the active host's `deploy/` directory and enter the single-use code within five minutes. The [panel](docs/SUPERADMIN_PANEL.md) manages registration, the primary hub, limits, role quotas, API node identity and voice routing. Its assets ship in the Rust binary.
+
 The installer adds a `tiscord` command. Run these commands as root or prefix them with `sudo`.
 
 ```sh

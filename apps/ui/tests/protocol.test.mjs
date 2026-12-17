@@ -67,7 +67,7 @@ test("sort destinations respect channel buckets and voice moves", () => {
 test("failed writes are not replayed and an unrelated mirror receives no credentials", async () => {
   const original = globalThis.fetch;
   const calls = [];
-  nodes.updateNodeConfig(nid, {fallbackUrls: ["https://other.invalid"]});
+  nodes.getNode(nid).fallbackUrls = ["https://other.invalid"];
   nodes.getNode(nid).serverNodeId = "pinned";
   nodes.getNode(nid).token = "test-token";
   globalThis.fetch = async (url, opts) => {
@@ -86,7 +86,7 @@ test("failed writes are not replayed and an unrelated mirror receives no credent
     globalThis.fetch = original;
     nodes.getNode(nid).serverNodeId = null;
     nodes.getNode(nid).token = null;
-    nodes.updateNodeConfig(nid, {fallbackUrls: []});
+    nodes.getNode(nid).fallbackUrls = [];
   }
 });
 
@@ -246,4 +246,35 @@ test("signed device admission, epoch binding, encrypted edits and offline recove
   const recovered = await keys.authenticateNodeWithKey(nid);
   assert.equal(recovered.user.id,alice.user.id);
   assert.notEqual((await keys.ensureIdentity(nid)).deviceId,a.deviceId);
+});
+
+test("mirrors come only from the primary and must match both pinned identities", async () => {
+  const original = globalThis.fetch;
+  const before = {...nodes.getNode(nid)};
+  const calls = [];
+  let offline = false;
+  const info = {node_id:"node", community_id:"home", capabilities:[],
+    fallback_urls:["http://plain.invalid","https://mirror.invalid","https://invalid.test/path"]};
+  Object.assign(nodes.getNode(nid), {serverNodeId:null, communityId:undefined, url:origin, activeUrl:origin, fallbackUrls:[]});
+  globalThis.fetch = async (url, opts) => {
+    calls.push({url, opts});
+    if (url.startsWith(origin)) {
+      if (offline) throw Error("offline");
+      return Response.json(info);
+    }
+    return Response.json({...info, community_id:"wrong", fallback_urls:["https://other.invalid"]});
+  };
+  try {
+    await nodes.refreshNodeInfo(nid);
+    assert.deepEqual(nodes.getNode(nid).fallbackUrls, ["https://mirror.invalid"]);
+    nodes.getNode(nid).token = "never-forward";
+    offline = true;
+    await assert.rejects(request("/guilds"));
+    assert.equal(calls.at(-1).url,"https://mirror.invalid/api/node/info");
+    assert.equal(calls.at(-1).opts.headers?.authorization,undefined);
+    assert.deepEqual(nodes.getNode(nid).fallbackUrls, ["https://mirror.invalid"]);
+  } finally {
+    globalThis.fetch = original;
+    Object.assign(nodes.getNode(nid), before);
+  }
 });

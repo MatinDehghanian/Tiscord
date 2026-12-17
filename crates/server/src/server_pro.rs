@@ -92,7 +92,7 @@ pub async fn upload_guild_icon(
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
     log_audit(&s, &guild, &me, "guild.icon_updated", Some(&guild), &g.name).await;
-    broadcast_guild_event(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 
@@ -109,7 +109,7 @@ pub async fn delete_guild_icon(
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
     log_audit(&s, &guild, &me, "guild.icon_removed", Some(&guild), &g.name).await;
-    broadcast_guild_event(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 
@@ -138,7 +138,7 @@ pub async fn upload_guild_banner(
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
     log_audit(&s, &guild, &me, "guild.banner_updated", Some(&guild), &g.name).await;
-    broadcast_guild_event(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 
@@ -155,7 +155,7 @@ pub async fn delete_guild_banner(
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
     log_audit(&s, &guild, &me, "guild.banner_removed", Some(&guild), &g.name).await;
-    broadcast_guild_event(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 

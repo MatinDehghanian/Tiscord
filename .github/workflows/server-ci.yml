@@ -6,6 +6,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/server/**
+      - apps/admin/**
       - crates/crypto/**
       - scripts/version.mjs
       - .github/workflows/server-ci.yml

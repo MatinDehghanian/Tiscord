@@ -2,6 +2,7 @@ FROM rust:1-bookworm AS build
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates/crypto ./crates/crypto
+COPY apps/admin ./apps/admin
 COPY crates/server ./crates/server
 RUN cargo build --locked --release -p tiscord-server
 

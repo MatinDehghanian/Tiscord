@@ -74,6 +74,10 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
   const processor = new MicProcessor(settings);
   try {
     await processor.init({ track: input });
+    const monitor = new TestAudioNode();
+    processor.connectMonitor(monitor);
+    assert.ok(gain.connections.has(monitor));
+    assert.ok(!source.connections.has(monitor));
     const switching = processor.applySettings(null, { ...settings, noiseSuppression: "strong" });
     await moduleStarted.promise;
     assert.deepEqual([...source.connections], [gain]);
@@ -89,6 +93,7 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
     await processor.applySettings(null, { ...settings, inputVolume: 70 });
     assert.deepEqual([...source.connections], [gain]);
     assert.equal(gain.gain.value, 0.7);
+    assert.ok(gain.connections.has(monitor));
   } finally {
     await processor.destroy();
     Object.assign(globalThis, previous);
@@ -1030,4 +1035,77 @@ test("voice requests carry the selected backend and audio-only shortcuts cannot 
   engine.room = { get localParticipant() { throw new Error("unexpected capture"); } };
   await engine.toggleShare();
   await engine.toggleCamera();
+});
+
+test("microphone preview temporarily deafens without changing personal preferences", async () => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  if (engine.getSnapshot().muted) await engine.toggleMute();
+  for (const [muted, deafened] of [[false,false], [true,false], [true,true]]) {
+    if (muted !== engine.getSnapshot().muted) await engine.toggleMute();
+    if (deafened !== engine.getSnapshot().deafened) await engine.toggleDeafen();
+    const test = engine.beginMicTest();
+    await test.ready;
+    await engine.toggleMute();
+    await engine.toggleDeafen();
+    assert.equal(engine.getSnapshot().muted, true);
+    assert.equal(engine.getSnapshot().deafened, true);
+    assert.equal(engine.effectiveMicOn(), false);
+    engine.savePrefs();
+    assert.equal(new voice.constructor().getSnapshot().deafened, deafened);
+    test.stop();
+    test.stop();
+    assert.equal(engine.getSnapshot().muted, muted);
+    assert.equal(engine.getSnapshot().deafened, deafened);
+  }
+  await engine.toggleMute();
+});
+
+test("mic test waits for live channel mute, silences remote audio and respects moderation on return", async t => {
+  const { voice } = await vite.ssrLoadModule("/src/lib/voice.ts");
+  const engine = new voice.constructor();
+  const remote = { el: { muted: false, volume: 1 } };
+  const lp = {
+    isMicrophoneEnabled: true,
+    getTrackPublication: () => ({}),
+    async setMicrophoneEnabled(on) { this.isMicrophoneEnabled = on; },
+  };
+  engine.room = { localParticipant: lp };
+  engine.remoteNodes.set("peer", [remote]);
+  engine.set({ status: "connected", canSpeak: true, serverMuted: false });
+  t.mock.method(engine, "refresh", () => {});
+  const preview = engine.beginMicTest();
+  await preview.ready;
+  assert.equal(lp.isMicrophoneEnabled, false);
+  assert.equal(remote.el.muted, true);
+  preview.stop();
+  await engine.micQueue;
+  assert.equal(lp.isMicrophoneEnabled, true);
+  assert.equal(remote.el.muted, false);
+  const second = engine.beginMicTest();
+  await second.ready;
+  engine.set({ serverMuted: true });
+  second.stop();
+  await engine.micQueue;
+  assert.equal(lp.isMicrophoneEnabled, false);
+  assert.equal(engine.getSnapshot().serverMuted, true);
+});
+
+test("desktop preview builds require explicit consent even with old default settings", async () => {
+  const previous = saved.get("tiscord.settings");
+  try {
+    saved.delete("tiscord.settings");
+    const fresh = await vite.ssrLoadModule("/src/lib/settings.ts?fresh");
+    assert.equal(fresh.getSettings().updateIncludePrerelease, false);
+    saved.set("tiscord.settings", JSON.stringify({updateIncludePrerelease:true,autoCheckUpdates:false}));
+    const migrated = await vite.ssrLoadModule("/src/lib/settings.ts?migrate");
+    assert.equal(migrated.getSettings().updateIncludePrerelease, false);
+    assert.equal(migrated.getSettings().autoCheckUpdates, false);
+    migrated.updateSettings({updateIncludePrerelease:true});
+    const optedIn = await vite.ssrLoadModule("/src/lib/settings.ts?optedIn");
+    assert.equal(optedIn.getSettings().updateIncludePrerelease, true);
+  } finally {
+    if (previous === undefined) saved.delete("tiscord.settings");
+    else saved.set("tiscord.settings",previous);
+  }
 });

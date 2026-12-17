@@ -192,12 +192,17 @@ pub async fn delete_bot(
         return Err(ApiError::Forbidden("you do not own this bot"));
     }
 
+    let _guard = s.hub_guard.write().await;
     let guilds: Vec<(String,)> =
         sqlx::query_as("SELECT guild_id FROM guild_members WHERE user_id = ?")
             .bind(&bot_id)
             .fetch_all(&s.db)
             .await?;
 
+    if let Some(hub) = crate::governance::load_instance_settings(&s).await?.primary_guild_id
+        && guilds.iter().any(|(id,)| *id == hub) {
+        return Err(ApiError::Forbidden("remove bot from hub in panel first"));
+    }
     // Retain a tombstone so message history and other author references stay valid.
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE users SET username = ?, bot_token_hash = NULL, bot_owner_id = NULL,
@@ -235,6 +240,14 @@ pub async fn invite_bot_to_guild(
 ) -> ApiResult<Json<Value>> {
     ensure_human_caller(&s, &me).await?;
 
+    let _guard = s.hub_guard.read().await;
+    if crate::governance::load_instance_settings(&s).await?.primary_guild_id.as_deref()==Some(b.guild_id.trim()) {
+        return Err(ApiError::Forbidden("use superadmin panel"));
+    }
+    add_to_guild(&s, me, bot_id, b).await
+}
+
+pub async fn add_to_guild(s:&AppState, me:String, bot_id:String,b:InviteBotBody)->ApiResult<Json<Value>>{
     let bot_row: Option<(String,)> =
         sqlx::query_as("SELECT username FROM users WHERE id = ? AND is_bot = 1 AND bot_token_hash IS NOT NULL")
             .bind(&bot_id)
@@ -255,7 +268,7 @@ pub async fn invite_bot_to_guild(
     }
 
     crate::roles::require_perm(
-        &s,
+        s,
         guild_id,
         &me,
         crate::roles::PERM_MANAGE_SERVER,
@@ -274,11 +287,11 @@ pub async fn invite_bot_to_guild(
         return Err(ApiError::Forbidden("this bot is banned from the server"));
     }
 
-    let inserted = crate::api::add_guild_member(&s, guild_id, &bot_id).await?;
+    let inserted = crate::api::add_guild_member(s, guild_id, &bot_id).await?;
     if inserted {
-        crate::roles::log_audit(&s, guild_id, &me, "bot.added", Some(&bot_id), &bot_name).await;
+        crate::roles::log_audit(s, guild_id, &me, "bot.added", Some(&bot_id), &bot_name).await;
         crate::roles::broadcast_guild_event(
-            &s,
+            s,
             guild_id,
             "guild.member_joined",
             &json!({ "guild_id": guild_id, "user_id": bot_id, "username": bot_name, "is_bot": true }),

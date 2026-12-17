@@ -399,6 +399,11 @@ class CallEngine {
     return this.micQueue;
   }
 
+  async waitForMicMute() {
+    await this.micQueue;
+    if (this.room?.localParticipant.isMicrophoneEnabled) throw new Error("Could not mute call microphone");
+  }
+
   toggleMute() { return voice.toggleMute(); }
   toggleDeafen() { return voice.toggleDeafen(); }
 
