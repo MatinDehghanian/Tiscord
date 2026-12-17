@@ -1,15 +1,20 @@
 name: Client CI
 on:
   push:
-    branches: ["**"]
+    branches: [main, dev]
     paths: &client
-      - apps/**
+      - apps/ui/**
+      - apps/desktop/**
       - crates/crypto/**
       - scripts/version.mjs
       - .github/workflows/ci.yml
       - .github/workflows/release.yml
   pull_request:
     paths: *client
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   ui:
@@ -22,6 +27,7 @@ jobs:
       - run: npm ci && npm run build && npm run test:voice
         working-directory: apps/ui
   desktop:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

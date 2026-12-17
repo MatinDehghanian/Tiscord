@@ -1,7 +1,7 @@
 name: Deployment checks
 on:
   push:
-    branches: ["**"]
+    branches: [main, dev]
     paths: &deployment
       - install.sh
       - deploy/docker-compose.yml
@@ -13,6 +13,10 @@ on:
       - .github/workflows/deploy-ci.yml
   pull_request:
     paths: *deployment
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   deployment:
