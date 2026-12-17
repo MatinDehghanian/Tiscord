@@ -636,18 +636,10 @@ pub async fn create_role(
         return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
     }
 
-    let max_owned_servers = if b.max_owned_servers != 0 {
-        if !crate::governance::is_primary_guild(&s, &guild).await?
-            || !crate::governance::is_instance_admin(&s, &me).await?
-        {
-            return Err(ApiError::Forbidden(
-                "only the main server administrator can configure server creation quotas",
-            ));
-        }
-        b.max_owned_servers.clamp(-1, 100)
-    } else {
-        0
-    };
+    if b.max_owned_servers != 0 {
+        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+    }
+    let max_owned_servers = 0;
 
     let max_pos: i64 = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(position) FROM guild_roles WHERE guild_id = ?",
@@ -781,23 +773,14 @@ pub async fn update_role(
     } else {
         b.icon.as_deref().map(clean_role_icon).unwrap_or(existing.icon)
     };
-    let max_owned_servers = match b.max_owned_servers {
-        Some(q) if q != existing.max_owned_servers => {
-            if !crate::governance::is_primary_guild(&s, &guild).await?
-                || !crate::governance::is_instance_admin(&s, &me).await?
-            {
-                return Err(ApiError::Forbidden(
-                    "only the main server administrator can configure server creation quotas",
-                ));
-            }
-            q.clamp(-1, 100)
-        }
-        _ => existing.max_owned_servers,
-    };
+    if b.max_owned_servers.is_some_and(|q| q != existing.max_owned_servers) {
+        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+    }
+    let max_owned_servers = existing.max_owned_servers;
 
     let before_vis = snapshot_connected_visibility(&s, &guild, None).await;
     sqlx::query(
-        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ?, max_owned_servers = ? WHERE id = ?",
+        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&color)
@@ -805,7 +788,6 @@ pub async fn update_role(
     .bind(position)
     .bind(hoist as i64)
     .bind(&icon)
-    .bind(max_owned_servers)
     .bind(&role_id)
     .execute(&s.db)
     .await?;

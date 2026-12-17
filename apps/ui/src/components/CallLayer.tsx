@@ -22,7 +22,8 @@ import { LiveBadge } from "./LiveBadge";
 import { NetworkStatus } from "./NetworkStatus";
 import { StreamPickerModal } from "./VoiceExtras";
 import { Avatar } from "./Avatar";
-import { TrackView } from "./VoiceView";
+import { TrackView } from "./TrackView";
+import { ScreenShareView } from "./ScreenShareView";
 import { PeerVolume } from "./PeerVolume";
 import { useUserVolume, voice } from "../lib/voice";
 import { Button } from "./ui";
@@ -174,7 +175,7 @@ export function CallLayer() {
 
             <div className="call-stage">
               {c.active.remoteScreen ? (
-                <TrackView track={c.active.remoteScreen} className="call-video" />
+                <ScreenShareView key={c.active.id} track={c.active.remoteScreen} />
               ) : c.active.remoteVideo ? (
                 <TrackView track={c.active.remoteVideo} className="call-video" />
               ) : (

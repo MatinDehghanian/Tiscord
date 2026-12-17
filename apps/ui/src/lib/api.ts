@@ -350,15 +350,6 @@ export interface Guild {
   _nodeId?: string;
 }
 export interface InstanceSettings {
-  primary_guild_id: string | null;
-  primary_guild_name: string | null;
-  instance_owner_id: string | null;
-  registration_mode: "open" | "closed";
-  auto_join_primary: boolean;
-  max_channels_per_guild: number;
-  max_categories_per_guild: number;
-  max_roles_per_guild: number;
-  max_members_per_guild: number;
   max_upload_mb: number;
 }
 export interface UserServerQuota {

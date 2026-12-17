@@ -180,6 +180,9 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(actor) = parts.extensions.get::<crate::hub_admin::Delegation>() {
+            return Ok(AuthUser(actor.guild_owner.clone()));
+        }
         let header = parts
             .headers
             .get("authorization")

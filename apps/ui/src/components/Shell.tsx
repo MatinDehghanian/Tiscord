@@ -362,7 +362,8 @@ export function Shell({
   const myMember = roster.find((m) => m.id === user.id);
   const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
   const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
-  const canManageServer = hasPerm(myPerms, PERM.MANAGE_SERVER);
+  const editableGuild = !!guild && !guild.is_primary;
+  const canManageServer = editableGuild && hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canListMembers = !guild?.hide_members || canManageServer;
   // Drop cached names from mentions and search immediately, even during a slow refresh.
   const members = useMemo(() => canListMembers ? roster : myMember ? [myMember] : [],
@@ -377,25 +378,21 @@ export function Shell({
     applyGuildAvatar(event.guild_id, event.user_id, event.guild_avatar_key);
   });
   useEffect(() => on("guild.avatar", event => receiveGuildAvatar(event)), []);
-  const canManageRoles = hasPerm(myPerms, PERM.MANAGE_ROLES);
-  const canManageChannels = hasPerm(myPerms, PERM.MANAGE_CHANNELS);
+  const canManageRoles = editableGuild && hasPerm(myPerms, PERM.MANAGE_ROLES);
+  const canManageChannels = editableGuild && hasPerm(myPerms, PERM.MANAGE_CHANNELS);
   const canManageMessages = hasPerm(myPerms, PERM.MANAGE_MESSAGES);
-  const canKickPerm = hasPerm(myPerms, PERM.KICK_MEMBERS);
-  const canBanPerm = hasPerm(myPerms, PERM.BAN_MEMBERS);
-  const canVoiceMute = hasPerm(myPerms, PERM.VOICE_MUTE_MEMBERS);
-  const canVoiceDeafen = hasPerm(myPerms, PERM.VOICE_DEAFEN_MEMBERS);
-  const canVoiceMove = hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
+  const canKickPerm = editableGuild && hasPerm(myPerms, PERM.KICK_MEMBERS);
+  const canBanPerm = editableGuild && hasPerm(myPerms, PERM.BAN_MEMBERS);
+  const canVoiceMute = editableGuild && hasPerm(myPerms, PERM.VOICE_MUTE_MEMBERS);
+  const canVoiceDeafen = editableGuild && hasPerm(myPerms, PERM.VOICE_DEAFEN_MEMBERS);
+  const canVoiceMove = editableGuild && hasPerm(myPerms, PERM.VOICE_MOVE_MEMBERS);
   const canUseSoundboard = hasPerm(myPerms, PERM.USE_SOUNDBOARD);
   const canPokeGuild = hasPerm(myPerms, PERM.POKE_MEMBERS);
-  const canCreateInvites = hasPerm(myPerms, PERM.CREATE_INVITES);
-  const canManageExpressions = hasPerm(myPerms, PERM.MANAGE_EXPRESSIONS);
-  const canViewAudit = hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
-  const canOpenSecurity = Boolean(
-    canManageServer ||
-      guild?.owner_id === user.id ||
-      (guild?.is_primary && instancePolicy?.quota.is_instance_admin),
-  );
-  const canNickname = hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
+  const canCreateInvites = editableGuild && hasPerm(myPerms, PERM.CREATE_INVITES);
+  const canManageExpressions = editableGuild && hasPerm(myPerms, PERM.MANAGE_EXPRESSIONS);
+  const canViewAudit = editableGuild && hasPerm(myPerms, PERM.VIEW_AUDIT_LOG);
+  const canOpenSecurity = editableGuild && (canManageServer || guild.owner_id === user.id);
+  const canNickname = editableGuild && hasPerm(myPerms, PERM.MANAGE_NICKNAMES);
   const canOpenServerSettings =
     (canListMembers && (canNickname || canBanPerm || canKickPerm)) ||
     canManageServer ||
@@ -1596,7 +1593,7 @@ export function Shell({
     }
     if (canOpenSecurity) {
       items.push({
-        label: "Security & Limits",
+        label: "Security",
         icon: <Lock size={14} strokeWidth={1.8} />,
         onSelect: () => setServerSettingsTab("security"),
       });
@@ -1629,6 +1626,7 @@ export function Shell({
         },
       });
     }
+    if (guild.is_primary && guild.owner_id === user.id) return items;
     if (items.length > 0) items.push("separator");
     if (guild.owner_id === user.id) {
       items.push({
@@ -1764,7 +1762,7 @@ export function Shell({
 
   const renderMember = (m: Member) => {
     const canTarget = canActOn(m);
-    const canPromote = guild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
+    const canPromote = editableGuild && myRole === "owner" && m.id !== user.id && m.role !== "owner";
     const inVoice = presence.find((p) => p.user_id === m.id);
     const isTimedOut = Boolean(m.timed_out_until && m.timed_out_until > Date.now() / 1000);
     const items: MenuItem[] = [];
@@ -2662,7 +2660,7 @@ export function Shell({
             const gHint = dropHint?.targetType === "guild" && dropHint.targetId === g.id ? dropHint.position : null;
             const showNodeTag = nodes.length > 1 || Boolean(gNode?.countryCode);
             const nodeTag = gNode?.countryCode || (gNode ? nodeManager.nodeDisplayName(gNode).slice(0, 2).toUpperCase() : "");
-            const copyableInvite = g.invite_code && !g.invites_paused;
+            const copyableInvite = !g.is_primary && g.invite_code && !g.invites_paused;
             return (
               <div
                 key={`${g._nodeId ?? "default"}:${g.id}`}
@@ -2713,7 +2711,7 @@ export function Shell({
                             },
                           ]
                         : []),
-                      ...(isOwner && !gOffline
+                      ...(isOwner && !g.is_primary && !gOffline
                         ? [
                             {
                               label: "Server Settings",
@@ -2732,7 +2730,7 @@ export function Shell({
                               },
                             },
                             {
-                              label: "Security & Limits",
+                              label: "Security",
                               icon: <Lock size={14} strokeWidth={1.8} />,
                               onSelect: () => {
                                 selectGuild(g.id, g._nodeId);
@@ -2744,7 +2742,8 @@ export function Shell({
                       "separator",
                       isOwner
                         ? {
-                            label: "Delete Server",
+                            label: g.is_primary ? "Primary hub protected" : "Delete Server",
+                            disabled: g.is_primary,
                             icon: <Trash2 size={14} strokeWidth={1.8} />,
                             destructive: true,
                             onSelect: () =>
@@ -2820,8 +2819,8 @@ export function Shell({
             <button
               type="button"
               className={"rail-btn nodes-btn" + (nodes.some((n) => n.status === "offline") ? " has-offline" : "")}
-              title={`Network Nodes (${nodes.filter((n) => n.status === "online").length}/${nodes.length} online)`}
-              aria-label="Manage Network Nodes"
+              title={`Accounts (${nodes.filter((n) => n.status === "online").length}/${nodes.length} online)`}
+              aria-label="Connected accounts"
               onClick={() => setDialog("nodes")}
             >
               <Globe size={19} strokeWidth={1.9} />
@@ -2844,7 +2843,7 @@ export function Shell({
                 <button
                   type="button"
                   className="node-head-chip"
-                  title="Switch or manage network nodes"
+                  title="Switch account"
                   onClick={() => setDialog("nodes")}
                 >
                   <span className={`node-dot ${activeNode.status}`} />
@@ -2853,7 +2852,7 @@ export function Shell({
               )}
             </div>
             {nodes.filter((n) => Boolean(n.token)).length > 1 && (
-              <div className="home-node-tabs" role="tablist" aria-label="Switch node">
+              <div className="home-node-tabs" role="tablist" aria-label="Switch account">
                 {nodes
                   .filter((n) => Boolean(n.token))
                   .map((n) => (
@@ -3660,7 +3659,7 @@ export function Shell({
               voiceChannels={voiceChannels}
               presence={presence}
               members={members}
-              myPerms={myPerms}
+              myPerms={editableGuild ? myPerms : 0}
               chatOpen={voiceChatOpen}
               chatUnread={(mentionChannels[v.channel.id] ?? 0) || (unreadChannels[v.channel.id] ?? 0)}
               onToggleChat={() => { setVoiceChatOpen(o => !o); setSearchOpen(false); setActiveThread(null); }}
@@ -3937,7 +3936,7 @@ export function Shell({
         members={canListMembers ? members : []}
         selfId={user.id}
         supportsPrivate={!!activeNode?.capabilities.includes("channel-members-v1")}
-        open={dialog === "channel"}
+        open={editableGuild && dialog === "channel"}
         guild={guild}
         categories={categories}
         defaultKind={channelDefaultKind}
@@ -3949,7 +3948,7 @@ export function Shell({
         }}
       />
       <CategoryDialog
-        open={dialog === "category"}
+        open={editableGuild && dialog === "category"}
         guild={guild}
         onDone={() => {
           if (guild) void loadChannels(guild.id);
@@ -3963,12 +3962,9 @@ export function Shell({
           ? { id: guild.id, name: guild.name, key: myMember.guild_avatar_key } : undefined}
         onGuildAvatarChange={(id, key) => applyGuildAvatar(id, user.id, key)} />
       <ServerSettingsModal
-        open={!!serverSettingsTab}
+        open={editableGuild && !!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}
         guild={guild}
-        ownedGuilds={guilds.filter((g) => g.owner_id === user.id)}
-        instancePolicy={instancePolicy}
-        onPolicyUpdated={policy => setScopedPolicy({ nodeId: activeNodeId, policy })}
         selfId={user.id}
         voiceChannels={voiceChannels}
         members={members}
@@ -4033,7 +4029,7 @@ export function Shell({
         onClose={() => setEditingChannel(null)}
       />
       <MemberRolesModal
-        member={assignRolesFor}
+        member={editableGuild ? assignRolesFor : null}
         guild={guild}
         roles={roles}
         onDone={() => {
@@ -4558,14 +4554,14 @@ function GuildDialog({
         const existing = nodeManager.findNodeByUrl(parsed.nodeUrl);
         if (existing) {
           if (!existing.token) {
-            toast(`Please sign in to node "${nodeManager.nodeDisplayName(existing)}" first`, "error");
+            toast(`Please sign in to "${nodeManager.nodeDisplayName(existing)}" first`, "error");
             onOpenNodes(code);
             return;
           }
           joinNodeId = existing.id;
         } else {
           const added = await nodeManager.addNode(parsed.nodeUrl, { activate: false });
-          toast(`Added node "${nodeManager.nodeDisplayName(added)}" — sign in to complete joining "${parsed.code}"`);
+          toast(`Sign in to "${nodeManager.nodeDisplayName(added)}" to complete joining "${parsed.code}"`);
           onOpenNodes(code);
           return;
         }
@@ -4605,23 +4601,16 @@ function GuildDialog({
     }
   }
 
-  const nodeSelector = authedNodes.length > 0 && (
+  const nodeSelector = authedNodes.length > 1 && (
     <div className="field">
-      <div className="field-head-row">
-        <label>Host Node (Country / Region)</label>
-        <button type="button" className="link-btn" onClick={() => onOpenNodes(code)}>
-          + Manage Nodes
-        </button>
-      </div>
+      <label>Account</label>
       <Select
-        aria-label="Host Node"
+        aria-label="Account"
         value={effectiveNodeId}
         onValueChange={setTargetNodeId}
         items={authedNodes.map((n) => ({
           value: n.id,
-          label: `${n.countryCode ? `[${n.countryCode}] ` : ""}${nodeManager.nodeDisplayName(n)}${
-            n.latencyMs !== null ? ` · ${n.latencyMs}ms` : n.status === "offline" ? " · Offline" : ""
-          }`,
+          label: `${n.user?.username ?? "Account"} · ${nodeManager.nodeDisplayName(n)}`,
         }))}
       />
     </div>

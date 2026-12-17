@@ -243,6 +243,13 @@ pub struct Guild {
     pub e2ee_admission_mode: String,
 }
 
+impl Guild {
+    pub fn for_chat(mut self) -> Self {
+        if self.is_primary { self.invite_code.clear(); }
+        self
+    }
+}
+
 #[derive(sqlx::FromRow)]
 struct GuildRow {
     id: String,
@@ -538,7 +545,7 @@ pub async fn update_guild(
     .await?;
     let g = fetch_guild(&s, &guild).await?;
     crate::roles::log_audit(&s, &guild, &me, "guild.updated", Some(&guild), &g.name).await;
-    broadcast_guild(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 
@@ -561,6 +568,11 @@ pub async fn delete_guild(
         .fetch_all(&s.db)
         .await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if sqlx::query("SELECT id FROM app_settings WHERE primary_guild_id=?")
+        .bind(&guild).fetch_optional(&mut *tx).await?.is_some()
+    {
+        return Err(ApiError::Conflict("select a different primary hub before deletion"));
+    }
     let rooms = crate::media::rooms_for_deletion(&mut tx, &guild, None).await?;
     sqlx::query("DELETE FROM guilds WHERE id = ?").bind(&guild).execute(&mut *tx).await?;
     tx.commit().await?;
@@ -613,7 +625,7 @@ pub async fn regenerate_invite(
         .execute(&s.db)
         .await?;
     let g = fetch_guild(&s, &guild).await?;
-    broadcast_guild(&s, &guild, "guild.updated", &g).await;
+    broadcast_guild(&s, &guild, "guild.updated", &g.clone().for_chat()).await;
     Ok(Json(g))
 }
 
@@ -639,7 +651,7 @@ pub(crate) async fn load_user_guilds(s: &AppState, user_id: &str) -> ApiResult<V
         {
             g.invite_code.clear();
         }
-        out.push(g);
+        out.push(g.for_chat());
     }
     Ok(out)
 }
@@ -764,7 +776,7 @@ pub async fn join_guild(
         )
         .await;
     }
-    Ok(Json(g))
+    Ok(Json(g.for_chat()))
 }
 
 pub(crate) async fn load_guild_channels(s: &AppState, guild_id: &str) -> ApiResult<Vec<Channel>> {
@@ -1061,23 +1073,10 @@ pub async fn update_channel(
         None => existing.password_hash,
     };
 
-    if let Some(ids) = &b.voice_backends {
-        crate::roles::require_perm(&s, &guild, &me, crate::roles::PERM_ADMINISTRATOR, "administrator required for regional traffic").await?;
-        let candidates = s.config.media.candidates(&cid);
-        if existing.kind != "voice" || ids.len() > candidates.len()
-            || ids.iter().enumerate().any(|(i,id)| !candidates.contains(id) || ids[..i].contains(id)) {
-            return Err(ApiError::BadRequest("invalid voice backend allowlist"));
-        }
+    if b.voice_backends.is_some() {
+        return Err(ApiError::Forbidden("use the admin panel to configure regions"));
     }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    if let Some(ids) = &b.voice_backends {
-        sqlx::query("DELETE FROM voice_channel_backends WHERE channel_id=?")
-            .bind(&cid).execute(&mut *tx).await?;
-        for id in ids {
-            sqlx::query("INSERT INTO voice_channel_backends(channel_id, backend_id) VALUES (?,?)")
-                .bind(&cid).bind(id).execute(&mut *tx).await?;
-        }
-    }
     sqlx::query(
         "UPDATE channels SET name = ?, category_id = ?, position = ?, user_limit = ?, bitrate = ?, slowmode_secs = ?, password_hash = ?
          WHERE id = ? AND guild_id = ?",
@@ -1094,10 +1093,6 @@ pub async fn update_channel(
     .execute(&mut *tx)
     .await?;
     tx.commit().await?;
-    if let Some(ids) = &b.voice_backends {
-        crate::roles::log_audit(&s, &guild, &me, "voice.policy", Some(&cid), &ids.join(",")).await;
-    }
-
     let ch = Channel {
         id: cid.clone(),
         guild_id: guild.clone(),
@@ -2294,9 +2289,8 @@ pub async fn voice_policy(
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
     }
-    let perms = roles::require_channel_perm(&s, &c.guild_id, &channel, &me,
+    roles::require_channel_perm(&s, &c.guild_id, &channel, &me,
         roles::PERM_VIEW_CHANNEL | roles::PERM_VOICE_CONNECT, "voice access required").await?;
-    let admin = roles::has_perm(perms, roles::PERM_ADMINISTRATOR);
     let registry = &s.config.media;
     let allowed: Vec<String> = sqlx::query_scalar("SELECT backend_id FROM voice_channel_backends WHERE channel_id=?")
         .bind(&channel).fetch_all(&s.db).await?;
@@ -2312,7 +2306,7 @@ pub async fn voice_policy(
     let blocked = |backend: &crate::media::Backend| peers.iter().any(|(id, url, revoked)|
         id == &backend.id && (*revoked || url != &backend.public_url));
     for id in candidates {
-        if admin || allowed.contains(id) {
+        if allowed.contains(id) {
             let backend = registry.backend(id)?;
             let mut summary = backend.summary();
             if blocked(backend) {
@@ -2331,7 +2325,7 @@ pub async fn voice_policy(
         None
     };
     Ok(Json(json!({"options": options, "allowed": allowed.into_iter().filter(|id| registry.candidates(&channel).contains(id)).collect::<Vec<_>>(),
-        "current": current, "admin": admin})))
+        "current": current, "admin": false})))
 }
 
 #[derive(Deserialize, Default)]

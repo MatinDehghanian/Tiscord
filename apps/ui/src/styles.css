@@ -1903,6 +1903,23 @@ button.md-mention:hover, button.md-mention:focus-visible {
 }
 .voice-body { container-type: size; flex: 1; min-height: 0; overflow-y: auto; padding: 18px; display: flex; flex-direction: column; gap: 14px; }
 .stage { position: relative; border-radius: var(--radius-md); overflow: hidden; background: #090a0d; border: 1px solid var(--border); flex: 1; min-height: 260px; display: grid; }
+.share-player { position: absolute; inset: 0; background: #090a0d; }
+.share-player.expanded {
+  position: fixed; inset: 0; width: 100%; height: 100%; max-width: none; max-height: none;
+  padding: 0; margin: 0; border: 0; z-index: 9999; background: black;
+}
+.voice-body:has(.share-player.expanded) { container-type: normal; }
+.share-fullscreen {
+  position: absolute; top: max(12px, env(safe-area-inset-top)); right: max(12px, env(safe-area-inset-right));
+  width: 40px; height: 40px; display: grid; place-items: center; border-radius: 10px;
+  color: #fff; background: rgb(0 0 0 / 68%); border: 1px solid rgb(255 255 255 / 22%); cursor: pointer;
+}
+.share-fullscreen:hover { background: #343643; }
+.share-player :is(.share-fullscreen, .stage-label) { transition: opacity .16s; }
+.share-player.idle { cursor: none; }
+.share-player.idle :is(.share-fullscreen, .stage-label):not(:focus-visible):not(:has(:focus-visible)) {
+  opacity: 0; pointer-events: none;
+}
 .stage-video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; }
 .stage-label { max-width: calc(100% - 24px); position: absolute; left: 12px; bottom: 12px; display: flex; gap: 6px; align-items: center; padding: 5px 10px; border-radius: 999px; background: rgba(0, 0, 0, 0.72); color: #fff; font-size: 12.5px; }
 .strip { display: flex; gap: 8px; flex-wrap: wrap; }
@@ -3520,39 +3537,6 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
   display: inline-flex;
   align-items: center;
   color: var(--warn);
-}
-.role-quota-tag {
-  margin-left: auto;
-  padding: 1px 6px;
-  border-radius: 999px;
-  font-size: 10.5px;
-  font-weight: 700;
-  color: #f5c451;
-  background: rgba(245, 196, 81, 0.13);
-  border: 1px solid rgba(245, 196, 81, 0.3);
-  line-height: 1.3;
-  flex: none;
-}
-.role-quota-tag + .role-hoist-tag { margin-left: 4px; }
-
-.gov-card {
-  padding: 13px 14px;
-  border-radius: var(--radius-md);
-  background: linear-gradient(135deg, rgba(245, 196, 81, 0.07), rgba(88, 101, 242, 0.06));
-  border: 1px solid rgba(245, 196, 81, 0.28);
-  display: flex;
-  flex-direction: column;
-  gap: 11px;
-}
-.gov-card-head {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  font-size: 12px;
-  font-weight: 800;
-  text-transform: uppercase;
-  letter-spacing: 0.05em;
-  color: #f5c451;
 }
 .danger-zone {
   padding: 13px 14px;

@@ -42,6 +42,7 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let app = router(state.clone());
     let (owner, uid) = register(&app, "regional_owner").await;
     let (outsider, _) = register(&app, "regional_other").await;
+    crate::tests::reserve_primary(&state).await;
     let (_, guild) = call(
         &app,
         "POST",
@@ -100,12 +101,14 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let policy = format!("/api/channels/{cid}/voice-policy");
     let (_, initial) = call(&app, "GET", &policy, Some(&owner), Value::Null).await;
     assert_eq!(initial["allowed"], json!([]));
-    assert_eq!(initial["options"][1]["audio_only"], true);
+    assert_eq!(initial["options"].as_array().unwrap().len(), 1);
+    let panel = crate::tests::admin_login(&app, "regional_owner").await;
     assert_eq!(call(&app, "POST", &endpoint, Some(&owner), body.clone()).await.0, StatusCode::FORBIDDEN);
     for id in [cid, second] {
-        let patch = format!("{path}/{id}");
-        assert_eq!(call(&app, "PATCH", &patch, Some(&owner), json!({"voice_backends":["bogus"]})).await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(call(&app, "PATCH", &patch, Some(&owner), json!({"voice_backends":["test"]})).await.0, StatusCode::OK);
+        assert_eq!(call(&app,"PATCH",&format!("{path}/{id}"),Some(&owner),json!({"voice_backends":["test"]})).await.0,StatusCode::FORBIDDEN);
+        let patch = format!("/api/admin/channels/{id}/regions");
+        assert_eq!(call(&app, "PUT", &patch, Some(&panel), json!({"voice_backends":["bogus"]})).await.0, StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app, "PUT", &patch, Some(&panel), json!({"voice_backends":["test"]})).await.0, StatusCode::OK);
     }
     assert_eq!(
         call(&app, "POST", &endpoint, Some(&outsider), body.clone())

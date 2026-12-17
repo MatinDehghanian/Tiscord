@@ -140,6 +140,7 @@ class VoiceEngine {
   private room: Room | null = null;
   private streams?: Streams;
   private selfMuted = false;
+  private testRestoreDeafen: boolean | undefined;
   private micQueue = Promise.resolve();
   private speaking = new SpeakingMonitor(() => this.refresh());
   getRoom = () => this.room;
@@ -306,7 +307,7 @@ class VoiceEngine {
         volumes: Object.fromEntries(this.userVolume.entries()),
         muted: [...this.locallyMuted],
         selfMuted: this.selfMuted,
-        deafened: this.snap.deafened,
+        deafened: this.testRestoreDeafen ?? this.snap.deafened,
       };
       localStorage.setItem(PREFS_KEY, JSON.stringify(data));
     } catch {
@@ -847,18 +848,44 @@ class VoiceEngine {
     return this.micQueue;
   }
 
+  // Temporary local override. Keep the saved mute/deafen preferences intact,
+  // even when a volume change writes preferences during the test.
+  beginMicTest() {
+    if (this.testRestoreDeafen !== undefined) throw new Error("Microphone test already running");
+    this.testRestoreDeafen = this.snap.deafened;
+    const whisper = this.whisperSendRoom ? this.stopWhisper(false) : Promise.resolve();
+    const ready = Promise.all([whisper, this.applyAudioState(true)]).then(() => {
+      if (this.room?.localParticipant.isMicrophoneEnabled) throw new Error("Could not mute channel microphone");
+    });
+    let stopped = false;
+    return { ready, stop: () => {
+      if (stopped) return;
+      stopped = true;
+      const previous = this.testRestoreDeafen!;
+      this.testRestoreDeafen = undefined;
+      void this.applyAudioState(previous);
+    } };
+  }
+
   toggleMute() {
+    if (this.testRestoreDeafen !== undefined) return Promise.resolve();
     return this.setAudioState(!this.snap.muted, false);
   }
   toggleDeafen() {
+    if (this.testRestoreDeafen !== undefined) return Promise.resolve();
     return this.setAudioState(this.selfMuted, !this.snap.deafened);
   }
   private setAudioState(selfMuted: boolean, deafened: boolean) {
     const muted = selfMuted || deafened;
     playMuteSound(deafened !== this.snap.deafened ? deafened : muted);
     this.selfMuted = selfMuted;
-    this.set({ muted, deafened });
+    const syncing = this.applyAudioState(deafened);
     this.savePrefs();
+    return syncing;
+  }
+  private applyAudioState(deafened: boolean) {
+    const muted = this.selfMuted || deafened;
+    this.set({ muted, deafened });
     if (!muted) this.lastActivityAt = Date.now();
     if (this.snap.status === "connected") {
       sendToNode(this.snap.nodeId, "voice.self_state", { self_muted: muted, self_deafened: deafened });

@@ -193,6 +193,10 @@ pub async fn init_instance_settings(pool: &SqlitePool) -> Result<(), sqlx::Error
 }
 
 pub async fn load_instance_settings(s: &AppState) -> ApiResult<InstanceSettings> {
+    read_settings(&s.db).await
+}
+
+async fn read_settings(executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>) -> ApiResult<InstanceSettings> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT a.primary_guild_id, g.name AS primary_guild_name, a.instance_owner_id,
                 a.registration_mode, a.auto_join_primary, a.max_channels_per_guild,
@@ -202,7 +206,7 @@ pub async fn load_instance_settings(s: &AppState) -> ApiResult<InstanceSettings>
          LEFT JOIN guilds g ON g.id = a.primary_guild_id
          WHERE a.id = 1",
     )
-    .fetch_one(&s.db)
+    .fetch_one(executor)
     .await?;
     Ok(InstanceSettings {
         primary_guild_id: row.primary_guild_id,
@@ -216,14 +220,6 @@ pub async fn load_instance_settings(s: &AppState) -> ApiResult<InstanceSettings>
         max_members_per_guild: row.max_members_per_guild,
         max_upload_mb: row.max_upload_mb,
     })
-}
-
-pub async fn is_primary_guild(s: &AppState, guild_id: &str) -> ApiResult<bool> {
-    let primary: Option<String> =
-        sqlx::query_scalar::<_, Option<String>>("SELECT primary_guild_id FROM app_settings WHERE id = 1")
-            .fetch_one(&s.db)
-            .await?;
-    Ok(primary.as_deref() == Some(guild_id))
 }
 
 /// Returns true if `user_id` is the Instance Owner or Owner/Administrator of the Primary Hub Server.
@@ -465,12 +461,13 @@ pub async fn get_instance_policy(
     let settings = load_instance_settings(&s).await?;
     let quota = compute_user_quota(&s, &me).await?;
     Ok(Json(json!({
-        "settings": settings,
+        "settings": {"max_upload_mb": settings.max_upload_mb},
         "quota": quota,
     })))
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct UpdateInstancePolicyBody {
     primary_guild_id: Option<String>,
     registration_mode: Option<String>,
@@ -484,30 +481,25 @@ pub struct UpdateInstancePolicyBody {
 
 pub async fn update_instance_policy(
     State(s): State<AppState>,
-    AuthUser(me): AuthUser,
+    actor: crate::admin::PanelUser,
     Json(b): Json<UpdateInstancePolicyBody>,
 ) -> ApiResult<Json<Value>> {
-    if !is_instance_admin(&s, &me).await? {
-        return Err(ApiError::Forbidden("only the main server owner/administrator can update instance policy"));
+    if !actor.role.can_manage_policy() {
+        return Err(ApiError::Forbidden("policy admin or owner role required"));
     }
-    let existing = load_instance_settings(&s).await?;
+    let _guard = s.hub_guard.write().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let existing = read_settings(&mut *tx).await?;
 
-    let primary_guild_id = match b.primary_guild_id {
-        Some(ref gid) if !gid.trim().is_empty() => {
-            let owner: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM guilds WHERE id = ?")
-                .bind(gid.trim())
-                .fetch_optional(&s.db)
-                .await?;
-            let Some((owner_id,)) = owner else {
-                return Err(ApiError::BadRequest("selected primary server does not exist"));
-            };
-            if owner_id != me && existing.instance_owner_id.as_deref() != Some(me.as_str()) {
-                return Err(ApiError::Forbidden("you must own the server to set it as the Primary Hub Server"));
-            }
-            Some(gid.trim().to_string())
-        }
-        _ => existing.primary_guild_id,
-    };
+    if b.primary_guild_id.is_some() && crate::admin::hub_locked() {
+        return Err(ApiError::Conflict("primary hub is managed by TISCORD_PRIMARY_GUILD"));
+    }
+    let primary_guild_id = b.primary_guild_id.or_else(|| existing.primary_guild_id.clone());
+    if let Some(id) = &primary_guild_id
+        && sqlx::query("SELECT id FROM guilds WHERE id=?").bind(id).fetch_optional(&mut *tx).await?.is_none()
+    {
+        return Err(ApiError::BadRequest("selected primary server does not exist"));
+    }
 
     let registration_mode = match b.registration_mode {
         Some(ref mode) => {
@@ -517,15 +509,21 @@ pub async fn update_instance_policy(
             }
             m
         }
-        None => existing.registration_mode,
+        None => existing.registration_mode.clone(),
     };
 
     let auto_join_primary = b.auto_join_primary.unwrap_or(existing.auto_join_primary);
-    let max_channels = b.max_channels_per_guild.unwrap_or(existing.max_channels_per_guild).clamp(5, 200);
-    let max_categories = b.max_categories_per_guild.unwrap_or(existing.max_categories_per_guild).clamp(2, 50);
-    let max_roles = b.max_roles_per_guild.unwrap_or(existing.max_roles_per_guild).clamp(5, 100);
-    let max_members = b.max_members_per_guild.unwrap_or(existing.max_members_per_guild).clamp(10, 10_000);
-    let max_upload_mb = b.max_upload_mb.unwrap_or(existing.max_upload_mb).clamp(1, 50);
+    let max_channels = b.max_channels_per_guild.unwrap_or(existing.max_channels_per_guild);
+    let max_categories = b.max_categories_per_guild.unwrap_or(existing.max_categories_per_guild);
+    let max_roles = b.max_roles_per_guild.unwrap_or(existing.max_roles_per_guild);
+    let max_members = b.max_members_per_guild.unwrap_or(existing.max_members_per_guild);
+    let max_upload_mb = b.max_upload_mb.unwrap_or(existing.max_upload_mb);
+    if !(5..=200).contains(&max_channels) || !(2..=50).contains(&max_categories)
+        || !(5..=100).contains(&max_roles) || !(10..=10_000).contains(&max_members)
+        || !(1..=50).contains(&max_upload_mb)
+    {
+        return Err(ApiError::BadRequest("policy limit out of range"));
+    }
 
     sqlx::query(
         "UPDATE app_settings
@@ -543,27 +541,26 @@ pub async fn update_instance_policy(
     .bind(max_members)
     .bind(max_upload_mb)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
-
-    if let Some(ref pgid) = primary_guild_id {
-        log_audit(
-            &s,
-            pgid,
-            &me,
-            "instance.policy_updated",
-            None,
-            &format!("reg={registration_mode}, auto_join={auto_join_primary}, max_ch={max_channels}, max_roles={max_roles}, max_mb={max_upload_mb}"),
-        )
-        .await;
+    crate::admin::record(&mut tx, &actor, "instance.policy", "instance", json!({
+        "before": existing,
+        "after": {"primary_guild_id":primary_guild_id,"registration_mode":registration_mode,
+            "auto_join_primary":auto_join_primary,"max_channels_per_guild":max_channels,
+            "max_categories_per_guild":max_categories,"max_roles_per_guild":max_roles,
+            "max_members_per_guild":max_members,"max_upload_mb":max_upload_mb}
+    })).await?;
+    tx.commit().await?;
+    if existing.primary_guild_id != primary_guild_id {
+        for id in [existing.primary_guild_id,primary_guild_id].into_iter().flatten() {
+            if let Ok(g) = crate::api::fetch_guild(&s,&id).await {
+                let mut public = g.for_chat();
+                public.invite_code.clear();
+                broadcast_guild_event(&s,&id,"guild.updated",&public).await;
+            }
+        }
     }
-
-    let settings = load_instance_settings(&s).await?;
-    let quota = compute_user_quota(&s, &me).await?;
-    Ok(Json(json!({
-        "settings": settings,
-        "quota": quota,
-    })))
+    Ok(Json(json!({"ok":true})))
 }
 
 #[derive(Deserialize)]
@@ -576,6 +573,7 @@ pub async fn transfer_ownership(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild_id): Path<String>,
+    delegation: Option<axum::Extension<crate::hub_admin::Delegation>>,
     Json(b): Json<TransferOwnershipBody>,
 ) -> ApiResult<Json<crate::api::Guild>> {
     if b.target_user_id == me {
@@ -590,17 +588,20 @@ pub async fn transfer_ownership(
         return Err(ApiError::Forbidden("only the server owner can transfer ownership"));
     }
 
-    // Verify owner's password to prevent accidental/hijacked ownership transfers.
-    let (hash,): (String,) = sqlx::query_as("SELECT password_hash FROM users WHERE id = ?")
-        .bind(&me)
-        .fetch_one(&s.db)
-        .await?;
-    if b.password.len() > 128 || !verify_password(b.password, hash).await {
-        return Err(ApiError::Forbidden("incorrect password"));
-    }
+    let operator = if let Some(actor) = delegation {
+        crate::operations::confirm(&s, &actor.operator, b.password).await?;
+        actor.0.operator
+    } else {
+        let hash = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
+            .bind(&me).fetch_one(&s.db).await?;
+        if b.password.len() > 128 || !verify_password(b.password, hash).await {
+            return Err(ApiError::Forbidden("incorrect password"));
+        }
+        me.clone()
+    };
 
     let target_mem: Option<(i64,)> =
-        sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
+        sqlx::query_as("SELECT 1 FROM guild_members JOIN users ON users.id=user_id WHERE guild_id = ? AND user_id = ? AND is_bot=0")
             .bind(&guild_id)
             .bind(&b.target_user_id)
             .fetch_optional(&s.db)
@@ -609,7 +610,7 @@ pub async fn transfer_ownership(
         return Err(ApiError::BadRequest("new owner must be a member of this server"));
     }
 
-    let primary = is_primary_guild(&s, &guild_id).await?;
+    // A guild transfer never grants an installation or panel credential.
     let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")
         .bind(&b.target_user_id)
@@ -626,18 +627,11 @@ pub async fn transfer_ownership(
         .bind(&b.target_user_id)
         .execute(&mut *tx)
         .await?;
-    if primary {
-        sqlx::query("UPDATE app_settings SET instance_owner_id = ?, updated_at = ? WHERE id = 1")
-            .bind(&b.target_user_id)
-            .bind(now())
-            .execute(&mut *tx)
-            .await?;
-    }
     tx.commit().await?;
 
     let g = crate::api::fetch_guild(&s, &guild_id).await?;
-    log_audit(&s, &guild_id, &me, "guild.ownership_transferred", Some(&b.target_user_id), &g.name).await;
-    broadcast_guild_event(&s, &guild_id, "guild.updated", &g).await;
+    log_audit(&s, &guild_id, &operator, "guild.ownership_transferred", Some(&b.target_user_id), &g.name).await;
+    broadcast_guild_event(&s, &guild_id, "guild.updated", &g.clone().for_chat()).await;
     broadcast_guild_event(&s, &guild_id, "guild.roles_updated", &json!({ "guild_id": guild_id })).await;
     Ok(Json(g))
 }

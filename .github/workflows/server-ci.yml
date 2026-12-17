@@ -1,16 +1,21 @@
 name: Server CI
 on:
   push:
-    branches: ["**"]
+    branches: [main, dev]
     paths: &server
       - Cargo.toml
       - Cargo.lock
       - crates/server/**
+      - apps/admin/**
       - crates/crypto/**
       - scripts/version.mjs
       - .github/workflows/server-ci.yml
   pull_request:
     paths: *server
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   server:
