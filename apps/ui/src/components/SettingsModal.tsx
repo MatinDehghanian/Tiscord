@@ -1,4 +1,4 @@
-import { Bell, Bot, Camera, Copy, Download, Gamepad2, Image as ImageIcon, Keyboard, KeyRound, Laptop, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Trash2, User as UserIcon, Volume2 } from "lucide-react";
+import { Bell, Bot, Camera, Copy, Download, ExternalLink, Gamepad2, Heart, HelpCircle, Image as ImageIcon, Keyboard, KeyRound, Laptop, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Star, Trash2, User as UserIcon, Volume2 } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
@@ -32,6 +32,17 @@ function useDevices(open: boolean) {
     return [{ value: "default", label: "System default" }, ...list.map((d, i) => ({ value: d.deviceId, label: d.label || `${fallback} ${i + 1}` }))];
   };
   return { inputs: items("audioinput", "Microphone"), outputs: items("audiooutput", "Speakers") };
+}
+
+function openHelpUrl(kind: "donate" | "github" | "issues", url: string) {
+  const bridge = isDesktop ? tauri() : null;
+  if (bridge) {
+    void bridge.core.invoke("open_help_link", { kind }).catch(() => {
+      window.open(url, "_blank", "noopener,noreferrer");
+    });
+  } else {
+    window.open(url, "_blank", "noopener,noreferrer");
+  }
 }
 
 function MicMeter() {
@@ -132,7 +143,7 @@ export function SettingsModal({
     desktopUpdater.resetChannel();
     setDevWarning(false);
   }
-  const [settingsTab, setTab] = useState<"account" | "devices" | "server" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "keybinds" | "remote" | "bots" | "updates">("account");
+  const [settingsTab, setTab] = useState<"account" | "devices" | "server" | "password" | "startup" | "appearance" | "notifications" | "activity" | "voice" | "keybinds" | "remote" | "bots" | "updates" | "help">("account");
 
   const tab = editProfile ? "account" : settingsTab;
 
@@ -389,6 +400,9 @@ export function SettingsModal({
               <Download size={16} strokeWidth={1.8} /> Updates
             </button>
           )}
+          <button type="button" className={"set-nav-item" + (tab === "help" ? " active" : "")} onClick={() => setTab("help")}>
+            <HelpCircle size={16} strokeWidth={1.8} /> Help
+          </button>
           <div className="set-nav-sep" />
           {isDesktop && <button type="button" className={"set-nav-item" + (tab === "server" ? " active" : "")} onClick={() => setTab("server")}>
             <Server size={16} strokeWidth={1.8} /> Change server
@@ -947,6 +961,90 @@ export function SettingsModal({
                 disabled={upd.status === "checking" || upd.status === "downloading"}
                 onChange={(v) => v ? setDevWarning(true) : setDevUpdates(false)}
               />
+            </div>
+          )}
+
+          {tab === "help" && (
+            <div className="set-section">
+              <div className="info-banner">
+                <Star size={20} strokeWidth={1.8} />
+                <div>
+                  <b>Love Tiscord? Star us on GitHub!</b>
+                  <p>
+                    Tiscord is 100% free, open-source (AGPL-3.0), and self-hosted with zero ads or tracking. Leaving a star on GitHub helps more communities discover private voice &amp; chat and directly motivates new releases.
+                  </p>
+                </div>
+              </div>
+              <SettingRow
+                title="GitHub repository"
+                hint="Star the project, explore releases, report bugs, or request new features."
+              >
+                <div className="settings-inline">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<Star size={14} />}
+                    onClick={() => openHelpUrl("github", "https://github.com/MatinDehghanian/Tiscord")}
+                  >
+                    Star on GitHub
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<ExternalLink size={14} />}
+                    onClick={() => openHelpUrl("issues", "https://github.com/MatinDehghanian/Tiscord/issues")}
+                  >
+                    Report a Bug / Issues
+                  </Button>
+                </div>
+              </SettingRow>
+
+              <div className="info-banner">
+                <Heart size={20} strokeWidth={1.8} />
+                <div>
+                  <b>Support Tiscord Development</b>
+                  <p>
+                    Your donation helps cover testing servers, build infrastructure, and ongoing work on Post-Quantum E2EE, regional nodes, and desktop apps.
+                  </p>
+                </div>
+              </div>
+              <SettingRow
+                title="Donate (NOWPayments)"
+                hint="https://nowpayments.io/donation/MattDev"
+              >
+                <div className="settings-inline">
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    icon={<Heart size={14} />}
+                    onClick={() => openHelpUrl("donate", "https://nowpayments.io/donation/MattDev")}
+                  >
+                    Donate Now
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    icon={<Copy size={14} />}
+                    onClick={() => {
+                      void navigator.clipboard
+                        .writeText("https://nowpayments.io/donation/MattDev")
+                        .then(() => toast("Donation link copied"));
+                    }}
+                  >
+                    Copy link
+                  </Button>
+                </div>
+              </SettingRow>
+
+              <SettingRow
+                title="Quick tips"
+                hint={upd.currentVersion ? `Tiscord Desktop v${upd.currentVersion}` : "Tiscord Client"}
+              >
+                <ul className="rules-list">
+                  <li>Press <b>Ctrl/Cmd + Alt + Shift + Q</b> anytime to immediately stop Remote Desktop control or native screen capture.</li>
+                  <li>Installation owners and delegated admins can manage the instance, Primary Hub, voice routing, and hosts at <code>/admin/</code>.</li>
+                </ul>
+              </SettingRow>
             </div>
           )}
         </div>

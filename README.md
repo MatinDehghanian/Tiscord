@@ -8,18 +8,22 @@
     <img src="https://img.shields.io/badge/Backend-Rust%20%2F%20Axum-orange?style=flat-square&logo=rust" alt="Rust Axum" />
     <img src="https://img.shields.io/badge/Frontend-React%2019%20%2F%20Vite-61dafb?style=flat-square&logo=react" alt="React 19" />
     <img src="https://img.shields.io/badge/Desktop-Tauri%202-24C8DB?style=flat-square&logo=tauri" alt="Tauri 2" />
-    <img src="https://img.shields.io/badge/Voice%20%26%20Video-LiveKit%20SFU-5865F2?style=flat-square" alt="LiveKit SFU" />
+    <img src="https://img.shields.io/badge/Voice%20%26%20Video-LiveKit%20%2B%20RustDesk-5865F2?style=flat-square" alt="LiveKit + RustDesk" />
     <img src="https://img.shields.io/badge/License-AGPL--3.0-23a55a?style=flat-square" alt="AGPL-3.0 License" />
+    <a href="https://nowpayments.io/donation/MattDev"><img src="https://img.shields.io/badge/Donate-NOWPayments-ff6b81?style=flat-square&logo=heart" alt="Donate via NOWPayments" /></a>
   </p>
   <p>
     <a href="#screenshots">Screenshots</a> &bull;
     <a href="#key-features">Key Features</a> &bull;
+    <a href="#superadmin-panel-admin">Superadmin Panel</a> &bull;
     <a href="#install-the-stable-release">Install</a> &bull;
     <a href="#updates">Updates</a> &bull;
-    <a href="#quick-start-docker-compose">Manual Compose</a> &bull;
     <a href="#desktop-app-tauri-2">Desktop App</a> &bull;
-    <a href="#ask-to-remote-desktop-security-rules">Remote Desktop</a> &bull;
+    <a href="#support--donate">Support &amp; Donate</a> &bull;
     <a href="SECURITY.md">Security</a>
+  </p>
+  <p>
+    <sub>If Tiscord helps your community stay private and self-hosted, please consider <a href="https://github.com/MatinDehghanian/Tiscord"><strong>starring the repo on GitHub</strong></a> or <a href="https://nowpayments.io/donation/MattDev"><strong>supporting development with a donation</strong></a>.</sub>
   </p>
 </div>
 
@@ -88,37 +92,64 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 <table>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/dark-workspace.png" alt="Dark Theme Workspace" />
+      <img src="docs/screenshots/dark-workspace.png" alt="Dark Theme Workspace — Squad Hub, PQ-E2EE & Offline KaTeX" />
       <br />
-      <strong>Dark Theme &amp; Default Squad Hub</strong>
+      <strong>Dark Theme, Default Squad Hub &amp; PQ-E2EE</strong>
       <br />
-      <sub>Bundled server icon &amp; banner, hoisted roles, pinned guides, voice rooms &amp; AFK lounge</sub>
+      <sub>Bundled server banner, hoisted roles, offline KaTeX math, syntax-highlighted code, voice rooms &amp; PQ-E2EE server badges</sub>
     </td>
     <td width="50%" align="center">
       <img src="docs/screenshots/light-theme-profile.png" alt="Light Theme & Mini Profile" />
       <br />
-      <strong>Light Theme, Mini Profile &amp; Game Activity</strong>
+      <strong>Light Theme, Mini Profile &amp; Status</strong>
       <br />
-      <sub>Custom status bubble, user banner, role badges &amp; live detected game presence</sub>
+      <sub>Crisp Light theme, custom status bubble, About Me bio, role pills &amp; live detected game presence</sub>
     </td>
   </tr>
   <tr>
     <td width="50%" align="center">
-      <img src="docs/screenshots/server-roles-quota.png" alt="Roles & Server Creation Quotas" />
+      <img src="docs/screenshots/settings-voice-audio.png" alt="Voice & Audio Settings with Sonora WASM, RNNoise and Local Mic Test" />
       <br />
-      <strong>52-Bit RBAC, Drag-Sort Roles &amp; Creation Quotas</strong>
+      <strong>Sonora WASM Audio, RNNoise &amp; Local Mic Test</strong>
       <br />
-      <sub>Hoisted role icons, drag-and-drop hierarchy &amp; Primary Hub per-role server quotas</sub>
+      <sub>Processed local microphone loopback test, on-device RNNoise &amp; Sonora AEC3/AGC2 DSP, and per-device audio controls</sub>
     </td>
     <td width="50%" align="center">
-      <img src="docs/screenshots/security-governance.png" alt="Security & Platform Governance" />
+      <img src="docs/screenshots/superadmin-overview.png" alt="Standalone Superadmin Panel Overview" />
       <br />
-      <strong>Security, Anti-Raid &amp; Platform Governance</strong>
+      <strong>Standalone Superadmin Panel (<code>/admin/</code>)</strong>
       <br />
-      <sub>Invite lockdown, verification levels, open/closed signups, auto-join &amp; anti-abuse caps</sub>
+      <sub>Isolated admin sessions, live alerts, Primary Hub governance, pre-change impact preview &amp; media backend inventory</sub>
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/superadmin-access-2fa.png" alt="Multi-Admin RBAC and TOTP 2FA" />
+      <br />
+      <strong>Multi-Admin RBAC &amp; Encrypted TOTP 2FA</strong>
+      <br />
+      <sub>Four panel roles (Owner, Policy Admin, Operator with host scope, Auditor), AES-256-GCM encrypted TOTP &amp; console recovery</sub>
+    </td>
+    <td width="50%" align="center">
+      <img src="docs/screenshots/superadmin-recovery-budgets.png" alt="Regional Traffic Budgets and Restore Drill Confidence" />
+      <br />
+      <strong>Regional Budgets, Telemetry &amp; Restore Confidence</strong>
+      <br />
+      <sub>Restart-safe monthly traffic estimates with optional auto-block, live host telemetry, and verified backup/restore drills</sub>
     </td>
   </tr>
 </table>
+
+---
+
+## Superadmin Panel (`/admin/`)
+
+Installation-wide governance, Primary Hub administration, regional voice routing, Hybrid device grants, and managed host operations live in a dedicated web application embedded into the Rust server binary at `/admin/` (see [docs/SUPERADMIN_PANEL.md](docs/SUPERADMIN_PANEL.md)).
+
+- **Strict session isolation**: chat JWTs and bot credentials are never accepted on `/api/admin/*`. Panel sessions live in memory (30-minute TTL) and support active session listing/revocation and single-use host console recovery codes (`docker compose exec -T tiscord tiscord-server admin-code`).
+- **Four-role RBAC & TOTP 2FA**: delegate access across **Owner**, **Policy Admin** (Hub & policy only), **Operator** (voice routing & assigned hosts only), and read-only **Auditor** — independent of Primary Hub roles. Any panel account can enable RFC 6238 TOTP 2FA (secrets encrypted at rest with AES-256-GCM).
+- **Safe policy & support tools**: preview affected servers and user quota changes before saving (`POST /api/admin/policy/preview`), diagnose why any account can or cannot create servers without signing into their account, and transfer Installation Ownership independently of Primary Hub ownership.
+- **Routing, Hybrid & host operations**: inspect active rooms vs. next-call routing per voice channel, manage Hybrid outage rooms and browser device keys (moved out of the client into **Settings → Devices** for users and `/admin/` for operators), enroll outbound-only host agents (`scripts/node_agent.py`) for staged Git updates, track live disk/memory/CPU/service/Hybrid/Replica telemetry, enforce optional monthly regional traffic budgets, and record verified test-host restore drills.
 
 ---
 
@@ -132,27 +163,27 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 ### Independent servers in one client
 - Each full server has its own SQLite database, uploads and WebSocket connection. Adding a second server does not copy accounts, channels, messages or attachments.
-- Fallback URLs must reach the same server identity. An independent server or a LiveKit edge cannot serve as a mirror of your chat history.
+- Fallback URLs are published by the installation's `/admin/` panel and pinned to the same verified server identity. An independent server or a LiveKit edge cannot serve as a mirror of your chat history.
 - **Unified Cryptographic Identity**: sign in across any number of nodes with one local **Ed25519 Master Identity** via domain-bound challenge-response (`POST /api/auth/key/challenge` + `verify`), backed by an optional zero-knowledge Argon2id + AES-256-GCM Recovery Vault
-- **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, node selector when creating servers, live RTT latency probes, and cross-node invite codes (`CODE@host`)
+- **Cross-Node UX**: unified server rail with country pills (`IR`, `DE`, …) and lock badges, streamlined **Connected accounts** switcher, personal **Settings → Devices** regional outage setup, and cross-node invite codes (`CODE@host`)
 
-### Voice & TeamSpeak-Grade Audio
-- Voice and camera use **LiveKit SFU**. [Screen sharing in voice channels and direct calls](docs/RUSTDESK_SCREEN_SHARE.md) uses the **RustDesk hbbr** relay for video.
-- On-device **RNNoise** neural noise suppression, **Push-to-Talk**, and custom audio input/output selection
+### Voice, Sonora WASM Audio & Fullscreen RustDesk Screen Share
+- Voice and camera use **LiveKit SFU**. [Screen sharing in voice channels and direct calls](docs/RUSTDESK_SCREEN_SHARE.md) uses the **RustDesk `hbbr`** relay for video, with **Fullscreen / Full-Window Watch** (`Esc` or double-click to toggle without interrupting voice or video).
+- On-device **Sonora WASM** (AEC3 echo cancellation, AGC2 automatic gain control, and noise suppression), **RNNoise**, **Push-to-Talk**, custom audio input/output selection, and a processed **Local Microphone Test** (**Settings → Voice & Audio → Test mic**) that temporarily mutes/deafens live calls while looping back your real DSP chain
 - **Per-user volume (0–200% boost)** and **Local Mute** (mute someone just for yourself)
 - **Server Mute / Server Deafen**, **Disconnect**, **Priority Speaker**, **Whisper Lists**, **Poke**, **Soundboard**, **Password-Protected Voice Channels**, and automatic **AFK Channel** movement
 - **Drag & Drop Voice Moderation**: moderators with `Move Members` can drag any voice participant directly onto another voice channel
 - **LiveKit Voice-Ingress & Text-in-Voice**: cryptographic LiveKit webhook synchronization (`POST /api/livekit/webhook`) eliminating ghost voice states, >4K video DoS protection, call duration summaries, and built-in **Text-in-Voice** chat drawers right beside live streams
 
 ### Private Self-Hosted Governance, 52-Bit RBAC, Bots & Webhooks
-- **Embedded Default Hub Server (`Squad`)**: first registered user (or optional `TISCORD_ADMIN_USER`/`TISCORD_ADMIN_PASS` on boot) becomes Instance Owner with a complete ready-to-use server (`Start Here`, `Community`, `Voice & Gaming`, pinned guides, default roles)
-- **Role-Based Server Creation Quotas**: configure `max_owned_servers` per role inside your Primary Hub Server (`0` = blocked, `1..10`, or `Unlimited`) so only trusted roles (e.g. `VIP`, `Moderator`, `Founder`) can create additional servers
-- **Platform Governance (`Security & Limits`)**: open/closed registrations, auto-join new users to the main server, emergency **Pause All Invites** lockdown, **Chat Verification Levels** (account age / membership duration), global anti-abuse limits (channels, categories, roles, members, max upload MB), and password-verified **Ownership Transfer**
+- **Embedded Default Hub Server (`Squad`)**: first registered user (or optional `TISCORD_ADMIN_USER`/`TISCORD_ADMIN_PASS` on boot) becomes Installation Owner with a complete ready-to-use server (`Start Here`, `Community`, `Voice & Gaming`, pinned guides, default roles)
+- **Role-Based Server Creation Quotas**: configure `max_owned_servers` per role inside your Primary Hub Server via `/admin/` (`0` = blocked, `1..100`, or `-1` Unlimited) so only trusted roles can create additional servers
+- **Server-Enforced Governance (`/admin/`)**: open/closed registrations, auto-join new users to the main server, emergency **Pause All Invites** lockdown, **Chat Verification Levels**, global anti-abuse limits (channels, categories, roles, members, max upload MB), and separate Hub vs. Installation ownership transfers
 - **52-Bit Granular Permissions, Dynamic Visibility Diffing & Per-Channel Overrides** with real-time channel reveal/revocation, strict anti-privilege-escalation, and role hierarchy enforcement
 - **Webhooks, Bot Accounts & Masquerade**: Discord & GitHub-compatible incoming channel webhooks, first-class `Authorization: Bot <token>` REST + Gateway accounts, and `PERM_MASQUERADE` custom per-message display name/color/SSRF-proxied avatar for Matrix/Telegram bridges (strictly isolated from PQ-E2EE servers to preserve zero-knowledge)
 
 ### Discord-Grade Community, Media Pipeline & Realtime UX
-- **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** + **KaTeX** (full English, Persian/RTL & offline LaTeX math with zero external CDNs)
+- **Zero-Lag React 19 UI** with Dark & Light themes, custom portal dropdowns, app-wide right-click context menus, bundled **Inter** + **Vazirmatn** + **KaTeX** (full English, Persian/RTL & offline LaTeX math with zero external CDNs), and built-in **Settings → Help** for quick GitHub & donation links
 - **Elixir-Style Hardened Gateway**: bounded per-socket queues with priority shedding, binary **MessagePack** WebSocket framing (`/ws?format=msgpack`), Write-Coalescing **Acker** cross-device unread/mention sync, and `Idempotency-Key` retry deduplication
 - **Autumn-Grade Media Engine**: up to **10 attachments per message** with per-file **Spoiler** toggles, magic-byte MIME verification, 40MP anti-bomb guard, automatic **JPEG, PNG and WebP metadata removal**, **SHA-256 CAS deduplication**, `1280px` **WebP** previews, instant **ThumbHash** placeholders, `HTTP Range (206)` video/audio streaming, and background orphan reaping
 - **Drag & Drop Sorting** for servers in the rail, categories, channels (within & across categories), voice participants, and role hierarchy
@@ -172,7 +203,8 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 | API + realtime WebSockets | `axum`, `tokio`, `sqlx` (SQLite WAL) | MIT / Apache-2.0 |
 | Authentication & key storage | Ed25519 Key Auth, `argon2` (Argon2id), JWT, `keyring` OS Keychain (Desktop) | MIT / Apache-2.0 |
 | Frontend UI | React 19 + Vite + Lucide icons + bundled Inter & Vazirmatn (zero external CDNs) | MIT |
-| Noise suppression | RNNoise via `@sapphi-red/web-noise-suppressor` (on-device WASM) | MIT / BSD-3 |
+| Audio DSP | **Sonora WASM** (AEC3, AGC2, NS) & **RNNoise** via `@sapphi-red/web-noise-suppressor` | MIT / BSD-3 |
+| Superadmin panel & host agent | Embedded `/admin/` web app (`apps/admin`), `scripts/node_agent.py` | AGPL-3.0 |
 | Desktop app | Tauri 2 (`apps/desktop`) wrapping `apps/ui` | MIT / Apache-2.0 |
 | Remote input injection | `enigo` | MIT |
 
@@ -247,7 +279,7 @@ The node creates and stores its VAPID key in SQLite. Keep that database when upd
 | `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:main` | Compose server image |
 | `TISCORD_WEB_IMAGE` | `ghcr.io/matindehghanian/tiscord-web:main` | Compose web client image |
 | `TISCORD_UPLOAD_DIR` | `uploads` | Directory for attachments, avatars, icons, banners, emojis, stickers, sounds |
-| `TISCORD_NODE_NAME` | *(unset)* | Optional override. Leave empty to retain the label saved in Security & Limits. |
+| `TISCORD_NODE_NAME` | *(unset)* | Optional override. Leave empty to retain the label saved in `/admin/`. |
 | `TISCORD_PUBLIC_URL` | *(see below)* | Comma-separated trusted origins for key sign-in and device linking, including the scheme and any non-default port. |
 | `TISCORD_NODE_REGION` | *(optional)* | Human-readable node location (e.g. `Tehran`, `Frankfurt`) |
 | `TISCORD_NODE_COUNTRY` | *(optional)* | 2-letter ISO country code badge shown in the server rail (e.g. `IR`, `DE`) |
@@ -316,6 +348,19 @@ cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-remote 
 cargo build -p tiscord-server
 cd apps/ui && npm run build && npm run test:protocol
 ```
+
+---
+
+## Support & Donate
+
+Tiscord is 100% free, open-source (**AGPL-3.0**), and self-hosted with zero ads, paywalls, or telemetry tracking.
+
+- **Star on GitHub**: if Tiscord is useful to you or your community, please give the repository a ⭐ at **[github.com/MatinDehghanian/Tiscord](https://github.com/MatinDehghanian/Tiscord)** — it helps others discover self-hosted private communication!
+- **Donate**: support ongoing development, test VPS infrastructure, and desktop releases via **[NOWPayments](https://nowpayments.io/donation/MattDev)** (`https://nowpayments.io/donation/MattDev`).
+
+<p align="center">
+  <img src="docs/screenshots/settings-help.png" alt="Settings — Help, GitHub Star & Donate" width="78%" />
+</p>
 
 ---
 

@@ -259,6 +259,25 @@ fn startup_tray_only_hides_automatic_launches() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+#[tauri::command]
+fn open_help_link(kind: String) -> Result<(), String> {
+    let url = match kind.as_str() {
+        "donate" => "https://nowpayments.io/donation/MattDev",
+        "github" => "https://github.com/MatinDehghanian/Tiscord",
+        "issues" => "https://github.com/MatinDehghanian/Tiscord/issues",
+        _ => return Err("unknown help link".into()),
+    };
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", url])
+        .spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(url).spawn();
+    status.map(|_| ()).map_err(|e| e.to_string())
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -309,7 +328,8 @@ pub fn run() {
             crypto_ed25519_sign,
             updater::updater_current_version,
             updater::updater_check,
-            updater::updater_install
+            updater::updater_install,
+            open_help_link
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.
