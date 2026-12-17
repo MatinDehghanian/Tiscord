@@ -70,7 +70,7 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
   t.mock.method(globalThis, "fetch", async () => new Response(new Uint8Array([0])));
   const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
-  const settings = { ...getSettings(), noiseSuppression: "off", inputVolume: 100, sensitivity: 0 };
+  const settings = { ...getSettings(), noiseSuppression: "off", autoGainControl: "off", inputVolume: 100, sensitivity: 0 };
   const processor = new MicProcessor(settings);
   try {
     await processor.init({ track: input });
@@ -103,7 +103,7 @@ test("enabling RNNoise keeps the published mic audible while the worklet loads",
 test("a failed effect load preserves the previous chain when a muted mic restarts", async t => {
   const { MicProcessor } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
-  const settings = { ...getSettings(), noiseSuppression: "off", echoCancellation: "off" };
+  const settings = { ...getSettings(), noiseSuppression: "off", echoCancellation: "off", autoGainControl: "off" };
   const inputs = [];
   const context = {
     audioWorklet: { async addModule() { throw new Error("module unavailable"); } },
@@ -133,6 +133,9 @@ test("a failed effect load preserves the previous chain when a muted mic restart
 test("Sonora processes gain, noise, and echo independently of browser DSP", async () => {
   const { micCaptureOptions } = await vite.ssrLoadModule("/src/lib/noise.ts");
   const { getSettings } = await vite.ssrLoadModule("/src/lib/settings.ts");
+  assert.equal(getSettings().noiseSuppression, "strong");
+  assert.equal(getSettings().echoCancellation, "built-in");
+  assert.equal(getSettings().autoGainControl, "sonora");
   const constraints = (autoGainControl, noiseSuppression, echoCancellation = "built-in") =>
     micCaptureOptions({ ...getSettings(), autoGainControl, noiseSuppression, echoCancellation });
   assert.equal(constraints("sonora", "standard").autoGainControl, false);

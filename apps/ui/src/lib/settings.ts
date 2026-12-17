@@ -58,7 +58,7 @@ const DEFAULTS: Settings = {
   outputVolume: 100,
   noiseSuppression: "strong",
   echoCancellation: "built-in",
-  autoGainControl: "built-in",
+  autoGainControl: "sonora",
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",

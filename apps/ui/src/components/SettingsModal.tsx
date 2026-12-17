@@ -726,7 +726,7 @@ export function SettingsModal({
                 <MicMeter />
               </SettingRow>
               <div className="mic-effects">
-                <SettingRow title="Noise suppression" hint="Reduces keyboard clicks and fan noise.">
+                <SettingRow title="Noise suppression" hint="Reduces keyboard clicks and fan noise. Recommended: RNNoise.">
                   <Segmented
                     block
                     aria-label="Noise suppression"
@@ -740,7 +740,7 @@ export function SettingsModal({
                     onValueChange={(v) => updateSettings({ noiseSuppression: v as NoiseMode })}
                   />
                 </SettingRow>
-                <SettingRow title="Echo cancellation" hint="Reduces echo when you use speakers.">
+                <SettingRow title="Echo cancellation" hint="Reduces echo when you use speakers. Recommended: Built-in.">
                   <Segmented
                     block
                     aria-label="Echo cancellation"
@@ -753,7 +753,7 @@ export function SettingsModal({
                     onValueChange={(v) => updateSettings({ echoCancellation: v as AudioEffectMode })}
                   />
                 </SettingRow>
-                <SettingRow title="Automatic gain control" hint="Keeps your voice at a steady volume.">
+                <SettingRow title="Automatic gain control" hint="Keeps your voice at a steady volume. Recommended: Sonora (AGC2).">
                   <Segmented
                     block
                     aria-label="Automatic gain control"
