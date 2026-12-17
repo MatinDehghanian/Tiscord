@@ -1,4 +1,11 @@
 services:
+  hbbr:
+    image: rustdesk/rustdesk-server:1.1.14
+    command: hbbr
+    ports:
+      - "127.0.0.1:${TISCORD_HBBR_PORT:-21119}:21119"
+    restart: unless-stopped
+
   livekit:
     image: livekit/livekit-server:latest
     command: --config /etc/livekit.yaml
@@ -27,6 +34,7 @@ services:
     network_mode: host
     environment:
       TISCORD_ROLE: ${TISCORD_ROLE:-standalone}
+      TISCORD_HBBR_WS: "127.0.0.1:${TISCORD_HBBR_PORT:-21119}"
       TISCORD_BIND: "0.0.0.0:${TISCORD_PORT:-8080}"
       TISCORD_WEB_DIR: /srv/web/current
       DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc
@@ -52,6 +60,8 @@ services:
       - tiscord-data:/data
       - tiscord-web:/srv/web:ro
     depends_on:
+      hbbr:
+        condition: service_started
       livekit:
         condition: service_started
       web:

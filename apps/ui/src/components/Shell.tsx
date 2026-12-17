@@ -1299,7 +1299,7 @@ export function Shell({
     setMobileNav(false);
     void voice.join(c, password, nodeId, Boolean(guild?.is_encrypted), backendId).then(() => {
       const current = voice.getSnapshot();
-      if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch);
+      if (watch && current.status === "connected" && current.channel?.id === c.id && current.nodeId === nodeId) voice.watch(watch, true);
     });
   }
 
@@ -3306,7 +3306,7 @@ export function Shell({
                 icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
                 title={v.sharing ? "Stop screen share" : "Share screen (choose quality & audio)"}
                 aria-label={v.sharing ? "Stop screen share" : "Share screen"}
-                disabled={v.audioOnly}
+                disabled={v.audioOnly || (!v.sharing && !v.canSpeak)}
                 onClick={() => (v.sharing ? void voice.toggleShare() : setStreamPickerOpen(true))}
               />
               <Button
@@ -4043,6 +4043,7 @@ export function Shell({
       />
       <StreamPickerModal
         open={streamPickerOpen}
+        allowNative={!v.e2eeActive && !v.audioOnly && v.canSpeak}
         onClose={() => setStreamPickerOpen(false)}
         onStart={(opts) => void voice.toggleShare(opts)}
       />

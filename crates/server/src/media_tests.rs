@@ -129,6 +129,7 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
                 .verify(reply["token"].as_str().unwrap())
                 .unwrap();
         assert_eq!(claims.video.room, room);
+        assert!(reply["screen_ticket"].is_null());
         assert_eq!(claims.video.can_publish_sources, ["microphone"]);
         assert_eq!(claims.video.can_publish_data, Some(false));
     }

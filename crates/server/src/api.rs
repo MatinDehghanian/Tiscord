@@ -2420,10 +2420,12 @@ pub async fn voice_token(
             room: room.clone(),
             can_publish: Some(can_speak),
             // LiveKit source grants override can_publish. Never give one to a listener.
-            can_publish_sources: if backend.audio_only() && can_speak {
+            can_publish_sources: if !can_speak {
+                vec![]
+            } else if backend.audio_only() {
                 vec!["microphone".into()]
             } else {
-                vec![]
+                crate::screen::sources()
             },
             can_subscribe: Some(true),
             can_publish_data: Some(!backend.audio_only()),
@@ -2433,6 +2435,7 @@ pub async fn voice_token(
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(json!({
+        "screen_ticket": if backend.audio_only() { None } else { Some(crate::screen::ticket(&s, &room, &me, can_speak)?) },
         "url": backend.public_url,
         "backend_id": backend.id,
         "audio_only": backend.audio_only(),

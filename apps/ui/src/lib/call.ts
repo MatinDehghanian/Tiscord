@@ -17,7 +17,9 @@ import { pushEnabled } from "./pwa";
 import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone } from "./noise";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
-import { Streams, startScreenShare, type StreamShareOptions } from "./streams";
+import { wsUrl } from "./session";
+import { screenTicket } from "./rustdesk";
+import { Streams, type StreamShareOptions } from "./streams";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
 
@@ -53,7 +55,7 @@ export interface ActiveCall {
   minimized: boolean;
   localVideo?: Track;
   remoteVideo?: Track;
-  remoteScreen?: Track;
+  remoteScreen?: MediaStreamTrack;
   remoteSharing: boolean;
   watching: boolean;
   remoteSpeaking: boolean;
@@ -267,7 +269,12 @@ class CallEngine {
       voice.setDirectCall(true);
 
       const refresh = () => this.refresh();
-      this.streams = new Streams(room, refresh, () => voice.getSnapshot().deafened);
+      this.streams = new Streams(room, refresh, () => voice.getSnapshot().deafened,
+        t.screen_ticket ? {
+          url: wsUrl(nodeId) + "/screen",
+          ticket: screenTicket(t.screen_ticket, body => this.callApi<string>(nodeId, "/screen/renew", "POST", body)),
+          report: notice => { if (this.room === room) this.set({ notice }); },
+        } : undefined);
       room
         .on(RoomEvent.ParticipantDisconnected, () => {
           if (this.room === room && room.remoteParticipants.size === 0) void this.end();
@@ -361,14 +368,14 @@ class CallEngine {
       active: {
         ...cur,
         cameraOn: lp.isCameraEnabled,
-        sharing: lp.isScreenShareEnabled,
+        sharing: !!this.streams?.sharing(lp),
         localSpeaking: speakers.has(lp),
         remoteSpeaking: speakers.has(rp),
         localVideo: lp.isCameraEnabled ? lp.getTrackPublication(Track.Source.Camera)?.track : undefined,
         remoteVideo: rp?.isCameraEnabled ? rp.getTrackPublication(Track.Source.Camera)?.track : undefined,
-        remoteSharing: !!rp?.isScreenShareEnabled,
+        remoteSharing: !!rp && !!this.streams?.sharing(rp),
         watching: !!rp && !!this.streams?.watching(rp),
-        remoteScreen: rp && this.streams?.watching(rp) ? rp.getTrackPublication(Track.Source.ScreenShare)?.track : undefined,
+        remoteScreen: rp && this.streams?.screen(rp),
       },
     });
   }
@@ -405,11 +412,13 @@ class CallEngine {
   }
 
   async toggleShare(opts?: StreamShareOptions) {
-    const cur = this.snap.active;
-    if (!cur || !this.room) return;
-    const lp = this.room.localParticipant;
-    await (cur.sharing ? lp.setScreenShareEnabled(false) : startScreenShare(lp, opts)).catch((e) => {
-      this.set({ notice: e instanceof Error ? e.message : "Screen share cancelled" });
+    const streams = this.streams;
+    if (!this.snap.active || !streams) return;
+    const report = (notice: string) => {
+      if (this.streams === streams) this.set({ notice });
+    };
+    await streams.toggleShare(opts, report).catch((e) => {
+      report(e instanceof Error ? e.message : "Screen share cancelled");
     });
     this.refresh();
   }
@@ -433,6 +442,7 @@ class CallEngine {
     const room = this.room;
     this.room = null;
     this.speaking.clear();
+    this.streams?.dispose();
     this.streams = undefined;
     this.connected = false;
     for (const track of this.outputs.keys()) this.removeOutput(track);

@@ -4,6 +4,8 @@
 
 ## خلاصه برای ادامهٔ کار
 
+**کار در حال انجام** · [اشتراک صفحه با RustDesk](RUSTDESK_SCREEN_SHARE.md) تصویر را در کانال صوتی و تماس مستقیم از رلهٔ خصوصی Primary می‌فرستد. صدا و دوربین روی LiveKit می‌مانند. کار باقی‌ماندهٔ نودها در [چک‌لیست پیاده‌سازی](#implementation-checklist) آمده است.
+
 در حالت عادی همه‌چیز از آلمان سرویس می‌گیرد، حتی وقتی پینگ ایران بهتر است. هدف کاهش هزینهٔ ترافیک ایران است. در آینده کاربران یک اتاق می‌توانند با اجازهٔ مدیر، صدای زنده را از ایران عبور دهند. فایل، ویس ضبط‌شده و دانلودها همچنان روی آلمان می‌مانند. هنگام قطع اینترنت بین‌الملل، کاربران مجاز باید بتوانند داخل ایران چت کنند، فایل بفرستند و وارد ویس شوند. پس از اتصال، تغییرات هر دو طرف باید بدون تکرار یا حذف ناخواسته ادغام شوند.
 
 نصب مستقل و اتصال آزمایشی Edge روی دو میزبان لینوکسی بررسی شد. تماس دوطرفه با UDP و TCP، وب‌هوک، آپلود، اجرای دوبارهٔ نصب‌کننده و بازگشت به مسیر محلی موفق بود. هر دو بار نسخهٔ ایمیج‌ها یکسان بود. رجیستری روی Primary مقصد هر اتاق صوتی را در SQLite نگه می‌دارد. سیاست اتاق روی دو میزبان تست شد. مدیر برای هر کانال، مقصدهای مجاز اپراتور را فعال می‌کند. اولین نفر منطقه را انتخاب می‌کند. مسیر پیش‌فرض محلی است و Edge فقط میکروفون می‌پذیرد. آمار هر میزبان با `tiscord traffic` در دسترس است. ثبت یک‌بارمصرف همتای صوتی، تعویض کلید و لغو آن روی هر دو سرور آزمایش شد. همگام‌سازی یک‌طرفهٔ یک کانال با مجوز جدا، قطع شبکه، راه‌اندازی مجدد و ادامهٔ دانلود روی هر دو میزبان آزمایش شد. انتقال کامل، جلوگیری از دو نویسنده و برگشت به میزبان اول در دو نمونهٔ جدا تأیید شد. نسخهٔ محدود Hybrid برای یک کانال متنی و یک اتاق صوتی اختیاری با دو قطعی و بازگشت آزمایش شد. سوییچ خودکار کلاینت اصلی و بازگشت آن در Chrome روی دو میزبان آزمایش شد. در نسخهٔ مک هم سوییچ خودکار، باز شدن برنامه وسط قطعی، صدای دوطرفه با سیگنال آزمایشی و برگشت به نود اصلی تأیید شد. تماس قبلی خودکار منتقل نمی‌شود و چت رمزنگاری‌شدهٔ آفلاین پشتیبانی نمی‌شود. بعد از هر مرحله همین فایل را با نتیجهٔ تست‌ها و قدم بعدی به‌روز کن. هیچ کلید، توکن یا رمز واقعی در این فایل ننویس.
@@ -57,7 +59,7 @@ Use two distinct DNS names. The primary origin takes HTTPS with an optional port
 
 ### Manual pairing for a dedicated test server
 
-**Skip pairing on the German production server for the intended cost policy.** This legacy procedure replaces the default backend for all unassigned rooms, DM calls, group calls, video and screen share. For per-channel testing use the [backend registry](#backend-registry). Uploads and recorded voice messages still use the API. An edge without any configured routes receives no calls from that server.
+**Skip pairing on the German production server for the intended cost policy.** This legacy procedure replaces the default backend for all unassigned rooms, DM calls, group calls, camera and screen audio. Screen video still traverses Primary. For per-channel testing use the [backend registry](#backend-registry). Uploads and recorded voice messages still use the API. An edge without any configured routes receives no calls from that server.
 
 1. Use a separate test Tiscord instance with its own HTTPS origin as the edge's `TISCORD_PRIMARY_URL`. Save its original LiveKit settings. Drain calls first.
 2. Transfer only `LIVEKIT_URL`, `LIVEKIT_HTTP_URL`, `LIVEKIT_API_KEY` and `LIVEKIT_API_SECRET` from the edge's protected `.env` to the test API process environment through a private channel. The URLs should be `wss://lk.ir.example.com` for clients and `https://lk.ir.example.com` for RoomService. Do not copy entire environment files or send credentials to clients.
@@ -380,7 +382,9 @@ Selecting a room region must apply to the entire room. A participant cannot inde
 - [x] **Verify macOS desktop switching and duplex regional audio.** See [two-host results](#hybrid-lab-verification).
 - [x] **Connect the main web client to Hybrid.** Verify signed discovery, offline reload, queued delivery and automatic return on two hosts.
 - [x] **Verify a delegated hybrid room under partition.** See [defaults](#hybrid-outage-room) and [two-host results](#hybrid-lab-verification).
-- [ ] **Next — check Windows and Linux desktops and physical audio devices.** Test permissions, playback and recovery. Keep encrypted rooms disabled until epoch and device recovery tests pass.
+- [x] **[RustDesk screen transport](RUSTDESK_SCREEN_SHARE.md).** Route voice channel and direct call screen frames through a loopback-only hbbr via `/ws/screen`. Keep audio-only routes microphone-only.
+- [ ] **Physical display checks.** Measure motion, audio synchronization and uplink with one and three viewers on desktop hardware.
+- [ ] **Regional follow-up — check Windows and Linux desktops and physical audio devices.** Test permissions, playback and recovery. Keep encrypted rooms disabled until epoch and device recovery tests pass.
 
 ## Code map and verification
 

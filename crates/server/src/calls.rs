@@ -185,6 +185,7 @@ pub async fn call_token(
             room_join: true,
             room: row.room.clone(),
             can_publish: Some(true),
+            can_publish_sources: crate::screen::sources(),
             can_subscribe: Some(true),
             can_publish_data: Some(true),
             ..Default::default()
@@ -197,6 +198,7 @@ pub async fn call_token(
         "url": s.config.media.default.public_url,
         "token": token,
         "room": row.room,
+        "screen_ticket": crate::screen::ticket(&s, &row.room, &me, true)?,
         "video": row.video != 0,
     })))
 }
