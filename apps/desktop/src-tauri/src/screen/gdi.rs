@@ -59,8 +59,8 @@ impl Capturer {
             }
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, null_mut());
-            let caps_w = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
-            let caps_h = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
+            let caps_w = GetDeviceCaps(screen_dc, DESKTOPHORZRES as i32);
+            let caps_h = GetDeviceCaps(screen_dc, DESKTOPVERTRES as i32);
             Ok(Self {
                 screen_dc,
                 dc,
@@ -82,8 +82,8 @@ impl Capturer {
         unsafe {
             if self.caps_w > 0
                 && self.caps_h > 0
-                && (GetDeviceCaps(self.screen_dc, DESKTOPHORZRES) != self.caps_w
-                    || GetDeviceCaps(self.screen_dc, DESKTOPVERTRES) != self.caps_h)
+                && (GetDeviceCaps(self.screen_dc, DESKTOPHORZRES as i32) != self.caps_w
+                    || GetDeviceCaps(self.screen_dc, DESKTOPVERTRES as i32) != self.caps_h)
             {
                 return Err("Display configuration changed".into());
             }

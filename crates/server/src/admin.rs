@@ -2607,8 +2607,6 @@ mod tests {
         let (ct, nonce): (String, String) = sqlx::query_as("SELECT secret_ct, secret_nonce FROM admin_totp WHERE user_id=?")
             .bind(&aud_id).fetch_one(&s.db).await.unwrap();
         let raw_secret = totp::open_secret(&s.config.jwt_secret, &aud_id, &ct, &nonce).unwrap();
-        let current_step = (now() as u64) / totp::PERIOD;
-
         // Wrong code fails to enable.
         assert_eq!(
             call(&app, "POST", "/api/admin/2fa/enable", Some(&aud_tok), json!({
@@ -2617,8 +2615,10 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        // Use previous step (current_step - 1) to enable so current_step is still fresh for login test!
-        let enable_code = format!("{:06}", totp::hotp(&raw_secret, current_step - 1));
+        // Use current_step to enable and current_step + 1 for login so crossing a 30s
+        // boundary during Argon2 hashing still keeps both codes within the +/-1 step window.
+        let current_step = (now() as u64) / totp::PERIOD;
+        let enable_code = format!("{:06}", totp::hotp(&raw_secret, current_step));
         assert_eq!(
             call(&app, "POST", "/api/admin/2fa/enable", Some(&aud_tok), json!({
                 "code": enable_code, "password": "password123"
@@ -2633,14 +2633,14 @@ mod tests {
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(err["error"], "totp_required");
 
-        // Replaying the enable_code (step - 1) is rejected; fresh current_step succeeds; replaying current_step is rejected!
+        // Replaying enable_code is rejected; fresh current_step + 1 succeeds; replaying it is rejected!
         assert_eq!(
             call(&app, "POST", "/api/admin/session", None, json!({
                 "username": "totp_auditor", "password": "password123", "totp": enable_code
             })).await.0,
             StatusCode::UNAUTHORIZED
         );
-        let login_code = format!("{:06}", totp::hotp(&raw_secret, current_step));
+        let login_code = format!("{:06}", totp::hotp(&raw_secret, current_step + 1));
         let (st, ok_login) = call(&app, "POST", "/api/admin/session", None, json!({
             "username": "totp_auditor", "password": "password123", "totp": login_code
         })).await;
