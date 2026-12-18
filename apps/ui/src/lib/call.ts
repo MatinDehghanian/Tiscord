@@ -24,6 +24,7 @@ import { cameraConfigFromSettings, classifyCameraError, disableCallCamera, enabl
 import { streamWatch } from "./streamWatch";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
+import { isWebRtcSupported, notifyWebRtcUnavailable } from "./webrtc";
 
 export interface IncomingCall {
   id: string;
@@ -188,6 +189,10 @@ class CallEngine {
   async start(peerId: string, peerName: string, peerAvatarUpdatedAt?: number | null, video = false, nodeId?: string) {
     if (this.snap.active || this.snap.outgoing) return;
     const targetNodeId = nodeId ?? nodeManager.getActiveNodeId() ?? undefined;
+    if (!isWebRtcSupported()) {
+      notifyWebRtcUnavailable(targetNodeId);
+      return;
+    }
     try {
       const r = await this.callApi<{ id: string }>(targetNodeId, "/calls", "POST", { peer_id: peerId, video });
       this.set({ outgoing: { id: r.id, peerId, peerName, peerAvatarUpdatedAt, video, nodeId: targetNodeId }, notice: null });
@@ -234,6 +239,10 @@ class CallEngine {
     startVideo: boolean,
     nodeId?: string,
   ) {
+    if (!isWebRtcSupported()) {
+      notifyWebRtcUnavailable(nodeId);
+      return;
+    }
     this.connectingId = id;
     preloadMicProcessing(getSettings());
     try {
