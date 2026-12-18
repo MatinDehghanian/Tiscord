@@ -2196,6 +2196,112 @@ pub async fn voice_snapshot(
     Ok(Json(visible))
 }
 
+#[derive(Deserialize)]
+pub struct VoiceChannelStatusIn {
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub thumbnail: Option<String>,
+    #[serde(default)]
+    pub clear_thumbnail: bool,
+}
+
+/// V07: Returns voice channel status and pre-Watch stream thumbnails strictly for authorized viewers.
+pub async fn get_voice_channel_status(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(channel_id): Path<String>,
+) -> ApiResult<Json<crate::hub::VoiceChannelStatus>> {
+    let c = channel_info(&s, &channel_id, &me).await?;
+    if c.kind != "voice" {
+        return Err(ApiError::BadRequest("not a voice channel"));
+    }
+    crate::roles::require_channel_perm(
+        &s,
+        &c.guild_id,
+        &channel_id,
+        &me,
+        crate::roles::PERM_VIEW_CHANNEL,
+        "cannot view this voice channel",
+    )
+    .await?;
+    Ok(Json(s.hub.get_voice_channel_status(&channel_id).await))
+}
+
+/// V07: Updates voice channel status text and/or caller's pre-Watch stream thumbnail, broadcasting
+/// only to users with `PERM_VIEW_CHANNEL`.
+pub async fn set_voice_channel_status(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(channel_id): Path<String>,
+    Json(body): Json<VoiceChannelStatusIn>,
+) -> ApiResult<Json<crate::hub::VoiceChannelStatus>> {
+    let c = channel_info(&s, &channel_id, &me).await?;
+    if c.kind != "voice" {
+        return Err(ApiError::BadRequest("not a voice channel"));
+    }
+    let perms = crate::roles::effective_channel_permissions(&s, &c.guild_id, &channel_id, &me)
+        .await?
+        .unwrap_or(0);
+    if !crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL) {
+        return Err(ApiError::Forbidden("cannot view this voice channel"));
+    }
+    if !crate::roles::has_perm(perms, crate::roles::PERM_VOICE_CONNECT)
+        && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_CHANNELS)
+    {
+        return Err(ApiError::Forbidden(
+            "missing Connect or Manage Channels permission",
+        ));
+    }
+
+    if let Some(raw_status) = body.status {
+        let trimmed = raw_status.trim();
+        if trimmed.chars().count() > 120 {
+            return Err(ApiError::BadRequest(
+                "voice channel status must be at most 120 characters",
+            ));
+        }
+        let next = if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed.to_string())
+        };
+        s.hub.set_voice_channel_status(&channel_id, next, &me).await;
+    }
+
+    if body.clear_thumbnail {
+        s.hub.set_stream_thumbnail(&channel_id, &me, None).await;
+    } else if let Some(thumb) = body.thumbnail {
+        let trimmed = thumb.trim();
+        if trimmed.is_empty() {
+            s.hub.set_stream_thumbnail(&channel_id, &me, None).await;
+        } else {
+            if trimmed.len() > 65_536
+                || (!trimmed.starts_with("data:image/jpeg;base64,")
+                    && !trimmed.starts_with("data:image/webp;base64,"))
+            {
+                return Err(ApiError::BadRequest(
+                    "thumbnail must be a JPEG or WebP data URL under 64 KiB",
+                ));
+            }
+            s.hub
+                .set_stream_thumbnail(&channel_id, &me, Some(trimmed.to_string()))
+                .await;
+        }
+    }
+
+    let snapshot = s.hub.get_voice_channel_status(&channel_id).await;
+    crate::roles::broadcast_channel_viewers(
+        &s,
+        &c.guild_id,
+        &channel_id,
+        "voice.channel_status",
+        &snapshot,
+    )
+    .await;
+    Ok(Json(snapshot))
+}
+
 async fn channel_row_info(s: &AppState, channel: &str, user: &str) -> ApiResult<ChannelRow> {
     let c: ChannelRow = sqlx::query_as(
         "SELECT id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, password_hash,

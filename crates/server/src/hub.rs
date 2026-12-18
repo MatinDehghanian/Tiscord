@@ -90,12 +90,29 @@ struct SocketSink {
     chan: SocketChan,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct StreamThumbnail {
+    pub data_url: String,
+    pub updated_at: i64,
+}
+
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct VoiceChannelStatus {
+    pub channel_id: String,
+    pub status: Option<String>,
+    pub updated_by: Option<String>,
+    pub updated_at: Option<i64>,
+    pub thumbnails: HashMap<String, StreamThumbnail>,
+}
+
 type WhisperMap = HashMap<String, (String, Vec<String>)>;
 
 #[derive(Clone, Default)]
 pub struct Hub {
     inner: Arc<RwLock<HashMap<String, Vec<SocketSink>>>>,
     voice: Arc<RwLock<HashMap<String, VoiceState>>>,
+    /// Per-voice-channel status text and pre-Watch stream preview thumbnails (V07).
+    voice_channel_status: Arc<RwLock<HashMap<String, VoiceChannelStatus>>>,
     activity: Arc<RwLock<HashMap<String, GameActivity>>>,
     /// User's chosen presence preference ('online' | 'idle' | 'dnd' | 'invisible').
     presence_pref: Arc<RwLock<HashMap<String, String>>>,
@@ -253,36 +270,52 @@ impl Hub {
     /// Remove the user's voice state. With `socket`, only if it was set by that socket
     /// (so closing an old tab does not drop a newer connection's state).
     pub async fn voice_leave(&self, user_id: &str, socket: Option<u64>) -> Option<VoiceState> {
-        let mut map = self.voice.write().await;
-        match map.get(user_id) {
-            Some(v) if socket.is_none_or(|s| s == v.socket) => map.remove(user_id),
-            _ => None,
+        let removed = {
+            let mut map = self.voice.write().await;
+            match map.get(user_id) {
+                Some(v) if socket.is_none_or(|s| s == v.socket) => map.remove(user_id),
+                _ => None,
+            }
+        };
+        if let Some(ref vs) = removed {
+            self.clear_stream_thumbnail(&vs.channel_id, user_id).await;
         }
+        removed
     }
 
     /// Authoritatively remove `user_id` from `channel_id` (ignoring stale events if they already switched channels).
     pub async fn voice_leave_channel(&self, user_id: &str, channel_id: &str) -> Option<VoiceState> {
-        let mut map = self.voice.write().await;
-        match map.get(user_id) {
-            Some(v) if v.channel_id == channel_id => map.remove(user_id),
-            _ => None,
+        let removed = {
+            let mut map = self.voice.write().await;
+            match map.get(user_id) {
+                Some(v) if v.channel_id == channel_id => map.remove(user_id),
+                _ => None,
+            }
+        };
+        if removed.is_some() {
+            self.clear_stream_thumbnail(channel_id, user_id).await;
         }
+        removed
     }
 
     /// Remove all participants currently tracked in `channel_id` (e.g. on LiveKit `room_finished`).
     pub async fn voice_leave_all_in_channel(&self, channel_id: &str) -> Vec<VoiceState> {
-        let mut map = self.voice.write().await;
-        let uids: Vec<String> = map
-            .iter()
-            .filter(|(_, v)| v.channel_id == channel_id)
-            .map(|(uid, _)| uid.clone())
-            .collect();
-        let mut removed = Vec::with_capacity(uids.len());
-        for uid in uids {
-            if let Some(st) = map.remove(&uid) {
-                removed.push(st);
+        let removed = {
+            let mut map = self.voice.write().await;
+            let uids: Vec<String> = map
+                .iter()
+                .filter(|(_, v)| v.channel_id == channel_id)
+                .map(|(uid, _)| uid.clone())
+                .collect();
+            let mut out = Vec::with_capacity(uids.len());
+            for uid in uids {
+                if let Some(st) = map.remove(&uid) {
+                    out.push(st);
+                }
             }
-        }
+            out
+        };
+        self.clear_all_stream_thumbnails(channel_id).await;
         removed
     }
 
@@ -635,5 +668,83 @@ impl Hub {
         let count = map.values().map(Vec::len).sum();
         map.clear();
         count
+    }
+
+    /// V07: Returns the current voice channel status and pre-Watch stream thumbnails.
+    pub async fn get_voice_channel_status(&self, channel_id: &str) -> VoiceChannelStatus {
+        self.voice_channel_status
+            .read()
+            .await
+            .get(channel_id)
+            .cloned()
+            .unwrap_or_else(|| VoiceChannelStatus {
+                channel_id: channel_id.to_string(),
+                ..Default::default()
+            })
+    }
+
+    /// V07: Sets or clears the voice channel status text.
+    pub async fn set_voice_channel_status(
+        &self,
+        channel_id: &str,
+        status: Option<String>,
+        updated_by: &str,
+    ) -> VoiceChannelStatus {
+        let mut map = self.voice_channel_status.write().await;
+        let entry = map
+            .entry(channel_id.to_string())
+            .or_insert_with(|| VoiceChannelStatus {
+                channel_id: channel_id.to_string(),
+                ..Default::default()
+            });
+        entry.status = status;
+        entry.updated_by = Some(updated_by.to_string());
+        entry.updated_at = Some(crate::now());
+        entry.clone()
+    }
+
+    /// V07: Updates or clears a sharing user's pre-Watch stream preview thumbnail.
+    pub async fn set_stream_thumbnail(
+        &self,
+        channel_id: &str,
+        user_id: &str,
+        data_url: Option<String>,
+    ) -> VoiceChannelStatus {
+        let mut map = self.voice_channel_status.write().await;
+        let entry = map
+            .entry(channel_id.to_string())
+            .or_insert_with(|| VoiceChannelStatus {
+                channel_id: channel_id.to_string(),
+                ..Default::default()
+            });
+        match data_url {
+            Some(url) => {
+                entry.thumbnails.insert(
+                    user_id.to_string(),
+                    StreamThumbnail {
+                        data_url: url,
+                        updated_at: crate::now(),
+                    },
+                );
+            }
+            None => {
+                entry.thumbnails.remove(user_id);
+            }
+        }
+        entry.clone()
+    }
+
+    pub async fn clear_stream_thumbnail(&self, channel_id: &str, user_id: &str) {
+        let mut map = self.voice_channel_status.write().await;
+        if let Some(entry) = map.get_mut(channel_id) {
+            entry.thumbnails.remove(user_id);
+        }
+    }
+
+    pub async fn clear_all_stream_thumbnails(&self, channel_id: &str) {
+        let mut map = self.voice_channel_status.write().await;
+        if let Some(entry) = map.get_mut(channel_id) {
+            entry.thumbnails.clear();
+        }
     }
 }

@@ -24,7 +24,14 @@ import { TrackView } from "./TrackView";
 import { ScreenShareView } from "./ScreenShareView";
 
 import { type Channel, type Member, type VoiceMember } from "../lib/api";
+import { on } from "../lib/events";
 import { hasPerm, PERM } from "../lib/permissions";
+import {
+  captureVideoThumbnail,
+  fetchVoiceChannelStatus,
+  updateVoiceChannelStatus,
+  type VoiceChannelStatusSnapshot,
+} from "../lib/streamWatch";
 import { type Peer, useUserVolume, useVoice, voice } from "../lib/voice";
 import { LiveBadge } from "./LiveBadge";
 import { Avatar } from "./Avatar";
@@ -44,6 +51,7 @@ function PeerTile({
   peer,
   member,
   vstate,
+  thumbnail,
   voiceChannels,
   currentChannelId,
   myPerms,
@@ -55,6 +63,7 @@ function PeerTile({
   peer: Peer;
   member?: Member;
   vstate?: VoiceMember;
+  thumbnail?: string;
   voiceChannels: Channel[];
   currentChannelId: string;
   myPerms: number;
@@ -155,6 +164,34 @@ function PeerTile({
     >
       {peer.camera ? (
         <TrackView track={peer.camera} className="v-tile-video" />
+      ) : peer.sharing && !peer.watching && thumbnail ? (
+        <div
+          style={{
+            position: "relative",
+            width: "100%",
+            height: "100%",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "center",
+            overflow: "hidden",
+          }}
+        >
+          <img
+            src={thumbnail}
+            alt={`${peer.name}'s stream preview`}
+            style={{ width: "100%", height: "100%", objectFit: "cover", opacity: 0.85 }}
+          />
+          {!peer.isLocal && (
+            <Button
+              size="sm"
+              variant="primary"
+              style={{ position: "absolute" }}
+              onClick={() => voice.watch(peer.identity)}
+            >
+              Watch Stream
+            </Button>
+          )}
+        </div>
       ) : (
         <Avatar
           name={peer.name}
@@ -242,8 +279,58 @@ export function VoiceView({
 }) {
   const v = useVoice();
   const [focus, setFocus] = useState<string | null>(null);
+  const [channelStatus, setChannelStatus] = useState<VoiceChannelStatusSnapshot | null>(null);
+  const [statusDraft, setStatusDraft] = useState("");
+  const [editingStatus, setEditingStatus] = useState(false);
   const watchingId = v.peers.find(p => p.watching)?.identity;
   useEffect(() => setFocus(watchingId ?? null), [watchingId]);
+
+  // V07: Load and subscribe to voice channel status + pre-Watch stream thumbnails.
+  useEffect(() => {
+    const channelId = v.channel?.id;
+    if (!channelId) {
+      setChannelStatus(null);
+      return;
+    }
+    let alive = true;
+    void fetchVoiceChannelStatus(channelId, v.nodeId).then((snap) => {
+      if (alive && snap) {
+        setChannelStatus(snap);
+        setStatusDraft(snap.status ?? "");
+      }
+    });
+    const unsub = on("voice.channel_status", (d) => {
+      const snap = d as VoiceChannelStatusSnapshot;
+      if (snap?.channel_id === channelId) {
+        setChannelStatus(snap);
+      }
+    });
+    return () => {
+      alive = false;
+      unsub();
+    };
+  }, [v.channel?.id, v.nodeId]);
+
+  // V07: Periodically publish a compact pre-Watch JPEG thumbnail while sharing screen.
+  useEffect(() => {
+    const channelId = v.channel?.id;
+    if (!channelId || !v.sharing) return;
+    const publishThumb = () => {
+      const vid = bodyRef.current?.querySelector<HTMLVideoElement>(".stage-video");
+      if (!vid) return;
+      const thumb = captureVideoThumbnail(vid);
+      if (thumb) {
+        void updateVoiceChannelStatus(channelId, { thumbnail: thumb }, v.nodeId).catch(() => {});
+      }
+    };
+    const timer = window.setInterval(publishThumb, 12_000);
+    const initial = window.setTimeout(publishThumb, 2000);
+    return () => {
+      window.clearInterval(timer);
+      window.clearTimeout(initial);
+      void updateVoiceChannelStatus(channelId, { clear_thumbnail: true }, v.nodeId).catch(() => {});
+    };
+  }, [v.channel?.id, v.nodeId, v.sharing]);
   const [expanded, setExpanded] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const selected = v.peers.find(p => p.identity === expanded);
@@ -285,6 +372,51 @@ export function VoiceView({
               ? "Connecting…"
               : `${v.peers.length}${v.channel.user_limit ? ` / ${v.channel.user_limit}` : ""} connected · ${bitrateKbps} kbps`}
           </span>
+          {editingStatus ? (
+            <form
+              style={{ display: "inline-flex", alignItems: "center", gap: 4, marginInlineStart: 8 }}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (!v.channel) return;
+                void updateVoiceChannelStatus(v.channel.id, { status: statusDraft }, v.nodeId)
+                  .then((snap) => {
+                    setChannelStatus(snap);
+                    setEditingStatus(false);
+                  })
+                  .catch(() => {});
+              }}
+            >
+              <input
+                aria-label="Voice channel status"
+                value={statusDraft}
+                maxLength={120}
+                placeholder="Set voice status…"
+                onChange={(e) => setStatusDraft(e.target.value)}
+                style={{
+                  fontSize: 12,
+                  padding: "2px 8px",
+                  borderRadius: 6,
+                  border: "1px solid var(--border)",
+                  background: "var(--bg-2)",
+                  color: "var(--txt)",
+                }}
+              />
+              <Button type="submit" size="sm" variant="primary">Save</Button>
+              <Button type="button" size="sm" variant="ghost" onClick={() => setEditingStatus(false)}>Cancel</Button>
+            </form>
+          ) : (
+            <button
+              type="button"
+              className="link-btn"
+              style={{ fontSize: 12, marginInlineStart: 8, color: "var(--muted)" }}
+              onClick={() => {
+                setStatusDraft(channelStatus?.status ?? "");
+                setEditingStatus(true);
+              }}
+            >
+              {channelStatus?.status ? `• ${channelStatus.status}` : "+ Set status"}
+            </button>
+          )}
         </div>
         <div className="head-actions">
           {v.e2eeActive && (
@@ -401,6 +533,7 @@ export function VoiceView({
               peer={p}
               member={members.find((m) => m.id === p.identity)}
               vstate={presence.find((x) => x.user_id === p.identity)}
+              thumbnail={channelStatus?.thumbnails?.[p.identity]?.data_url}
               voiceChannels={voiceChannels}
               currentChannelId={v.channel!.id}
               myPerms={myPerms}

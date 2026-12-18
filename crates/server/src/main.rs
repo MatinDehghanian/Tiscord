@@ -205,385 +205,315 @@ pub fn router(state: AppState) -> Router {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
     let (hub_api, hub_panel) = hub_admin::routes(&state);
-    let public = Router::new()
-        .merge(hub_api)
-        .route("/healthz", get(healthz))
-        .route("/readyz", get(readyz))
-        .route("/metrics", get(observability::metrics_handler))
-        .route("/api/v1/openapi.json", get(openapi::openapi_json))
-        .route("/api/v1/docs", get(openapi::swagger_docs_html))
-        .route("/api/v1/node/info", get(node_info::get_node_info))
-        .route("/api/v1/auth/register", post(api::register))
-        .route("/api/v1/auth/login", post(api::login))
-        .route("/api/v1/auth/logout", post(api::logout))
-        .route("/api/v1/auth/sessions", get(api::list_sessions))
-        .route("/api/v1/auth/sessions/{sid}", delete(api::revoke_session))
-        .route("/api/v1/auth/2fa/status", get(user_totp::status))
-        .route("/api/v1/auth/2fa/setup", post(user_totp::setup))
-        .route("/api/v1/auth/2fa/verify", post(user_totp::enable))
-        .route("/api/v1/auth/2fa/disable", post(user_totp::disable))
+    let public_api = Router::new()
+        .route("/openapi.json", get(openapi::openapi_json))
+        .route("/docs", get(openapi::swagger_docs_html))
         .route(
-            "/api/v1/me",
-            get(api::me)
-                .patch(rich::update_profile)
-                .delete(api::delete_my_account),
-        )
-        .route("/api/v1/me/export", get(api::export_my_data))
-        .route(
-            "/api/v1/e2ee/devices",
-            get(e2ee::list_my_devices).post(e2ee::register_device),
-        )
-        .route("/api/v1/e2ee/devices/{did}", delete(e2ee::revoke_device))
-        .route(
-            "/api/v1/guilds/{id}/search",
-            get(p2_features::search_guild_messages),
-        )
-        .route(
-            "/api/v1/me/rich-presence",
-            get(threads_bots_rpc::get_rich_presence)
-                .put(threads_bots_rpc::set_rich_presence)
-                .delete(threads_bots_rpc::clear_rich_presence),
-        )
-        .route(
-            "/api/v1/channels/{id}/interactions",
-            get(threads_bots_rpc::list_channel_interactions)
-                .post(threads_bots_rpc::invoke_interaction),
-        )
-        .route(
-            "/api/v1/channels/{id}/threads/private",
-            post(threads_bots_rpc::create_channel_thread),
-        )
-        .route(
-            "/api/v1/threads/{tid}/state",
-            patch(threads_bots_rpc::update_thread_state),
-        )
-        .route(
-            "/api/peers/exchange",
+            "/peers/exchange",
             post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)),
         )
-        .route("/api/node/info", get(node_info::get_node_info))
-        .route("/api/auth/register", post(api::register))
-        .route("/api/auth/login", post(api::login))
-        .route("/api/auth/logout", post(api::logout))
-        .route("/api/auth/sessions", get(api::list_sessions))
-        .route("/api/auth/sessions/{sid}", delete(api::revoke_session))
-        .route("/api/auth/2fa/status", get(user_totp::status))
-        .route("/api/auth/2fa/setup", post(user_totp::setup))
-        .route("/api/auth/2fa/verify", post(user_totp::enable))
-        .route("/api/auth/2fa/disable", post(user_totp::disable))
+        .route("/node/info", get(node_info::get_node_info))
+        .route("/auth/register", post(api::register))
+        .route("/auth/login", post(api::login))
+        .route("/auth/logout", post(api::logout))
+        .route("/auth/sessions", get(api::list_sessions))
+        .route("/auth/sessions/{sid}", delete(api::revoke_session))
+        .route("/auth/2fa/status", get(user_totp::status))
+        .route("/auth/2fa/setup", post(user_totp::setup))
+        .route("/auth/2fa/verify", post(user_totp::enable))
+        .route("/auth/2fa/disable", post(user_totp::disable))
         .route(
-            "/api/auth/passkey/register/options",
+            "/auth/passkey/register/options",
             post(passkey::register_options),
         )
         .route(
-            "/api/auth/passkey/register/verify",
+            "/auth/passkey/register/verify",
             post(passkey::register_verify),
         )
+        .route("/auth/passkey/login/options", post(passkey::login_options))
+        .route("/auth/passkey/login/verify", post(passkey::login_verify))
+        .route("/auth/passkeys", get(passkey::list_passkeys))
+        .route("/auth/passkeys/{cid}", delete(passkey::revoke_passkey))
+        .route("/auth/sso/start", post(oidc::start_sso))
+        .route("/auth/sso/link", post(oidc::start_link_sso))
+        .route("/auth/sso/callback", post(oidc::callback_sso))
+        .route("/auth/reset-password", post(recovery::reset))
+        .route("/me/recovery-code", post(recovery::generate))
+        .route("/auth/refresh", post(api::refresh))
+        .route("/auth/key/challenge", post(key_auth::issue_challenge))
+        .route("/auth/key/verify", post(key_auth::verify_key_auth))
+        .route("/auth/key/link", post(key_auth::link_identity))
         .route(
-            "/api/auth/passkey/login/options",
-            post(passkey::login_options),
-        )
-        .route(
-            "/api/auth/passkey/login/verify",
-            post(passkey::login_verify),
-        )
-        .route("/api/auth/passkeys", get(passkey::list_passkeys))
-        .route("/api/auth/passkeys/{cid}", delete(passkey::revoke_passkey))
-        .route("/api/auth/sso/start", post(oidc::start_sso))
-        .route("/api/auth/sso/link", post(oidc::start_link_sso))
-        .route("/api/auth/sso/callback", post(oidc::callback_sso))
-        .route("/api/auth/reset-password", post(recovery::reset))
-        .route("/api/me/recovery-code", post(recovery::generate))
-        .route("/api/auth/refresh", post(api::refresh))
-        .route("/api/auth/key/challenge", post(key_auth::issue_challenge))
-        .route("/api/auth/key/verify", post(key_auth::verify_key_auth))
-        .route("/api/auth/key/link", post(key_auth::link_identity))
-        .route(
-            "/api/me/vault",
+            "/me/vault",
             get(key_auth::get_key_vault).put(key_auth::put_key_vault),
         )
         .route(
-            "/api/e2ee/devices",
+            "/e2ee/devices",
             get(e2ee::list_my_devices).post(e2ee::register_device),
         )
-        .route("/api/e2ee/devices/{did}", delete(e2ee::revoke_device))
-        .route("/api/e2ee/users/{uid}/devices", get(e2ee::get_user_devices))
-        .route("/api/e2ee/key-packages", post(e2ee::upload_key_packages))
+        .route("/e2ee/devices/{did}", delete(e2ee::revoke_device))
+        .route("/e2ee/users/{uid}/devices", get(e2ee::get_user_devices))
+        .route("/e2ee/key-packages", post(e2ee::upload_key_packages))
+        .route("/e2ee/key-packages/claim", post(e2ee::claim_key_package))
+        .route("/e2ee/groups/{gid}/commit", post(e2ee::commit_epoch))
+        .route("/e2ee/groups/{gid}/state", get(e2ee::get_group_state))
+        .route("/guilds/{id}/e2ee/devices", get(e2ee::guild_e2ee_devices))
+        .route("/guilds/{id}/e2ee/admission", post(e2ee::request_admission))
         .route(
-            "/api/e2ee/key-packages/claim",
-            post(e2ee::claim_key_package),
-        )
-        .route("/api/e2ee/groups/{gid}/commit", post(e2ee::commit_epoch))
-        .route("/api/e2ee/groups/{gid}/state", get(e2ee::get_group_state))
-        .route(
-            "/api/guilds/{id}/e2ee/devices",
-            get(e2ee::guild_e2ee_devices),
-        )
-        .route(
-            "/api/guilds/{id}/e2ee/admission",
-            post(e2ee::request_admission),
-        )
-        .route(
-            "/api/guilds/{id}/e2ee/admissions/{did}",
+            "/guilds/{id}/e2ee/admissions/{did}",
             post(e2ee::decide_admission),
         )
-        .route("/api/me/hybrid", get(hybrid::discover))
+        .route("/me/hybrid", get(hybrid::discover))
         .route(
-            "/api/me",
+            "/me",
             get(api::me)
                 .patch(rich::update_profile)
                 .delete(api::delete_my_account),
         )
-        .route("/api/me/export", get(api::export_my_data))
+        .route("/me/export", get(api::export_my_data))
         .route(
-            "/api/me/privacy",
+            "/me/privacy",
             get(p2_features::get_privacy).put(p2_features::update_privacy),
         )
-        .route("/api/me/connections", get(p2_features::list_connections))
+        .route("/me/connections", get(p2_features::list_connections))
         .route(
-            "/api/me/connections/{provider}",
+            "/me/connections/{provider}",
             put(p2_features::upsert_connection).delete(p2_features::delete_connection),
         )
         .route(
-            "/api/me/timed-status",
+            "/me/timed-status",
             get(p2_features::get_timed_status).put(p2_features::set_timed_status),
         )
         .route(
-            "/api/me/rich-presence",
+            "/me/rich-presence",
             get(threads_bots_rpc::get_rich_presence)
                 .put(threads_bots_rpc::set_rich_presence)
                 .delete(threads_bots_rpc::clear_rich_presence),
         )
         .route(
-            "/api/bots/commands",
+            "/bots/commands",
             post(threads_bots_rpc::register_slash_command),
         )
         .route(
-            "/api/channels/{id}/interactions",
+            "/channels/{id}/interactions",
             get(threads_bots_rpc::list_channel_interactions)
                 .post(threads_bots_rpc::invoke_interaction),
         )
         .route(
-            "/api/channels/{id}/threads/private",
+            "/channels/{id}/threads/private",
             post(threads_bots_rpc::create_channel_thread),
         )
         .route(
-            "/api/threads/{tid}/state",
+            "/threads/{tid}/state",
             patch(threads_bots_rpc::update_thread_state),
         )
         .route(
-            "/api/guilds/{id}/search",
+            "/guilds/{id}/search",
             get(p2_features::search_guild_messages),
         )
         .route(
-            "/api/guilds/{id}/me/profile",
+            "/guilds/{id}/me/profile",
             get(p2_features::get_guild_profile).put(p2_features::update_guild_profile),
         )
-        .route("/api/bookmarks", get(p2_features::list_bookmarks))
+        .route("/bookmarks", get(p2_features::list_bookmarks))
         .route(
-            "/api/bookmarks/{mid}",
+            "/bookmarks/{mid}",
             put(p2_features::add_bookmark).delete(p2_features::remove_bookmark),
         )
+        .route("/messages/{mid}/edits", get(p2_features::list_edit_history))
+        .route("/channels/{id}/polls", post(p2_features::create_poll))
+        .route("/polls/{pid}/vote", post(p2_features::vote_poll))
+        .route("/polls/{pid}/close", post(p2_features::close_poll))
         .route(
-            "/api/messages/{mid}/edits",
-            get(p2_features::list_edit_history),
-        )
-        .route("/api/channels/{id}/polls", post(p2_features::create_poll))
-        .route("/api/polls/{pid}/vote", post(p2_features::vote_poll))
-        .route("/api/polls/{pid}/close", post(p2_features::close_poll))
-        .route(
-            "/api/me/avatar",
+            "/me/avatar",
             post(rich::upload_avatar)
                 .delete(rich::delete_avatar)
                 .layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)),
         )
         .route(
-            "/api/me/banner",
+            "/me/banner",
             post(server_pro::upload_user_banner)
                 .delete(server_pro::delete_user_banner)
                 .layer(DefaultBodyLimit::max(
                     server_pro::MAX_BANNER_BYTES + 512 * 1024,
                 )),
         )
-        .route("/api/me/password", post(api::change_password))
-        .route("/api/me/notifications", get(notifications::preferences))
+        .route("/me/password", post(api::change_password))
+        .route("/me/notifications", get(notifications::preferences))
         .route(
-            "/api/me/notifications/{scope}/{target}",
+            "/me/notifications/{scope}/{target}",
             put(notifications::set_preference),
         )
-        .route("/api/me/push/key", get(notifications::public_key))
+        .route("/me/push/key", get(notifications::public_key))
         .route(
-            "/api/me/push",
+            "/me/push",
             put(notifications::subscribe).delete(notifications::unsubscribe),
         )
-        .route("/api/instance/policy", get(governance::get_instance_policy))
-        .route("/api/users/{id}/profile", get(api::profile_summary))
-        .route("/api/users/{id}/avatar", get(rich::get_avatar))
-        .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
-        .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
-        .route("/api/guilds/join", post(api::join_guild))
-        .route("/api/guilds/invite-preview", get(api::preview_invite))
+        .route("/instance/policy", get(governance::get_instance_policy))
+        .route("/users/{id}/profile", get(api::profile_summary))
+        .route("/users/{id}/avatar", get(rich::get_avatar))
+        .route("/users/{id}/banner", get(server_pro::get_user_banner))
+        .route("/guilds", get(api::list_guilds).post(api::create_guild))
+        .route("/guilds/join", post(api::join_guild))
+        .route("/guilds/invite-preview", get(api::preview_invite))
         .route(
-            "/api/guilds/{id}/me/avatar",
+            "/guilds/{id}/me/avatar",
             post(rich::upload_guild_avatar)
                 .delete(rich::delete_guild_avatar)
                 .layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)),
         )
-        .route("/api/guild-avatars/{id}", get(rich::get_guild_avatar))
-        .route("/api/stickers/{sid}", get(server_pro::get_sticker))
-        .route("/api/templates/{code}", get(server_pro::get_template))
+        .route("/guild-avatars/{id}", get(rich::get_guild_avatar))
+        .route("/stickers/{sid}", get(server_pro::get_sticker))
+        .route("/templates/{code}", get(server_pro::get_template))
+        .route("/templates/{code}/apply", post(server_pro::apply_template))
+        .route("/guilds/{id}/leave", post(api::leave_guild))
+        .route("/guilds/{id}/online", get(api::online_summary))
+        .route("/emojis/{eid}", get(community::get_emoji))
+        .route("/guilds/{id}/soundboard/play", post(community::play_sound))
+        .route("/sounds/{sid}", get(community::get_sound))
+        .route("/guilds/{id}/voice", get(api::voice_snapshot))
+        .route("/guilds/{id}/voice/afk", post(community::move_self_afk))
         .route(
-            "/api/templates/{code}/apply",
-            post(server_pro::apply_template),
-        )
-        .route("/api/guilds/{id}/leave", post(api::leave_guild))
-        .route("/api/guilds/{id}/online", get(api::online_summary))
-        .route("/api/emojis/{eid}", get(community::get_emoji))
-        .route(
-            "/api/guilds/{id}/soundboard/play",
-            post(community::play_sound),
-        )
-        .route("/api/sounds/{sid}", get(community::get_sound))
-        .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
-        .route("/api/guilds/{id}/voice/afk", post(community::move_self_afk))
-        .route(
-            "/api/guilds/{id}/voice/whisper/start",
+            "/guilds/{id}/voice/whisper/start",
             post(community::whisper_start),
         )
         .route(
-            "/api/guilds/{id}/voice/whisper/stop",
+            "/guilds/{id}/voice/whisper/stop",
             post(community::whisper_stop),
         )
         .route(
-            "/api/channels/{id}/messages",
+            "/channels/{id}/messages",
             get(api::list_messages).post(api::post_message),
         )
         .route(
-            "/api/channels/{id}/messages/{mid}",
+            "/channels/{id}/messages/{mid}",
             patch(api::edit_message).delete(api::delete_message),
         )
         .route(
-            "/api/channels/{id}/messages/{mid}/reactions",
+            "/channels/{id}/messages/{mid}/reactions",
             put(rich::toggle_channel_reaction),
         )
         .route(
-            "/api/channels/{id}/messages/{mid}/thread",
+            "/channels/{id}/messages/{mid}/thread",
             post(community::open_or_create_thread),
         )
-        .route("/api/channels/{id}/pins", get(community::list_pins))
+        .route("/channels/{id}/pins", get(community::list_pins))
         .route(
-            "/api/channels/{id}/pins/{mid}",
+            "/channels/{id}/pins/{mid}",
             put(community::pin_message).delete(community::unpin_message),
         )
-        .route("/api/channels/{id}/threads", get(community::list_threads))
+        .route("/channels/{id}/threads", get(community::list_threads))
+        .route("/webhooks/{id}/{token}", post(webhooks::execute_webhook))
+        .route("/bots", get(bots::list_my_bots).post(bots::create_bot))
+        .route("/bots/{id}", delete(bots::delete_bot))
         .route(
-            "/api/webhooks/{id}/{token}",
-            post(webhooks::execute_webhook),
-        )
-        .route("/api/bots", get(bots::list_my_bots).post(bots::create_bot))
-        .route("/api/bots/{id}", delete(bots::delete_bot))
-        .route(
-            "/api/bots/{id}/regenerate-token",
+            "/bots/{id}/regenerate-token",
             post(bots::regenerate_bot_token),
         )
-        .route("/api/bots/{id}/invite", post(bots::invite_bot_to_guild))
+        .route("/bots/{id}/invite", post(bots::invite_bot_to_guild))
         .route(
-            "/api/threads/{tid}/messages",
+            "/threads/{tid}/messages",
             get(community::list_thread_messages).post(community::post_thread_message),
         )
-        .route("/api/channels/{id}/voice-policy", get(api::voice_policy))
-        .route("/api/channels/{id}/voice-token", post(api::voice_token))
-        .route("/api/poke/{uid}", post(community::poke_user))
+        .route("/channels/{id}/voice-policy", get(api::voice_policy))
+        .route("/channels/{id}/voice-token", post(api::voice_token))
         .route(
-            "/api/friends",
-            get(api::list_friends).post(api::friend_request),
+            "/channels/{id}/voice-status",
+            get(api::get_voice_channel_status).put(api::set_voice_channel_status),
         )
-        .route("/api/friends/{id}", delete(api::friend_remove))
-        .route("/api/friends/{id}/accept", post(api::friend_accept))
-        .route("/api/friends/{id}/close", put(api::friend_close))
+        .route("/poke/{uid}", post(community::poke_user))
+        .route("/friends", get(api::list_friends).post(api::friend_request))
+        .route("/friends/{id}", delete(api::friend_remove))
+        .route("/friends/{id}/accept", post(api::friend_accept))
+        .route("/friends/{id}/close", put(api::friend_close))
         .route(
-            "/api/blocks/{id}",
+            "/blocks/{id}",
             post(dm::block_user).delete(dm::unblock_user),
         )
-        .route("/api/dms", get(dm::list_conversations))
+        .route("/dms", get(dm::list_conversations))
         .route(
-            "/api/dms/{id}/messages",
+            "/dms/{id}/messages",
             get(dm::list_dm_messages).post(dm::post_dm_message),
         )
         .route(
-            "/api/dms/{id}/messages/{mid}",
+            "/dms/{id}/messages/{mid}",
             patch(dm::edit_dm_message).delete(dm::delete_dm_message),
         )
         .route(
-            "/api/saved-messages",
+            "/saved-messages",
             get(dm::list_saved_messages).post(dm::post_saved_message),
         )
         .route(
-            "/api/groups",
+            "/groups",
             get(groups::list_groups).post(groups::create_group),
         )
         .route(
-            "/api/groups/{id}",
+            "/groups/{id}",
             get(groups::get_group).patch(groups::update_group),
         )
-        .route("/api/groups/{id}/members", post(groups::add_group_member))
+        .route("/groups/{id}/members", post(groups::add_group_member))
         .route(
-            "/api/groups/{id}/members/{uid}",
+            "/groups/{id}/members/{uid}",
             delete(groups::remove_group_member),
         )
         .route(
-            "/api/groups/{id}/messages",
+            "/groups/{id}/messages",
             get(groups::list_group_messages).post(groups::post_group_message),
         )
         .route(
-            "/api/groups/{id}/messages/{mid}",
+            "/groups/{id}/messages/{mid}",
             patch(groups::edit_group_message).delete(groups::delete_group_message),
         )
         .route(
-            "/api/groups/{id}/messages/{mid}/reactions",
+            "/groups/{id}/messages/{mid}/reactions",
             put(groups::toggle_group_reaction),
         )
-        .route("/api/groups/{id}/ack", post(groups::ack_group))
+        .route("/groups/{id}/ack", post(groups::ack_group))
+        .route("/groups/{id}/call-token", post(groups::group_call_token))
+        .route("/unreads", get(unreads::get_unreads))
+        .route("/channels/{id}/ack", post(unreads::ack_channel))
+        .route("/dms/{id}/ack", post(unreads::ack_dm))
+        .route("/guilds/{id}/ack", post(unreads::ack_guild))
         .route(
-            "/api/groups/{id}/call-token",
-            post(groups::group_call_token),
-        )
-        .route("/api/unreads", get(unreads::get_unreads))
-        .route("/api/channels/{id}/ack", post(unreads::ack_channel))
-        .route("/api/dms/{id}/ack", post(unreads::ack_dm))
-        .route("/api/guilds/{id}/ack", post(unreads::ack_guild))
-        .route(
-            "/api/dms/{id}/messages/{mid}/reactions",
+            "/dms/{id}/messages/{mid}/reactions",
             put(rich::toggle_dm_reaction),
         )
         .route(
-            "/api/uploads",
+            "/uploads",
             post(uploads::upload).layer(DefaultBodyLimit::max(
                 uploads::MAX_UPLOAD_BYTES + 2 * 1024 * 1024,
             )),
         )
-        .route("/api/uploads/{id}", get(uploads::download))
-        .route("/api/uploads/{id}/preview", get(uploads::download_preview))
-        .route("/api/link-preview", get(unfurl::preview))
-        .route("/api/link-preview/image", get(unfurl::preview_image))
-        .route("/api/games", get(games::list_games))
-        .route("/api/games/{id}/icon", get(games::game_icon))
-        .route("/api/calls", post(calls::start_call))
-        .route("/api/calls/{id}/incoming", get(calls::incoming_call))
-        .route("/api/calls/{id}/respond", post(calls::respond_call))
-        .route("/api/calls/{id}/token", post(calls::call_token))
-        .route("/api/calls/{id}/end", post(calls::end_call))
+        .route("/uploads/{id}", get(uploads::download))
+        .route("/uploads/{id}/preview", get(uploads::download_preview))
+        .route("/link-preview", get(unfurl::preview))
+        .route("/link-preview/image", get(unfurl::preview_image))
+        .route("/games", get(games::list_games))
+        .route("/games/{id}/icon", get(games::game_icon))
+        .route("/calls", post(calls::start_call))
+        .route("/calls/{id}/incoming", get(calls::incoming_call))
+        .route("/calls/{id}/respond", post(calls::respond_call))
+        .route("/calls/{id}/token", post(calls::call_token))
+        .route("/calls/{id}/end", post(calls::end_call))
         .route(
-            "/api/livekit/webhook",
+            "/livekit/webhook",
             post(voice_ingress::handle_livekit_webhook),
         )
-        .route("/api/remote/request", post(remote::request))
-        .route("/api/remote/{id}/respond", post(remote::respond))
-        .route("/api/remote/{id}/token", post(remote::token))
-        .route("/api/remote/{id}/end", post(remote::end))
+        .route("/remote/request", post(remote::request))
+        .route("/remote/{id}/respond", post(remote::respond))
+        .route("/remote/{id}/token", post(remote::token))
+        .route("/remote/{id}/end", post(remote::end))
+        .route("/screen/renew", post(screen::renew));
+
+    let public = Router::new()
+        .merge(hub_api)
+        .nest("/api", public_api.clone())
+        .nest("/api/v1", public_api)
+        .route("/healthz", get(healthz))
+        .route("/readyz", get(readyz))
+        .route("/metrics", get(observability::metrics_handler))
         .route("/ws", get(api::ws))
         .route("/ws/screen", get(screen::upgrade))
-        .route("/api/screen/renew", post(screen::renew))
         .fallback_service(web)
         .layer(cors);
     // Admin console, Hub delegation, and Host Agent endpoints are same-origin/non-browser only:
@@ -10490,5 +10420,197 @@ mod tests {
         .await;
         assert_eq!(st_rp_clr, StatusCode::OK);
         assert_eq!(rp_clr["active"], false);
+    }
+
+    #[tokio::test]
+    async fn s05_and_v07_full_v1_contract_openapi_and_voice_status_permissions() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        // 1. OpenAPI 3.1 contract covers all public route groups and documents ApiError schema.
+        let (st_doc, spec) = call(&app, "GET", "/api/v1/openapi.json", None, Value::Null).await;
+        assert_eq!(st_doc, StatusCode::OK);
+        assert_eq!(spec["openapi"], "3.1.0");
+        assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+        let paths = spec["paths"].as_object().expect("openapi paths object");
+        assert!(
+            paths.len() >= 100,
+            "expected full route coverage in OpenAPI, found {}",
+            paths.len()
+        );
+        for required_path in [
+            "/node/info",
+            "/auth/register",
+            "/auth/login",
+            "/auth/sessions",
+            "/guilds",
+            "/guilds/{id}/channels",
+            "/guilds/{id}/members",
+            "/channels/{id}/messages",
+            "/channels/{id}/voice-status",
+            "/friends",
+            "/dms",
+            "/groups",
+            "/uploads",
+            "/games",
+            "/calls",
+        ] {
+            assert!(
+                paths.contains_key(required_path),
+                "missing {required_path} in OpenAPI spec"
+            );
+        }
+
+        // 2. /api/v1/* and legacy /api/* both serve full workflows and match ApiError contract.
+        let (st_err, err_body) = call(&app, "GET", "/api/v1/guilds", None, Value::Null).await;
+        assert_eq!(st_err, StatusCode::UNAUTHORIZED);
+        assert_eq!(err_body["code"], "UNAUTHORIZED");
+        assert!(err_body["error"].is_string());
+
+        let (st_reg, reg) = call(
+            &app,
+            "POST",
+            "/api/v1/auth/register",
+            None,
+            json!({"username": "s05_owner", "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st_reg, StatusCode::OK);
+        let t_owner = reg["token"].as_str().unwrap().to_string();
+        let owner_id = reg["user"]["id"].as_str().unwrap().to_string();
+
+        let (st_out, out_reg) = call(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"username": "s05_outsider", "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st_out, StatusCode::OK);
+        let t_outsider = out_reg["token"].as_str().unwrap().to_string();
+        reserve_primary(&state).await;
+
+        let (st_g, g) = call(
+            &app,
+            "POST",
+            "/api/v1/guilds",
+            Some(&t_owner),
+            json!({"name": "Contract Guild"}),
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK);
+        let gid = g["id"].as_str().unwrap().to_string();
+
+        // Both /api/v1/ and legacy /api/ return identical managed hub_admin & public resources.
+        let (st_ch_v1, ch_v1) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/guilds/{gid}/channels"),
+            Some(&t_owner),
+            Value::Null,
+        )
+        .await;
+        let (st_ch_leg, ch_leg) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/channels"),
+            Some(&t_owner),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_ch_v1, StatusCode::OK);
+        assert_eq!(st_ch_leg, StatusCode::OK);
+        assert_eq!(ch_v1, ch_leg);
+
+        let (st_games_v1, games_v1) =
+            call(&app, "GET", "/api/v1/games", Some(&t_owner), Value::Null).await;
+        let (st_games_leg, games_leg) =
+            call(&app, "GET", "/api/games", Some(&t_owner), Value::Null).await;
+        assert_eq!(st_games_v1, StatusCode::OK);
+        assert_eq!(st_games_leg, StatusCode::OK);
+        assert_eq!(games_v1, games_leg);
+
+        // 3. V07: Voice channel status + pre-Watch stream thumbnail are strictly permission-gated.
+        let voice_cid = ch_v1
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "voice")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let tiny_jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+        let (st_put, vs_res) = call(
+            &app,
+            "PUT",
+            &format!("/api/v1/channels/{voice_cid}/voice-status"),
+            Some(&t_owner),
+            json!({"status": "Ranked Match — Join in!", "thumbnail": tiny_jpeg}),
+        )
+        .await;
+        assert_eq!(st_put, StatusCode::OK, "{vs_res}");
+        assert_eq!(vs_res["status"], "Ranked Match — Join in!");
+        assert_eq!(vs_res["thumbnails"][&owner_id]["data_url"], tiny_jpeg);
+
+        // Authorized viewer sees status & thumbnail via both /api/v1 and /api.
+        let (st_get_v1, get_v1) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/channels/{voice_cid}/voice-status"),
+            Some(&t_owner),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_get_v1, StatusCode::OK);
+        assert_eq!(get_v1["status"], "Ranked Match — Join in!");
+
+        // Outsider without PERM_VIEW_CHANNEL is rejected with 403 + machine-readable FORBIDDEN code.
+        let (st_unauth_get, unauth_body) = call(
+            &app,
+            "GET",
+            &format!("/api/v1/channels/{voice_cid}/voice-status"),
+            Some(&t_outsider),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_unauth_get, StatusCode::FORBIDDEN);
+        assert_eq!(unauth_body["code"], "FORBIDDEN");
+
+        // Invalid thumbnail scheme is rejected with 400 + BAD_REQUEST code.
+        let (st_bad, bad_body) = call(
+            &app,
+            "PUT",
+            &format!("/api/v1/channels/{voice_cid}/voice-status"),
+            Some(&t_owner),
+            json!({"thumbnail": "data:text/html;base64,PHNjcmlwdD4="}),
+        )
+        .await;
+        assert_eq!(st_bad, StatusCode::BAD_REQUEST);
+        assert_eq!(bad_body["code"], "BAD_REQUEST");
+
+        // Leaving voice clears the caller's pre-Watch thumbnail automatically.
+        state
+            .hub
+            .voice_join(crate::hub::VoiceState {
+                user_id: owner_id.clone(),
+                username: "s05_owner".into(),
+                guild_id: gid.clone(),
+                channel_id: voice_cid.clone(),
+                camera_on: false,
+                sharing: true,
+                self_muted: false,
+                self_deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                priority: false,
+                socket: 42,
+            })
+            .await;
+        state.hub.voice_leave(&owner_id, Some(42)).await;
+        let after_leave = state.hub.get_voice_channel_status(&voice_cid).await;
+        assert!(after_leave.thumbnails.is_empty());
     }
 }

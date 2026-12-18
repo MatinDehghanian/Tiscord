@@ -336,16 +336,18 @@ fn screen_capture_capabilities() -> ScreenCaptureCapabilities {
     }
     #[cfg(target_os = "windows")]
     {
+        let wasapi_ok = screen::dxgi::probe_wasapi_loopback().is_ok();
         ScreenCaptureCapabilities {
             platform: "windows",
             session_type: "win32",
             portal_available: false,
             pipewire_available: false,
             window_capture_supported: true,
-            app_audio_capture_supported: true,
+            app_audio_capture_supported: wasapi_ok,
             limitations: vec![
-                "Per-application audio isolation requires Windows 10 2004+ WASAPI Process Loopback.",
-                "Exclusive fullscreen games may require Windows.Graphics.Capture (WGC).",
+                "Native display capture prefers DXGI Desktop Duplication with automatic GDI fallback on UAC/RDP/mode switches.",
+                "Per-application audio isolation requires Windows 10 2004+ WASAPI Process Loopback; system audio uses WASAPI shared loopback.",
+                "Window-only capture uses Chromium/WebView2 getDisplayMedia (Windows.Graphics.Capture) when selecting an individual window.",
             ],
         }
     }

@@ -25,7 +25,7 @@ pub fn displays(app: &tauri::AppHandle) -> Result<Vec<Display>, String> {
         .collect())
 }
 
-pub struct Capturer {
+pub struct GdiCapturer {
     screen_dc: HDC,
     dc: HDC,
     bmp: HBITMAP,
@@ -38,7 +38,7 @@ pub struct Capturer {
     prev: Vec<u8>,
 }
 
-impl Capturer {
+impl GdiCapturer {
     pub fn new(display: &Display, format: Format) -> Result<Self, String> {
         let name: Vec<u16> = display.id.encode_utf16().chain(Some(0)).collect();
         unsafe {
@@ -156,14 +156,63 @@ impl Capturer {
         self.pixels.resize(self.prev.len(), 0);
         self.format.encode(&self.prev)
     }
+
+    #[cfg(test)]
+    pub fn reset_dedup_for_bench(&mut self) {
+        self.prev.clear();
+    }
 }
 
-impl Drop for Capturer {
+impl Drop for GdiCapturer {
     fn drop(&mut self) {
         unsafe {
             DeleteDC(self.dc);
             DeleteDC(self.screen_dc);
             DeleteObject(self.bmp);
+        }
+    }
+}
+
+/// Windows capturer that prefers DXGI Desktop Duplication (hardware compositor, supports
+/// fullscreen DirectX/Vulkan games and zero-copy idle skip) and automatically falls back
+/// to GDI (`GdiCapturer`) if DXGI is unavailable or loses access (UAC/RDP/mode switch).
+pub enum Capturer {
+    Dxgi {
+        dxgi: super::dxgi::DxgiCapturer,
+        display: Display,
+        format: Format,
+    },
+    Gdi(GdiCapturer),
+}
+
+impl Capturer {
+    pub fn new(display: &Display, format: Format) -> Result<Self, String> {
+        match super::dxgi::DxgiCapturer::new(display, format) {
+            Ok(dxgi) => Ok(Self::Dxgi {
+                dxgi,
+                display: display.clone(),
+                format,
+            }),
+            Err(_) => Ok(Self::Gdi(GdiCapturer::new(display, format)?)),
+        }
+    }
+
+    pub fn frame(&mut self) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Dxgi {
+                dxgi,
+                display,
+                format,
+            } => match dxgi.frame() {
+                Ok(bytes) => Ok(bytes),
+                Err(_) => {
+                    let mut gdi = GdiCapturer::new(display, *format)?;
+                    let first = gdi.frame();
+                    *self = Self::Gdi(gdi);
+                    first
+                }
+            },
+            Self::Gdi(gdi) => gdi.frame(),
         }
     }
 }

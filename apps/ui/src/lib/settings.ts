@@ -5,6 +5,8 @@ import { useSyncExternalStore } from "react";
 export type NoiseMode = "off" | "standard" | "strong" | "sonora";
 export type AudioEffectMode = "off" | "built-in" | "sonora";
 export type ThemeMode = "dark" | "light" | "custom";
+export type CameraQuality = "480p" | "720p" | "1080p";
+export type CameraBackgroundMode = "none" | "blur" | "virtual";
 
 export const alertLabels = {
   dm: "Direct messages", group: "Group messages", mention: "Mentions",
@@ -25,6 +27,11 @@ export interface Settings {
   avatarRadius: number;
   inputDeviceId: string;
   outputDeviceId: string;
+  cameraDeviceId: string;
+  cameraQuality: CameraQuality;
+  cameraFps: 15 | 30;
+  cameraBackground: CameraBackgroundMode;
+  cameraBackgroundColor: string;
   inputVolume: number; // 0..200 (%)
   outputVolume: number; // 0..100 (%)
   noiseSuppression: NoiseMode;
@@ -54,6 +61,11 @@ const DEFAULTS: Settings = {
   avatarRadius: 50,
   inputDeviceId: "default",
   outputDeviceId: "default",
+  cameraDeviceId: "default",
+  cameraQuality: "720p",
+  cameraFps: 30,
+  cameraBackground: "none",
+  cameraBackgroundColor: "#1e293b",
   inputVolume: 100,
   outputVolume: 100,
   noiseSuppression: "strong",

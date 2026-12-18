@@ -1,7 +1,8 @@
-import { Maximize, Minimize } from "lucide-react";
+import { ExternalLink, Maximize, Minimize, PictureInPicture2 } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Track } from "livekit-client";
 import { TrackView } from "./TrackView";
+import { streamWatch } from "../lib/streamWatch";
 
 export function ScreenShareView({ track, children }: { track: Track | MediaStreamTrack; children?: ReactNode }) {
   const player = useRef<HTMLDivElement>(null);
@@ -67,6 +68,25 @@ export function ScreenShareView({ track, children }: { track: Track | MediaStrea
     }
   }
 
+  useEffect(() => () => {
+    void streamWatch.closeAll();
+  }, [track]);
+
+  async function togglePiP() {
+    const video = player.current?.querySelector("video") ?? null;
+    await streamWatch.togglePiP(video).catch(() => {});
+  }
+
+  function togglePopout() {
+    if (streamWatch.hasPopout()) {
+      streamWatch.closePopout();
+      return;
+    }
+    const video = player.current?.querySelector("video") ?? null;
+    const src = video?.srcObject instanceof MediaStream ? video.srcObject : null;
+    streamWatch.openPopout("Tiscord Stream", src);
+  }
+
   const label = expanded ? "Exit fullscreen" : "Fullscreen screen share";
   return (
     <div ref={player} className={"share-player" + (expanded ? " expanded" : "") + (expanded && idle ? " idle" : "")}
@@ -75,10 +95,20 @@ export function ScreenShareView({ track, children }: { track: Track | MediaStrea
       onDoubleClick={e => { if (e.target instanceof HTMLVideoElement) void toggle(); }}>
       <TrackView track={track} className="stage-video" />
       {children}
-      <button type="button" className="share-fullscreen" title={label} aria-label={label}
-        aria-pressed={expanded} onClick={() => void toggle()}>
-        {expanded ? <Minimize size={18} /> : <Maximize size={18} />}
-      </button>
+      <div style={{ position: "absolute", right: 12, bottom: 12, display: "flex", gap: 6, zIndex: 4 }}>
+        <button type="button" className="share-fullscreen" style={{ position: "static" }} title="Picture-in-Picture" aria-label="Picture-in-Picture"
+          onClick={() => void togglePiP()}>
+          <PictureInPicture2 size={18} />
+        </button>
+        <button type="button" className="share-fullscreen" style={{ position: "static" }} title="Popout stream window" aria-label="Popout stream window"
+          onClick={togglePopout}>
+          <ExternalLink size={18} />
+        </button>
+        <button type="button" className="share-fullscreen" style={{ position: "static" }} title={label} aria-label={label}
+          aria-pressed={expanded} onClick={() => void toggle()}>
+          {expanded ? <Minimize size={18} /> : <Maximize size={18} />}
+        </button>
+      </div>
     </div>
   );
 }

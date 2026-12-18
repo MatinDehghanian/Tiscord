@@ -19,6 +19,7 @@ Measured with a representative 1080p JPEG frame payload (`220 KB`, 300 frames):
 |---|---|---|---|---|---|---|
 | **macOS ARM64** (`darwin-arm64`) | 220 KB | 293 KB (+33.3%) | **0.929 ms/frame** | **0.004 ms/frame** | 8.59 / 17.19 MB/s | ~256× slower than binary copy |
 | **Ubuntu 24.04 x86_64** (`linux-x86_64`) | 220 KB | 293 KB (+33.3%) | **3.894 ms/frame** | **<0.005 ms/frame** | 8.59 / 17.19 MB/s | ~23% of 16.6 ms 60fps budget in IPC alone |
+| **Windows x86_64** (`win32-x64`, release) | 120 KB | JSON array (~460 KB) | **1.007 ms/frame** | **<0.001 ms/frame** (`tauri::ipc::Response`) | 3.6 / 7.2 MB/s (binary) | >1,000× slower than raw `ipc::Response` |
 
 ### Findings & Recommended Alternative
 1. **Why JPEG over Tauri JSON IPC does not scale to 1080p60**: Base64+JSON adds +33% memory traffic (17.19 MB/s at 60fps) and 0.93–3.89 ms/frame of CPU overhead purely in serialization, *on top of* software JPEG encode/decode and WebView `<canvas>` upload.

@@ -7,7 +7,8 @@ import { readTheme, type ThemeFont } from "../lib/appearance";
 import { nodeManager, useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
-import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type CameraBackgroundMode, type CameraQuality, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { CAMERA_PRESETS, CameraPipeline, cameraConfigFromSettings, classifyCameraError } from "../lib/camera";
 import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
 import { startMicTest } from "../lib/micTest";
 import { toast } from "../lib/toast";
@@ -31,7 +32,11 @@ function useDevices(open: boolean) {
     const list = devices.filter((d) => d.kind === kind && d.deviceId !== "default" && d.deviceId !== "communications");
     return [{ value: "default", label: "System default" }, ...list.map((d, i) => ({ value: d.deviceId, label: d.label || `${fallback} ${i + 1}` }))];
   };
-  return { inputs: items("audioinput", "Microphone"), outputs: items("audiooutput", "Speakers") };
+  return {
+    inputs: items("audioinput", "Microphone"),
+    outputs: items("audiooutput", "Speakers"),
+    cameras: items("videoinput", "Camera"),
+  };
 }
 
 function openHelpUrl(kind: "donate" | "github" | "issues", url: string) {
@@ -160,7 +165,7 @@ export function SettingsModal({
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
-  const { inputs, outputs } = useDevices(open && tab === "voice");
+  const { inputs, outputs, cameras } = useDevices(open && tab === "voice");
 
   useEffect(() => {
     if (open) setStatusDraft(user.status_text ?? "");
@@ -733,6 +738,7 @@ export function SettingsModal({
               </SettingRow>
               <KeybindSettings pttOnly />
               <div><Button size="sm" variant="secondary" icon={<Keyboard size={15}/>} onClick={() => setTab("keybinds")}>Manage all shortcuts</Button></div>
+              <CameraSettingsPanel cameras={cameras} />
             </div>
           )}
 
@@ -1190,6 +1196,152 @@ function StartupSettings() {
     </div>
     {error && <p role="alert" className="err-msg">Could not access startup settings. <button className="link-btn" onClick={() => void sync()}>Retry</button></p>}
   </div>;
+}
+
+function CameraSettingsPanel({ cameras }: { cameras: { value: string; label: string }[] }) {
+  const s = useSettings();
+  const [previewing, setPreviewing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const pipelineRef = useRef<CameraPipeline | null>(null);
+
+  const stopPreview = useCallback(() => {
+    pipelineRef.current?.stop();
+    pipelineRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setPreviewing(false);
+  }, []);
+
+  const startPreview = useCallback(async () => {
+    stopPreview();
+    setError(null);
+    const cfg = cameraConfigFromSettings(s);
+    const pipe = new CameraPipeline(cfg, (info) => {
+      pipelineRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setPreviewing(false);
+      setError(info.message);
+    });
+    pipelineRef.current = pipe;
+    try {
+      const track = await pipe.start();
+      if (pipelineRef.current !== pipe) {
+        pipe.stop();
+        return;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = new MediaStream([track]);
+        await videoRef.current.play().catch(() => {});
+      }
+      setPreviewing(true);
+    } catch (e) {
+      pipe.stop();
+      pipelineRef.current = null;
+      setError(classifyCameraError(e).message);
+    }
+  }, [s, stopPreview]);
+
+  useEffect(() => {
+    if (!previewing) return;
+    void startPreview();
+  }, [s.cameraDeviceId, s.cameraQuality, s.cameraFps, s.cameraBackground, s.cameraBackgroundColor]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => stopPreview, [stopPreview]);
+
+  return (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+      <div className="set-grid-2">
+        <SettingRow title="Camera device">
+          <Select
+            aria-label="Camera device"
+            items={cameras}
+            value={s.cameraDeviceId}
+            onValueChange={(v) => updateSettings({ cameraDeviceId: v })}
+          />
+        </SettingRow>
+        <SettingRow title="Camera quality">
+          <Select
+            aria-label="Camera quality"
+            items={Object.entries(CAMERA_PRESETS).map(([value, p]) => ({ value, label: p.label }))}
+            value={s.cameraQuality}
+            onValueChange={(v) => updateSettings({ cameraQuality: v as CameraQuality })}
+          />
+        </SettingRow>
+      </div>
+      <div className="set-grid-2" style={{ marginTop: 8 }}>
+        <SettingRow title="Background effect" hint="Applies identically in preview and live calls.">
+          <Segmented
+            aria-label="Camera background effect"
+            items={[
+              { value: "none", label: "Off" },
+              { value: "blur", label: "Blur" },
+              { value: "virtual", label: "Virtual" },
+            ]}
+            value={s.cameraBackground}
+            onValueChange={(v) => updateSettings({ cameraBackground: v as CameraBackgroundMode })}
+          />
+        </SettingRow>
+        {s.cameraBackground === "virtual" && (
+          <SettingRow title="Virtual backdrop color">
+            <div style={{ display: "flex", gap: 6 }}>
+              {["#1e293b", "#1e3a8a", "#312e81", "#064e3b", "#4c1d95"].map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  aria-label={`Backdrop ${color}`}
+                  onClick={() => updateSettings({ cameraBackgroundColor: color })}
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 6,
+                    background: color,
+                    border: s.cameraBackgroundColor === color ? "2px solid var(--accent)" : "1px solid var(--border)",
+                    cursor: "pointer",
+                  }}
+                />
+              ))}
+            </div>
+          </SettingRow>
+        )}
+      </div>
+      <SettingRow title="Camera preview" hint="Tests your selected camera, quality, and background effect.">
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button
+              size="sm"
+              variant={previewing ? "secondary" : "primary"}
+              icon={<Camera size={14} />}
+              onClick={() => (previewing ? stopPreview() : void startPreview())}
+            >
+              {previewing ? "Stop preview" : "Test camera"}
+            </Button>
+          </div>
+          {error && (
+            <p role="alert" className="err-msg">
+              {error}{" "}
+              <button type="button" className="link-btn" onClick={() => void startPreview()}>
+                Retry
+              </button>
+            </p>
+          )}
+          <video
+            ref={videoRef}
+            muted
+            playsInline
+            style={{
+              display: previewing ? "block" : "none",
+              width: "100%",
+              maxWidth: 320,
+              aspectRatio: "16 / 9",
+              borderRadius: 8,
+              background: "#0b0f17",
+              objectFit: "cover",
+            }}
+          />
+        </div>
+      </SettingRow>
+    </div>
+  );
 }
 
 interface ActiveSession {

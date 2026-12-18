@@ -21,6 +21,8 @@ import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { screenTicket } from "./rustdesk";
 import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
+import { cameraConfigFromSettings, classifyCameraError, disableCallCamera, enableCallCamera, type ActiveCallCamera } from "./camera";
+import { streamWatch } from "./streamWatch";
 export type { StreamShareOptions } from "./streams";
 import { tauri, wsUrl } from "./session";
 import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
@@ -139,6 +141,7 @@ class VoiceEngine {
   private listeners = new Set<() => void>();
   private room: Room | null = null;
   private streams?: Streams;
+  private activeCamera: ActiveCallCamera | null = null;
   private selfMuted = false;
   private testRestoreDeafen: boolean | undefined;
   private micQueue = Promise.resolve();
@@ -557,6 +560,10 @@ class VoiceEngine {
   }
 
   private async disconnect() {
+    this.activeCamera?.detachEnded?.();
+    this.activeCamera?.pipeline?.stop();
+    this.activeCamera = null;
+    void streamWatch.closeAll();
     this.streams?.dispose();
     window.clearInterval(this.keyCheck);
     await this.stopReceivingWhisper();
@@ -1049,9 +1056,21 @@ class VoiceEngine {
     const lp = this.room?.localParticipant;
     if (!lp) return;
     try {
-      await lp.setCameraEnabled(!lp.isCameraEnabled);
+      if (lp.isCameraEnabled || this.activeCamera) {
+        const cur = this.activeCamera;
+        this.activeCamera = null;
+        await disableCallCamera(lp, cur);
+      } else {
+        const cfg = cameraConfigFromSettings(getSettings());
+        this.activeCamera = await enableCallCamera(lp, cfg, (info) => {
+          this.activeCamera = null;
+          this.set({ error: info.message });
+          this.refresh();
+        });
+      }
     } catch (e) {
-      this.set({ error: e instanceof Error ? e.message : "Camera failed" });
+      this.activeCamera = null;
+      this.set({ error: classifyCameraError(e).message });
     }
     this.refresh();
   }

@@ -20,6 +20,8 @@ import { SpeakingMonitor } from "./speaking";
 import { wsUrl } from "./session";
 import { screenTicket } from "./rustdesk";
 import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
+import { cameraConfigFromSettings, classifyCameraError, disableCallCamera, enableCallCamera, type ActiveCallCamera } from "./camera";
+import { streamWatch } from "./streamWatch";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
 
@@ -75,6 +77,7 @@ class CallEngine {
   private room: Room | null = null;
   private audioHost: HTMLDivElement;
   private streams?: Streams;
+  private activeCamera: ActiveCallCamera | null = null;
   private micQueue = Promise.resolve();
   private outputs = new Map<RemoteTrack, ReturnType<typeof voice.createOutput>>();
   private speaking = new SpeakingMonitor(() => this.refresh());
@@ -311,8 +314,16 @@ class CallEngine {
       await this.syncMic();
       if (this.room !== room) return;
       if (startVideo) {
-        await room.localParticipant.setCameraEnabled(true).catch(e => {
-          if (this.room === room) this.set({ notice: e instanceof Error ? e.message : "Camera unavailable" });
+        const cfg = cameraConfigFromSettings(getSettings());
+        this.activeCamera = await enableCallCamera(room.localParticipant, cfg, (info) => {
+          this.activeCamera = null;
+          if (this.room === room) {
+            this.set({ notice: info.message });
+            this.refresh();
+          }
+        }).catch(e => {
+          if (this.room === room) this.set({ notice: classifyCameraError(e).message });
+          return null;
         });
       }
       if (this.room !== room) return;
@@ -410,9 +421,27 @@ class CallEngine {
   async toggleCamera() {
     const cur = this.snap.active;
     if (!cur || !this.room) return;
-    await this.room.localParticipant.setCameraEnabled(!cur.cameraOn).catch((e) => {
-      this.set({ notice: e instanceof Error ? e.message : "Camera unavailable" });
-    });
+    const lp = this.room.localParticipant;
+    const room = this.room;
+    try {
+      if (cur.cameraOn || this.activeCamera) {
+        const active = this.activeCamera;
+        this.activeCamera = null;
+        await disableCallCamera(lp, active);
+      } else {
+        const cfg = cameraConfigFromSettings(getSettings());
+        this.activeCamera = await enableCallCamera(lp, cfg, (info) => {
+          this.activeCamera = null;
+          if (this.room === room) {
+            this.set({ notice: info.message });
+            this.refresh();
+          }
+        });
+      }
+    } catch (e) {
+      this.activeCamera = null;
+      this.set({ notice: classifyCameraError(e).message });
+    }
     this.refresh();
   }
 
@@ -448,6 +477,10 @@ class CallEngine {
     const room = this.room;
     this.room = null;
     this.speaking.clear();
+    this.activeCamera?.detachEnded?.();
+    this.activeCamera?.pipeline?.stop();
+    this.activeCamera = null;
+    void streamWatch.closeAll();
     this.streams?.dispose();
     this.streams = undefined;
     this.connected = false;
