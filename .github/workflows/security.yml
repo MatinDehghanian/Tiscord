@@ -18,15 +18,14 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@v4
+      - name: Install cargo-audit
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
       - name: Audit root Cargo workspace
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+        run: cargo audit
       - name: Audit desktop Cargo workspace
-        uses: rustsec/audit-check@v2
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          cargo-lock-path: apps/desktop/Cargo.lock
+        run: cargo audit --file apps/desktop/Cargo.lock
       - uses: actions/setup-node@v4
         with:
           node-version: 22
