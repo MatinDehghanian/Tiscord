@@ -27,6 +27,8 @@ globalThis.AudioWorkletNode = class extends TestAudioNode {
 const commands = [];
 globalThis.window = {
   addEventListener() {}, clearInterval, clearTimeout, setInterval, setTimeout,
+  RTCPeerConnection: class {},
+  RTCSessionDescription: class {},
   __TAURI__: {
     event: { listen: async () => () => {} },
     core: { invoke: async (name, args) => {
