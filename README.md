@@ -58,7 +58,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
     <tr>
       <td align="center" valign="top">
         <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_aarch64.dmg">
-          <img src="https://img.shields.io/badge/Apple%20Silicon-M1%20%C2%B7%20M2%20%C2%B7%20M3%20%C2%B7%20M4-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS Apple Silicon (M1–M4)" />
+          <img src="https://img.shields.io/badge/Apple%20Silicon-M--Series-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS Apple Silicon (M-Series)" />
         </a>
         <br />
         <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64.dmg">
@@ -103,6 +103,12 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
     </sub>
   </p>
 </div>
+
+> [!NOTE]
+> **macOS first launch:** Open-source builds are not Apple-notarized yet, so macOS Gatekeeper may show *"Tiscord is damaged and can't be opened"* after downloading from a browser. After dragging Tiscord to **Applications**, clear the browser quarantine attribute once:
+> ```sh
+> xattr -cr /Applications/Tiscord.app
+> ```
 
 ---
 
