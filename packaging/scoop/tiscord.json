@@ -1,15 +1,15 @@
 {
-  "version": "0.4.0",
+  "version": "0.4.5",
   "description": "Self-hosted, post-quantum end-to-end encrypted voice and chat",
   "homepage": "https://github.com/MatinDehghanian/Tiscord",
   "license": "AGPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64-setup.exe#/dl.7z",
+      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.5/Tiscord_0.4.5_x64-setup.exe#/dl.7z",
       "hash": "REPLACE_WITH_X64_SHA256_FROM_SHA256SUMS"
     },
     "arm64": {
-      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_arm64-setup.exe#/dl.7z",
+      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.5/Tiscord_0.4.5_arm64-setup.exe#/dl.7z",
       "hash": "REPLACE_WITH_ARM64_SHA256_FROM_SHA256SUMS"
     }
   },

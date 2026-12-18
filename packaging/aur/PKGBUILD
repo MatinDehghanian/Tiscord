@@ -1,5 +1,5 @@
 pkgname=tiscord-bin
-pkgver=0.4.0
+pkgver=0.4.5
 pkgrel=1
 pkgdesc="Self-hosted, post-quantum end-to-end encrypted voice and chat"
 arch=('x86_64' 'aarch64')

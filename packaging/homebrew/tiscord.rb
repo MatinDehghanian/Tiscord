@@ -1,7 +1,7 @@
 cask "tiscord" do
   arch arm: "aarch64", intel: "x64"
 
-  version "0.4.0"
+  version "0.4.5"
   sha256 arm:   "REPLACE_WITH_ARM64_SHA256_FROM_SHA256SUMS",
          intel: "REPLACE_WITH_X64_SHA256_FROM_SHA256SUMS"
 

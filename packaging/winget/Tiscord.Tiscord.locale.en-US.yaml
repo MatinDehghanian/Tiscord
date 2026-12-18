@@ -1,6 +1,6 @@
 # yaml-language-server: $schema=https://aka.ms/winget-manifest.defaultLocale.1.6.0.schema.json
 PackageIdentifier: Tiscord.Tiscord
-PackageVersion: 0.4.0
+PackageVersion: 0.4.5
 PackageLocale: en-US
 Publisher: Tiscord Contributors
 PublisherUrl: https://github.com/MatinDehghanian/Tiscord

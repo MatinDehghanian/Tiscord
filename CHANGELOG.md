@@ -4,6 +4,8 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.5] - 2026-12-18
+
 ### Added
 - **CI & Supply Chain**: Added `test:protocol`, Vitest coverage (`test:coverage`), and UI regression test suites to UI CI, `rustfmt`/`clippy` checks across both Rust workspaces on Linux/macOS/Windows, Dependabot configuration (Cargo, npm, Docker, GitHub Actions), CodeQL + Trivy SARIF + dual-workspace `cargo audit`/`npm audit` security workflow, Windows/Linux ARM64 release targets, and automated `SHA256SUMS` verification.
 - **Desktop**: macOS Dock reopen handling, deep-link invite routing (`tiscord://join`), debounced atomic window geometry persistence with off-screen monitor & title-bar clamping, two-way tray status & unread badge sync, bounded redacted local diagnostics & non-deadlocking panic logging, Win32 `ShellExecuteW` validated system browser opening (no `cmd.exe`), global hotkey startup sync & capability notices, cross-platform idle detection, OS permission settings shortcuts, native spellcheck preservation for text inputs, desktop zoom shortcuts (0.7–2.0), macOS native menus, and MediaSession integration across voice channels and direct calls.
