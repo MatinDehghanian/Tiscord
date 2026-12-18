@@ -82,7 +82,8 @@ class RegionalTests(unittest.TestCase):
         key, payload, sig, _ = self.op()
         with self.assertRaises(peer.InvalidSignature):
             self.store.queue(key, payload+"x", sig, b"")
-        self.store.refresh(dict(self.page), h.now())
+        with patch("time.monotonic", return_value=1000.0):
+            self.store.refresh(dict(self.page), h.now())
         for elapsed, mode in [(119,"recovering"), (120,"connected")]:
             with patch("time.monotonic", return_value=self.store.since+elapsed):
                 self.store.settle()
