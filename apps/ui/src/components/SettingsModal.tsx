@@ -2,7 +2,7 @@ import { Bell, Bot, Camera, Copy, Download, ExternalLink, Gamepad2, Heart, HelpC
 import { useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, uploadGuildAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { readTheme, type ThemeFont } from "../lib/appearance";
 import { nodeManager, useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
@@ -117,8 +117,6 @@ export function SettingsModal({
   onLogout,
   onChangeServer,
   nodeId,
-  guildAvatar,
-  onGuildAvatarChange,
 }: {
   editProfile: boolean;
   open: boolean;
@@ -128,8 +126,6 @@ export function SettingsModal({
   onLogout: () => void;
   onChangeServer: () => void;
   nodeId: string | null;
-  guildAvatar?: { id: string; name: string; key?: string | null };
-  onGuildAvatarChange: (guildId: string, key: string | null) => void;
 }) {
   const s = useSettings();
   const act = useActivity();
@@ -160,12 +156,10 @@ export function SettingsModal({
   const [bioDraft, setBioDraft] = useState(user.bio ?? "");
   const [savingBio, setSavingBio] = useState(false);
   const [cropFile, setCropFile] = useState<File | null>(null);
-  const [cropTarget, setCropTarget] = useState<"avatar" | "banner" | "guild-avatar">("avatar");
-  const [cropGuild, setCropGuild] = useState<{ id: string; nodeId: string } | null>(null);
+  const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
-  const guildFileRef = useRef<HTMLInputElement>(null);
   const { inputs, outputs } = useDevices(open && tab === "voice");
 
   useEffect(() => {
@@ -273,11 +267,10 @@ export function SettingsModal({
     }
   }
 
-  function handleMediaPick(target: "avatar" | "banner" | "guild-avatar", file: File | undefined | null) {
+  function handleMediaPick(target: "avatar" | "banner", file: File | undefined | null) {
     if (!file) return;
     if (avatarFileRef.current) avatarFileRef.current.value = "";
     if (bannerFileRef.current) bannerFileRef.current.value = "";
-    if (guildFileRef.current) guildFileRef.current.value = "";
     if (!file.type.startsWith("image/")) {
       toast("Please select an image file", "error");
       return;
@@ -287,19 +280,13 @@ export function SettingsModal({
       return;
     }
     setCropTarget(target);
-    setCropGuild(target === "guild-avatar" && guildAvatar && nodeId ? { id: guildAvatar.id, nodeId } : null);
     setCropFile(file);
   }
 
   async function uploadCroppedMedia(cropped: File) {
     setUploadingMedia(true);
     try {
-      if (cropTarget === "guild-avatar" && cropGuild) {
-        const res = await uploadGuildAvatar(cropGuild.id, cropped, cropGuild.nodeId);
-        onGuildAvatarChange(cropGuild.id, res.guild_avatar_key);
-        setCropFile(null);
-        toast("Server avatar updated");
-      } else if (cropTarget === "banner") {
+      if (cropTarget === "banner") {
         const res = await uploadUserBanner(cropped);
         onUserUpdate({ banner_updated_at: res.banner_updated_at });
         setCropFile(null);
@@ -323,20 +310,6 @@ export function SettingsModal({
       await api("/me/avatar", "DELETE");
       onUserUpdate({ avatar_updated_at: null });
       toast("Avatar removed");
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setUploadingMedia(false);
-    }
-  }
-
-  async function removeGuildAvatar() {
-    if (!guildAvatar || !nodeId) return;
-    setUploadingMedia(true);
-    try {
-      await nodeApi(nodeId, `/guilds/${encodeURIComponent(guildAvatar.id)}/me/avatar`, "DELETE");
-      onGuildAvatarChange(guildAvatar.id, null);
-      toast("Server avatar removed");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -455,7 +428,7 @@ export function SettingsModal({
                   </div>
                 </div>
                 <div className="profile-card">
-                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={56} />
+                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} guildAvatarKey={null} size={56} />
                   <div>
                     <h4>{user.username}</h4>
                     <small>{user.status_text || `Connected to ${getServer().replace(/^https?:\/\//, "")}`}</small>
@@ -492,18 +465,6 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {guildAvatar && <SettingRow title="Server avatar" hint={`Only shown in ${guildAvatar.name}.`}>
-                <div className="settings-inline">
-                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at}
-                    nodeId={nodeId ?? undefined} guildAvatarKey={guildAvatar.key ?? null} size={44} />
-                  <input ref={guildFileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
-                    onChange={e => handleMediaPick("guild-avatar", e.target.files?.[0])} />
-                  <Button size="sm" variant="secondary" disabled={uploadingMedia} onClick={() => guildFileRef.current?.click()}>
-                    {guildAvatar.key ? "Change avatar" : "Set server avatar"}
-                  </Button>
-                  {guildAvatar.key && <Button size="sm" variant="ghost" disabled={uploadingMedia} onClick={() => void removeGuildAvatar()}>Remove</Button>}
-                </div>
-              </SettingRow>}
               <SettingRow title="Custom status" hint="Shown to your friends and server members (up to 100 characters).">
                 <form className="status-form" onSubmit={(e) => { e.preventDefault(); void saveStatus(statusDraft); }}>
                   <Input
@@ -1069,7 +1030,7 @@ export function SettingsModal({
         busy={uploadingMedia}
         aspect={cropTarget === "banner" ? 16 / 9 : 1}
         shape={cropTarget === "banner" ? "rect" : "circle"}
-        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : cropTarget === "guild-avatar" ? "Adjust & Crop Server Avatar" : "Adjust & Crop Avatar"}
+        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : "Adjust & Crop Avatar"}
         saveLabel={cropTarget === "banner" ? "Save Banner" : "Save Avatar"}
         onClose={() => setCropFile(null)}
         onApply={uploadCroppedMedia}

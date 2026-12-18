@@ -3957,10 +3957,7 @@ export function Shell({
       />
       <SettingsModal editProfile={dialog === "editProfile"} open={dialog === "settings" || dialog === "editProfile"}
         onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout}
-        onChangeServer={onChangeServer} nodeId={activeNodeId}
-        guildAvatar={section === "guild" && guild && loadedGuild === guild.id && myMember
-          ? { id: guild.id, name: guild.name, key: myMember.guild_avatar_key } : undefined}
-        onGuildAvatarChange={(id, key) => applyGuildAvatar(id, user.id, key)} />
+        onChangeServer={onChangeServer} nodeId={activeNodeId} />
       <ServerSettingsModal
         open={editableGuild && !!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}

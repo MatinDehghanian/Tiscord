@@ -240,7 +240,7 @@ export async function uploadGuildSticker(guildId: string, name: string, descript
 }
 
 export function gameIconUrl(gameId: string): string {
-  return `${getServer()}/api/games/${encodeURIComponent(gameId)}/icon`;
+  return `${getServer()}/api/games/${encodeURIComponent(gameId)}/icon?v=2`;
 }
 
 export function emojiUrl(emojiId: string): string {
