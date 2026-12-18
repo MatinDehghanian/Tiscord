@@ -1,7 +1,7 @@
 {
   "name": "tiscord-ui",
   "private": true,
-  "version": "0.4.6-dev.1",
+  "version": "0.4.6",
   "type": "module",
   "scripts": {
     "dev": "vite",

@@ -4,6 +4,11 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.6] - 2026-12-18
+
+### Added
+- **Camera Background Effects**: Blur and Virtual backgrounds now use ML person segmentation (MediaPipe Tasks Vision `ImageSegmenter` with the Selfie Segmenter model, GPU with CPU fallback) so only the background is blurred/replaced while the user stays sharp, with temporally smoothed, feathered mask edges. The WASM runtime and model are bundled same-origin (offline-capable and compatible with the desktop CSP) and lazy-loaded only when an effect is enabled; the previous oval vignette remains as a fallback while the model loads or when ML is unavailable. Applies identically in Settings preview and live calls.
+
 ## [0.4.5] - 2026-12-18
 
 ### Added
