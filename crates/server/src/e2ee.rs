@@ -445,9 +445,10 @@ pub async fn request_admission(
     .await?;
 
     if created.rows_affected() != 0 && actual_status == "pending" {
-        broadcast_guild_event(
+        crate::roles::broadcast_roster_viewers(
             &s,
             &guild_id,
+            Some(&me),
             "e2ee.admission_requested",
             &json!({
                 "guild_id": guild_id,
@@ -582,9 +583,17 @@ pub async fn decide_admission(
         return Err(ApiError::NotFound);
     }
 
-    broadcast_guild_event(
+    let req_user: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM e2ee_admission_requests WHERE guild_id = ? AND device_id = ?",
+    )
+    .bind(&guild_id)
+    .bind(&device_id)
+    .fetch_optional(&s.db)
+    .await?;
+    crate::roles::broadcast_roster_viewers(
         &s,
         &guild_id,
+        req_user.as_deref(),
         "e2ee.admission_updated",
         &json!({
             "guild_id": guild_id,

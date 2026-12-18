@@ -155,7 +155,9 @@ pub fn base32_encode(data: &[u8]) -> String {
 
 pub fn otpauth_uri(issuer: &str, account: &str, secret_base32: &str) -> String {
     let enc = |s: &str| {
-        url::form_urlencoded::byte_serialize(s.as_bytes()).collect::<String>()
+        url::form_urlencoded::byte_serialize(s.as_bytes())
+            .collect::<String>()
+            .replace('+', "%20")
     };
     format!(
         "otpauth://totp/{}:{}?secret={}&issuer={}&algorithm=SHA1&digits=6&period=30",

@@ -170,13 +170,18 @@ def activate(root, state):
         (root / (DB + suffix)).unlink(missing_ok=True)
     (stage / DB).replace(root / DB)
     uploads = root / "uploads"
+    old_uploads = None
     if uploads.exists():
-        shutil.rmtree(uploads)
+        old_uploads = root / f".uploads-old-{uuid.uuid4()}"
+        uploads.rename(old_uploads)
     (stage / "uploads").rename(uploads)
-    stage.rmdir()
     flush(root)
     save(root, mode="active", epoch=state["epoch"] + 1, identity=state["identity"],
          partner=state["partner"], host=state["host"], watermark=state["watermark"])
+    if old_uploads and old_uploads.exists():
+        shutil.rmtree(old_uploads)
+    if stage.exists():
+        shutil.rmtree(stage)
 
 
 def docker(*args):
@@ -214,7 +219,7 @@ def exclusive(lock):
 def wait_ready(container, expected):
     bind = docker("inspect", "-f", "{{json .Config.Env}}", container)
     env = dict(item.split("=", 1) for item in json.loads(bind))
-    port = int(env["TISCORD_BIND"].rsplit(":", 1)[1])
+    port = int(env.get("TISCORD_BIND", "0.0.0.0:8080").rsplit(":", 1)[1])
     local = urllib.request.build_opener(urllib.request.ProxyHandler({}))
     for _ in range(60):
         try:
@@ -229,6 +234,7 @@ def wait_ready(container, expected):
 
 
 def agent(container, action, promote):
+    check(re.fullmatch(r"[a-zA-Z0-9_][a-zA-Z0-9_.-]*", container), "Invalid container")
     root, image, authority, running = container_info(container)
     with (root / ".operation.lock").open("a") as op, (root / ".writer.lock").open("a") as lease:
         exclusive(op)

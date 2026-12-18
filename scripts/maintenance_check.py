@@ -39,7 +39,9 @@ def main(phase, source, target, component, revision):
         conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
         try:
             conn.request("GET", "/api/node/info")
-            meta = json.loads(conn.getresponse().read(65536))
+            resp = conn.getresponse()
+            require(resp.status == 200)
+            meta = json.loads(resp.read(65536))
             require(identity == [meta["community_id"], meta["node_id"]])
         finally:
             conn.close()

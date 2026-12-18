@@ -2,7 +2,7 @@ import { Room, RoomEvent, Track, type Participant, type RemoteParticipant } from
 import { notifyDesktop, playStreamSound } from "./sound";
 import { NativeScreen } from "./nativeScreen";
 import {
-  AVC, ephemeral, frameCipher, RelayLeg, screenDecoder, ScreenEncoder, videoConfig,
+  ephemeral, frameCipher, isAvc, RelayLeg, screenDecoder, ScreenEncoder, videoConfig,
   type Codec, type ScreenRoute,
 } from "./rustdesk";
 
@@ -29,7 +29,7 @@ type Live = { id: string; codec: Codec };
 type Signal = { type: "hello" } | ({ type: "live"; existing?: boolean } & Live) |
   { type: "end"; id: string } | { type: "leave"; id: string; pair: string } |
   { type: "watch" | "offer"; id: string; pair: string; pub: string };
-type Capture = { video: MediaStreamTrack; audio?: MediaStreamTrack; stop: () => void };
+type Capture = { video: MediaStreamTrack; audio?: MediaStreamTrack; width?: number; height?: number; stop: () => void };
 type Host = Live & { encoder: ScreenEncoder; capture: Capture };
 type Selection = Live & {
   peer: string;
@@ -48,6 +48,7 @@ export class Streams {
   private host?: Host;
   private waiting?: { peer: string; timer: number };
   private pending?: { stop?: () => void };
+  private watchCooldown = new Map<string, number>();
   private ready = false;
 
   constructor(private room: Room, private refresh: () => void, private deafened: () => boolean,
@@ -176,8 +177,12 @@ export class Streams {
       capture.video.addEventListener("ended", () => {
         if (this.host?.id === id || this.pending === pending) void this.stopShare();
       }, { once: true });
-      const { codec, config } = await videoConfig(capture.video, opts.fps,
-        { "720p": 2_500_000, "1080p": 5_000_000, source: 8_000_000 }[opts.resolution]);
+      const { codec, config } = await videoConfig(
+        capture.video,
+        opts.fps,
+        { "720p": 2_500_000, "1080p": 5_000_000, source: 8_000_000 }[opts.resolution],
+        { width: capture.width, height: capture.height },
+      );
       if (this.pending !== pending) return;
       if (capture.audio) {
         await lp.publishTrack(capture.audio, { source: Track.Source.ScreenShareAudio, name: id });
@@ -277,7 +282,7 @@ export class Streams {
     if (msg.type === "hello") return this.announce(true, who);
     if (typeof msg.id !== "string" || msg.id.length !== 36) return;
     if (msg.type === "live") {
-      if (peer.permissions?.canPublish === false || (msg.codec !== AVC && msg.codec !== "vp8") ||
+      if (peer.permissions?.canPublish === false || (!isAvc(msg.codec) && msg.codec !== "vp8") ||
           this.live.get(who)?.id === msg.id) return;
       if (this.selected?.peer === who) this.clearSelection();
       this.live.set(who, { id: msg.id, codec: msg.codec });
@@ -305,6 +310,10 @@ export class Streams {
         void this.send({ type: "offer", id: msg.id, pair: msg.pair, pub: existing.publicKey }, who).catch(() => {});
         return;
       }
+      const nowMs = Date.now();
+      const lastWatch = this.watchCooldown.get(who) ?? 0;
+      if (nowMs - lastWatch < 1000) return;
+      this.watchCooldown.set(who, nowMs);
       const { pub, secret } = ephemeral();
       const cipher = frameCipher(secret, msg.pub, msg.id, msg.pair, this.epoch(lp.identity));
       secret.fill(0);
@@ -312,7 +321,6 @@ export class Streams {
       const fail = () => {
         if (host.encoder.viewers.get(who)?.pair !== msg.pair) return;
         host.encoder.remove(who);
-        if (this.host === host) route.report("RustDesk relay disconnected.");
       };
       host.encoder.viewers.set(who, new RelayLeg(route, lp.sid, who, msg.pair, cipher, fail, pub));
       void this.send({ type: "offer", id: msg.id, pair: msg.pair, pub }, who).catch(fail);

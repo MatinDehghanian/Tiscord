@@ -483,22 +483,57 @@ async fn post_thread_message_inner(
     } else {
         crate::parser::ResolvedGuildMentions::default()
     };
-    broadcast_channel_viewers(
-        s,
-        &guild_id,
-        &channel_id,
-        "thread.message",
-        &json!({
-            "guild_id": guild_id,
-            "channel_id": channel_id,
-            "parent_message_id": parent_message_id,
-            "message_count": count,
-            "mentioned_user_ids": mentions.mentioned_user_ids,
-            "mentions_everyone": mentions.mentions_everyone,
-            "message": out,
-        }),
-    )
-    .await;
+    let hidden: bool = sqlx::query_scalar("SELECT hide_members FROM guilds WHERE id = ?")
+        .bind(&guild_id)
+        .fetch_optional(&s.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !hidden {
+        broadcast_channel_viewers(
+            s,
+            &guild_id,
+            &channel_id,
+            "thread.message",
+            &json!({
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "parent_message_id": parent_message_id,
+                "message_count": count,
+                "mentioned_user_ids": mentions.mentioned_user_ids,
+                "mentions_everyone": mentions.mentions_everyone,
+                "message": out,
+            }),
+        )
+        .await;
+    } else {
+        let viewers = crate::roles::connected_channel_viewers(s, &guild_id, &channel_id).await;
+        for (uid, can_manage) in viewers {
+            let scoped_mentions: Vec<&str> = if can_manage {
+                mentions.mentioned_user_ids.iter().map(String::as_str).collect()
+            } else if mentions.mentioned_user_ids.iter().any(|m| m == &uid) {
+                vec![uid.as_str()]
+            } else {
+                Vec::new()
+            };
+            s.hub
+                .send(
+                    &uid,
+                    "thread.message",
+                    &json!({
+                        "guild_id": guild_id,
+                        "channel_id": channel_id,
+                        "parent_message_id": parent_message_id,
+                        "message_count": count,
+                        "mentioned_user_ids": scoped_mentions,
+                        "mentions_everyone": mentions.mentions_everyone,
+                        "message": out,
+                    }),
+                )
+                .await;
+        }
+    }
     s.push.channel(&guild_id, &channel_id, me, &parent_message_id, mentions);
     Ok(out)
 }
@@ -568,7 +603,7 @@ pub async fn upload_emoji(
     require_manage_expressions(&s, &guild, &me).await?;
     let mut name: Option<String> = None;
     let mut data: Option<Vec<u8>> = None;
-    while let Some(field) = mp.next_field().await.map_err(|e| ApiError::BadRequest(Box::leak(e.to_string().into_boxed_str())))? {
+    while let Some(field) = mp.next_field().await.map_err(|_| ApiError::BadRequest("invalid multipart body"))? {
         match field.name() {
             Some("name") => {
                 name = Some(field.text().await.map_err(|_| ApiError::BadRequest("invalid name"))?);
@@ -876,7 +911,6 @@ pub async fn play_sound(
     Path(guild): Path<String>,
     Json(b): Json<PlaySoundBody>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_USE_SOUNDBOARD, "missing Use Soundboard permission").await?;
     check_not_timed_out(&s, &guild, &me).await?;
 
     let vs = s
@@ -885,6 +919,15 @@ pub async fn play_sound(
         .await
         .filter(|v| v.guild_id == guild)
         .ok_or(ApiError::BadRequest("join a voice channel in this server to play soundboard clips"))?;
+    require_channel_perm(
+        &s,
+        &guild,
+        &vs.channel_id,
+        &me,
+        PERM_USE_SOUNDBOARD | PERM_VOICE_SPEAK,
+        "missing Use Soundboard permission in this channel",
+    )
+    .await?;
     if vs.server_muted || vs.server_deafened {
         return Err(ApiError::Forbidden("cannot play soundboard while server muted or deafened"));
     }
@@ -951,18 +994,20 @@ pub async fn poke_user(
     if !friends {
         let mut allowed = false;
         if let Some(ref gid) = b.guild_id {
-            let target_in: Option<(i64,)> =
-                sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
-                    .bind(gid)
-                    .bind(&target)
-                    .fetch_optional(&s.db)
-                    .await?;
-            if target_in.is_some()
-                && let Some(perms) = effective_permissions(&s, gid, &me).await?
-                && has_perm(perms, PERM_POKE_MEMBERS)
-            {
-                check_not_timed_out(&s, gid, &me).await?;
-                allowed = true;
+            if crate::api::can_list_members(&s, gid, &me).await.unwrap_or(false) {
+                let target_in: Option<(i64,)> =
+                    sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
+                        .bind(gid)
+                        .bind(&target)
+                        .fetch_optional(&s.db)
+                        .await?;
+                if target_in.is_some()
+                    && let Some(perms) = effective_permissions(&s, gid, &me).await?
+                    && has_perm(perms, PERM_POKE_MEMBERS)
+                {
+                    check_not_timed_out(&s, gid, &me).await?;
+                    allowed = true;
+                }
             }
         } else {
             let shared: Vec<(String,)> = sqlx::query_as(
@@ -975,8 +1020,10 @@ pub async fn poke_user(
             .fetch_all(&s.db)
             .await?;
             for (gid,) in shared {
-                if let Some(perms) = effective_permissions(&s, &gid, &me).await?
+                if crate::api::can_list_members(&s, &gid, &me).await.unwrap_or(false)
+                    && let Some(perms) = effective_permissions(&s, &gid, &me).await?
                     && has_perm(perms, PERM_POKE_MEMBERS)
+                    && check_not_timed_out(&s, &gid, &me).await.is_ok()
                 {
                     allowed = true;
                     break;
@@ -1053,10 +1100,21 @@ pub async fn whisper_start(
         return Err(ApiError::Forbidden("cannot whisper while server muted or deafened"));
     }
 
+    if b.target_user_ids.len() > 64 || b.target_channel_ids.len() > 64 {
+        return Err(ApiError::BadRequest("too many whisper targets (max 64)"));
+    }
+
     // Collect deduplicated recipient user IDs inside this guild.
     let mut recipients: HashSet<String> = HashSet::new();
-    for uid in b.target_user_ids {
-        if uid != me {
+    if !b.target_user_ids.is_empty() {
+        let can_list = crate::api::can_list_members(&s, &guild, &me).await?;
+        for uid in b.target_user_ids {
+            if uid == me {
+                continue;
+            }
+            if !can_list && !crate::dm::are_friends(&s, &me, &uid).await? {
+                continue;
+            }
             let ok: Option<(i64,)> =
                 sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
                     .bind(&guild)
@@ -1069,9 +1127,26 @@ pub async fn whisper_start(
         }
     }
     if !b.target_channel_ids.is_empty() {
-        let ch_set: HashSet<String> = b.target_channel_ids.into_iter().collect();
+        let mut allowed_channels: HashSet<String> = HashSet::new();
+        for cid in b.target_channel_ids {
+            let is_voice: Option<(String,)> =
+                sqlx::query_as("SELECT kind FROM channels WHERE id = ? AND guild_id = ?")
+                    .bind(&cid)
+                    .bind(&guild)
+                    .fetch_optional(&s.db)
+                    .await?;
+            if is_voice.as_ref().map(|(k,)| k.as_str()) != Some("voice") {
+                continue;
+            }
+            if crate::roles::effective_channel_permissions(&s, &guild, &cid, &me)
+                .await?
+                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL | PERM_VOICE_SPEAK))
+            {
+                allowed_channels.insert(cid);
+            }
+        }
         for vs in s.hub.voice_in_guild(&guild).await {
-            if vs.user_id != me && ch_set.contains(&vs.channel_id) && !vs.server_deafened && !vs.self_deafened {
+            if vs.user_id != me && allowed_channels.contains(&vs.channel_id) && !vs.server_deafened && !vs.self_deafened {
                 recipients.insert(vs.user_id);
             }
         }
@@ -1173,6 +1248,9 @@ pub async fn move_self_afk(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    if effective_permissions(&s, &guild, &me).await?.is_none() {
+        return Err(ApiError::Forbidden("not a member"));
+    }
     let row: Option<(Option<String>,)> = sqlx::query_as("SELECT afk_channel_id FROM guilds WHERE id = ?")
         .bind(&guild)
         .fetch_optional(&s.db)
@@ -1190,6 +1268,12 @@ pub async fn move_self_afk(
         return Ok(Json(json!({ "moved": false })));
     };
     if kind != "voice" {
+        return Ok(Json(json!({ "moved": false })));
+    }
+    if !crate::roles::effective_channel_permissions(&s, &guild, &afk_cid, &me)
+        .await?
+        .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL | crate::roles::PERM_VOICE_CONNECT))
+    {
         return Ok(Json(json!({ "moved": false })));
     }
     s.hub

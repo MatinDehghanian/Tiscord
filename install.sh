@@ -193,7 +193,11 @@ PY
       return 0
     fi
   elif [ ! -s /etc/docker/daemon.json ]; then
-    printf '{\n  "registry-mirrors": ["%s"]\n}\n' "$DOCKER_MIRROR" > /etc/docker/daemon.json
+    if have python3; then
+      python3 -c 'import json, sys; print(json.dumps({"registry-mirrors": [sys.argv[1]]}, indent=2))' "$DOCKER_MIRROR" > /etc/docker/daemon.json
+    else
+      printf '{\n  "registry-mirrors": ["%s"]\n}\n' "${DOCKER_MIRROR//\"/}" > /etc/docker/daemon.json
+    fi
   fi
   if have systemctl; then systemctl restart docker 2>/dev/null || true; fi
   ok "Mirror configured"
@@ -206,9 +210,14 @@ install_docker() {
   else
     if ! have docker; then
       info "Trying the official Docker install script (get.docker.com)…"
-      if curl -fsSL --max-time 60 https://get.docker.com -o /tmp/get-docker.sh && sh /tmp/get-docker.sh >/tmp/get-docker.log 2>&1; then
+      local tmp_dir
+      tmp_dir="$(mktemp -d)"
+      chmod 700 "$tmp_dir"
+      if curl -fsSL --max-time 60 https://get.docker.com -o "$tmp_dir/get-docker.sh" && sh "$tmp_dir/get-docker.sh" >"$tmp_dir/get-docker.log" 2>&1; then
+        rm -rf "$tmp_dir"
         ok "Docker installed from download.docker.com"
       else
+        rm -rf "$tmp_dir"
         warn "Official Docker repo unreachable (common on restricted networks). Falling back to distro packages…"
         case "$PKG" in
           apt)    apt-get update -qq >/dev/null
@@ -278,6 +287,22 @@ public_ip() {
 resolve_ip() { (getent ahostsv4 "$1" 2>/dev/null || true) | awk 'NR==1 {print $1}'; }
 
 env_get() { grep -E "^$1=" "$DEPLOY/.env" 2>/dev/null | tail -n1 | cut -d= -f2- || true; }
+
+env_set() {
+  local key="$1" val="$2" file="$DEPLOY/.env" tmp
+  tmp="$(mktemp "$DEPLOY/.env.XXXXXX")"
+  chmod 600 "$tmp"
+  if TISCORD_ENV_KEY="$key" TISCORD_ENV_VAL="$val" awk '
+    BEGIN { k = ENVIRON["TISCORD_ENV_KEY"]; v = ENVIRON["TISCORD_ENV_VAL"]; found = 0 }
+    index($0, k "=") == 1 { print k "=" v; found = 1; next }
+    { print }
+    END { if (!found) print k "=" v }
+  ' "$file" > "$tmp" && mv -f "$tmp" "$file"; then
+    return 0
+  fi
+  rm -f "$tmp"
+  return 1
+}
 
 describe_role() {
   case "$1" in
@@ -358,7 +383,9 @@ select_role() {
       export COMPOSE_FILE="docker-compose.$TISCORD_ROLE.yml" COMPOSE_PROJECT_NAME="tiscord-$TISCORD_ROLE"
       ;;
     *)
-      [ "$(env_get COMPOSE_FILE)" != docker-compose.edge.yml ] || die "Edge Compose file in deploy/.env. Check the deployment role."
+      local cf; cf="$(env_get COMPOSE_FILE)"
+      [[ "$cf" != docker-compose.edge.yml && "$cf" != docker-compose.hybrid.yml ]] ||
+        die "Edge/Hybrid Compose file in deploy/.env. Check the deployment role."
       ;;
   esac
 }
@@ -395,6 +422,7 @@ choose_tls_listener() {
 
 configure_edge() {
   if [ -f "$DEPLOY/.env" ]; then
+    chmod 600 "$DEPLOY/.env"
     ok "Keeping existing LiveKit credentials and endpoints"
     return
   fi
@@ -444,11 +472,7 @@ configure_images() {
     fi
     printf -v "$key" '%s' "$image"
     if [ "$FRESH" = 0 ] && [ "$saved" != "$image" ]; then
-      if grep -q "^$key=" "$DEPLOY/.env"; then
-        sed -i "s|^$key=.*|$key=$image|" "$DEPLOY/.env"
-      else
-        printf '\n%s=%s\n' "$key" "$image" >> "$DEPLOY/.env"
-      fi
+      env_set "$key" "$image"
       ok "$key set to $image"
     fi
   done
@@ -475,6 +499,7 @@ configure() {
     return
   fi
   if [ -f "$DEPLOY/.env" ] && grep -q '^LIVEKIT_API_KEY=' "$DEPLOY/.env"; then
+    chmod 600 "$DEPLOY/.env"
     ok "Existing configuration found ($DEPLOY/.env) — keeping it"
     TISCORD_MODE="$(env_get TISCORD_MODE)"; TISCORD_MODE="${TISCORD_MODE:-tls}"
     TISCORD_DOMAIN="$(env_get TISCORD_DOMAIN)"
@@ -487,20 +512,12 @@ configure() {
     local saved_port
     saved_port="$(env_get TISCORD_PORT)"
     configure_port "$saved_port"
-    if grep -q '^TISCORD_ROLE=' "$DEPLOY/.env"; then
-      sed -i "s/^TISCORD_ROLE=.*/TISCORD_ROLE=$TISCORD_ROLE/" "$DEPLOY/.env"
-    else
-      printf '\nTISCORD_ROLE=%s\n' "$TISCORD_ROLE" >> "$DEPLOY/.env"
-    fi
+    env_set TISCORD_ROLE "$TISCORD_ROLE"
     if [ "$TISCORD_PORT" != "$saved_port" ]; then
-      if grep -q '^TISCORD_PORT=' "$DEPLOY/.env"; then
-        sed -i "s/^TISCORD_PORT=.*/TISCORD_PORT=${TISCORD_PORT}/" "$DEPLOY/.env"
-      else
-        printf '\nTISCORD_PORT=%s\n' "$TISCORD_PORT" >> "$DEPLOY/.env"
-      fi
+      env_set TISCORD_PORT "$TISCORD_PORT"
       if [ "$TISCORD_MODE" = http ] && [ -n "$PUBLIC_IP" ] &&
         [ "$(env_get TISCORD_PUBLIC_URL)" = "http://${PUBLIC_IP}:${saved_port:-8080}" ]; then
-        sed -i "s|^TISCORD_PUBLIC_URL=.*|TISCORD_PUBLIC_URL=http://${PUBLIC_IP}:${TISCORD_PORT}|" "$DEPLOY/.env"
+        env_set TISCORD_PUBLIC_URL "http://${PUBLIC_IP}:${TISCORD_PORT}"
       fi
     fi
     return 0
@@ -698,7 +715,7 @@ check_ports() {
       warn "Port $p is already used by '$owner'. Caddy needs TCP 80 and $(tls_port). For a shared host, use a free TLS port on both DNS names."
       warn "Keeping '$owner'. Disabling bundled Caddy. Proxy $LIVEKIT_DOMAIN to 127.0.0.1:7880."
       if [[ "$TISCORD_ROLE" != edge && "$TISCORD_ROLE" != hybrid ]]; then warn "Proxy $TISCORD_DOMAIN to 127.0.0.1:${TISCORD_PORT}."; fi
-      sed -i 's/^COMPOSE_PROFILES=.*/COMPOSE_PROFILES=/' "$DEPLOY/.env"
+      env_set COMPOSE_PROFILES ""
       EXTERNAL_PROXY=1
       return 0
     fi
@@ -738,10 +755,17 @@ if [ "\${1:-}" = replica ]; then
   exec python3 "\$DIR/scripts/replica.py" agent "\$(docker compose ps -aq tiscord)" status
 fi
 if [ "\$ROLE" = replica ]; then
-  case "\${1:-}" in
-    status|node|logs|stop) ;;
-    *) echo "Use tiscord replica for writer status. Use replica.py handoff to switch hosts." >&2; exit 1 ;;
-  esac
+  cid="\$(docker compose ps -aq tiscord 2>/dev/null || true)"
+  active_mode=""
+  if [ -n "\$cid" ]; then
+    active_mode="\$(python3 "\$DIR/scripts/replica.py" agent "\$cid" status 2>/dev/null | sed -n 's/.*"mode":[[:space:]]*"\\([^"]*\\)".*/\\1/p' || true)"
+  fi
+  if [ "\$active_mode" != active ]; then
+    case "\${1:-}" in
+      status|node|logs|stop) ;;
+      *) echo "Use tiscord replica for writer status. Use replica.py handoff to switch hosts." >&2; exit 1 ;;
+    esac
+  fi
 fi
 if [ "\${1:-}" = peer ]; then
   shift
@@ -798,6 +822,7 @@ case "\${1:-help}" in
   stop)     docker compose stop ;;
   start)    docker compose up -d ;;
   update)   branch="\$(git -C "\$DIR" rev-parse --abbrev-ref HEAD)"
+            if [ "\$branch" = HEAD ] || [ -z "\$branch" ]; then branch="\${TISCORD_BRANCH:-main}"; fi
             installer="\$(mktemp)"
             trap 'rm -f "\$installer"' EXIT
             curl -fsSL "https://raw.githubusercontent.com/MatinDehghanian/Tiscord/\$branch/install.sh" > "\$installer"
@@ -806,10 +831,17 @@ case "\${1:-help}" in
               exit 1
             fi
             TISCORD_DIR="\$DIR" TISCORD_BRANCH="\$branch" TISCORD_UPDATE="\${2:-all}" TISCORD_YES=1 bash "\$installer" ;;
-  backup)   out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
+  backup)   umask 077
+            out="\$DIR/backup-\$(date +%Y%m%d-%H%M%S).tar.gz"
+            cid="\$(docker compose ps -aq tiscord)"
+            vol="\$(docker inspect --format '{{range .Mounts}}{{if eq .Destination "/data"}}{{.Name}}{{end}}{{end}}' "\$cid" 2>/dev/null || true)"
+            vol="\${vol:-deploy_tiscord-data}"
+            trap 'docker compose start tiscord >/dev/null 2>&1 || true' EXIT
             docker compose stop tiscord
-            docker run --rm -v deploy_tiscord-data:/data -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
+            docker run --rm -v "\${vol}:/data:ro" -v "\$DIR:/out" alpine tar czf "/out/\$(basename "\$out")" -C /data .
+            chmod 600 "\$out"
             docker compose start tiscord
+            trap - EXIT
             echo "Backup written to \$out" ;;
   info)     grep -E '^(TISCORD_DOMAIN|LIVEKIT_DOMAIN|TISCORD_PUBLIC_URL|TISCORD_ADMIN_USER|TISCORD_ADMIN_PASS)=' .env ;;
   uninstall) read -r -p "Delete Tiscord, its database and uploads permanently? Type 'yes': " a </dev/tty
@@ -920,7 +952,7 @@ start_stack() {
     local attempt
     for ((attempt = 1; attempt <= 30; attempt++)); do
       if docker compose ps --status running --services | grep -Fxq livekit &&
-          curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:7880/ 2>/dev/null; then
+          curl --noproxy '*' -fsS -o /dev/null --max-time 3 http://127.0.0.1:7880/ 2>/dev/null; then
         if [ "$TISCORD_ROLE" = hybrid ] && ! curl --noproxy '*' -fsS --max-time 3 -H "Host: $LIVEKIT_DOMAIN" http://127.0.0.1:8791/hybrid/status >/dev/null; then
           sleep 2
           continue
@@ -965,7 +997,7 @@ wait_for_server() {
   info "Waiting for the server to come up…"
   local attempt
   for ((attempt = 1; attempt <= 90; attempt++)); do
-    if curl -fsS -o /dev/null --max-time 3 "http://127.0.0.1:${TISCORD_PORT}/api/node/info" 2>/dev/null; then
+    if curl --noproxy '*' -fsS -o /dev/null --max-time 3 "http://127.0.0.1:${TISCORD_PORT}/api/node/info" 2>/dev/null; then
       break
     fi
     sleep 2

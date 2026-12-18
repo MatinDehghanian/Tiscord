@@ -42,8 +42,8 @@ def settings(directory, primary, media, phase):
             require(key not in env, "duplicate deployment setting")
             env[key] = value
     role = env.get("TISCORD_ROLE")
-    require(role in ("edge", "primary", "standalone"), "unknown deployment role")
-    edge = role == "edge"
+    require(role in ("edge", "hybrid", "primary", "standalone"), "unknown deployment role")
+    edge = role in ("edge", "hybrid")
     require(not edge or phase == "paired", "baseline and rollback apply to the API host only")
     origin = env.get("TISCORD_PRIMARY_URL" if edge else "TISCORD_PUBLIC_URL")
     require(origin == "https://" + primary, "primary origin mismatch")
@@ -54,7 +54,7 @@ def settings(directory, primary, media, phase):
     require(key and secret and len(secret) >= 32, "missing or short LiveKit credentials")
     if edge:
         require(env.get("LIVEKIT_DOMAIN") == media and
-                env.get("COMPOSE_FILE") == "docker-compose.edge.yml", "edge configuration mismatch")
+                env.get("COMPOSE_FILE") == f"docker-compose.{role}.yml", "edge configuration mismatch")
         lines = (directory / "livekit.generated.yaml").read_text().splitlines()
         require(f"    - {origin}/api/livekit/webhook" in lines and
                 f"  api_key: {key}" in lines and f"  {key}: {secret}" in lines,
@@ -70,7 +70,7 @@ def images(directory, role):
                               check=True, timeout=20).stdout.strip()
 
     services = set(docker("compose", "ps", "--status", "running", "--services").splitlines())
-    required = {"livekit"} if role == "edge" else {"livekit", "tiscord"}
+    required = {"livekit"} if role == "edge" else ({"livekit", "regional"} if role == "hybrid" else {"livekit", "tiscord"})
     require(required <= services <= required | {"caddy"}, "unexpected running Compose services")
     for service in sorted(services):
         container = docker("compose", "ps", "-q", service)

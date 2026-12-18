@@ -119,7 +119,7 @@ pub async fn init_instance_settings(pool: &SqlitePool) -> Result<(), sqlx::Error
         let hint = owner_hint.trim();
         if !hint.is_empty() {
             let found: Option<(String,)> = sqlx::query_as(
-                "SELECT id FROM users WHERE id = ? OR lower(username) = lower(?) LIMIT 1",
+                "SELECT id FROM users WHERE is_bot = 0 AND (id = ? OR lower(username) = lower(?)) LIMIT 1",
             )
             .bind(hint)
             .bind(hint)
@@ -179,7 +179,7 @@ pub async fn init_instance_settings(pool: &SqlitePool) -> Result<(), sqlx::Error
 
     if inst_owner.is_none() {
         let first_user: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM users ORDER BY created_at ASC, rowid ASC LIMIT 1")
+            sqlx::query_as("SELECT id FROM users WHERE is_bot = 0 ORDER BY created_at ASC, rowid ASC LIMIT 1")
                 .fetch_optional(pool)
                 .await?;
         if let Some((uid,)) = first_user {
@@ -350,6 +350,76 @@ pub async fn require_can_create_server(s: &AppState, user_id: &str) -> ApiResult
     ))
 }
 
+/// Atomic quota re-check executed inside a `BEGIN IMMEDIATE` transaction to prevent concurrent TOCTOU races.
+pub async fn require_can_create_server_conn(conn: &mut sqlx::SqliteConnection, user_id: &str) -> ApiResult<()> {
+    let cfg = read_settings(&mut *conn).await?;
+    if cfg.instance_owner_id.as_deref() == Some(user_id) {
+        return Ok(());
+    }
+    let owned: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM guilds WHERE owner_id = ?")
+        .bind(user_id)
+        .fetch_one(&mut *conn)
+        .await?;
+    let Some(ref pgid) = cfg.primary_guild_id else {
+        let total: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM guilds")
+            .fetch_one(&mut *conn)
+            .await?;
+        return if total == 0 {
+            Ok(())
+        } else {
+            Err(ApiError::Forbidden(
+                "you have reached the maximum number of servers allowed by your role in the main server",
+            ))
+        };
+    };
+    let member: Option<(String,)> =
+        sqlx::query_as("SELECT role FROM guild_members WHERE guild_id = ? AND user_id = ?")
+            .bind(pgid)
+            .bind(user_id)
+            .fetch_optional(&mut *conn)
+            .await?;
+    let Some((legacy_role,)) = member else {
+        return Err(ApiError::Forbidden(
+            "your role in the main server does not allow creating new servers",
+        ));
+    };
+    if legacy_role == "owner" || legacy_role == "admin" {
+        return Ok(());
+    }
+    let roles: Vec<(i64, i64)> = sqlx::query_as(
+        "SELECT max_owned_servers, permissions FROM guild_roles WHERE guild_id = ?1 AND is_default = 1
+         UNION ALL
+         SELECT r.max_owned_servers, r.permissions FROM member_roles mr
+         JOIN guild_roles r ON r.id = mr.role_id
+         WHERE mr.guild_id = ?1 AND mr.user_id = ?2",
+    )
+    .bind(pgid)
+    .bind(user_id)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut effective_max = 0i64;
+    for (q, p) in roles {
+        if (p & crate::roles::PERM_ADMINISTRATOR) != 0 || q < 0 {
+            return Ok(());
+        }
+        if q > effective_max {
+            effective_max = q;
+        }
+    }
+    if owned < effective_max {
+        return Ok(());
+    }
+    if effective_max == 0 {
+        Err(ApiError::Forbidden(
+            "your role in the main server does not allow creating new servers",
+        ))
+    } else {
+        Err(ApiError::Forbidden(
+            "you have reached the maximum number of servers allowed by your role in the main server",
+        ))
+    }
+}
+
 /// Called right after creating a guild: if no Primary Hub Server is set yet, claim this one!
 pub async fn maybe_claim_primary_guild(s: &AppState, guild_id: &str, owner_id: &str) {
     let _ = sqlx::query(
@@ -494,6 +564,12 @@ pub async fn update_instance_policy(
     if b.primary_guild_id.is_some() && crate::admin::hub_locked() {
         return Err(ApiError::Conflict("primary hub is managed by TISCORD_PRIMARY_GUILD"));
     }
+    if b.primary_guild_id.is_some()
+        && b.primary_guild_id != existing.primary_guild_id
+        && actor.role != crate::admin::Role::Owner
+    {
+        return Err(ApiError::Forbidden("installation owner role required to change primary hub"));
+    }
     let primary_guild_id = b.primary_guild_id.or_else(|| existing.primary_guild_id.clone());
     if let Some(id) = &primary_guild_id
         && sqlx::query("SELECT id FROM guilds WHERE id=?").bind(id).fetch_optional(&mut *tx).await?.is_none()
@@ -592,6 +668,7 @@ pub async fn transfer_ownership(
         crate::operations::confirm(&s, &actor.operator, b.password).await?;
         actor.0.operator
     } else {
+        s.auth_limiter.check(&format!("transfer:{me}"))?;
         let hash = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
             .bind(&me).fetch_one(&s.db).await?;
         if b.password.len() > 128 || !verify_password(b.password, hash).await {
@@ -600,18 +677,24 @@ pub async fn transfer_ownership(
         me.clone()
     };
 
+    // A guild transfer never grants an installation or panel credential.
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    let current_owner: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM guilds WHERE id = ?")
+        .bind(&guild_id)
+        .fetch_optional(&mut *tx)
+        .await?;
+    if current_owner.as_ref().map(|(o,)| o.as_str()) != Some(me.as_str()) {
+        return Err(ApiError::Forbidden("only the server owner can transfer ownership"));
+    }
     let target_mem: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_members JOIN users ON users.id=user_id WHERE guild_id = ? AND user_id = ? AND is_bot=0")
             .bind(&guild_id)
             .bind(&b.target_user_id)
-            .fetch_optional(&s.db)
+            .fetch_optional(&mut *tx)
             .await?;
     if target_mem.is_none() {
         return Err(ApiError::BadRequest("new owner must be a member of this server"));
     }
-
-    // A guild transfer never grants an installation or panel credential.
-    let mut tx = s.db.begin().await?;
     sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")
         .bind(&b.target_user_id)
         .bind(&guild_id)
@@ -622,16 +705,19 @@ pub async fn transfer_ownership(
         .bind(&me)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("UPDATE guild_members SET role = 'owner' WHERE guild_id = ? AND user_id = ?")
+    let updated = sqlx::query("UPDATE guild_members SET role = 'owner' WHERE guild_id = ? AND user_id = ?")
         .bind(&guild_id)
         .bind(&b.target_user_id)
         .execute(&mut *tx)
         .await?;
+    if updated.rows_affected() != 1 {
+        return Err(ApiError::BadRequest("new owner must be a member of this server"));
+    }
     tx.commit().await?;
 
     let g = crate::api::fetch_guild(&s, &guild_id).await?;
     log_audit(&s, &guild_id, &operator, "guild.ownership_transferred", Some(&b.target_user_id), &g.name).await;
-    broadcast_guild_event(&s, &guild_id, "guild.updated", &g.clone().for_chat()).await;
+    broadcast_guild_event(&s, &guild_id, "guild.updated", &g.clone().for_broadcast()).await;
     broadcast_guild_event(&s, &guild_id, "guild.roles_updated", &json!({ "guild_id": guild_id })).await;
     Ok(Json(g))
 }

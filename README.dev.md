@@ -29,18 +29,16 @@
 
 ## What's new on dev
 
-Compared to `main`, the `dev` branch currently adds:
+Compared to the previous release, `v0.4.0` adds:
 
 | Area | What to look at |
 |---|---|
-| **Post-Quantum E2EE servers** | Tick *Enable Post-Quantum E2EE* when creating a server. Messages, attachments, threads, Text-in-Voice and voice/video (SFrame) are end-to-end encrypted with X-Wing (ML-KEM-768 + X25519). |
-| **Sovereign multi-node** | Connect several independent Tiscord nodes in one client, with country pills, latency probes, fallback URLs and cross-node invites (`CODE@host`). |
-| **One identity across nodes** | Ed25519 key sign-in, an encrypted identity backup and a recovery vault. |
-| **Group DMs & Saved Messages** | Up to 25 friends per group, with group calls. |
-| **Bots & webhooks** | `Authorization: Bot <token>` accounts, Discord- and GitHub-compatible incoming webhooks, and masquerade. |
-| **Hardened gateway** | MessagePack WebSocket framing, priority shedding, cross-device unread sync, idempotent retries. |
-| **Media engine** | Up to 10 attachments per message, spoilers, metadata stripping, WebP previews, ThumbHash placeholders, range streaming. |
-| **Game activity** | Official Steam icons for detected games. |
+| **Superadmin Panel (`/admin/`)** | Standalone web app embedded in the Rust binary with isolated sessions, 4-role RBAC (Owner, Policy Admin, Operator, Auditor), AES-256-GCM TOTP 2FA, Primary Hub governance, pre-change policy previews, voice route previews, and outbound host agent (`node_agent.py`) telemetry & monthly traffic budgets. |
+| **RustDesk Screen Share & Native Capture** | Private RustDesk `hbbr` video transport with WebCodecs, Fullscreen/Full-Window Watch, and consent-gated native desktop display capture (macOS ScreenCaptureKit + opt-in system audio, Windows GDI, Linux X11). |
+| **Sonora WASM Audio & Mic Test** | On-device Sonora WASM DSP (AEC3, AGC2, NS), RNNoise, and **Settings → Voice & Audio → Test mic** local loopback monitor. |
+| **Regional Edge, Hybrid & Full Replica Nodes** | Dedicated Edge media hosts with Ed25519 peer enrollment & per-channel routing, delegated Hybrid outage rooms with automatic client failover/recovery, and epoch-fenced Full Replica standby with manual handoff. |
+| **Hide Members Privacy Mode & 52-bit RBAC** | Server-enforced member list hiding across REST, WebSockets, profiles, typing, and voice/presence events, plus hardened channel overrides and server quotas. |
+| **Post-Quantum E2EE & Multi-Node** | X-Wing (`ML-KEM-768` + `X25519`) E2EE servers/DMs/voice, Ed25519 key sign-in, cross-node invites (`CODE@host`), and personal **Settings → Devices** regional outage access. |
 
 The full feature list is in the main [README](README.md#key-features).
 
@@ -243,7 +241,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
 cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-remote --all-targets -- -D warnings
 cargo build --locked -p tiscord-server
-cd apps/ui && npm run build && npm run test:voice && npm run test:protocol
+cd apps/ui && npm run build && npm run test:voice && npm run test:hybrid && npm run test:references
+cd ../.. && bash scripts/test-deploy.sh
 ```
 
 ---

@@ -14,7 +14,7 @@ use std::{
     sync::{Arc, Mutex, mpsc},
     time::{Duration, Instant},
 };
-use tauri::{AppHandle, State, ipc::Response};
+use tauri::{AppHandle, Manager, State, WebviewWindow, ipc::Response};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
 #[derive(serde::Serialize, Clone, PartialEq, Eq)]
@@ -48,8 +48,8 @@ impl Format {
         let (x, y) = (display.width as f64, display.height as f64);
         let scale = (w / x).min(h / y).min(1.);
         Ok(Self {
-            width: ((x * scale) as u16 & !1).max(2),
-            height: ((y * scale) as u16 & !1).max(2),
+            width: ((x * scale).round() as u16 & !1).max(2),
+            height: ((y * scale).round() as u16 & !1).max(2),
             fps,
             audio: false,
         })
@@ -57,7 +57,8 @@ impl Format {
 
     #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     fn encode(self, pixels: &[u8]) -> Result<Vec<u8>, String> {
-        let mut bytes = Vec::new();
+        let est = ((self.width as usize * self.height as usize) / 4).max(32 * 1024);
+        let mut bytes = Vec::with_capacity(est);
         jpeg_encoder::Encoder::new(&mut bytes, 85)
             .encode(
                 pixels,
@@ -76,40 +77,79 @@ struct Session {
     requests: mpsc::SyncSender<Reply>,
 }
 
+enum StateSlot {
+    Pending(String),
+    Active(Session),
+}
+
+impl StateSlot {
+    fn id(&self) -> &str {
+        match self {
+            Self::Pending(id) => id,
+            Self::Active(s) => &s.id,
+        }
+    }
+}
+
 #[derive(Default, Clone)]
-pub struct Capture(Arc<Mutex<Option<Session>>>);
+pub struct Capture(Arc<Mutex<Option<StateSlot>>>);
 
 impl Capture {
     fn active(&self, id: &str) -> bool {
-        self.0.lock().unwrap().as_ref().is_some_and(|s| s.id == id)
+        matches!(
+            self.0.lock().unwrap_or_else(|e| e.into_inner()).as_ref(),
+            Some(StateSlot::Active(s)) if s.id == id
+        )
     }
 
-    fn reserve(&self, id: &str) -> Result<mpsc::Receiver<Reply>, String> {
-        let mut active = self.0.lock().unwrap();
-        if active.is_some() {
+    fn reserved(&self, id: &str) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .is_some_and(|s| s.id() == id)
+    }
+
+    fn reserve(&self, id: &str) -> Result<(), String> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
             return Err("A display is already being shared or awaiting confirmation".into());
         }
-        let (requests, rx) = mpsc::sync_channel(1);
-        *active = Some(Session {
-            id: id.into(),
-            requests,
-        });
-        Ok(rx)
+        *slot = Some(StateSlot::Pending(id.into()));
+        Ok(())
+    }
+
+    fn activate(&self, id: &str) -> Result<mpsc::Receiver<Reply>, String> {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match slot.as_ref() {
+            Some(StateSlot::Pending(cur)) if cur == id => {
+                let (requests, rx) = mpsc::sync_channel(1);
+                *slot = Some(StateSlot::Active(Session {
+                    id: id.into(),
+                    requests,
+                }));
+                Ok(rx)
+            }
+            _ => Err("Screen sharing cancelled".into()),
+        }
     }
 
     pub fn revoke(&self, id: Option<&str>) {
-        let mut active = self.0.lock().unwrap();
-        if id.is_none() || active.as_ref().map(|s| s.id.as_str()) == id {
-            *active = None;
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if id.is_none() || slot.as_ref().map(|s| s.id()) == id {
+            *slot = None;
         }
     }
 
     fn request(&self, id: &str) -> Result<mpsc::Receiver<Result<Vec<u8>, String>>, String> {
-        let active = self.0.lock().unwrap();
-        let session = active
-            .as_ref()
-            .filter(|s| s.id == id)
-            .ok_or("Screen sharing ended")?;
+        let slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        let session = match slot.as_ref() {
+            Some(StateSlot::Active(s)) if s.id == id => s,
+            Some(StateSlot::Pending(cur)) if cur == id => {
+                return Err("Screen capture awaiting confirmation".into());
+            }
+            _ => return Err("Screen sharing ended".into()),
+        };
         let (tx, rx) = mpsc::sync_channel(1);
         session
             .requests
@@ -137,7 +177,7 @@ pub fn screen_displays(app: AppHandle) -> Result<Vec<Display>, String> {
 
 #[tauri::command]
 pub async fn screen_start(
-    app: AppHandle,
+    window: WebviewWindow,
     state: State<'_, Capture>,
     session: String,
     display: String,
@@ -145,6 +185,7 @@ pub async fn screen_start(
     fps: u8,
     audio: bool,
 ) -> Result<(), String> {
+    let app = window.app_handle().clone();
     if session.len() != 36 || !session.bytes().all(|b| b.is_ascii_hexdigit() || b == b'-') {
         return Err("Invalid screen session".into());
     }
@@ -162,7 +203,7 @@ pub async fn screen_start(
     } else {
         "System audio is off."
     };
-    let rx = state.reserve(&session)?;
+    state.reserve(&session)?;
     let owner = state.inner().clone();
     let worker_id = session.clone();
     let prompt = format!(
@@ -173,13 +214,14 @@ pub async fn screen_start(
         let allowed = app
             .dialog()
             .message(prompt)
+            .parent(&window)
             .title("Share this display?")
             .buttons(MessageDialogButtons::OkCancelCustom(
                 "Share display".into(),
                 "Cancel".into(),
             ))
             .blocking_show();
-        if !allowed || !owner.active(&worker_id) {
+        if !allowed || !owner.reserved(&worker_id) {
             return Err("Screen sharing cancelled".to_string());
         }
         #[cfg(target_os = "macos")]
@@ -187,6 +229,7 @@ pub async fn screen_start(
         if !screen_displays(app)?.contains(&selected) {
             return Err("Display configuration changed. Choose a display again.".into());
         }
+        let rx = owner.activate(&worker_id)?;
         std::thread::Builder::new()
             .name("screen-capture".into())
             .spawn(move || {
@@ -275,6 +318,17 @@ mod tests {
                 audio: false
             }
         );
+        d.width = 1920;
+        d.height = 1080;
+        assert_eq!(
+            Format::fit(&d, "720p", 30).unwrap(),
+            Format {
+                width: 1280,
+                height: 720,
+                fps: 30,
+                audio: false
+            }
+        );
         d.width = 1080;
         d.height = 1920;
         assert_eq!(
@@ -292,8 +346,12 @@ mod tests {
     #[test]
     fn only_one_session_and_no_stale_requests() {
         let owner = Capture::default();
-        let first = owner.reserve("one").unwrap();
+        owner.reserve("one").unwrap();
         assert!(owner.reserve("two").is_err());
+        // Requests during pending confirmation must fail cleanly without poisoning activation.
+        assert!(owner.request("one").is_err());
+        assert!(owner.request("two").is_err());
+        let first = owner.activate("one").unwrap();
         assert!(owner.request("two").is_err());
         let reply = owner.request("one").unwrap();
         assert!(owner.request("one").is_err());
@@ -301,7 +359,8 @@ mod tests {
         assert_eq!(reply.recv().unwrap().unwrap(), vec![3]);
         owner.revoke(Some("one"));
         assert!(first.recv().is_err());
-        let second = owner.reserve("two").unwrap();
+        owner.reserve("two").unwrap();
+        let second = owner.activate("two").unwrap();
         owner.revoke(Some("one"));
         assert!(owner.request("one").is_err());
         assert!(owner.request("two").is_ok());

@@ -90,5 +90,10 @@ pub async fn reset(
         return Err(invalid());
     }
     s.hub.disconnect_user(&id).await;
+    s.admin_sessions.revoke_user(&id);
+    let _ = sqlx::query("DELETE FROM admin_codes WHERE owner_id = ?")
+        .bind(&id)
+        .execute(&s.db)
+        .await;
     Ok(Json(json!({ "ok": true })))
 }

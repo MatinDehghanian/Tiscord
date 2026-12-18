@@ -13,9 +13,9 @@ export function TrackView({
   const ref = useRef<HTMLVideoElement>(null);
   useEffect(() => {
     const el = ref.current!;
+    el.muted = true; // screen-share audio plays through voice engine audioHost
     if ("attach" in track) track.attach(el);
     else el.srcObject = new MediaStream([track]);
-    el.muted = true; // screen-share audio plays through voice engine audioHost
     const cleanup = onReady?.(el);
     return () => {
       if ("detach" in track) track.detach(el);
@@ -23,5 +23,5 @@ export function TrackView({
       cleanup?.();
     };
   }, [track]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <video ref={ref} className={className} autoPlay playsInline />;
+  return <video ref={ref} className={className} autoPlay playsInline muted />;
 }

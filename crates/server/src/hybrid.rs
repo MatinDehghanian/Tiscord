@@ -80,9 +80,8 @@ pub async fn grant(
     user: &str,
     public: &str,
 ) -> Result<Value, Box<dyn std::error::Error>> {
-    if b64u_decode(public)?.len() != 32 {
-        return Err("expected an Ed25519 public key".into());
-    }
+    tiscord_crypto::ed25519_validate_public_key(public)
+        .map_err(|_| "expected a valid Ed25519 public key")?;
     let voice = (voice != "-").then_some(voice);
     let version:Option<i64>=sqlx::query_scalar("SELECT u.session_version FROM users u
      JOIN guild_members m ON m.user_id=u.id JOIN guilds g ON g.id=m.guild_id
@@ -129,6 +128,8 @@ struct Event {
     target: Option<String>,
     base: Option<i64>,
     file: Option<Upload>,
+    #[serde(default)]
+    issued: Option<i64>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -187,7 +188,17 @@ impl Commit {
                 return Err(ApiError::Conflict("message changed or deleted"));
             }
         }
-        sqlx::query("DELETE FROM hybrid_parts WHERE digest=?")
+        if self.target.is_none() {
+            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
+                .bind(&self.op)
+                .fetch_one(&mut *db)
+                .await?;
+            if exists {
+                return Err(ApiError::Conflict("id reused"));
+            }
+        }
+        sqlx::query("DELETE FROM hybrid_parts WHERE device=? AND digest=?")
+            .bind(&self.device)
             .bind(&self.digest)
             .execute(db)
             .await?;
@@ -295,7 +306,14 @@ async fn stage(
     file: &Upload,
     f: &Forward,
 ) -> ApiResult<Result<String, i64>> {
-    if !(1..=MAX_FILE).contains(&file.size)
+    let inst_max = crate::governance::load_instance_settings(s)
+        .await?
+        .max_upload_mb
+        .clamp(1, 50)
+        * 1024
+        * 1024;
+    let max_file = MAX_FILE.min(inst_max);
+    if !(1..=max_file).contains(&file.size)
         || file.name.is_empty()
         || file.name.len() > 128
         || file
@@ -310,11 +328,13 @@ async fn stage(
         .bind(now())
         .execute(&mut *tx)
         .await?;
-    let mut pos: i64 =
-        sqlx::query_scalar("SELECT coalesce(sum(length(data)),0) FROM hybrid_parts WHERE digest=?")
-            .bind(&commit.digest)
-            .fetch_one(&mut *tx)
-            .await?;
+    let mut pos: i64 = sqlx::query_scalar(
+        "SELECT coalesce(sum(length(data)),0) FROM hybrid_parts WHERE device=? AND digest=?",
+    )
+    .bind(&commit.device)
+    .bind(&commit.digest)
+    .fetch_one(&mut *tx)
+    .await?;
     if pos < file.size && f.offset == Some(pos) {
         let data = b64u_decode(f.data.as_deref().unwrap_or_default())
             .map_err(|_| ApiError::BadRequest("chunk"))?;
@@ -342,13 +362,20 @@ async fn stage(
     if pos != file.size {
         return Ok(Err(pos));
     }
-    let chunks: Vec<Vec<u8>> =
-        sqlx::query_scalar("SELECT data FROM hybrid_parts WHERE digest=? ORDER BY pos")
-            .bind(&commit.digest)
-            .fetch_all(&s.db)
-            .await?;
+    let chunks: Vec<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM hybrid_parts WHERE device=? AND digest=? ORDER BY pos",
+    )
+    .bind(&commit.device)
+    .bind(&commit.digest)
+    .fetch_all(&s.db)
+    .await?;
     let data = chunks.concat();
     if data.len() as i64 != file.size || b64u_encode(&sha256(&data)) != file.hash {
+        let _ = sqlx::query("DELETE FROM hybrid_parts WHERE device=? AND digest=?")
+            .bind(&commit.device)
+            .bind(&commit.digest)
+            .execute(&s.db)
+            .await;
         return Err(ApiError::BadRequest("digest mismatch"));
     }
     // Opaque download only. Never serve a peer-supplied MIME type inline.
@@ -409,6 +436,12 @@ async fn apply(s: &AppState, r: &Room, backend: &str, key: &str, f: Forward) -> 
     {
         return Err(ApiError::BadRequest("invalid operation"));
     }
+    if let Some(issued) = e.issued {
+        let cur = now();
+        if issued > cur + 300 || cur - issued > LEASE * 2 {
+            return Err(ApiError::Conflict("expired operation"));
+        }
+    }
     let digest = b64u_encode(&sha256(&raw));
     let ack = json!({"status":"delivered","id":e.id,"digest":digest});
     let prior: Option<String> = sqlx::query_scalar("SELECT digest FROM hybrid_receipts WHERE op=?")
@@ -420,6 +453,15 @@ async fn apply(s: &AppState, r: &Room, backend: &str, key: &str, f: Forward) -> 
             return Ok(ack);
         }
         return Err(ApiError::Conflict("id reused"));
+    }
+    if e.kind == "create" {
+        let collides: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
+            .bind(&e.id)
+            .fetch_one(&s.db)
+            .await?;
+        if collides {
+            return Err(ApiError::Conflict("id reused"));
+        }
     }
     let p = access(s, r, &d).await?;
     let commit = Commit {
@@ -447,17 +489,25 @@ async fn apply(s: &AppState, r: &Room, backend: &str, key: &str, f: Forward) -> 
     let msg = serde_json::from_value(json!({"content":e.content,"attachment_id":attachment}))
         .map_err(|_| ApiError::BadRequest("message"))?;
     let ch = r.channel.clone();
-    match (e.kind.as_str(), e.target) {
-        ("create", None) => {
-            api::post_message_inner(s, &d.user_id, ch, msg, Some(&commit)).await?;
+    let res = match (e.kind.as_str(), e.target) {
+        ("create", None) => api::post_message_inner(s, &d.user_id, ch, msg, Some(&commit)).await.map(|_| ()),
+        ("edit", Some(id)) => api::edit_inner(s.clone(), d.user_id, ch, id, msg, Some(&commit)).await.map(|_| ()),
+        ("delete", Some(id)) => api::delete_inner(s.clone(), d.user_id, ch, id, Some(&commit)).await.map(|_| ()),
+        _ => Err(ApiError::BadRequest("operation")),
+    };
+    if let Err(err) = res {
+        if let Some(ref att_id) = attachment {
+            let _ = sqlx::query("DELETE FROM attachments WHERE id=?").bind(att_id).execute(&s.db).await;
+            let _ = tokio::fs::remove_file(std::path::Path::new(&s.config.upload_dir).join(att_id)).await;
         }
-        ("edit", Some(id)) => {
-            let _ = api::edit_inner(s.clone(), d.user_id, ch, id, msg, Some(&commit)).await?;
+        if matches!(err, ApiError::Conflict(_) | ApiError::Forbidden(_) | ApiError::BadRequest(_) | ApiError::NotFound) {
+            let _ = sqlx::query("DELETE FROM hybrid_parts WHERE device=? AND digest=?")
+                .bind(&commit.device)
+                .bind(&commit.digest)
+                .execute(&s.db)
+                .await;
         }
-        ("delete", Some(id)) => {
-            let _ = api::delete_inner(s.clone(), d.user_id, ch, id, Some(&commit)).await?;
-        }
-        _ => return Err(ApiError::BadRequest("operation")),
+        return Err(err);
     }
     Ok(ack)
 }
@@ -583,6 +633,26 @@ mod tests {
                 "delivered"
             );
         }
+        // A colliding create targeting a primary message ID (not in hybrid_receipts) must return
+        // "conflict" cleanly rather than HTTP 500 (head-of-line poison pill regression check).
+        let primary_msg_id = new_id();
+        sqlx::query(
+            "INSERT INTO messages(id,channel_id,author_id,content,created_at) VALUES(?,?,?,?,?)",
+        )
+        .bind(&primary_msg_id)
+        .bind(channel)
+        .bind(user["user"]["id"].as_str().unwrap())
+        .bind("primary")
+        .bind(now())
+        .execute(&s.db)
+        .await
+        .unwrap();
+        assert_eq!(
+            handle(&s, "east", "key", signed(&primary_msg_id, None))
+                .await
+                .unwrap()["status"],
+            "conflict"
+        );
         sqlx::query("UPDATE messages SET content='other' WHERE id=?")
             .bind(&mid)
             .execute(&s.db)

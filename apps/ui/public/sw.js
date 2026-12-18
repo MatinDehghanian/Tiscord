@@ -56,7 +56,15 @@ self.addEventListener("push", (event) => {
     const url = new URL(data.url, self.location.origin);
     if (url.origin !== self.location.origin || url.pathname !== "/" || !url.searchParams.has("notification")) return;
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    if (windows.some((client) => client.visibilityState === "visible" && client.focused)) return;
+    const appWindows = windows.filter((client) => {
+      try {
+        const u = new URL(client.url);
+        return u.origin === self.location.origin && u.pathname === "/";
+      } catch {
+        return false;
+      }
+    });
+    if (appWindows.some((client) => client.visibilityState === "visible" && client.focused)) return;
     await self.registration.showNotification(data.title, {
       body: "Open Tiscord to view it.",
       icon: "/icon-192.png",
@@ -73,7 +81,14 @@ self.addEventListener("notificationclick", (event) => {
     const url = new URL(event.notification.data?.url ?? "/", self.location.origin);
     if (url.origin !== self.location.origin || url.pathname !== "/") return;
     const windows = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
-    const existing = windows.find((client) => new URL(client.url).origin === url.origin);
+    const existing = windows.find((client) => {
+      try {
+        const u = new URL(client.url);
+        return u.origin === url.origin && u.pathname === "/";
+      } catch {
+        return false;
+      }
+    });
     if (existing) {
       await existing.focus();
       existing.postMessage({ type: "notification-open", url: url.href });

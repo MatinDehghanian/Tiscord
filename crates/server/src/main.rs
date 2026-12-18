@@ -87,9 +87,9 @@ pub fn router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
-    Router::new()
-        .merge(admin::routes())
-        .merge(hub_admin::routes(&state))
+    let (hub_api, hub_panel) = hub_admin::routes(&state);
+    let public = Router::new()
+        .merge(hub_api)
         .route("/api/peers/exchange", post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)))
         .route("/api/node/info", get(node_info::get_node_info))
         .route("/api/auth/register", post(api::register))
@@ -215,7 +215,13 @@ pub fn router(state: AppState) -> Router {
         .route("/ws/screen", get(screen::upgrade))
         .route("/api/screen/renew", post(screen::renew))
         .fallback_service(web)
-        .layer(CorsLayer::permissive())
+        .layer(CorsLayer::permissive());
+    // Admin console, Hub delegation, and Host Agent endpoints are same-origin/non-browser only:
+    // never attach wildcard CorsLayer::permissive() to them.
+    Router::new()
+        .merge(admin::routes())
+        .merge(hub_panel)
+        .merge(public)
         .layer(trace)
         .with_state(state)
 }
@@ -252,10 +258,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     let code = args.as_slice() == ["admin-code"];
     let admin = code || args.first().is_some_and(|arg| arg == "peer");
-    let options = SqliteConnectOptions::from_str(&config.database_url)?;
+    if !args.is_empty() && !admin {
+        return Err(format!("unrecognized command: {}", args.join(" ")).into());
+    }
+    let options = SqliteConnectOptions::from_str(&config.database_url)?
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
     let _lease = writer::acquire(options.get_filename(), admin)?;
     if admin {
-        let db = SqlitePool::connect(&config.database_url).await?;
+        let db = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
         if code {
             println!("{}", admin::issue_code(&db).await?);
         } else {
@@ -3998,5 +4012,118 @@ mod tests {
         assert_eq!(deleted, StatusCode::OK);
         let (revoked, _) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
         assert_eq!(revoked, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn v040_security_hardening_regression_checks() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (t_owner, owner_id) = register(&app, "sec_owner").await;
+        let (_t_pol, pol_id) = register(&app, "sec_policy").await;
+        let (t_mod, mod_id) = register(&app, "sec_mod").await;
+        let (t_mem, mem_id) = register(&app, "sec_mem").await;
+        reserve_primary(&state).await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name":"SecGuild"})).await;
+        let gid = g["id"].as_str().unwrap();
+        let code = g["invite_code"].as_str().unwrap();
+        let (_, g2) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name":"OtherGuild"})).await;
+        let gid2 = g2["id"].as_str().unwrap();
+
+        // 1. Path traversal in guild icon / guild banner / user banner must return 404.
+        let secret_file = std::path::Path::new(&state.config.upload_dir).join("secret.txt");
+        std::fs::create_dir_all(&state.config.upload_dir).unwrap();
+        std::fs::write(&secret_file, b"TOP_SECRET").unwrap();
+        for uri in [
+            "/api/guilds/..%2Fsecret.txt/icon",
+            "/api/guilds/..%2Fsecret.txt/banner",
+            "/api/users/..%2Fsecret.txt/banner",
+            "/api/users/%2Fetc%2Fpasswd/banner",
+        ] {
+            let (st, _) = call(&app, "GET", uri, None, Value::Null).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "traversal must fail on {uri}");
+        }
+
+        // 2. Joining with invite must NOT leak permanent invite_code to regular members.
+        let (st_join, joined) = call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": code})).await;
+        assert_eq!(st_join, StatusCode::OK);
+        assert_eq!(joined["invite_code"], "");
+
+        // 3. PolicyAdmin cannot transfer or delete the Primary Hub or swap primary_guild_id.
+        let owner_panel = admin_login(&app, "sec_owner").await;
+        assert_eq!(
+            call(&app, "PUT", "/api/admin/policy", Some(&owner_panel), json!({"primary_guild_id": gid})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/admin/members", Some(&owner_panel), json!({
+                "user_id": pol_id, "role": "policy_admin", "reason": "delegate", "password": "password123"
+            })).await.0,
+            StatusCode::OK
+        );
+        let pol_panel = admin_login(&app, "sec_policy").await;
+        assert_eq!(
+            call(&app, "POST", &format!("/api/admin/hub/guilds/{gid}/transfer"), Some(&pol_panel), json!({
+                "target_user_id": pol_id, "password": "password123"
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/admin/hub/guilds/{gid}"), Some(&pol_panel), Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/api/admin/policy", Some(&pol_panel), json!({"primary_guild_id": gid2})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Channel override cannot self-escalate permissions the actor does not hold.
+        call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": g2["invite_code"]})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": g2["invite_code"]})).await;
+        let (_, ch_list) = call(&app, "GET", &format!("/api/guilds/{gid2}/channels"), Some(&t_owner), Value::Null).await;
+        let cid = ch_list.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap();
+        let (_, mod_role) = call(&app, "POST", &format!("/api/guilds/{gid2}/roles"), Some(&t_owner), json!({
+            "name": "ChMod", "color": "#5865f2", "permissions": roles::PERM_MANAGE_CHANNELS | roles::PERM_VIEW_CHANNEL
+        })).await;
+        let mod_rid = mod_role["id"].as_str().unwrap();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/members/{mod_id}/roles"), Some(&t_owner), json!({"role_ids": [mod_rid]})).await.0,
+            StatusCode::OK
+        );
+        // Self-escalation to MANAGE_WEBHOOKS must be rejected.
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/channels/{cid}/member-overrides/{mod_id}"), Some(&t_mod), json!({
+                "allow_perms": roles::PERM_MANAGE_WEBHOOKS, "deny_perms": 0
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // Granting MANAGE_WEBHOOKS to another member when actor doesn't hold it must also be rejected.
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/channels/{cid}/member-overrides/{mem_id}"), Some(&t_mod), json!({
+                "allow_perms": roles::PERM_MANAGE_WEBHOOKS, "deny_perms": 0
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Password change invalidates old JWT and returns a fresh working JWT.
+        let (st_pw, pw_res) = call(&app, "POST", "/api/me/password", Some(&t_mem), json!({
+            "current_password": "password123", "new_password": "new_password123"
+        })).await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let new_mem_tok = pw_res["token"].as_str().expect("fresh token");
+        assert_eq!(call(&app, "GET", "/api/me", Some(&t_mem), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/api/me", Some(new_mem_tok), Value::Null).await.0, StatusCode::OK);
+
+        // 6. Admin endpoints must not return wildcard Access-Control-Allow-Origin.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/admin/overview")
+            .header("origin", "https://evil.example")
+            .header("authorization", format!("Bearer {owner_panel}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.headers().get("access-control-allow-origin").is_none());
+        let _ = owner_id;
     }
 }

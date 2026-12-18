@@ -4238,7 +4238,8 @@ body.sorting .chan-acts { display: none; }
 .access-row small { color: var(--mut); margin-inline-start: auto; }
 .access-row:hover { background: var(--bg-hover); }
 .access-row[aria-pressed=true] { background: var(--acc-soft); }
-.access-row:disabled { cursor: default; }
+.access-row:disabled { cursor: default; opacity: 0.5; }
+.access-row:disabled:hover { background: transparent; }
 .access-privacy .set-title, .access-bar { display: flex; align-items: center; gap: 8px; }
 .access-privacy.perm-group { flex-direction: row; align-items: center; }
 .access-bar { position: sticky; top: 0; z-index: 1; padding: 10px 0; background: var(--bg-main); }

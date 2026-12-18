@@ -110,6 +110,7 @@ export function ChannelAccess({channel, roles, members, onSaved}: Audience & {ch
     <div className="set-hint">Member settings take priority over roles. Administrators always have access.</div>
     <AccessPicker roles={roles} members={members} selected={[current]} overrides={rows} disabled={busy || dirty}
       onPick={t => { setTarget(t); setDraft(undefined); }}/>
+    {dirty && <div className="set-hint">Save or discard changes before switching roles or members.</div>}
     <div className="access-bar">
       <strong>{current.label}</strong>
       {dirty && <Button size="sm" variant="ghost" disabled={busy} onClick={() => setDraft(undefined)}>Discard</Button>}

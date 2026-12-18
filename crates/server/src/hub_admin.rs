@@ -15,7 +15,7 @@ pub struct Delegation {
     pub operator: String,
 }
 
-pub fn routes(s: &AppState) -> Router<AppState> {
+pub fn routes(s: &AppState) -> (Router<AppState>, Router<AppState>) {
     let managed = Router::new()
         .route(
             "/guilds/{id}",
@@ -176,13 +176,16 @@ pub fn routes(s: &AppState) -> Router<AppState> {
             "/webhooks/{id}",
             patch(webhooks::update_webhook).delete(webhooks::delete_webhook),
         );
-    Router::new()
+    let api = Router::new()
         .nest("/api", managed.clone())
+        .route_layer(axum::middleware::from_fn_with_state(s.clone(), gate));
+    let panel = Router::new()
         .nest(
             "/api/admin/hub",
             managed.route("/guilds/{id}/bots/{bid}", post(add_bot)),
         )
-        .route_layer(axum::middleware::from_fn_with_state(s.clone(), gate))
+        .route_layer(axum::middleware::from_fn_with_state(s.clone(), gate));
+    (api, panel)
 }
 
 async fn add_bot(
@@ -190,7 +193,7 @@ async fn add_bot(
     auth::AuthUser(me): auth::AuthUser,
     Path((guild_id, bot)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    bots::add_to_guild(&s, me, bot, bots::InviteBotBody { guild_id }).await
+    bots::add_to_guild(&s, me, bot, bots::InviteBotBody { guild_id }, false).await
 }
 
 async fn gate(
@@ -254,6 +257,12 @@ async fn gate(
     let actor = admin::PanelUser::from_request_parts(&mut parts, &s).await?;
     if !actor.role.can_manage_hub() {
         return Err(ApiError::Forbidden("policy admin or owner role required"));
+    }
+    if (resource == "/guilds/{id}/transfer"
+        || (resource == "/guilds/{id}" && parts.method == axum::http::Method::DELETE))
+        && actor.role != admin::Role::Owner
+    {
+        return Err(ApiError::Forbidden("installation owner role required"));
     }
     if !primary
         || (query.is_some()

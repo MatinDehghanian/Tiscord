@@ -275,6 +275,15 @@ async fn write_override(
     if (allow | deny) & !allowed != 0 || allow & deny != 0 {
         return Err(ApiError::BadRequest("invalid channel permission masks"));
     }
+    let actor_guild_perms = effective_permissions(s, guild, me).await?.unwrap_or(0);
+    let is_admin = has_perm(actor_guild_perms, PERM_ADMINISTRATOR);
+    if !is_admin {
+        let actor_ch_perms = effective_channel_permissions(s, guild, &channel_id, me).await?.unwrap_or(0);
+        if (allow & !actor_ch_perms) != 0 {
+            return Err(ApiError::Forbidden("cannot grant channel permissions you do not hold"));
+        }
+    }
+    let actor_rank = hierarchy_rank(s, guild, me).await?.unwrap_or(0);
     let clear = allow == 0 && deny == 0;
     let (role_id, user_id, label) = match target {
         OverrideTarget::Member(id) => {
@@ -284,11 +293,23 @@ async fn write_override(
             if effective_permissions(s, guild, &id).await?.is_none() {
                 return Err(ApiError::NotFound);
             }
+            if !is_admin {
+                if id == me {
+                    return Err(ApiError::Forbidden("cannot modify your own channel overrides"));
+                }
+                if !can_act_on(s, guild, me, &id).await? {
+                    return Err(ApiError::Forbidden("cannot modify overrides for a member with equal or higher role"));
+                }
+            }
             (None, Some(id.clone()), format!("member {id}"))
         }
         OverrideTarget::Role(id) => {
-            let role = sqlx::query_scalar("SELECT name FROM guild_roles WHERE id = ? AND guild_id = ?")
-                .bind(&id).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+            let (role, pos, is_def): (String, i64, i64) =
+                sqlx::query_as("SELECT name, position, is_default FROM guild_roles WHERE id = ? AND guild_id = ?")
+                    .bind(&id).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+            if !is_admin && is_def == 0 && pos >= actor_rank {
+                return Err(ApiError::Forbidden("cannot modify overrides for a role with equal or higher position"));
+            }
             (Some(id), None, role)
         }
     };
@@ -401,13 +422,17 @@ pub async fn timeout_member(
         .execute(&s.db)
         .await?;
 
-    // If newly timed out and currently in voice in this guild, mute their LiveKit audio track.
+    // If newly timed out and currently in voice in this guild, evict them from LiveKit so
+    // audio and screen-share publishing grants are immediately revoked.
     if until.is_some()
         && let Some(vs) = s.hub.voice_get(&target).await
         && vs.guild_id == guild
     {
-        let (backend, room) = crate::media::current(&s, &vs.channel_id).await?;
-        crate::livekit::mute_participant_audio(backend, &room, &target, true).await;
+        if let Some(left) = s.hub.voice_leave(&target, None).await {
+            crate::api::broadcast_voice_state(&s, &guild, &left, false).await;
+        }
+        crate::media::evict(&s, &vs.channel_id, &target).await;
+        s.hub.send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me })).await;
     }
 
     let detail = match (until, b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty())) {
@@ -416,9 +441,10 @@ pub async fn timeout_member(
         (None, _) => "timeout cleared".to_string(),
     };
     log_audit(&s, &guild, &me, "member.timeout", Some(&target), &detail).await;
-    broadcast_guild_event(
+    crate::roles::broadcast_roster_viewers(
         &s,
         &guild,
+        Some(&target),
         "guild.member_timeout",
         &json!({ "guild_id": guild, "user_id": target, "timed_out_until": until }),
     )

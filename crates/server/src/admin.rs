@@ -26,11 +26,29 @@ pub fn routes() -> Router<AppState> {
         .merge(crate::operations::routes())
         .route("/admin", get(async || Redirect::temporary("/admin/")))
         .route("/admin/", get(async || (
-            [(header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'")],
+            [
+                (header::CONTENT_SECURITY_POLICY, "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
             Html(include_str!("../../../apps/admin/index.html"))
         )))
-        .route("/admin/app.js", get(async || ([(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],include_str!("../../../apps/admin/app.js"))))
-        .route("/admin/style.css", get(async || ([(header::CONTENT_TYPE, "text/css; charset=utf-8")],include_str!("../../../apps/admin/style.css"))))
+        .route("/admin/app.js", get(async || (
+            [
+                (header::CONTENT_TYPE, "text/javascript; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            include_str!("../../../apps/admin/app.js")
+        )))
+        .route("/admin/style.css", get(async || (
+            [
+                (header::CONTENT_TYPE, "text/css; charset=utf-8"),
+                (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+                (header::REFERRER_POLICY, "no-referrer"),
+            ],
+            include_str!("../../../apps/admin/style.css")
+        )))
         .route("/api/admin/session", post(login).delete(logout))
         .route("/api/admin/sessions", get(list_sessions).delete(revoke_other_sessions))
         .route("/api/admin/2fa", get(totp_status))
@@ -111,8 +129,35 @@ struct Session {
     created: i64,
     expires: i64,
 }
+const MAX_ADMIN_SESSIONS_GLOBAL: usize = 1024;
+const MAX_ADMIN_SESSIONS_PER_USER: usize = 16;
+
 #[derive(Clone, Default)]
 pub struct Sessions(Arc<Mutex<HashMap<String, Session>>>);
+
+impl Sessions {
+    pub fn revoke_user(&self, user_id: &str) {
+        self.0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|_, v| v.user != user_id);
+    }
+}
+
+fn totp_wrap_secret(config: &crate::config::Config) -> &str {
+    config.totp_key.as_deref().unwrap_or(&config.jwt_secret)
+}
+
+fn dummy_argon2_hash() -> &'static str {
+    static HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    HASH.get_or_init(|| {
+        use argon2::{Argon2, password_hash::PasswordHasher};
+        Argon2::default()
+            .hash_password(b"tiscord-timing-dummy-secret")
+            .map(|h| h.to_string())
+            .unwrap_or_default()
+    })
+}
 
 pub struct PanelUser {
     pub id: String,
@@ -186,7 +231,7 @@ impl FromRequestParts<AppState> for PanelUser {
             .admin_sessions
             .0
             .lock()
-            .unwrap()
+            .unwrap_or_else(|e| e.into_inner())
             .get(&digest)
             .cloned()
             .filter(|v| v.expires > now())
@@ -267,6 +312,8 @@ async fn login(
             password,
             totp: totp_code,
         } if password.len() <= 128 && !password.is_empty() => {
+            s.auth_limiter
+                .check(&format!("admin:user:{}", username.trim().to_ascii_lowercase()))?;
             let row: Option<(String, String, i64, String)> = sqlx::query_as(
                 "SELECT id, username, session_version, password_hash FROM users WHERE username=? AND is_bot=0",
             )
@@ -274,9 +321,11 @@ async fn login(
             .fetch_optional(&s.db)
             .await?;
             let Some((id, uname, version, hash)) = row else {
+                let _ = verify_password(password, dummy_argon2_hash().to_string()).await;
                 return Err(ApiError::Unauthorized);
             };
             let Some((role, _)) = resolve_panel_role(&s.db, &id).await? else {
+                let _ = verify_password(password, dummy_argon2_hash().to_string()).await;
                 return Err(ApiError::Unauthorized);
             };
             if !verify_password(password, hash).await {
@@ -293,7 +342,8 @@ async fn login(
                 let Some(code_str) = totp_code.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
                     return Err(ApiError::Forbidden("totp_required"));
                 };
-                let secret = totp::open_secret(&s.config.jwt_secret, &id, &ct, &nonce)
+                s.auth_limiter.check(&format!("admin:totp:{id}"))?;
+                let secret = totp::open_secret(totp_wrap_secret(&s.config), &id, &ct, &nonce)
                     .map_err(|_| ApiError::Internal("totp decrypt failed".into()))?;
                 let Some(step) = totp::verify_code(&secret, code_str, now(), last_step) else {
                     return Err(ApiError::Unauthorized);
@@ -341,8 +391,30 @@ async fn login(
     let token = new_id();
     let created = now();
     let expires = created + 1800;
-    let mut sessions = s.admin_sessions.0.lock().unwrap();
+    let mut sessions = s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner());
     sessions.retain(|_, v| v.expires > created);
+    // Cap per-user and global active sessions, evicting the oldest entries.
+    while sessions.values().filter(|v| v.user == user_id).count() >= MAX_ADMIN_SESSIONS_PER_USER {
+        let oldest = sessions
+            .iter()
+            .filter(|(_, v)| v.user == user_id)
+            .min_by_key(|(_, v)| v.created)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => { sessions.remove(&k); }
+            None => break,
+        }
+    }
+    while sessions.len() >= MAX_ADMIN_SESSIONS_GLOBAL {
+        let oldest = sessions
+            .iter()
+            .min_by_key(|(_, v)| v.created)
+            .map(|(k, _)| k.clone());
+        match oldest {
+            Some(k) => { sessions.remove(&k); }
+            None => break,
+        }
+    }
     sessions.insert(
         sha256_hex(&token),
         Session {
@@ -363,7 +435,11 @@ async fn login(
 }
 
 async fn logout(State(s): State<AppState>, user: PanelUser) -> Json<Value> {
-    s.admin_sessions.0.lock().unwrap().remove(&user.digest);
+    s.admin_sessions
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&user.digest);
     Json(json!({"ok":true}))
 }
 
@@ -389,9 +465,22 @@ pub fn hub_locked() -> bool {
     std::env::var("TISCORD_PRIMARY_GUILD").is_ok_and(|v| !v.trim().is_empty())
 }
 
+pub fn owner_locked() -> bool {
+    std::env::var("TISCORD_INSTANCE_OWNER").is_ok_and(|v| !v.trim().is_empty())
+}
+
 async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Value>> {
     let settings = governance::load_instance_settings(&s).await?;
-    let hub = match &settings.primary_guild_id {Some(id)=>Some(crate::api::fetch_guild(&s,id).await?),None=>None};
+    let hub = match &settings.primary_guild_id {
+        Some(id) => {
+            let mut g = crate::api::fetch_guild(&s, id).await?;
+            if !me.role.can_manage_hub() {
+                g.invite_code.clear();
+            }
+            Some(g)
+        }
+        None => None,
+    };
     let node = node_info::load_node_info(&s).await?;
     let guilds: Vec<(String, String)> = sqlx::query_as("SELECT id,name FROM guilds ORDER BY name,id")
         .fetch_all(&s.db)
@@ -445,7 +534,7 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
         None => None,
     };
     let active_sessions = {
-        let mut sessions = s.admin_sessions.0.lock().unwrap();
+        let mut sessions = s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner());
         let t = now();
         sessions.retain(|_, v| v.expires > t);
         if me.role == Role::Owner {
@@ -469,10 +558,11 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
         "guilds":guilds, "roles":roles, "routes":routes, "voice_channels":voice_channels,
         "rooms":rooms,"backends":s.config.media.inventory(),"events":events,"alerts":alerts,
         "api_max_upload_mb":api_max_upload_mb,"active_sessions":active_sessions,
-        "locked":{"primary_guild_id":hub_locked(),"name":s.config.node_name.is_some(),
+        "locked":{"primary_guild_id":hub_locked(),"instance_owner_id":owner_locked(),"name":s.config.node_name.is_some(),
             "region":s.config.node_region.is_some(),"country_code":s.config.node_country.is_some()},
         "sources":{
             "primary_guild_id": if hub_locked() { "env:TISCORD_PRIMARY_GUILD" } else { "database" },
+            "instance_owner_id": if owner_locked() { "env:TISCORD_INSTANCE_OWNER" } else { "database" },
             "name": if s.config.node_name.is_some() { "env:TISCORD_NODE_NAME" } else { "database" },
             "region": if s.config.node_region.is_some() { "env:TISCORD_NODE_REGION" } else { "database" },
             "country_code": if s.config.node_country.is_some() { "env:TISCORD_NODE_COUNTRY" } else { "database" }
@@ -552,10 +642,30 @@ async fn regions(
         .await?
         .ok_or(ApiError::NotFound)?;
     let old: Vec<String> =
-        sqlx::query_scalar("DELETE FROM voice_channel_backends WHERE channel_id=? RETURNING backend_id")
+        sqlx::query_scalar("SELECT backend_id FROM voice_channel_backends WHERE channel_id=?")
             .bind(&id)
             .fetch_all(&mut *tx)
             .await?;
+    if actor.role == Role::Operator && !actor.allowed_hosts.is_empty() {
+        for backend in ids.iter().chain(old.iter()) {
+            let added = ids.contains(backend) && !old.contains(backend);
+            let removed = old.contains(backend) && !ids.contains(backend);
+            if added || removed {
+                let host_id: Option<String> =
+                    sqlx::query_scalar("SELECT id FROM managed_hosts WHERE backend=?")
+                        .bind(backend)
+                        .fetch_optional(&mut *tx)
+                        .await?;
+                if !host_id.as_deref().is_some_and(|h| actor.can_operate_host(h)) {
+                    return Err(ApiError::Forbidden("operator access to each changed backend host required"));
+                }
+            }
+        }
+    }
+    sqlx::query("DELETE FROM voice_channel_backends WHERE channel_id=?")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
     for backend in &ids {
         s.config.media.backend(backend)?.require_trusted(&mut tx).await?;
         sqlx::query("INSERT INTO voice_channel_backends(channel_id,backend_id) VALUES (?,?)")
@@ -571,7 +681,7 @@ async fn regions(
 
 async fn list_sessions(State(s): State<AppState>, me: PanelUser) -> Json<Value> {
     let t = now();
-    let mut sessions = s.admin_sessions.0.lock().unwrap();
+    let mut sessions = s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner());
     sessions.retain(|_, v| v.expires > t);
     let mut items: Vec<Value> = sessions
         .iter()
@@ -592,7 +702,7 @@ async fn list_sessions(State(s): State<AppState>, me: PanelUser) -> Json<Value> 
 
 async fn revoke_other_sessions(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Value>> {
     let revoked = {
-        let mut sessions = s.admin_sessions.0.lock().unwrap();
+        let mut sessions = s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner());
         let before = sessions.len();
         let t = now();
         sessions.retain(|digest, v| {
@@ -680,10 +790,10 @@ async fn effective_quota_in_hub(
     let Some(legacy_role) = legacy else {
         return Ok((0, false, None, Vec::new()));
     };
-    let role_rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT name, max_owned_servers FROM guild_roles WHERE guild_id=?1 AND is_default=1
+    let role_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT name, max_owned_servers, permissions FROM guild_roles WHERE guild_id=?1 AND is_default=1
          UNION ALL
-         SELECT r.name, r.max_owned_servers FROM member_roles mr
+         SELECT r.name, r.max_owned_servers, r.permissions FROM member_roles mr
          JOIN guild_roles r ON r.id=mr.role_id
          WHERE mr.guild_id=?1 AND mr.user_id=?2",
     )
@@ -691,11 +801,15 @@ async fn effective_quota_in_hub(
     .bind(user_id)
     .fetch_all(db)
     .await?;
-    if legacy_role == "owner" || legacy_role == "admin" {
-        return Ok((-1, true, Some(legacy_role), role_rows));
+    let out_roles: Vec<(String, i64)> = role_rows.iter().map(|(n, q, _)| (n.clone(), *q)).collect();
+    if legacy_role == "owner"
+        || legacy_role == "admin"
+        || role_rows.iter().any(|(_, _, p)| (*p & crate::roles::PERM_ADMINISTRATOR) != 0)
+    {
+        return Ok((-1, true, Some(legacy_role), out_roles));
     }
     let mut best = 0i64;
-    for (_, q) in &role_rows {
+    for (_, q, _) in &role_rows {
         if *q < 0 {
             best = -1;
             break;
@@ -704,7 +818,81 @@ async fn effective_quota_in_hub(
             best = *q;
         }
     }
-    Ok((best, true, Some(legacy_role), role_rows))
+    Ok((best, true, Some(legacy_role), out_roles))
+}
+
+async fn bulk_hub_quotas(
+    db: &SqlitePool,
+    instance_owner_id: Option<&str>,
+    hub_id: Option<&str>,
+    users: &[String],
+) -> ApiResult<HashMap<String, i64>> {
+    let mut out = HashMap::with_capacity(users.len());
+    let Some(pgid) = hub_id else {
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds").fetch_one(db).await?;
+        let fallback = if total == 0 { -1 } else { 0 };
+        for uid in users {
+            out.insert(uid.clone(), if instance_owner_id == Some(uid.as_str()) { -1 } else { fallback });
+        }
+        return Ok(out);
+    };
+    let members: HashMap<String, String> = sqlx::query_as::<_, (String, String)>(
+        "SELECT user_id, role FROM guild_members WHERE guild_id=?",
+    )
+    .bind(pgid)
+    .fetch_all(db)
+    .await?
+    .into_iter()
+    .collect();
+    let default_role: Option<(i64, i64)> = sqlx::query_as(
+        "SELECT max_owned_servers, permissions FROM guild_roles WHERE guild_id=? AND is_default=1 LIMIT 1",
+    )
+    .bind(pgid)
+    .fetch_optional(db)
+    .await?;
+    let member_role_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT mr.user_id, r.max_owned_servers, r.permissions
+         FROM member_roles mr JOIN guild_roles r ON r.id=mr.role_id
+         WHERE mr.guild_id=?",
+    )
+    .bind(pgid)
+    .fetch_all(db)
+    .await?;
+    let mut extra_roles: HashMap<String, Vec<(i64, i64)>> = HashMap::new();
+    for (uid, q, p) in member_role_rows {
+        extra_roles.entry(uid).or_default().push((q, p));
+    }
+    for uid in users {
+        if instance_owner_id == Some(uid.as_str()) {
+            out.insert(uid.clone(), -1);
+            continue;
+        }
+        let Some(legacy) = members.get(uid) else {
+            out.insert(uid.clone(), 0);
+            continue;
+        };
+        if legacy == "owner" || legacy == "admin" {
+            out.insert(uid.clone(), -1);
+            continue;
+        }
+        let mut best = 0i64;
+        let mut unlimited = false;
+        let roles_iter = default_role
+            .iter()
+            .copied()
+            .chain(extra_roles.get(uid).into_iter().flat_map(|v| v.iter().copied()));
+        for (q, p) in roles_iter {
+            if (p & crate::roles::PERM_ADMINISTRATOR) != 0 || q < 0 {
+                unlimited = true;
+                break;
+            }
+            if q > best {
+                best = q;
+            }
+        }
+        out.insert(uid.clone(), if unlimited { -1 } else { best });
+    }
+    Ok(out)
 }
 
 #[derive(Deserialize)]
@@ -787,29 +975,34 @@ async fn policy_preview(
         let users: Vec<String> = sqlx::query_scalar("SELECT id FROM users WHERE is_bot=0")
             .fetch_all(&s.db)
             .await?;
+        let owned_map: HashMap<String, i64> = sqlx::query_as::<_, (String, i64)>(
+            "SELECT owner_id, COUNT(*) FROM guilds GROUP BY owner_id",
+        )
+        .fetch_all(&s.db)
+        .await?
+        .into_iter()
+        .collect();
+        let before_quotas = bulk_hub_quotas(
+            &s.db,
+            settings.instance_owner_id.as_deref(),
+            settings.primary_guild_id.as_deref(),
+            &users,
+        )
+        .await?;
+        let after_quotas = bulk_hub_quotas(
+            &s.db,
+            settings.instance_owner_id.as_deref(),
+            Some(new_hub),
+            &users,
+        )
+        .await?;
         let mut changed_users = 0usize;
         let mut gained_creation = 0usize;
         let mut lost_creation = 0usize;
         for uid in &users {
-            let owned: i64 =
-                sqlx::query_scalar("SELECT COUNT(*) FROM guilds WHERE owner_id=?")
-                    .bind(uid)
-                    .fetch_one(&s.db)
-                    .await?;
-            let (before_max, _, _, _) = effective_quota_in_hub(
-                &s.db,
-                settings.instance_owner_id.as_deref(),
-                settings.primary_guild_id.as_deref(),
-                uid,
-            )
-            .await?;
-            let (after_max, _, _, _) = effective_quota_in_hub(
-                &s.db,
-                settings.instance_owner_id.as_deref(),
-                Some(new_hub),
-                uid,
-            )
-            .await?;
+            let owned = owned_map.get(uid).copied().unwrap_or(0);
+            let before_max = before_quotas.get(uid).copied().unwrap_or(0);
+            let after_max = after_quotas.get(uid).copied().unwrap_or(0);
             if before_max != after_max {
                 changed_users += 1;
                 let could_before = before_max < 0 || owned < before_max;
@@ -1266,6 +1459,9 @@ async fn transfer_instance_owner(
     owner: Owner,
     Json(b): Json<TransferInstanceOwnerBody>,
 ) -> ApiResult<Json<Value>> {
+    if owner_locked() {
+        return Err(ApiError::Conflict("instance owner is managed by TISCORD_INSTANCE_OWNER"));
+    }
     let target = b.target_user_id.trim();
     if target.is_empty() || target == owner.id || b.reason.trim().is_empty() || b.reason.len() > 250 {
         return Err(ApiError::BadRequest("choose another user and enter a reason"));
@@ -1311,7 +1507,7 @@ async fn transfer_instance_owner(
     )
     .await?;
     tx.commit().await?;
-    s.admin_sessions.0.lock().unwrap().clear();
+    s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
     Ok(Json(json!({"ok": true, "instance_owner_id": target})))
 }
 
@@ -1339,7 +1535,7 @@ async fn totp_setup(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<
     }
     let raw = tiscord_crypto::random_bytes::<20>()
         .map_err(|_| ApiError::Internal("rng failed".into()))?;
-    let (ct, nonce) = totp::seal_secret(&s.config.jwt_secret, &me.id, &raw)
+    let (ct, nonce) = totp::seal_secret(totp_wrap_secret(&s.config), &me.id, &raw)
         .map_err(|e| ApiError::Internal(e.into()))?;
     let secret_b32 = totp::base32_encode(&raw);
     let node = node_info::load_node_info(&s).await?;
@@ -1389,7 +1585,7 @@ async fn totp_enable(
     if enabled != 0 {
         return Err(ApiError::Conflict("2FA is already enabled"));
     }
-    let secret = totp::open_secret(&s.config.jwt_secret, &me.id, &ct, &nonce)
+    let secret = totp::open_secret(totp_wrap_secret(&s.config), &me.id, &ct, &nonce)
         .map_err(|e| ApiError::Internal(e.into()))?;
     let Some(step) = totp::verify_code(&secret, &b.code, now(), 0) else {
         return Err(ApiError::BadRequest("invalid 6-digit authenticator code"));
@@ -1402,6 +1598,12 @@ async fn totp_enable(
         .await?;
     record(&mut tx, &me, "admin.totp_enabled", &me.id, json!({})).await?;
     tx.commit().await?;
+    // Revoke any other active panel sessions for this user now that 2FA is active.
+    s.admin_sessions
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|digest, v| v.user != me.id || digest == &me.digest);
     Ok(Json(json!({"enabled": true})))
 }
 
@@ -1421,7 +1623,7 @@ async fn totp_disable(
     let Some((ct, nonce, last_step)) = row else {
         return Err(ApiError::BadRequest("2FA is not enabled"));
     };
-    let secret = totp::open_secret(&s.config.jwt_secret, &me.id, &ct, &nonce)
+    let secret = totp::open_secret(totp_wrap_secret(&s.config), &me.id, &ct, &nonce)
         .map_err(|e| ApiError::Internal(e.into()))?;
     if totp::verify_code(&secret, &b.code, now(), last_step).is_none() {
         return Err(ApiError::BadRequest("invalid 6-digit authenticator code"));
@@ -1609,7 +1811,7 @@ async fn revoke_member(
     )
     .await?;
     tx.commit().await?;
-    s.admin_sessions.0.lock().unwrap().retain(|_, v| v.user != id);
+    s.admin_sessions.revoke_user(&id);
     Ok(Json(json!({"ok": true})))
 }
 
@@ -1855,6 +2057,9 @@ async fn record_recovery(
         .map(str::trim)
         .filter(|v| !v.is_empty())
         .map(str::to_string);
+    if actor.role == Role::Operator && !actor.allowed_hosts.is_empty() && host.is_none() {
+        return Err(ApiError::Forbidden("select an allowed host"));
+    }
     if let Some(hid) = &host
         && !actor.can_operate_host(hid)
     {
@@ -1863,6 +2068,16 @@ async fn record_recovery(
     let id = new_id();
     let ts = now();
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    if let Some(hid) = &host {
+        let exists: bool =
+            sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM managed_hosts WHERE id=?)")
+                .bind(hid)
+                .fetch_one(&mut *tx)
+                .await?;
+        if !exists {
+            return Err(ApiError::BadRequest("unknown host"));
+        }
+    }
     sqlx::query(
         "INSERT INTO recovery_checks(id, host_id, kind, target_location, verified_files, duration_secs, ok, notes, recorded_by, created_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)",

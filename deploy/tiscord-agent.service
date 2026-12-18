@@ -1,10 +1,16 @@
 [Unit]
 Description=Tiscord maintenance agent
 After=docker.service network-online.target
+Wants=network-online.target
 
 [Service]
 Type=simple
 UMask=0077
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 ExecStart=/usr/bin/python3 -I /usr/local/lib/tiscord/node_agent.py
 Restart=on-failure
 RestartSec=15

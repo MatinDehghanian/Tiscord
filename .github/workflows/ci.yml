@@ -4,6 +4,8 @@ on:
     branches: [main, dev]
     paths: &client
       - apps/ui/**
+      - apps/hybrid/**
+      - apps/admin/**
       - apps/desktop/**
       - crates/crypto/**
       - scripts/version.mjs
@@ -24,7 +26,8 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: apps/ui/package-lock.json }
       - run: node scripts/version.mjs client
-      - run: npm ci && npm run build && npm run test:voice
+      - run: node --check apps/admin/app.js apps/hybrid/app.js apps/ui/public/sw.js
+      - run: npm ci && npm run build && npm run test:voice && npm run test:hybrid && npm run test:references
         working-directory: apps/ui
   desktop:
     timeout-minutes: 30

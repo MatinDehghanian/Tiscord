@@ -113,6 +113,12 @@ pub async fn read(
     Ok(data)
 }
 
+fn blob_hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, i64), String>> {
+    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, i64), String>>> =
+        std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 async fn blob(
     s: &AppState,
     id: &str,
@@ -120,7 +126,12 @@ async fn blob(
     hash: Option<String>,
     offset: i64,
 ) -> ApiResult<Value> {
-    if offset < 0 || offset > size || offset % CHUNK != 0 || uuid::Uuid::parse_str(id).is_err() {
+    if offset < 0
+        || (size > 0 && offset >= size)
+        || (size == 0 && offset > 0)
+        || offset % CHUNK != 0
+        || uuid::Uuid::parse_str(id).is_err()
+    {
         return Err(ApiError::BadRequest("invalid sync chunk"));
     }
     let dir = std::path::Path::new(&s.config.upload_dir);
@@ -131,26 +142,51 @@ async fn blob(
         Some(_) => return Err(ApiError::NotFound),
         None => dir.join(id),
     };
-    let mut file = tokio::fs::File::open(path)
+    let mut file = tokio::fs::File::open(&path)
         .await
         .map_err(|_| ApiError::NotFound)?;
     let io = |_: std::io::Error| ApiError::Internal("sync attachment read failed".into());
     if file.metadata().await.map_err(io)?.len() != size as u64 {
         return Err(ApiError::NotFound);
     }
-    // Legacy and opaque attachments have no CAS hash. Hash ciphertext only.
+    // Legacy and opaque attachments have no CAS hash. Hash ciphertext on the blocking pool and cache it.
     let mut hash = hash;
     if hash.is_none() && offset == 0 {
-        let mut h = Sha256::new();
-        let mut buf = vec![0; CHUNK as usize];
-        loop {
-            let count = file.read(&mut buf).await.map_err(io)?;
-            if count == 0 {
-                break;
+        let cached = blob_hash_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(id.to_string(), size))
+            .cloned();
+        if let Some(h) = cached {
+            hash = Some(h);
+        } else {
+            let hash_path = path.clone();
+            let digest = tokio::task::spawn_blocking(move || -> std::io::Result<String> {
+                use std::io::Read as _;
+                let mut f = std::fs::File::open(hash_path)?;
+                let mut h = Sha256::new();
+                let mut buf = vec![0u8; CHUNK as usize];
+                loop {
+                    let count = f.read(&mut buf)?;
+                    if count == 0 {
+                        break;
+                    }
+                    h.update(&buf[..count]);
+                }
+                Ok(tiscord_crypto::hex_encode(&h.finalize()))
+            })
+            .await
+            .map_err(|_| ApiError::Internal("sync hash task failed".into()))?
+            .map_err(io)?;
+            {
+                let mut cache = blob_hash_cache().lock().unwrap_or_else(|e| e.into_inner());
+                if cache.len() >= 2048 {
+                    cache.clear();
+                }
+                cache.insert((id.to_string(), size), digest.clone());
             }
-            h.update(&buf[..count]);
+            hash = Some(digest);
         }
-        hash = Some(tiscord_crypto::hex_encode(&h.finalize()));
     }
     file.seek(std::io::SeekFrom::Start(offset as u64))
         .await

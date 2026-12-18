@@ -269,12 +269,20 @@ Open your HTTPS Tiscord URL on Android (**Install app**) or iOS Safari (**Share 
 | Variable | Default | Description |
 |---|---|---|
 | `TISCORD_BIND` | `0.0.0.0:8080` | HTTP/WS bind address |
+| `TISCORD_ROLE` | `standalone` | Deployment role (`standalone`, `primary`, `replica`, `edge`, `hybrid`) |
 | `DATABASE_URL` | `sqlite://tiscord.db?mode=rwc` | SQLite database connection URL |
 | `TISCORD_JWT_SECRET` | *(required in prod)* | Long random secret (`openssl rand -hex 32`) |
+| `TISCORD_TOTP_KEY` | *(falls back to JWT secret)* | Optional dedicated secret for encrypting Superadmin TOTP 2FA seeds |
+| `TISCORD_TRUSTED_PROXIES` | `127.0.0.1,::1` | Comma-separated reverse proxy IPs trusted to supply `X-Forwarded-For` |
+| `TISCORD_HBBR_WS` | `127.0.0.1:21119` | Loopback address of the private RustDesk `hbbr` relay |
+| `TISCORD_HBBR_PORT` | `21119` | Host loopback port for Compose `hbbr` service |
 | `LIVEKIT_URL` | `ws://localhost:7880` | Public LiveKit URL for clients (`wss://` in prod) |
 | `LIVEKIT_HTTP_URL` | derived from `LIVEKIT_URL` | Internal HTTP URL for LiveKit RoomService calls |
 | `LIVEKIT_API_KEY` | `devkey` | LiveKit API key (must match `livekit.yaml`) |
 | `LIVEKIT_API_SECRET` | *(required in prod)* | LiveKit API secret (must match `livekit.yaml`) |
+| `TISCORD_MEDIA_REGISTRY` | *(optional)* | Path to JSON regional media backend registry |
+| `TISCORD_PEER_KEY_FILE` | *(optional)* | Path to Primary Ed25519 peer authority key (`/data/peer-authority.key`) |
+| `TISCORD_VAPID_SUBJECT` | *(optional)* | Contact URL or `mailto:` URI for Web Push VAPID notifications |
 | `TISCORD_WEB_DIR` | `apps/ui/dist` | Path to built web UI static assets |
 | `TISCORD_IMAGE` | `ghcr.io/matindehghanian/tiscord:main` | Compose server image |
 | `TISCORD_WEB_IMAGE` | `ghcr.io/matindehghanian/tiscord-web:main` | Compose web client image |
@@ -332,7 +340,8 @@ cargo clippy --locked --workspace --all-targets -- -D warnings
 cargo test --locked --manifest-path apps/desktop/Cargo.toml --workspace
 cargo clippy --locked --manifest-path apps/desktop/Cargo.toml -p tiscord-remote --all-targets -- -D warnings
 cargo build --locked -p tiscord-server
-cd apps/ui && npm run build && npm run test:voice && npm run test:protocol
+cd apps/ui && npm run build && npm run test:voice && npm run test:hybrid && npm run test:references
+cd ../.. && bash scripts/test-deploy.sh
 ```
 
 </details>

@@ -206,6 +206,7 @@ function RegionalRoom({client, page, messages, stale, refresh}: Active & {refres
     setCalling(false);
     setBlocked(false);
     void session?.disconnect();
+    dialog.current?.querySelectorAll("audio").forEach(a => a.remove());
   };
   useEffect(() => {
     const el = dialog.current!;

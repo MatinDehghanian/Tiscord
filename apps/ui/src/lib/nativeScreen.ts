@@ -28,19 +28,22 @@ class SharedAudio {
   start() { return this.context.resume(); }
 
   consume(packet: ArrayBuffer) {
+    if (packet.byteLength < 4) {
+      throw new Error("Invalid screen audio packet");
+    }
     const count = new DataView(packet).getUint32(0, true);
     if (count % 4 || count > 96000 || count + 4 > packet.byteLength) {
       throw new Error("Invalid screen audio packet");
     }
     if (count > 0) {
       const { context } = this;
-      const buffer = context.createBuffer(1, count / 4, 48000);
-      buffer.copyToChannel(new Float32Array(packet, 4, count / 4), 0);
-      const source = context.createBufferSource();
-      source.buffer = buffer;
-      source.connect(this.output);
-      // Avoid building an unbounded audio delay when rendering stalls.
+      // Avoid building an unbounded audio delay or leaking unstarted nodes when rendering stalls.
       if (this.next < context.currentTime + 0.5) {
+        const buffer = context.createBuffer(1, count / 4, 48000);
+        buffer.copyToChannel(new Float32Array(packet, 4, count / 4), 0);
+        const source = context.createBufferSource();
+        source.buffer = buffer;
+        source.connect(this.output);
         this.next = Math.max(this.next, context.currentTime + 0.015);
         source.start(this.next);
         this.next += buffer.duration;
@@ -110,7 +113,7 @@ export class NativeScreen {
         if (this.stopped) return;
       }
       await this.bridge.invoke("screen_start", { session, display, resolution, fps, audio });
-      const deadline = performance.now() + 5000;
+      const deadline = performance.now() + 15000;
       // Do not announce a LIVE stream before capture succeeds.
       while (!this.stopped && !await frame()) {
         if (performance.now() > deadline) throw new Error("No display frame received.");
@@ -138,7 +141,7 @@ export class NativeScreen {
         this.stop();
         this.onFailure(error instanceof Error ? error.message : String(error));
       });
-      return { video: track, audio: this.audio?.track, stop: () => this.stop() };
+      return { video: track, audio: this.audio?.track, width: canvas.width, height: canvas.height, stop: () => this.stop() };
     } catch (error) {
       if (this.stopped) return;
       this.stop();

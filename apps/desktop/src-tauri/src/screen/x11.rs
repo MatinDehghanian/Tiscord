@@ -87,6 +87,8 @@ pub struct Capturer {
     monitor: MonitorInfo,
     format: Format,
     pixels: Vec<u8>,
+    prev: Vec<u8>,
+    x_map: Vec<usize>,
 }
 
 impl Capturer {
@@ -98,12 +100,21 @@ impl Capturer {
             .find(|(i, m)| &display(root, m, *i) == selected)
             .ok_or("Display is no longer connected")?
             .1;
+        let w = monitor.width as usize;
+        let width = format.width as usize;
+        let x_map = if w == width {
+            Vec::new()
+        } else {
+            (0..width).map(|x| (x * w / width) * 4).collect()
+        };
         Ok(Self {
             conn,
             root,
             monitor,
             format,
             pixels: Vec::new(),
+            prev: Vec::new(),
+            x_map,
         })
     }
 
@@ -134,15 +145,27 @@ impl Capturer {
             return Err("X11 display changed".into());
         }
         let (width, height) = (self.format.width as usize, self.format.height as usize);
+        if w == width && h == height {
+            if reply.data == self.prev {
+                return Ok(Vec::new());
+            }
+            self.prev = reply.data;
+            return self.format.encode(&self.prev);
+        }
         self.pixels.resize(width * height * 4, 0);
         for y in 0..height {
-            let input = y * h / height * w;
-            for x in 0..width {
-                let src = (input + x * w / width) * 4;
-                let dst = (y * width + x) * 4;
+            let row_src = (y * h / height) * w * 4;
+            let row_dst = y * width * 4;
+            for (x, &x_off) in self.x_map.iter().enumerate() {
+                let src = row_src + x_off;
+                let dst = row_dst + x * 4;
                 self.pixels[dst..dst + 4].copy_from_slice(&reply.data[src..src + 4]);
             }
         }
-        self.format.encode(&self.pixels)
+        if self.pixels == self.prev {
+            return Ok(Vec::new());
+        }
+        std::mem::swap(&mut self.pixels, &mut self.prev);
+        self.format.encode(&self.prev)
     }
 }

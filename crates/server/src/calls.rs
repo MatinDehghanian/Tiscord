@@ -190,7 +190,7 @@ pub async fn call_token(
             can_publish_data: Some(true),
             ..Default::default()
         })
-        .with_ttl(std::time::Duration::from_secs(60 * 60))
+        .with_ttl(std::time::Duration::from_secs(300))
         .to_jwt()
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 

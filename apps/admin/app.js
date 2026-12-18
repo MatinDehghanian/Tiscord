@@ -1,7 +1,12 @@
 const $ = selector => document.querySelector(selector);
 const nav = [...document.querySelectorAll("nav a")];
 const content = $("#content");
-let session, data, expiry, noticeTimer, busy = false;
+let session, data, expiry, noticeTimer, busy = false, renderSeq = 0;
+
+function formatDetails(raw) {
+  try { return JSON.stringify(JSON.parse(raw), null, 2); }
+  catch { return String(raw ?? ""); }
+}
 
 function notice(text, error = false) {
   const box = $("#notice");
@@ -14,6 +19,7 @@ function notice(text, error = false) {
 
 function reset() {
   clearTimeout(expiry);
+  renderSeq++;
   session = data = undefined;
   content.replaceChildren();
   $("#instance").textContent = "";
@@ -61,7 +67,7 @@ async function refresh() {
   $("#login").hidden = true;
   const roleLabel = data.me ? "  /  " + data.me.username + " (" + titleCase(data.me.role) + ")" : "";
   $("#instance").textContent = data.node.name + "  /  v" + data.node.version + roleLabel;
-  render();
+  await render();
 }
 
 for (const form of document.querySelectorAll("#login form")) {
@@ -199,7 +205,11 @@ const limits = [
 
 function policy() {
   const current = data.settings;
-  const panel = card("Membership", "The primary hub determines creation quotas. Changing it keeps the installation owner and host.");
+  const isOwner = data.me?.role === "owner";
+  const canEditPolicy = isOwner || data.me?.role === "policy_admin";
+  const panel = card("Membership", canEditPolicy
+    ? "The primary hub determines creation quotas. Changing it keeps the installation owner and host."
+    : "Read-only view. Editing instance policy requires Installation Owner or Policy Admin role.");
   const { form, submit } = editor(panel, "policy", values => {
     const hub = values.get("primary_guild_id");
     const patch = {};
@@ -219,9 +229,9 @@ function policy() {
   if (!current.primary_guild_id) select.add(new Option("No hub selected", ""));
   for (const [id, name] of data.guilds) select.add(new Option(name + " · " + id.slice(0, 8), id));
   select.value = current.primary_guild_id || "";
-  select.disabled = data.locked.primary_guild_id || !data.guilds.length;
+  select.disabled = !isOwner || data.locked.primary_guild_id || !data.guilds.length;
   label.append(select);
-  label.append(el("small", "Source: " + (data.sources?.primary_guild_id || (data.locked.primary_guild_id ? "env:TISCORD_PRIMARY_GUILD" : "database"))));
+  label.append(el("small", "Source: " + (data.sources?.primary_guild_id || (data.locked.primary_guild_id ? "env:TISCORD_PRIMARY_GUILD" : "database")) + (!isOwner ? " (Owner only)" : "")));
   const fieldsBox = el("div", null, "fields");
   fieldsBox.append(label);
   form.append(fieldsBox);
@@ -232,46 +242,50 @@ function policy() {
     form.append(el("p", "Effective API & upload ceiling: " + data.api_max_upload_mb + " MB. Lowering limits never deletes existing servers, channels, roles, or members."));
   }
   const grid = el("div", null, "fields");
-  for (const [title, name, min, max] of limits) field(grid, title, name, current[name], { type: "number", min, max });
+  for (const [title, name, min, max] of limits) field(grid, title, name, current[name], { type: "number", min, max, disabled: !canEditPolicy });
   form.append(grid);
-  const previewBox = el("div");
-  const actionsBar = el("div", null, "actions");
-  const previewBtn = el("button", "Preview impact", "secondary");
-  previewBtn.type = "button";
-  previewBtn.onclick = () => run(async () => {
-    const v = new FormData(form);
-    const body = {
-      primary_guild_id: v.get("primary_guild_id") || null,
-      max_channels_per_guild: +v.get("max_channels_per_guild"),
-      max_categories_per_guild: +v.get("max_categories_per_guild"),
-      max_roles_per_guild: +v.get("max_roles_per_guild"),
-      max_members_per_guild: +v.get("max_members_per_guild"),
-    };
-    const res = await api("policy/preview", "POST", body);
-    previewBox.replaceChildren();
-    const box = el("div", null, "preview");
-    box.append(el("strong", "Impact preview (no changes applied yet)"));
-    const ex = res.exceeding;
-    box.append(el("p", "Existing servers above proposed limits — channels: " + ex.channels + ", categories: " + ex.categories + ", roles: " + ex.roles + ", members: " + ex.members + ". Existing data is kept."));
-    if (res.hub_change) {
-      const h = res.hub_change;
-      box.append(el("p", "Switching primary hub to " + h.new_hub_name + " changes server-creation quotas for " + h.changed_users + " of " + h.total_users + " accounts (" + h.gained_creation + " gain creation, " + h.lost_creation + " lose creation)."));
-    } else {
-      box.append(el("p", "Primary hub unchanged."));
-    }
-    previewBox.append(box);
-  });
-  actionsBar.append(previewBtn, submit);
-  form.append(previewBox, actionsBar);
+  if (!canEditPolicy) {
+    for (const inp of form.querySelectorAll("input, select")) inp.disabled = true;
+  } else {
+    const previewBox = el("div");
+    const actionsBar = el("div", null, "actions");
+    const previewBtn = el("button", "Preview impact", "secondary");
+    previewBtn.type = "button";
+    previewBtn.onclick = () => run(async () => {
+      const v = new FormData(form);
+      const body = {
+        primary_guild_id: v.get("primary_guild_id") || null,
+        max_channels_per_guild: +v.get("max_channels_per_guild"),
+        max_categories_per_guild: +v.get("max_categories_per_guild"),
+        max_roles_per_guild: +v.get("max_roles_per_guild"),
+        max_members_per_guild: +v.get("max_members_per_guild"),
+      };
+      const res = await api("policy/preview", "POST", body);
+      previewBox.replaceChildren();
+      const box = el("div", null, "preview");
+      box.append(el("strong", "Impact preview (no changes applied yet)"));
+      const ex = res.exceeding;
+      box.append(el("p", "Existing servers above proposed limits — channels: " + ex.channels + ", categories: " + ex.categories + ", roles: " + ex.roles + ", members: " + ex.members + ". Existing data is kept."));
+      if (res.hub_change) {
+        const h = res.hub_change;
+        box.append(el("p", "Switching primary hub to " + h.new_hub_name + " changes server-creation quotas for " + h.changed_users + " of " + h.total_users + " accounts (" + h.gained_creation + " gain creation, " + h.lost_creation + " lose creation)."));
+      } else {
+        box.append(el("p", "Primary hub unchanged."));
+      }
+      previewBox.append(box);
+    });
+    actionsBar.append(previewBtn, submit);
+    form.append(previewBox, actionsBar);
+  }
 
-  const ownerCard = card("Installation ownership", "Current installation owner: " + (data.owner_username || current.instance_owner_id || "Unassigned") + ". Independent of Primary Hub ownership. Transferring signs out all active panel sessions.");
-  if (data.me?.role === "owner") {
+  const ownerLockedNote = data.locked?.instance_owner_id ? " Managed by TISCORD_INSTANCE_OWNER." : "";
+  const ownerCard = card("Installation ownership", "Current installation owner: " + (data.owner_username || current.instance_owner_id || "Unassigned") + ". Independent of Primary Hub ownership. Transferring signs out all active panel sessions." + ownerLockedNote);
+  if (isOwner && !data.locked?.instance_owner_id) {
     const transferBox = fold(ownerCard, "Transfer installation ownership");
-    const lookupRow = el("div", null, "toolbar");
+    const lookupRow = el("form", null, "toolbar");
     const search = el("input");
     search.placeholder = "Filter user by username";
     const findBtn = el("button", "Find users", "secondary");
-    findBtn.type = "button";
     const formHost = el("div");
     const loadCandidates = async (q = "") => {
       const { users } = await api("users/quota?q=" + enc(q));
@@ -289,7 +303,7 @@ function policy() {
         notice("Installation ownership transferred. Sign in as the new owner.");
       });
     };
-    findBtn.onclick = () => run(() => loadCandidates(search.value));
+    lookupRow.onsubmit = e => { e.preventDefault(); run(() => loadCandidates(search.value)); };
     transferBox.ontoggle = () => { if (transferBox.open && !formHost.childElementCount) run(() => loadCandidates("")); };
     lookupRow.append(search, findBtn);
     transferBox.append(lookupRow, formHost);
@@ -297,8 +311,15 @@ function policy() {
 }
 
 function roles() {
-  const panel = card(data.settings.primary_guild_name || "No hub selected", "Servers a member can own. Use 0 to block creation or −1 for unlimited. The highest allowance across roles applies.");
+  const canEditRoles = data.me?.role === "owner" || data.me?.role === "policy_admin";
+  const panel = card(data.settings.primary_guild_name || "No hub selected", canEditRoles
+    ? "Servers a member can own. Use 0 to block creation or −1 for unlimited. The highest allowance across roles applies."
+    : "Read-only view of Primary Hub role quotas. Editing requires Installation Owner or Policy Admin role.");
   for (const [id, name, value] of data.roles) {
+    if (!canEditRoles) {
+      row(panel, name, id.slice(0, 8), el("span", value < 0 ? "Unlimited" : String(value), "pill"));
+      continue;
+    }
     const holder = el("div");
     const { form, submit } = editor(holder, "roles/" + encodeURIComponent(id) + "/quota", v => ({ max_owned_servers: +v.get("quota") }), "Save");
     form.className = "actions";
@@ -331,6 +352,8 @@ function roles() {
 }
 
 async function nodes() {
+  const isOwner = data.me?.role === "owner";
+  const canRoute = isOwner || data.me?.role === "operator";
   const panel = card("API node", data.role + " · " + data.node.node_id);
   const { form, submit } = editor(panel, "node", values => {
     const changed = [...values].filter(([key, value]) => value !== data.node[key]);
@@ -339,20 +362,24 @@ async function nodes() {
   const grid = el("div", null, "fields");
   for (const [key, title] of [["name","Display name"], ["region","Region"], ["country_code","Country code"]]) {
     field(grid, title, key, data.node[key], { maxLength: key === "country_code" ? 2 : 64,
-      required: key === "name", disabled: data.locked[key], pattern: key === "country_code" ? "[a-zA-Z]{2}" : ".*" });
+      required: key === "name", disabled: !isOwner || data.locked[key], pattern: key === "country_code" ? "[a-zA-Z]{2}" : ".*" });
     const src = data.sources?.[key];
     if (src && !data.locked[key]) grid.lastChild.append(el("small", "Source: " + src));
   }
   form.append(grid);
-  if (grid.querySelector("input:enabled")) form.append(submit);
+  if (isOwner && grid.querySelector("input:enabled")) form.append(submit);
   const mirrors = card("Fallback connections", "One HTTPS origin per line. Only list trusted mirrors of this installation. Saving an empty list disables fallback.");
-  const edit = editor(mirrors, "node", v => ({fallback_urls: lines(v.get("urls"))}), "Save connections", "PATCH");
-  const area = el("textarea");
-  area.name = "urls";
-  area.placeholder = "https://mirror.example.org";
-  area.setAttribute("aria-label", "HTTPS mirrors");
-  area.value = data.node.fallback_urls.join("\n");
-  edit.form.append(area, edit.submit);
+  if (isOwner) {
+    const edit = editor(mirrors, "node", v => ({fallback_urls: lines(v.get("urls"))}), "Save connections", "PATCH");
+    const area = el("textarea");
+    area.name = "urls";
+    area.placeholder = "https://mirror.example.org";
+    area.setAttribute("aria-label", "HTTPS mirrors");
+    area.value = data.node.fallback_urls.join("\n");
+    edit.form.append(area, edit.submit);
+  } else {
+    mirrors.append(el("pre", data.node.fallback_urls.length ? data.node.fallback_urls.join("\n") : "None configured"));
+  }
   inventory();
 
   const previewCard = card("Route preview · Where does the next call go?", "Inspect active room placement separately from where the next call will route, including media limits and maintenance drains.");
@@ -384,6 +411,11 @@ async function nodes() {
 
   const routes = card("Voice routing", data.routes.length ? "The primary remains available. Regional rooms allow microphones only. Changes apply to the next call." : "No channels have regional destinations in the media registry.");
   for (const route of data.routes) {
+    if (!canRoute) {
+      row(routes, route.guild + " / " + route.name, "Candidates: " + route.candidates.join(", "),
+        el("span", route.allowed.length ? route.allowed.join(", ") : "Primary only", "pill"));
+      continue;
+    }
     const { form, submit } = editor(routes, "channels/" + encodeURIComponent(route.id) + "/regions",
       v => ({voice_backends: v.getAll("backend")}), "Save routing");
     form.append(el("h3", route.guild + " / " + route.name));
@@ -408,7 +440,7 @@ async function nodes() {
     hybridCard.append(el("p", "No hybrid outage rooms configured yet."));
   }
   const activePeers = hy.peers.filter(p => !p.revoked);
-  if (activePeers.length && hy.text_channels.length) {
+  if (isOwner && activePeers.length && hy.text_channels.length) {
     const grantBox = fold(hybridCard, "Grant regional device access");
     fields(grantBox, {
       backend: [activePeers[0].backend, activePeers.map(p => [p.backend, p.backend + " · " + p.endpoint]), "Regional peer"],
@@ -427,14 +459,18 @@ async function nodes() {
   if (hy.devices.length) {
     const devCard = card("Authorized Hybrid devices", "Revoking removes the device immediately on Primary. If the regional host is offline, existing leases can remain valid up to 24 hours.");
     for (const d of hy.devices) {
-      const item = fold(devCard, d.username + " · " + d.backend + " · " + (d.session_valid ? "Valid" : "Session expired"));
-      item.append(el("pre", "Device ID   " + d.id + "\nPublic key  " + d.public_key));
-      fields(item, { reason: "", password: "" }, "Revoke device", async v => {
-        if (!confirm("Revoke regional access for " + d.username + "?")) return;
-        const res = await api("hybrid/devices/" + enc(d.id) + "/revoke", "POST", v);
-        await refresh();
-        notice(res.note || "Device revoked");
-      });
+      if (isOwner) {
+        const item = fold(devCard, d.username + " · " + d.backend + " · " + (d.session_valid ? "Valid" : "Session expired"));
+        item.append(el("pre", "Device ID   " + d.id + "\nPublic key  " + d.public_key));
+        fields(item, { reason: "", password: "" }, "Revoke device", async v => {
+          if (!confirm("Revoke regional access for " + d.username + "?")) return;
+          const res = await api("hybrid/devices/" + enc(d.id) + "/revoke", "POST", v);
+          await refresh();
+          notice(res.note || "Device revoked");
+        });
+      } else {
+        row(devCard, d.username + " · " + d.backend, "Device " + d.id, el("span", d.session_valid ? "Valid" : "Session expired", "pill"));
+      }
     }
   }
 }
@@ -469,7 +505,7 @@ async function historyList(limit = 50) {
       if (!events.length) { rowsBox.append(el("p", "No matching events.")); return; }
       for (const [at, actor, act, target, details] of events) {
         const item = el("details");
-        item.append(el("summary", act), el("small", target), el("pre", JSON.stringify(JSON.parse(details), null, 2)));
+        item.append(el("summary", act), el("small", target), el("pre", formatDetails(details)));
         row(rowsBox, actor, new Date(at * 1000).toLocaleString(), item);
       }
     };
@@ -493,13 +529,14 @@ async function historyList(limit = 50) {
   const list = card("Recent changes", data.events.length ? "Select an event to inspect the saved values." : "No changes recorded yet.");
   for (const [at, actor, action, target, details] of data.events.slice(0,limit)) {
     const item = el("details");
-    item.append(el("summary", action), el("small", target), el("pre", JSON.stringify(JSON.parse(details), null, 2)));
+    item.append(el("summary", action), el("small", target), el("pre", formatDetails(details)));
     row(list, actor, new Date(at * 1000).toLocaleString(), item);
   }
 }
 
-function render() {
+async function render() {
   if (!data) return;
+  const seq = ++renderSeq;
   const current = nav.find(a => a.hash === location.hash) || nav[0];
   for (const a of nav) {
     if (a === current) a.setAttribute("aria-current", "page");
@@ -507,16 +544,21 @@ function render() {
   }
   $("#title").textContent = current.textContent;
   content.replaceChildren();
-  Promise.resolve(({overview, policy, hub, roles, nodes, updates, recovery, access, history: historyList})[current.hash.slice(1)]()).catch(e => notice(e.message, true));
+  const views = {overview, policy, hub, roles, nodes, updates, recovery: () => recovery(seq), access, history: () => historyList(50)};
+  try {
+    await views[current.hash.slice(1)]();
+  } catch (e) {
+    if (seq === renderSeq && session) notice(e.message, true);
+  }
 }
 
-async function recovery() {
+async function recovery(seq) {
   const isOwner = data.me?.role === "owner";
   const canRecord = isOwner || data.me?.role === "operator";
   const [budgetsRes, recRes, hostsRes] = await Promise.all([api("budgets"), api("recovery"), api("hosts")]);
+  if (seq !== renderSeq || !session) return;
 
   const budgetCard = card("Regional traffic budgets & estimates (" + budgetsRes.period_month + ")", budgetsRes.note);
-  if (!budgetCard.isConnected) return;
   if (!budgetsRes.budgets.length) {
     budgetCard.append(el("p", "No regional media backends configured in the media registry."));
   }
@@ -676,11 +718,10 @@ async function access() {
   }
   if (isOwner) {
     const grantBox = fold(rosterCard, "Grant or update panel administrator");
-    const bar = el("div", null, "toolbar");
+    const bar = el("form", null, "toolbar");
     const search = el("input");
     search.placeholder = "Filter user by username";
     const findBtn = el("button", "Find users", "secondary");
-    findBtn.type = "button";
     const hostForm = el("div");
     const loadUsers = async (q = "") => {
       const { users } = await api("users/quota?q=" + enc(q));
@@ -704,13 +745,13 @@ async function access() {
         notice("Panel administrator saved");
       });
     };
-    findBtn.onclick = () => run(() => loadUsers(search.value));
+    bar.onsubmit = e => { e.preventDefault(); run(() => loadUsers(search.value)); };
     grantBox.ontoggle = () => { if (grantBox.open && !hostForm.childElementCount) run(() => loadUsers("")); };
     bar.append(search, findBtn);
     grantBox.append(bar, hostForm);
   }
 }
-window.addEventListener("hashchange", render);
+window.addEventListener("hashchange", () => { void render(); });
 window.addEventListener("pagehide", reset);
 
 const enc = encodeURIComponent;
@@ -751,7 +792,9 @@ function fields(parent, defaults, submit, handler) {
   const grid = el("div", null, "fields");
   const readers = {};
   for (const [key, spec] of Object.entries(defaults)) {
-    const label = key === "password" ? "Password or fresh console code" : titleCase(key);
+    const label = key === "password" ? "Password or fresh console code"
+      : key === "channel_password" ? "Voice channel join password (leave blank to keep)"
+      : titleCase(key);
     if (Array.isArray(spec)) {
       const [current, options, caption] = spec;
       const select = choices(grid, caption || label, key, options, current);
@@ -767,8 +810,10 @@ function fields(parent, defaults, submit, handler) {
       grid.append(wrapper);
       readers[key] = () => key === "description" ? area.value : lines(area.value);
     } else {
-      const type = key === "file" ? "file" : key === "password" ? "password" : typeof spec === "number" ? "number" : "text";
-      field(grid, label, key, spec ?? "", {type, required: ["name","file","bot_id"].includes(key) || type === "number", autocomplete: "off"});
+      const type = key === "file" ? "file" : (key === "password" || key === "channel_password") ? "password" : typeof spec === "number" ? "number" : "text";
+      const opts = {type, required: ["name","file","bot_id"].includes(key) || type === "number", autocomplete: "off"};
+      if (type === "number" && key === "monthly_limit_gb") opts.step = "any";
+      field(grid, label, key, spec ?? "", opts);
       const input = grid.lastChild.querySelector("input");
       readers[key] = () => type === "file" ? input.files[0] : type === "number" ? input.valueAsNumber : input.value;
     }
@@ -785,6 +830,14 @@ function fields(parent, defaults, submit, handler) {
 let hubSection = "General";
 const permissionNames = ["Administrator","Manage server","Manage roles","Manage channels","Kick","Ban","Send messages","Manage messages","Connect","Speak","Mute","Deafen","Move","Priority speaker","View channel","Soundboard","Poke","Create invites","Attach files","React","Create threads","Mention everyone","View audit","Manage expressions","Manage webhooks","Masquerade","Manage nicknames"];
 const permissionChoices = permissionNames.map((name,i) => [String(2**i), name]);
+const channelOverrideIndices = {
+  text: [14, 6, 7, 18, 19, 20, 21, 24, 25],
+  voice: [14, 6, 7, 18, 19, 20, 21, 24, 25, 8, 9, 13, 15],
+};
+function channelOverrideBits(mask, kind) {
+  const allowed = (channelOverrideIndices[kind] || channelOverrideIndices.voice).map(i => permissionChoices[i]);
+  return [allowed.filter(([bit]) => Math.floor(mask / Number(bit)) % 2).map(([bit]) => bit), allowed];
+}
 function bits(mask) {
   return [permissionChoices.filter(([bit]) => Math.floor(mask / Number(bit)) % 2).map(([bit]) => bit), permissionChoices];
 }
@@ -844,7 +897,7 @@ async function hub() {
       }
       const targets = members.filter(m => !m.is_bot && m.id !== g.owner_id).map(m => [m.id,m.username]);
       const panel = card("Hub ownership", "Current owner · " + (members.find(m => m.id === g.owner_id)?.username || g.owner_id) + ". Installation ownership stays unchanged.");
-      if (targets.length) fields(panel, {target_user_id:["",targets,"New owner"],password:""}, "Transfer ownership", v => {
+      if (data.me?.role === "owner" && targets.length) fields(panel, {target_user_id:["",targets,"New owner"],password:""}, "Transfer ownership", v => {
         if (confirm("Transfer Hub ownership? Enter your owner password or a fresh console code.")) return save("/transfer","POST",v);
       });
       break;
@@ -868,8 +921,15 @@ async function hub() {
         const item = fold(list,c.name + " · " + c.kind + (c.is_private ? " · Private" : ""));
         const url = "/channels/" + enc(c.id);
         fields(item, {name:c.name, category_id:[c.category_id || "",options,"Category"], position:c.position,
-          ...(c.kind === "voice" ? {bitrate:c.bitrate,user_limit:c.user_limit,password:""} : {slowmode_secs:c.slowmode_secs})},
-          "Save channel",v => {if (!v.password) delete v.password; return save(url,"PATCH",v);});
+          ...(c.kind === "voice" ? {bitrate:c.bitrate,user_limit:c.user_limit,channel_password:""} : {slowmode_secs:c.slowmode_secs})},
+          "Save channel",v => {
+            const payload = {...v};
+            if ("channel_password" in payload) {
+              if (payload.channel_password) payload.password = payload.channel_password;
+              delete payload.channel_password;
+            }
+            return save(url,"PATCH",payload);
+          });
         if (c.has_password) action(item,"Clear password",() => save(url,"PATCH",{password:""}),true);
         const box = el("div");
         action(item,"Edit permissions", async () => {
@@ -883,8 +943,14 @@ async function hub() {
             pane.replaceChildren();
             const r = existing.find(o => (o.role_id ? "overrides/"+enc(o.role_id) : "member-overrides/"+enc(o.user_id)) === target.value);
             const resource = url+"/"+target.value;
-            fields(pane,{allow_perms:bits(r?.allow_perms || 0),deny_perms:bits(r?.deny_perms || 0)},"Save overrides",v =>
-              save(resource,"PUT",{allow_perms:mask(v.allow_perms,r?.allow_perms),deny_perms:mask(v.deny_perms,r?.deny_perms)}));
+            fields(pane,{
+              allow_perms:channelOverrideBits(r?.allow_perms || 0, c.kind),
+              deny_perms:channelOverrideBits(r?.deny_perms || 0, c.kind),
+            },"Save overrides",v => {
+              const overlap = v.allow_perms.filter(bit => v.deny_perms.includes(bit));
+              if (overlap.length) throw Error("A permission cannot be both allowed and denied at the same time.");
+              return save(resource,"PUT",{allow_perms:mask(v.allow_perms, 0),deny_perms:mask(v.deny_perms, 0)});
+            });
             if (r) remove(pane,"Reset overrides",resource);
           };
           target.onchange();
@@ -973,7 +1039,10 @@ async function hub() {
       for (const resource of ["emojis","stickers","soundboard"]) {
         const list = card(titleCase(resource));
         upload(list,resource,{name:"",...(resource === "stickers" && {description:""}),...(resource === "soundboard" && {emoji:""})});
-        for (const asset of result[resource]) remove(fold(list,asset.name),"Delete "+asset.name,"/"+resource+"/"+enc(asset.id));
+        for (const asset of result[resource]) {
+          if (asset.builtin) row(list, asset.name, "Built-in clip", el("span", "Built-in", "pill"));
+          else remove(fold(list,asset.name),"Delete "+asset.name,"/"+resource+"/"+enc(asset.id));
+        }
       }
       break;
     case "AutoMod": {
@@ -1001,7 +1070,7 @@ async function updates() {
     const regional = data.backends.filter(b => b.id !== "default").map(b => [b.id,b.id]);
     fields(add,{name:"", role:["standalone",types.map(t => [t,titleCase(t)])],
       backend:["",[["","None"],...regional],"Regional backend (Edge / Hybrid)"],password:""},"Create enrollment code",async v => {
-      const enrollment = await api("hosts","POST",v);
+      const enrollment = await api("hosts","POST",{...v, backend: v.backend || null});
       await refresh();
       if (location.hash === "#updates") {
         const code = card("One-time agent code", "Valid for 10 minutes. Copy it now. Refreshing hides this code.");
@@ -1018,7 +1087,7 @@ async function updates() {
     const interrupted = j.status === "running" && now-j.changed >= 7200;
     if (j.status === "draining" && now-j.created>=3600) block.append(el("p","Dispatch expired. Cancel and schedule again."));
     if (j.status === "running" && !interrupted) block.append(el("p","Waiting for the local installer and health report. API restarts require a new sign-in."));
-    else {
+    else if ((interrupted && isOwner) || (!interrupted && canOperate(j.host))) {
       const cancel = j.status === "draining";
       const title = cancel ? "Cancel maintenance" : interrupted ? "Revoke interrupted agent and release" : "Confirm checks and release";
       if (!cancel) block.append(el("p", interrupted ? "First stop the local agent and installer. Verify recovery before revoking the agent and reopening traffic." : "Verify service health and two-way audio. If the upgrade failed, recover the host before resuming traffic."));
@@ -1027,6 +1096,8 @@ async function updates() {
         await api("jobs/"+enc(j.id)+"/close","POST",{...v,status:j.status});
         await refresh();
       });
+    } else {
+      block.append(el("p", interrupted ? "Only the Installation Owner can revoke an interrupted agent." : "Read-only view of active maintenance."));
     }
   }
   for (const h of hosts) {

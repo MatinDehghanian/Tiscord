@@ -3,6 +3,7 @@
 #import <ScreenCaptureKit/ScreenCaptureKit.h>
 #import <CoreVideo/CoreVideo.h>
 #import <CoreMedia/CoreMedia.h>
+#include <stdlib.h>
 
 typedef void (^VideoHandler)(IOSurfaceRef);
 typedef void (^AudioHandler)(const float *, size_t);
@@ -12,46 +13,90 @@ API_AVAILABLE(macos(12.3))
 @property (copy) VideoHandler video;
 @property (copy) AudioHandler audio;
 @property (strong) SCStream *stream;
-@property BOOL closed;
+@property (atomic) BOOL closed;
 @end
 
 @implementation TiscordScreen
 - (void)stream:(SCStream *)stream didStopWithError:(NSError *)error {
+    if (self.closed) return;
     self.video(NULL);
 }
 
 - (void)stream:(SCStream *)stream didOutputSampleBuffer:(CMSampleBufferRef)sample
         ofType:(SCStreamOutputType)type {
-    if (!CMSampleBufferIsValid(sample)) return;
+    if (self.closed || !CMSampleBufferIsValid(sample)) return;
     if (type == SCStreamOutputTypeScreen) {
         NSArray *attachments = (__bridge NSArray *)CMSampleBufferGetSampleAttachmentsArray(sample, false);
         NSNumber *status = attachments.firstObject[SCStreamFrameInfoStatus];
-        if (!status || status.integerValue == SCFrameStatusIdle) return;
-        if (status.integerValue == SCFrameStatusComplete || status.integerValue == SCFrameStatusStarted) {
-            CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
-            if (image && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA)
-                self.video(CVPixelBufferGetIOSurface(image));
-        } else {
+        if (!status) return;
+        NSInteger code = status.integerValue;
+        if (code == SCFrameStatusStopped) {
             self.video(NULL);
+            return;
+        }
+        if (code == SCFrameStatusComplete || code == SCFrameStatusStarted) {
+            CVPixelBufferRef image = CMSampleBufferGetImageBuffer(sample);
+            if (image && CVPixelBufferGetPixelFormatType(image) == kCVPixelFormatType_32BGRA) {
+                IOSurfaceRef surface = CVPixelBufferGetIOSurface(image);
+                if (surface) self.video(surface);
+            }
         }
         return;
     }
     if (@available(macOS 13.0, *)) {
         if (type != SCStreamOutputTypeAudio || !self.audio) return;
+        if (CMSampleBufferGetNumSamples(sample) == 0) return;
         CMAudioFormatDescriptionRef desc = CMSampleBufferGetFormatDescription(sample);
         const AudioStreamBasicDescription *fmt = desc ? CMAudioFormatDescriptionGetStreamBasicDescription(desc) : NULL;
-        if (!fmt || fmt->mFormatID != kAudioFormatLinearPCM || !(fmt->mFormatFlags & kAudioFormatFlagIsFloat)
-            || fmt->mBitsPerChannel != 32 || fmt->mChannelsPerFrame != 1 || fmt->mSampleRate != 48000) {
-            self.video(NULL);
+        if (!fmt || fmt->mFormatID != kAudioFormatLinearPCM
+            || !(fmt->mFormatFlags & kAudioFormatFlagIsFloat)
+            || (fmt->mFormatFlags & kAudioFormatFlagIsBigEndian)
+            || fmt->mBitsPerChannel != 32
+            || (fmt->mChannelsPerFrame != 1 && fmt->mChannelsPerFrame != 2)
+            || fmt->mSampleRate != 48000) {
+            // Drop unexpected audio buffers without killing the video stream.
             return;
         }
-        AudioBufferList buffers = {0};
+        union {
+            AudioBufferList list;
+            uint8_t raw[sizeof(AudioBufferList) + sizeof(AudioBuffer)];
+        } storage = {0};
+        AudioBufferList *buffers = &storage.list;
         CMBlockBufferRef retained = NULL;
         OSStatus result = CMSampleBufferGetAudioBufferListWithRetainedBlockBuffer(
-            sample, NULL, &buffers, sizeof(buffers), NULL, NULL,
+            sample, NULL, buffers, sizeof(storage), NULL, NULL,
             kCMSampleBufferFlag_AudioBufferList_Assure16ByteAlignment, &retained);
-        if (!result && buffers.mNumberBuffers == 1 && buffers.mBuffers[0].mData) {
-            self.audio(buffers.mBuffers[0].mData, buffers.mBuffers[0].mDataByteSize / sizeof(float));
+        if (!result) {
+            if (fmt->mChannelsPerFrame == 1 && buffers->mNumberBuffers == 1 && buffers->mBuffers[0].mData) {
+                self.audio(buffers->mBuffers[0].mData, buffers->mBuffers[0].mDataByteSize / sizeof(float));
+            } else if (fmt->mChannelsPerFrame == 2) {
+                if (buffers->mNumberBuffers == 2 && buffers->mBuffers[0].mData && buffers->mBuffers[1].mData) {
+                    size_t n0 = buffers->mBuffers[0].mDataByteSize / sizeof(float);
+                    size_t n1 = buffers->mBuffers[1].mDataByteSize / sizeof(float);
+                    size_t count = n0 < n1 ? n0 : n1;
+                    if (count > 0 && count <= 24000) {
+                        const float *left = (const float *)buffers->mBuffers[0].mData;
+                        const float *right = (const float *)buffers->mBuffers[1].mData;
+                        float *mono = (float *)malloc(count * sizeof(float));
+                        if (mono) {
+                            for (size_t i = 0; i < count; i++) mono[i] = 0.5f * (left[i] + right[i]);
+                            self.audio(mono, count);
+                            free(mono);
+                        }
+                    }
+                } else if (buffers->mNumberBuffers == 1 && buffers->mBuffers[0].mData) {
+                    size_t frames = buffers->mBuffers[0].mDataByteSize / (2 * sizeof(float));
+                    if (frames > 0 && frames <= 24000) {
+                        const float *src = (const float *)buffers->mBuffers[0].mData;
+                        float *mono = (float *)malloc(frames * sizeof(float));
+                        if (mono) {
+                            for (size_t i = 0; i < frames; i++) mono[i] = 0.5f * (src[i * 2] + src[i * 2 + 1]);
+                            self.audio(mono, frames);
+                            free(mono);
+                        }
+                    }
+                }
+            }
         }
         if (retained) CFRelease(retained);
     }
@@ -75,12 +120,15 @@ void *tiscord_screen_open(uint32_t display, uint16_t width, uint16_t height, uin
             [SCShareableContent getShareableContentExcludingDesktopWindows:NO onScreenWindowsOnly:YES
                 completionHandler:^(SCShareableContent *content, NSError *error) {
                 TiscordScreen *target = weakReceiver;
-                if (!target) return;
+                if (!target || target.closed) return;
                 SCDisplay *selected = nil;
                 for (SCDisplay *item in content.displays) {
                     if (item.displayID == display) { selected = item; break; }
                 }
-                if (!selected || error) { target.video(NULL); return; }
+                if (!selected || error) {
+                    if (!target.closed) target.video(NULL);
+                    return;
+                }
                 SCContentFilter *filter = [[SCContentFilter alloc] initWithDisplay:selected excludingWindows:@[]];
                 SCStreamConfiguration *config = [SCStreamConfiguration new];
                 config.width = width;
@@ -98,12 +146,12 @@ void *tiscord_screen_open(uint32_t display, uint16_t width, uint16_t height, uin
                 SCStream *stream = [[SCStream alloc] initWithFilter:filter configuration:config delegate:target];
                 dispatch_queue_t queue = dispatch_queue_create("dev.tiscord.scrap", DISPATCH_QUEUE_SERIAL);
                 if (![stream addStreamOutput:target type:SCStreamOutputTypeScreen sampleHandlerQueue:queue error:nil]) {
-                    target.video(NULL);
+                    if (!target.closed) target.video(NULL);
                     return;
                 }
                 if (@available(macOS 13.0, *)) {
                     if (target.audio && ![stream addStreamOutput:target type:SCStreamOutputTypeAudio sampleHandlerQueue:queue error:nil]) {
-                        target.video(NULL);
+                        if (!target.closed) target.video(NULL);
                         return;
                     }
                 }
@@ -111,8 +159,20 @@ void *tiscord_screen_open(uint32_t display, uint16_t width, uint16_t height, uin
                     if (target.closed) return;
                     target.stream = stream;
                     [stream startCaptureWithCompletionHandler:^(NSError *err) {
-                        if (err) target.video(NULL);
-                        else if (target.closed) [stream stopCaptureWithCompletionHandler:nil];
+                        if (err) {
+                            if (!target.closed) target.video(NULL);
+                        } else if (target.closed) {
+                            [stream removeStreamOutput:target type:SCStreamOutputTypeScreen error:nil];
+                            if (@available(macOS 13.0, *)) {
+                                if (target.audio) {
+                                    [stream removeStreamOutput:target type:SCStreamOutputTypeAudio error:nil];
+                                }
+                            }
+                            [stream stopCaptureWithCompletionHandler:^(NSError *stopErr) {
+                                (void)stopErr;
+                                (void)stream;
+                            }];
+                        }
                     }];
                 }
             }];
@@ -123,13 +183,29 @@ void *tiscord_screen_open(uint32_t display, uint16_t width, uint16_t height, uin
 }
 
 void tiscord_screen_close(void *handle) {
+    if (!handle) return;
     @autoreleasepool {
         if (@available(macOS 12.3, *)) {
             TiscordScreen *receiver = (__bridge_transfer TiscordScreen *)handle;
+            SCStream *stream = nil;
+            BOOL hasAudio = NO;
             @synchronized (receiver) {
                 receiver.closed = YES;
-                [receiver.stream stopCaptureWithCompletionHandler:nil];
+                stream = receiver.stream;
                 receiver.stream = nil;
+                hasAudio = receiver.audio != nil;
+            }
+            if (stream) {
+                [stream removeStreamOutput:receiver type:SCStreamOutputTypeScreen error:nil];
+                if (@available(macOS 13.0, *)) {
+                    if (hasAudio) {
+                        [stream removeStreamOutput:receiver type:SCStreamOutputTypeAudio error:nil];
+                    }
+                }
+                [stream stopCaptureWithCompletionHandler:^(NSError *err) {
+                    (void)err;
+                    (void)stream;
+                }];
             }
         }
     }

@@ -55,7 +55,10 @@ def approved():
     value = file.read_text().strip() if file.exists() else ""
     if not HEX.fullmatch(value):
         return ""
-    return value if git("rev-parse", value + "^{commit}") == value else ""
+    try:
+        return value if git("rev-parse", value + "^{commit}") == value else ""
+    except subprocess.CalledProcessError:
+        return ""
 
 
 def allowed(source, target, part):
@@ -96,9 +99,11 @@ def backup(folder, source, component):
 
 def execute(job):
     stage = "preflight"
+    stopped_service = None
     try:
         source, target, part = job["source_role"], job["target_role"], job["component"]
         commit = approved()
+        cfg_env = settings()
         if (not allowed(source, target, part) or not commit or commit != job["target_rev"]
                 or source != role() or git("rev-parse", "HEAD") != job["source_rev"]
                 or git("status", "--porcelain", "--untracked-files=no")):
@@ -106,7 +111,7 @@ def execute(job):
         git("merge-base", "--is-ancestor", "HEAD", commit)
         branch = git("symbolic-ref", "--short", "HEAD")
         script = git("show", commit + ":install.sh")
-        if "TISCORD_APPROVED_COMMIT" not in script or not settings().get("LIVEKIT_API_KEY"):
+        if "TISCORD_APPROVED_COMMIT" not in script or not cfg_env.get("LIVEKIT_API_KEY"):
             return stage
         folder = STATE / str(UUID(job["id"]))
         folder.mkdir(mode=0o700)  # Persistent replay guard.
@@ -117,27 +122,38 @@ def execute(job):
         installer.write_text(script + "\n")
         stage = "backup"
         backup(folder, source, part)
+        if part != "web" and source != "edge":
+            stopped_service = "regional" if source == "hybrid" else "tiscord"
         stage = "install"
+        pinned_img = cfg_env.get("TISCORD_IMAGE", "")
+        build_local = "0" if (pinned_img and not pinned_img.endswith(":" + branch)) else "1"
         env = dict(PATH="/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", HOME="/root",
-                   TISCORD_APPROVED_COMMIT=commit, TISCORD_BRANCH=branch, TISCORD_BUILD_LOCAL="1",
+                   TISCORD_APPROVED_COMMIT=commit, TISCORD_BRANCH=branch, TISCORD_BUILD_LOCAL=build_local,
                    TISCORD_ROLE=target, TISCORD_UPDATE=part, TISCORD_DIR=str(ROOT), TISCORD_YES="1")
         # No shell interpolation, API connection or dependency on the web process.
         # Keep installer output private; it may contain deployment credentials.
         with (folder / "install.log").open("wb") as out:
             subprocess.run(["/bin/bash", installer], cwd=ROOT, env=env, stdin=subprocess.DEVNULL,
-                           stdout=out, stderr=out, check=True)
+                           stdout=out, stderr=out, check=True, timeout=3600)
+        stopped_service = None
         stage = "health"
         if role() != target or git("rev-parse", "HEAD") != commit:
             return stage
         check("after", job)
         return "verified"
     except Exception:
+        if stopped_service:
+            try:
+                run("docker", "compose", "start", stopped_service, timeout=120)
+            except Exception:
+                pass
         return stage
 
 
 def poll(cfg, body, secret):
     origin = urlsplit(cfg["origin"])
-    if origin.scheme != "https" or origin.username or origin.path not in ("", "/") or origin.query or origin.fragment:
+    if (origin.scheme != "https" or not origin.hostname or origin.username or origin.password
+            or origin.path not in ("", "/") or origin.query or origin.fragment):
         raise ValueError("expected HTTPS origin")
     conn = http.client.HTTPSConnection(origin.hostname, origin.port or 443, timeout=20)
     try:
@@ -176,18 +192,41 @@ def collect_telemetry(current_role):
     except Exception:
         pass
     try:
-        total = 0
-        for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
-            if ":" not in line:
-                continue
-            iface, stats = line.split(":", 1)
-            if iface.strip() == "lo":
-                continue
-            cols = stats.split()
-            if len(cols) >= 10:
-                total += int(cols[0]) + int(cols[8])
-        if total > 0:
-            info["traffic_bytes"] = total
+        traffic_total = 0
+        metrics_port = ""
+        try:
+            metrics_port = settings().get("LIVEKIT_METRICS_PORT", "").strip()
+        except Exception:
+            pass
+        if metrics_port.isdigit() and 1024 <= int(metrics_port) <= 65535:
+            conn = http.client.HTTPConnection("127.0.0.1", int(metrics_port), timeout=3)
+            try:
+                conn.request("GET", "/metrics")
+                resp = conn.getresponse()
+                if resp.status == 200:
+                    for line in resp.read(262144).decode("utf-8", "ignore").splitlines():
+                        if line.startswith("livekit_packet_bytes{"):
+                            parts = line.rsplit(None, 1)
+                            if len(parts) == 2:
+                                traffic_total += int(float(parts[1]))
+            except Exception:
+                traffic_total = 0
+            finally:
+                conn.close()
+        if traffic_total <= 0:
+            virtual_prefixes = ("lo", "docker", "br-", "veth", "virbr", "tun", "wg", "tailscale", "cni", "flannel")
+            for line in Path("/proc/net/dev").read_text().splitlines()[2:]:
+                if ":" not in line:
+                    continue
+                iface, stats = line.split(":", 1)
+                name = iface.strip()
+                if name == "lo" or name.startswith(virtual_prefixes):
+                    continue
+                cols = stats.split()
+                if len(cols) >= 10:
+                    traffic_total += int(cols[0]) + int(cols[8])
+        if traffic_total > 0:
+            info["traffic_bytes"] = traffic_total
     except Exception:
         pass
     try:
@@ -224,16 +263,31 @@ def collect_telemetry(current_role):
             pass
     elif current_role == "replica":
         try:
-            for candidate in (Path("/var/lib/tiscord/replica-status.json"), STATE / "replica.json"):
-                if candidate.exists():
-                    st = json.loads(candidate.read_text())
-                    info["replica"] = {
-                        "mode": str(st.get("mode", "standby"))[:32],
-                        "epoch": int(st.get("epoch", 0)),
-                        "db_age_secs": int(st["db_age_secs"]) if st.get("db_age_secs") is not None else None,
-                        "files_checked_at": int(st["files_checked_at"]) if st.get("files_checked_at") is not None else None,
-                    }
-                    break
+            st = None
+            try:
+                cid = run("docker", "compose", "ps", "-aq", "tiscord", timeout=10)
+                if cid:
+                    st = json.loads(run("python3", str(ROOT / "scripts/replica.py"), "agent", cid, "status", timeout=10))
+            except Exception:
+                st = None
+            if st is None:
+                for candidate in (Path("/var/lib/tiscord/replica-status.json"), STATE / "replica.json"):
+                    if candidate.exists():
+                        st = json.loads(candidate.read_text())
+                        break
+            if st is not None:
+                db_age = st.get("database_age_seconds")
+                if db_age is None:
+                    db_age = st.get("db_age_secs")
+                files_at = st.get("media_at")
+                if files_at is None:
+                    files_at = st.get("files_checked_at")
+                info["replica"] = {
+                    "mode": str(st.get("mode", "standby"))[:32],
+                    "epoch": int(st.get("epoch", 0)),
+                    "db_age_secs": int(db_age) if db_age is not None else None,
+                    "files_checked_at": int(files_at) if files_at is not None else None,
+                }
         except Exception:
             pass
     return info
@@ -269,6 +323,8 @@ def tick():
 def main():
     os.umask(0o077)
     STATE.mkdir(mode=0o700, exist_ok=True)
+    if STATE.stat().st_mode & 0o077 != 0:
+        raise SystemExit("Protect agent state directory with mode 0700")
     with (STATE / "lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         if len(sys.argv) == 4 and sys.argv[1] == "enroll":
@@ -277,7 +333,11 @@ def main():
                 raise SystemExit("Agent already configured")
             store(path, dict(origin=sys.argv[2], id=str(UUID(sys.argv[3])),
                              code=getpass.getpass("Enrollment code: ").strip(), key=secrets.token_hex(32)))
-            tick()
+            try:
+                tick()
+            except Exception:
+                path.unlink(missing_ok=True)
+                raise
             return
         if len(sys.argv) != 1:
             raise SystemExit("Usage: node_agent.py [enroll HTTPS_ORIGIN HOST_UUID]")

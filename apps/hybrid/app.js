@@ -1,9 +1,15 @@
 "use strict";
 const $ = id => document.getElementById(id);
 const encoder = new TextEncoder();
-const encode = data => btoa(String.fromCharCode(...new Uint8Array(data)))
-  .replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
-let keys, pub, token, state, version, room, pending;
+const encode = data => {
+  const bytes = new Uint8Array(data);
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) {
+    text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  }
+  return btoa(text).replaceAll("+","-").replaceAll("/","_").replaceAll("=","");
+};
+let keys, pub, token, state, version, room, joining = false, pending;
 const alerts = {
   connected: "Primary available. Continue your conversation there.",
   checking: "Checking the connection to the primary…",
@@ -45,6 +51,11 @@ async function login() {
   const auth = async body => (await request("auth",{method:"POST",
     headers:{"Content-Type":"application/json"},body:JSON.stringify({key:pub,...body})})).json();
   const {challenge} = await auth({});
+  const prefix = "tiscord-hybrid-login-v1\n" + location.origin + "\n";
+  if (typeof challenge !== "string" || !challenge.startsWith(prefix) ||
+      !/^[a-f0-9]{64}$/.test(challenge.slice(prefix.length))) {
+    throw new Error("Invalid regional login challenge.");
+  }
   token = (await auth({challenge,signature:await sign(challenge)})).token;
 }
 function action(parent, label, run) {
@@ -93,11 +104,18 @@ function display(messages) {
   if (bottom) list.scrollTop=list.scrollHeight;
 }
 async function enqueue(kind, content, original, file) {
+  if (kind === "create" && !content.trim() && !file) {
+    throw new Error("Enter a message or attach a file.");
+  }
+  if (encoder.encode(content).length > 4000) {
+    throw new Error("Messages must be 4,000 bytes or smaller.");
+  }
   const bytes = file && await file.arrayBuffer();
   const attachment = file && {name:file.name,size:file.size,hash:encode(await crypto.subtle.digest("SHA-256",bytes))};
   const item = {kind,content,target:original?.id,base:original?.base,file:attachment,
-    stream:state.stream,device:state.grant.device};
-  const body = JSON.stringify(item);
+    stream:state.stream,device:state.grant.device,issued:Math.floor(Date.now()/1000)};
+  const body = JSON.stringify({kind,content,target:original?.id,base:original?.base,file:attachment,
+    stream:state.stream,device:state.grant.device});
   if (pending?.body !== body) pending = {body,id:crypto.randomUUID()};
   const payload = encode(encoder.encode(JSON.stringify({...item,id:pending.id})));
   const signature = await sign("tiscord-hybrid-op-v1\n" + payload);
@@ -119,32 +137,69 @@ document.querySelector("form").onsubmit = async ev => {
   } catch(e) { report(e); } finally { button.disabled=false; }
 };
 function leave() {
+  joining = false;
   const active = room;
   room = null;
   active?.disconnect();
   document.querySelectorAll("audio").forEach(a=>a.remove());
   $("call").textContent = "Join local audio";
+  $("call").disabled = false;
+  const unblock = $("unblock-audio");
+  if (unblock) unblock.hidden = true;
 }
 $("call").onclick = async () => {
-  if (room) return leave();
+  if (room || joining) return leave();
+  joining = true;
+  $("call").disabled = true;
+  const rtc = window.LivekitClient;
+  const current = new rtc.Room();
+  room = current;
   try {
     const result = await (await request("voice",{method:"POST"})).json();
-    const rtc = window.LivekitClient;
-    room = new rtc.Room();
-    room.on(rtc.RoomEvent.TrackSubscribed,t=>document.body.append(t.attach()));
-    room.on(rtc.RoomEvent.TrackUnsubscribed,t=>t.detach().forEach(a=>a.remove()));
-    room.on(rtc.RoomEvent.Disconnected,()=>{ if (room?.state==="disconnected") leave(); });
-    await room.connect(result.url,result.token);
-    await room.localParticipant.setMicrophoneEnabled(true);
+    if (room !== current || state?.status.mode !== "isolated") return leave();
+    let parsed;
+    try { parsed = new URL(result.url); } catch { throw new Error("Invalid voice endpoint."); }
+    if (parsed.protocol !== "wss:" || parsed.host !== location.host) {
+      throw new Error("Unexpected voice endpoint.");
+    }
+    current.on(rtc.RoomEvent.TrackSubscribed, t => {
+      if (t.kind === "audio" && room === current) document.body.append(t.attach());
+    });
+    current.on(rtc.RoomEvent.TrackUnsubscribed, t => t.detach().forEach(a => a.remove()));
+    current.on(rtc.RoomEvent.AudioPlaybackStatusChanged, () => {
+      const unblock = $("unblock-audio");
+      if (unblock && room === current) unblock.hidden = current.canPlaybackAudio;
+    });
+    current.on(rtc.RoomEvent.Disconnected, () => { if (room === current) leave(); });
+    await current.connect(result.url, result.token);
+    if (room !== current || state?.status.mode !== "isolated") return leave();
+    await current.localParticipant.setMicrophoneEnabled(true);
+    if (room !== current) return leave();
+    joining = false;
+    $("call").disabled = false;
     $("call").textContent = "Leave audio";
-  } catch(e) { leave(); report(e); }
+  } catch(e) { if (room === current) leave(); report(e); }
 };
+const unblockBtn = $("unblock-audio");
+if (unblockBtn) unblockBtn.onclick = () => {
+  void room?.startAudio().then(() => { unblockBtn.hidden = true; }).catch(report);
+};
+function safePrimaryHref(raw) {
+  if (typeof raw !== "string") return null;
+  try {
+    const u = new URL(raw);
+    return u.protocol === "https:" ? u.href : null;
+  } catch { return null; }
+}
 async function poll() {
   try {
     const status = await (await request("status")).json();
     document.body.className=status.mode;
-    $("banner").textContent=alerts[status.mode];
-    $("primary").href=status.primary;
+    $("banner").textContent=alerts[status.mode] || "";
+    const primaryHref = safePrimaryHref(status.primary);
+    $("primary").hidden = !primaryHref;
+    if (primaryHref) $("primary").href = primaryHref;
+    else $("primary").removeAttribute("href");
     $("info").textContent=status.last ? "Last sync · "+new Date(status.last*1000).toLocaleString() : "";
     if (status.mode!=="isolated") leave();
     if (!token) {

@@ -72,3 +72,9 @@ class AgentTest(unittest.TestCase):
             self.assertEqual(tel["replica"]["mode"], "standby")
             self.assertEqual(tel["replica"]["epoch"], 4)
             self.assertEqual(tel["replica"]["db_age_secs"], 42)
+
+    def test_approved_handles_missing_commit(self):
+        import subprocess
+        (self.root / "release").write_text("c" * 40)
+        with patch.object(agent, "git", side_effect=subprocess.CalledProcessError(128, "git")):
+            self.assertEqual(agent.approved(), "")

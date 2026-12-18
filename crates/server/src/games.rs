@@ -201,13 +201,35 @@ pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&G
         "SELECT friend_id AS uid FROM friendships WHERE owner_id = ?1 AND status = 'accepted'
          UNION
          SELECT m2.user_id AS uid FROM guild_members m1
+         JOIN guilds g ON g.id = m1.guild_id
          JOIN guild_members m2 ON m2.guild_id = m1.guild_id
-         WHERE m1.user_id = ?1",
+         WHERE m1.user_id = ?1 AND g.hide_members = 0",
     )
     .bind(user_id)
     .fetch_all(&s.db)
     .await
     .unwrap_or_default();
+    let mut targets: std::collections::HashSet<String> = peers.into_iter().map(|(u,)| u).collect();
+    let hidden_guilds: Vec<(String,)> = sqlx::query_as(
+        "SELECT gm.guild_id FROM guild_members gm
+         JOIN guilds g ON g.id = gm.guild_id
+         WHERE gm.user_id = ? AND g.hide_members = 1",
+    )
+    .bind(user_id)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for (gid,) in hidden_guilds {
+        if let Ok(cache) = crate::roles::GuildPermCache::load(s, &gid, None).await {
+            for uid in cache.member_ids() {
+                if s.hub.is_connected(uid).await
+                    && cache.guild_perms(uid).is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_MANAGE_SERVER))
+                {
+                    targets.insert(uid.to_string());
+                }
+            }
+        }
+    }
 
     let payload = json!({
         "user_id": user_id,
@@ -217,7 +239,7 @@ pub async fn broadcast_activity(s: &AppState, user_id: &str, activity: Option<&G
     if !s.hub.is_online(user_id).await {
         return;
     }
-    for (uid,) in peers {
+    for uid in targets {
         if uid != user_id {
             s.hub.send(&uid, "activity.update", &payload).await;
         }

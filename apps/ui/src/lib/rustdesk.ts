@@ -7,8 +7,10 @@ import { sha256 } from "@noble/hashes/sha2.js";
 import nacl from "tweetnacl";
 
 export const AVC = "avc1.42E02A";
-export type Codec = typeof AVC | "vp8";
-const field = (codec: Codec) => codec === AVC ? 10 : 12;
+export const AVC_HIGH = "avc1.42E033";
+export type Codec = typeof AVC | typeof AVC_HIGH | "vp8";
+export const isAvc = (codec: string): codec is typeof AVC | typeof AVC_HIGH => codec === AVC || codec === AVC_HIGH;
+const field = (codec: Codec) => isAvc(codec) ? 10 : 12;
 const maxFrame = 4 * 1024 * 1024;
 
 export function pack(codec: Codec, chunk: EncodedVideoChunk) {
@@ -148,13 +150,24 @@ export class RelayLeg {
   }
 }
 
-export async function videoConfig(video: MediaStreamTrack, fps: number, bitrate: number) {
+export async function videoConfig(
+  video: MediaStreamTrack,
+  fps: number,
+  bitrate: number,
+  size?: { width?: number; height?: number },
+) {
   if (typeof VideoEncoder === "undefined") throw Error("RustDesk requires WebCodecs video encoding.");
-  const { width = 1280, height = 720 } = video.getSettings();
-  for (const codec of [AVC, "vp8"] as const) {
+  const settings = video.getSettings();
+  const rawW = (settings.width && settings.width > 1 ? settings.width : size?.width) || 1280;
+  const rawH = (settings.height && settings.height > 1 ? settings.height : size?.height) || 720;
+  const width = Math.max(2, rawW & ~1);
+  const height = Math.max(2, rawH & ~1);
+  const avcProfile: Codec = width * height > 1920 * 1080 ? AVC_HIGH : AVC;
+  const candidates: Codec[] = avcProfile === AVC_HIGH ? [AVC_HIGH, AVC, "vp8"] : [AVC, "vp8"];
+  for (const codec of candidates) {
     const config: VideoEncoderConfig = {
-      codec, width: width & ~1, height: height & ~1, framerate: fps, bitrate,
-      latencyMode: "realtime", ...(codec === AVC ? { avc: { format: "annexb" as const } } : {}),
+      codec, width, height, framerate: fps, bitrate,
+      latencyMode: "realtime", ...(isAvc(codec) ? { avc: { format: "annexb" as const } } : {}),
     };
     if ((await VideoEncoder.isConfigSupported(config)).supported) return { codec, config };
   }
@@ -166,7 +179,9 @@ export class ScreenEncoder {
   readonly viewers = new Map<string, RelayLeg>();
   private video = document.createElement("video");
   private encoder: VideoEncoder;
-  private timer: number;
+  private timer?: number;
+  private worker?: Worker;
+  private workerUrl?: string;
 
   constructor(track: MediaStreamTrack, codec: Codec, config: VideoEncoderConfig, fail: () => void) {
     const el = this.video;
@@ -182,7 +197,8 @@ export class ScreenEncoder {
     encoder.configure(config);
     void el.play().catch(() => { if (el.srcObject) fail(); });
     let lastKey = -Infinity;
-    this.timer = window.setInterval(() => {
+    const intervalMs = Math.ceil(1000 / config.framerate!);
+    const tick = () => {
       if (!this.viewers.size || encoder.encodeQueueSize > 1 || el.readyState < 2) return;
       const now = performance.now();
       const keyFrame = now - lastKey >= 1000 || [...this.viewers.values()].some(leg => leg.awaitingKey);
@@ -191,7 +207,22 @@ export class ScreenEncoder {
         try { encoder.encode(frame, { keyFrame }); } finally { frame.close(); }
         if (keyFrame) lastKey = now;
       } catch { fail(); }
-    }, Math.ceil(1000 / config.framerate!));
+    };
+    // Background tabs clamp window.setInterval to >=1000ms (1 FPS). Use a Web Worker
+    // timer where available so screen sharing stays smooth when the tab is occluded.
+    if (typeof Worker !== "undefined" && typeof Blob !== "undefined" && typeof URL?.createObjectURL === "function") {
+      try {
+        const url = URL.createObjectURL(new Blob([`setInterval(()=>postMessage(0),${intervalMs});`], { type: "text/javascript" }));
+        const worker = new Worker(url);
+        worker.onmessage = tick;
+        this.worker = worker;
+        this.workerUrl = url;
+      } catch {
+        this.timer = window.setInterval(tick, intervalMs);
+      }
+    } else {
+      this.timer = window.setInterval(tick, intervalMs);
+    }
   }
 
   remove(peer: string) {
@@ -200,7 +231,15 @@ export class ScreenEncoder {
   }
 
   stop() {
-    clearInterval(this.timer);
+    if (this.timer !== undefined) clearInterval(this.timer);
+    if (this.worker) {
+      this.worker.terminate();
+      this.worker = undefined;
+    }
+    if (this.workerUrl) {
+      URL.revokeObjectURL(this.workerUrl);
+      this.workerUrl = undefined;
+    }
     for (const leg of this.viewers.values()) leg.stop();
     this.viewers.clear();
     if (this.encoder.state !== "closed") this.encoder.close();

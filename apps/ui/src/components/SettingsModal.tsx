@@ -4,7 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { formatElapsed, useActivity } from "../lib/activity";
 import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, uploadGuildAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { readTheme, type ThemeFont } from "../lib/appearance";
-import { useNodes } from "../lib/nodes";
+import { nodeManager, useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
 import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
@@ -956,7 +956,7 @@ export function SettingsModal({
               />
               <ToggleRow
                 title="Include dev pre-releases"
-                hint="Receive preview builds (e.g. v0.2.0-dev.x) in addition to stable releases."
+                hint="Receive preview builds (e.g. v0.4.0-dev.x) in addition to stable releases."
                 checked={s.updateIncludePrerelease}
                 disabled={upd.status === "checking" || upd.status === "downloading"}
                 onChange={(v) => v ? setDevWarning(true) : setDevUpdates(false)}
@@ -1026,9 +1026,14 @@ export function SettingsModal({
                     variant="secondary"
                     icon={<Copy size={14} />}
                     onClick={() => {
-                      void navigator.clipboard
-                        .writeText("https://nowpayments.io/donation/MattDev")
-                        .then(() => toast("Donation link copied"));
+                      const clip = navigator.clipboard?.writeText("https://nowpayments.io/donation/MattDev");
+                      if (!clip) {
+                        toast("Could not copy link", "error");
+                        return;
+                      }
+                      void clip
+                        .then(() => toast("Donation link copied"))
+                        .catch(() => toast("Could not copy link", "error"));
                     }}
                   >
                     Copy link
@@ -1211,11 +1216,15 @@ function PasswordSettings() {
         setVerify("");
         setCode(r.code);
       } else {
-        await api("/me/password", "POST", { current_password: current, new_password: next });
+        const res = await api<{ ok: boolean; token?: string }>("/me/password", "POST", { current_password: current, new_password: next });
+        if (res.token) {
+          const active = nodeManager.getActiveNode();
+          if (active) nodeManager.setNodeAuth(active.id, res.token, active.user);
+        }
         setCurrent("");
         setNext("");
         setConfirm("");
-        toast("Password updated");
+        toast("Password updated. Other sessions signed out.");
       }
     } catch (e) {
       toast((e as Error).message, "error");

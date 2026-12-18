@@ -25,9 +25,16 @@ pub fn displays(_: &tauri::AppHandle) -> Result<Vec<Display>, String> {
             if mode.is_null() {
                 continue;
             }
-            let width = CGDisplayModeGetPixelWidth(mode) as u32;
-            let height = CGDisplayModeGetPixelHeight(mode) as u32;
+            let raw_width = CGDisplayModeGetPixelWidth(mode) as u32;
+            let raw_height = CGDisplayModeGetPixelHeight(mode) as u32;
             CFRelease(mode);
+            let logical_w = CGDisplayPixelsWide(id);
+            let logical_h = CGDisplayPixelsHigh(id);
+            let (width, height) = if (logical_w < logical_h) != (raw_width < raw_height) {
+                (raw_height, raw_width)
+            } else {
+                (raw_width, raw_height)
+            };
             let label = if CGDisplayIsMain(id) != 0 {
                 "Main display".into()
             } else {

@@ -31,8 +31,11 @@ pub struct Capturer {
     bmp: HBITMAP,
     width: i32,
     height: i32,
+    caps_w: i32,
+    caps_h: i32,
     format: Format,
     pixels: Vec<u8>,
+    prev: Vec<u8>,
 }
 
 impl Capturer {
@@ -56,14 +59,19 @@ impl Capturer {
             }
             SetStretchBltMode(dc, HALFTONE);
             SetBrushOrgEx(dc, 0, 0, null_mut());
+            let caps_w = GetDeviceCaps(screen_dc, DESKTOPHORZRES);
+            let caps_h = GetDeviceCaps(screen_dc, DESKTOPVERTRES);
             Ok(Self {
                 screen_dc,
                 dc,
                 bmp,
                 width: display.width as i32,
                 height: display.height as i32,
+                caps_w,
+                caps_h,
                 format,
                 pixels: vec![0; format.width as usize * format.height as usize * 4],
+                prev: Vec::new(),
             })
         }
     }
@@ -72,23 +80,44 @@ impl Capturer {
         let w = self.format.width as i32;
         let h = self.format.height as i32;
         unsafe {
+            if self.caps_w > 0
+                && self.caps_h > 0
+                && (GetDeviceCaps(self.screen_dc, DESKTOPHORZRES) != self.caps_w
+                    || GetDeviceCaps(self.screen_dc, DESKTOPVERTRES) != self.caps_h)
+            {
+                return Err("Display configuration changed".into());
+            }
             let previous = SelectObject(self.dc, self.bmp);
             if previous.is_null() || previous as isize == -1 {
                 return Err("Cannot select capture bitmap".into());
             }
-            let ok = StretchBlt(
-                self.dc,
-                0,
-                0,
-                w,
-                h,
-                self.screen_dc,
-                0,
-                0,
-                self.width,
-                self.height,
-                SRCCOPY | CAPTUREBLT,
-            );
+            let ok = if w == self.width && h == self.height {
+                BitBlt(
+                    self.dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    self.screen_dc,
+                    0,
+                    0,
+                    SRCCOPY | CAPTUREBLT,
+                )
+            } else {
+                StretchBlt(
+                    self.dc,
+                    0,
+                    0,
+                    w,
+                    h,
+                    self.screen_dc,
+                    0,
+                    0,
+                    self.width,
+                    self.height,
+                    SRCCOPY | CAPTUREBLT,
+                )
+            };
             // GetDIBits requires a deselected bitmap. Negative height requests
             // top-down BGRA so no mirror/rotate pass or libyuv is needed.
             SelectObject(self.dc, previous);
@@ -120,7 +149,12 @@ impl Capturer {
                 return Err("Incomplete display frame".into());
             }
         }
-        self.format.encode(&self.pixels)
+        if self.pixels == self.prev {
+            return Ok(Vec::new());
+        }
+        std::mem::swap(&mut self.pixels, &mut self.prev);
+        self.pixels.resize(self.prev.len(), 0);
+        self.format.encode(&self.prev)
     }
 }
 

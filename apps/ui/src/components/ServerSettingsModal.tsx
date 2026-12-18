@@ -193,6 +193,24 @@ export function ServerSettingsModal({
 
   const [tab, setTab] = useState<ServerSettingsTab>(initialTab);
 
+  useEffect(() => {
+    if (!open) return;
+    const allowed: ServerSettingsTab[] = [
+      ...(canServer ? (["overview", "automod", "templates"] as ServerSettingsTab[]) : []),
+      ...(canRoles ? (["roles"] as ServerSettingsTab[]) : []),
+      ...(canMembers ? (["members"] as ServerSettingsTab[]) : []),
+      ...(canSecurity ? (["security"] as ServerSettingsTab[]) : []),
+      ...(canInvites ? (["invites"] as ServerSettingsTab[]) : []),
+      ...(canExpressions ? (["emojis", "stickers", "soundboard"] as ServerSettingsTab[]) : []),
+      ...(canBans ? (["bans"] as ServerSettingsTab[]) : []),
+      ...(canAudit ? (["audit"] as ServerSettingsTab[]) : []),
+    ];
+    if (!allowed.includes(tab)) {
+      if (allowed.length > 0) setTab(allowed[0]);
+      else onClose();
+    }
+  }, [open, tab, canServer, canRoles, canMembers, canSecurity, canInvites, canExpressions, canBans, canAudit, onClose]);
+
   // Overview state
   const [serverName, setServerName] = useState("");
   const [serverDesc, setServerDesc] = useState("");

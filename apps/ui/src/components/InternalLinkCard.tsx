@@ -82,7 +82,7 @@ export function InternalLinkCard({ url, link, localOnly }: { url: string; link: 
   const kind = linkKind(link);
   const name = [detail.invite?.name ?? guild?.name, room && (room.kind === "text" ? "#" : "") + room.name].filter(Boolean).join(" · ");
   return (
-    <a ref={ref} className="link-card internal-card" href={url}>
+    <a ref={ref} className="link-card internal-card" href={url} target="_blank" rel="noopener noreferrer">
       {person ? <Avatar size={40} nodeId={nodeId} userId={person.id} name={person.username}
         guildAvatarKey={null} avatarUpdatedAt={person.avatar_updated_at} /> :
         <span className="internal-icon"><Icon size={20} /></span>}

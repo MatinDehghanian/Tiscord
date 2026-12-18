@@ -8,6 +8,8 @@
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
     "test:voice": "node --test tests/voice.test.mjs",
+    "test:hybrid": "node --test tests/hybrid.test.mjs",
+    "test:references": "node --test tests/references.test.mjs",
     "test:protocol": "node --test tests/protocol.test.mjs"
   },
   "dependencies": {

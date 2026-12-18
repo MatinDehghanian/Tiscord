@@ -188,7 +188,13 @@ export function CallLayer() {
                     speaking={c.active.remoteSpeaking}
                   />
                   <h3>{c.active.peerName}</h3>
-                  <small>{c.active.remoteSpeaking ? "Speaking…" : "Connected"}</small>
+                  <small>
+                    {c.active.watching && !c.active.remoteScreen
+                      ? "Connecting to stream…"
+                      : c.active.remoteSpeaking
+                        ? "Speaking…"
+                        : "Connected"}
+                  </small>
                 </div>
               )}
 

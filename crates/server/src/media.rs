@@ -158,6 +158,16 @@ impl Registry {
                 return Err("invalid or duplicate media backend");
             }
             let file = path.with_file_name(format!("{}.env", e.credential_ref));
+            #[cfg(unix)]
+            if let Ok(meta) = fs::metadata(&file) {
+                use std::os::unix::fs::PermissionsExt;
+                if meta.permissions().mode() & 0o077 != 0 {
+                    tracing::warn!(
+                        "media credential file {} is accessible to group/other; recommend chmod 600",
+                        file.display()
+                    );
+                }
+            }
             let credentials =
                 fs::read_to_string(file).map_err(|_| "missing media credential file")?;
             let mut key = None;
@@ -171,13 +181,15 @@ impl Registry {
             }
             let key = key.ok_or("missing LiveKit key")?;
             let secret = secret.ok_or("missing LiveKit secret")?;
+            let norm_pub = e.public_url.trim_end_matches('/');
+            let norm_ctl = e.control_url.trim_end_matches('/');
             if key.is_empty()
                 || secret.len() < 32
                 || extras.values().chain([&self.default]).any(|b| {
                     b.key == key
                         || b.secret == secret
-                        || b.public_url == e.public_url
-                        || b.control_url == e.control_url
+                        || b.public_url.trim_end_matches('/') == norm_pub
+                        || b.control_url.trim_end_matches('/') == norm_ctl
                 })
             {
                 return Err("media backends require unique credentials and endpoints");
@@ -345,20 +357,30 @@ pub async fn current<'a>(s: &'a AppState, channel: &str) -> ApiResult<(&'a Backe
     }
 }
 
-pub async fn release(db: &SqlitePool, backend: &str, room: &str) -> ApiResult<bool> {
-    Ok(
+pub async fn release(db: &SqlitePool, backend: &str, room: &str, created_at: i64) -> ApiResult<bool> {
+    let rows = if created_at > 0 {
+        sqlx::query(
+            "DELETE FROM voice_room_backends WHERE backend_id = ? AND room_name = ? AND last_token_at <= ?",
+        )
+        .bind(backend)
+        .bind(room)
+        .bind(created_at)
+        .execute(db)
+        .await?
+        .rows_affected()
+    } else {
         sqlx::query("DELETE FROM voice_room_backends WHERE backend_id = ? AND room_name = ?")
             .bind(backend)
             .bind(room)
             .execute(db)
             .await?
             .rows_affected()
-            == 1,
-    )
+    };
+    Ok(rows == 1)
 }
 
-// A client may request a token but never connect. Reclaim such reservations only
-// after token expiry and positive confirmation from the assigned RoomService.
+// A client may request a token but never connect. Reclaim such reservations after token expiry
+// when the backend is removed, disabled, revoked, or RoomService confirms the room is empty.
 async fn reap(s: &AppState) -> ApiResult<()> {
     let cutoff = now() - TOKEN_TTL as i64 - 60;
     let rows: Vec<(String, String)> = sqlx::query_as(
@@ -368,19 +390,36 @@ async fn reap(s: &AppState) -> ApiResult<()> {
     .fetch_all(&s.db)
     .await?;
     for (id, room) in rows {
-        let Ok(backend) = s.config.media.backend(&id) else {
-            continue;
+        let should_release = match s.config.media.backend(&id) {
+            Err(_) => true,
+            Ok(backend) => {
+                let untrusted = if backend.id != DEFAULT {
+                    let mut conn = s.db.acquire().await?;
+                    backend.require_trusted(&mut conn).await.is_err()
+                } else {
+                    false
+                };
+                if backend.status == Status::Disabled || untrusted {
+                    true
+                } else if let Some(client) = crate::livekit::client_for(backend) {
+                    client
+                        .list_rooms(vec![room.clone()])
+                        .await
+                        .is_ok_and(|list| list.is_empty())
+                } else {
+                    false
+                }
+            }
         };
-        let Some(client) = crate::livekit::client_for(backend) else {
-            continue;
-        };
-        if client
-            .list_rooms(vec![room.clone()])
-            .await
-            .is_ok_and(|list| list.is_empty())
-        {
-            sqlx::query("DELETE FROM voice_room_backends WHERE room_name = ? AND backend_id = ? AND last_token_at < ?")
-                .bind(room).bind(id).bind(cutoff).execute(&s.db).await?;
+        if should_release {
+            sqlx::query(
+                "DELETE FROM voice_room_backends WHERE room_name = ? AND backend_id = ? AND last_token_at < ?",
+            )
+            .bind(room)
+            .bind(id)
+            .bind(cutoff)
+            .execute(&s.db)
+            .await?;
         }
     }
     Ok(())
@@ -417,10 +456,11 @@ pub async fn rooms_for_deletion(
 }
 
 pub async fn close_rooms(s: &AppState, rooms: Vec<(String, String, String)>) {
-    for (channel, id, room) in rooms {
+    let futs = rooms.into_iter().map(|(channel, id, room)| async move {
         s.hub.voice_leave_all_in_channel(&channel).await;
         if let Ok(backend) = s.config.media.backend(&id) {
             crate::livekit::delete_room(backend, &room).await;
         }
-    }
+    });
+    futures_util::future::join_all(futs).await;
 }

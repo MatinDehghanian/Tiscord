@@ -8,6 +8,8 @@ unset TISCORD_NODE_NAME TISCORD_NODE_REGION TISCORD_NODE_COUNTRY TISCORD_DOMAIN 
 bash -n install.sh
 source <(sed '/^main "\$@"/d' install.sh)
 trap - ERR
+file_mode() { stat -c %a "$1" 2>/dev/null || stat -f %Lp "$1"; }
+file_inode() { stat -c %i "$1" 2>/dev/null || stat -f %i "$1"; }
 DEPLOY=$(mktemp -d)
 trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
 
@@ -87,7 +89,7 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   : > "$DEPLOY/calls"
   (LIVEKIT_METRICS_PORT=16789; ask() { echo 4; }; main) > "$DEPLOY/output"
   [[ $(env_get TISCORD_ROLE) = edge && $(env_get LIVEKIT_URL) = wss://lk.example.com ]]
-  [[ $(stat -c %a "$DEPLOY/.env") = 600 && $(stat -c %a "$DEPLOY/livekit.generated.yaml") = 600 ]]
+  [[ $(file_mode "$DEPLOY/.env") = 600 && $(file_mode "$DEPLOY/livekit.generated.yaml") = 600 ]]
   grep -Fq 'https://chat.example.com/api/livekit/webhook' "$DEPLOY/livekit.generated.yaml"
   grep -Fxq 'docker-compose.edge.yml compose pull --quiet' "$DEPLOY/calls"
   grep -Fxq 'docker-compose.edge.yml compose up -d --no-build --force-recreate' "$DEPLOY/calls"
@@ -155,7 +157,7 @@ trap 'rm -f "$DEPLOY/.env" "$DEPLOY/calls"; rmdir "$DEPLOY"' EXIT
   [[ $(env_get TISCORD_ROLE) = standalone && $(env_get TISCORD_NODE_NAME) = "Germany Server" ]]
   secret="$(env_get TISCORD_JWT_SECRET)"
   [[ -n "$secret" ]]
-  sed -i '/^TISCORD_ROLE=/d' "$DEPLOY/.env"
+  grep -v '^TISCORD_ROLE=' "$DEPLOY/.env" > "$DEPLOY/.env.tmp" && mv "$DEPLOY/.env.tmp" "$DEPLOY/.env"
   if (TISCORD_ROLE=edge; main) >/dev/null 2>&1; then exit 1; fi
   (main) >/dev/null
   [[ $(env_get TISCORD_ROLE) = standalone ]]
@@ -181,12 +183,12 @@ case "${1:-help}" in
   update) install_cli "$0" >/dev/null ;;
 esac
 EOF
-  old_inode="$(stat -c %i "$DEPLOY/tiscord")"
+  old_inode="$(file_inode "$DEPLOY/tiscord")"
   ok() { :; }
   export TISCORD_DIR TISCORD_ROLE
   export -f install_cli render_cli ok die
   bash "$DEPLOY/tiscord" update
-  new_inode="$(stat -c %i "$DEPLOY/tiscord")"
+  new_inode="$(file_inode "$DEPLOY/tiscord")"
   [[ "$old_inode" != "$new_inode" ]]
   bash -n "$DEPLOY/tiscord"
   git() { echo main; }

@@ -1,6 +1,6 @@
 # Regional nodes and outage recovery
 
-**Continuation checkpoint · 2026-12-16** · Baseline `6cea408` · Server 0.3.7 · Client 0.3.8
+**Release v0.4.0** · Server 0.4.0 · Client 0.4.0
 
 ## خلاصه برای ادامهٔ کار
 
@@ -297,13 +297,13 @@ A dedicated hybrid host adds a local web room to the media role. It can accept s
 Use matching builds containing migration 0025. The hybrid host needs trusted local DNS and TLS that remain reachable during isolation. Use a fresh Linux host with Docker and protected storage. Keep the existing Edge in service if it already handles live calls. For this branch run the matching checkout's installer with the correct branch name. Replace both domains.
 
 ```sh
-sudo TISCORD_BRANCH=feat/new-node-types TISCORD_ROLE=hybrid \
+sudo TISCORD_BRANCH=main TISCORD_ROLE=hybrid \
   TISCORD_PRIMARY_URL=https://chat.example.com LIVEKIT_DOMAIN=region.example.com bash install.sh
 ```
 
 The installer builds the regional UI and service, starts local LiveKit and serves both via Caddy. For an external proxy forward `/hybrid/*` to `127.0.0.1:8791` with the original Host and all other paths to LiveKit. Keep the listener private. Provision the [registry](#backend-registry) and [enroll the host](#peer-enrollment) as a media peer. Keep `/etc/tiscord/peer` private. No primary database, user password, JWT signing key or encrypted chat keys are needed locally.
 
-1. While online, select the primary in **Manage Network Nodes → Automatic regional access → Copy device key**. For the standalone page, open the regional URL instead. Each origin and installation needs separate approval. The browser generates a non-exportable Ed25519 signing key in IndexedDB. Verify the displayed public key with the account owner over a trusted channel. Clearing site storage requires reapproval.
+1. While online, open **Settings → Devices → Automatic regional access → Copy device key** (and select the Primary if connected to multiple accounts). For the standalone page, open the regional URL instead. Each origin and installation needs separate approval. The browser generates a non-exportable Ed25519 signing key in IndexedDB. Verify the displayed public key with the account owner over a trusted channel. Clearing site storage requires reapproval.
 2. On the primary, set the backend ID, text channel UUID, user UUID and browser public key. Set `VOICE=-` for text only. Otherwise choose a voice UUID in the same guild and enable the backend in both the registry and [room policy](#room-policy). Password-protected and capacity-limited rooms are unavailable locally. Use the same channel settings for every device on that backend.
 3. Run the first command for each browser. Record the returned device ID for revocation. Peer enrollment and read-only sync grants alone never authorize writes.
 

@@ -10,4 +10,4 @@ rm -rf "$slot"
 cp -R "$bundle" "$slot"
 test -s "$slot/index.html"
 ln -sfn "$slot" next
-mv -Tf next current
+mv -Tf next current 2>/dev/null || { rm -f next; ln -sfn "$slot" current; }

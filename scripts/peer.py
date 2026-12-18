@@ -93,8 +93,8 @@ def post(origin, body, *, limit=8 * 1024 * 1024):
     try:
         conn.request("POST", "/api/peers/exchange", json.dumps(body), {"Content-Type": "application/json"})
         response = conn.getresponse()
-        if response.status in (429, 502, 503, 504):
-            raise ConnectionError("Temporary peer failure")
+        if response.status == 429 or 500 <= response.status <= 599:
+            raise ConnectionError(f"Temporary peer failure (HTTP {response.status})")
         if response.status == 404:
             raise Missing("Peer resource unavailable (HTTP 404)")
         if response.status == 401:
@@ -102,7 +102,10 @@ def post(origin, body, *, limit=8 * 1024 * 1024):
         require(response.status == 200, f"Peer request rejected (HTTP {response.status})")
         data = response.read(limit + 1)
         require(len(data) <= limit, "Oversized peer response")
-        return json.loads(data)
+        try:
+            return json.loads(data)
+        except json.JSONDecodeError as exc:
+            raise ConnectionError("Malformed peer response") from exc
     finally:
         conn.close()
 
@@ -154,9 +157,8 @@ def run(op, path, origin, endpoint):
         binding = {k: invite[k] for k in ("community", "primary", "authority", "backend", "endpoint", "node")}
         if "binding" in state:
             require(binding == state["binding"], "Pinned identity changed. Verify the Primary out of band.")
-        state["binding"] = binding
-        save(path, state)
         receipt = exchange(origin, binding, seed, op, token=invite["token"])
+        state["binding"] = binding
     else:
         require("binding" in state, "Enroll this Edge first.")
         binding = state["binding"]

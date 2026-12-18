@@ -364,7 +364,7 @@ export function Shell({
   const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
   const editableGuild = !!guild && !guild.is_primary;
   const canManageServer = editableGuild && hasPerm(myPerms, PERM.MANAGE_SERVER);
-  const canListMembers = !guild?.hide_members || canManageServer;
+  const canListMembers = !guild?.hide_members || hasPerm(myPerms, PERM.MANAGE_SERVER);
   // Drop cached names from mentions and search immediately, even during a slow refresh.
   const members = useMemo(() => canListMembers ? roster : myMember ? [myMember] : [],
     [canListMembers, roster, myMember]);

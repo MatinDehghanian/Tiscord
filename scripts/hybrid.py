@@ -90,6 +90,7 @@ class Store:
         self.deadline = time.monotonic() + max(0, min(86400, self.page.get("until", 0)-now()))
         self.sessions = {}
         self.challenges = {}
+        self._rejected = 0
 
     def get(self, k, default=None):
         row = self.db.execute("SELECT value FROM meta WHERE k=?", (k,)).fetchone()
@@ -108,7 +109,7 @@ class Store:
         return dict(mode=self.mode, last=self.last, failures=self.failures, until=self.page.get("until", 0),
                     queued=self.db.execute("SELECT count(*) FROM outbox WHERE status='queued'").fetchone()[0],
                     failed=self.db.execute("SELECT count(*) FROM outbox WHERE status IN ('conflict','denied')").fetchone()[0],
-                    bytes=self.usage(), quota=LIMIT, rejected=self.get("rejected", 0),
+                    bytes=self.usage(), quota=LIMIT, rejected=self.get("rejected", 0) + self._rejected,
                     sent=self.get("sent", 0), received=self.get("received", 0),
                     drain_seconds=self.get("drain_seconds"), control=self.get("control", "auto"))
 
@@ -203,6 +204,7 @@ class Store:
         if prior:
             require(prior["payload"] == payload, "ID reused")
             return prior["status"]
+        require(not any(m.get("id") == e["id"] for m in self.get("history", [])), "ID reused")
         text = e["content"]
         require(isinstance(text, str) and len(text.encode()) <= 4000, "Maximum 4000 bytes")
         require(grant["everyone"] or not any(m in text.lower() for m in ("@everyone", "@here")), "Mention denied")
@@ -344,6 +346,9 @@ async def worker(store):
             with store.db:
                 store.put("mode", store.mode)
                 store.put("failures", store.failures)
+                if store._rejected:
+                    store.count("rejected", store._rejected)
+                    store._rejected = 0
         except sqlite3.Error:
             store.mode = "locked"
         await asyncio.sleep(min(60, 10 * 2**min(3, max(0, store.failures-FAILURES))))
@@ -363,11 +368,12 @@ async def drain(store):
 
 
 def application(store):
-    origin = os.environ["LIVEKIT_URL"].replace("wss://", "https://")
-    primary = os.environ["TISCORD_PRIMARY_URL"]
+    livekit_url = os.environ["LIVEKIT_URL"].rstrip("/")
+    origin = livekit_url.replace("wss://", "https://", 1)
+    primary = os.environ["TISCORD_PRIMARY_URL"].rstrip("/")
     require(origin.startswith("https://") and primary.startswith("https://"), "HTTPS required")
 
-    clients = {primary.rstrip("/"), "tauri://localhost", "https://tauri.localhost", "http://tauri.localhost"}
+    clients = {primary, "tauri://localhost", "https://tauri.localhost", "http://tauri.localhost"}
 
     @web.middleware
     async def guard(request, handler):
@@ -385,8 +391,7 @@ def application(store):
             else:
                 response = await handler(request)
         except (ValueError, KeyError, TypeError, peer.InvalidSignature, AttributeError):
-            with store.db:
-                store.count("rejected")
+            store._rejected += 1
             response = web.json_response({"error": "Access denied or invalid request"}, status=403)
         except (sqlite3.Error, OSError):
             response = web.json_response({"error": "Storage unavailable"}, status=503)
@@ -394,7 +399,7 @@ def application(store):
             response.headers["Access-Control-Allow-Origin"] = request.headers["Origin"]
             response.headers["Vary"] = "Origin"
         response.headers.update({"Cache-Control": "no-store", "X-Content-Type-Options": "nosniff",
-            "Content-Security-Policy": "default-src 'self'; connect-src 'self' " + os.environ["LIVEKIT_URL"] +
+            "Content-Security-Policy": "default-src 'self'; connect-src 'self' " + livekit_url +
             "; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; media-src 'self' blob:"})
         return response
 
@@ -406,10 +411,10 @@ def application(store):
     async def status(request):
         nonce = request.query.get("nonce")
         if nonce is not None:
-            require(len(nonce) == 32 and nonce.isalnum(), "Bad nonce")
+            require(len(nonce) == 32 and nonce.isascii() and nonce.isalnum(), "Bad nonce")
             identity = json.loads(IDENTITY.read_text())
             binding = identity["binding"]
-            require(binding["endpoint"] == os.environ["LIVEKIT_URL"], "Media endpoint changed")
+            require(binding["endpoint"].rstrip("/") == livekit_url, "Media endpoint changed")
             proof = dict(nonce=nonce, primary=binding["primary"], community=binding["community"],
                          peer=binding["node"], endpoint=binding["endpoint"], issued=now(),
                          stream=store.page.get("stream"), channel=store.page.get("channel"),
@@ -424,13 +429,18 @@ def application(store):
         body = await request.json()
         key = body["key"]
         require(isinstance(key, str) and len(key) == 43, "Key")
+        store.grant(key)
         t = now()
         for cache in [store.sessions, store.challenges]:
             for token, (_, until) in list(cache.items()):
                 if until <= t:
                     del cache[token]
         if "signature" not in body:
-            require(len(store.challenges)<1024, "Too many challenges")
+            # Cap per-device challenges so one approved key cannot exhaust the global pool.
+            per_key = [tok for tok, (k, _) in store.challenges.items() if k == key]
+            for stale in per_key[:-7]:
+                store.challenges.pop(stale, None)
+            require(len(store.challenges) < 1024, "Too many challenges")
             challenge = "tiscord-hybrid-login-v1\n" + origin + "\n" + secrets.token_hex(32)
             store.challenges[challenge] = (key, t+60)
             return web.json_response(dict(challenge=challenge))
@@ -438,14 +448,15 @@ def application(store):
         expected, expiry = store.challenges.pop(challenge)
         require(key == expected and expiry > t, "Expired")
         verify(key, body["signature"], challenge)
-        store.grant(key)
         require(len(store.sessions)<1024, "Too many sessions")
         token = secrets.token_urlsafe(32)
         store.sessions[token] = (key, t+900)
         return web.json_response(dict(token=token))
 
     def session(request):
-        key, expires = store.sessions[request.headers["Authorization"].removeprefix("Bearer ")]
+        header = request.headers["Authorization"]
+        require(header.startswith("Bearer "), "Missing bearer token")
+        key, expires = store.sessions[header[7:]]
         require(now()<expires, "Session expired")
         return key, store.grant(key)
 
@@ -485,7 +496,7 @@ def application(store):
         with store.db:
             store.put("room", room)
             store.put("token_until", until)
-        return web.json_response(dict(token=token, url=os.environ["LIVEKIT_URL"]))
+        return web.json_response(dict(token=token, url=livekit_url))
 
     app.router.add_route("OPTIONS", "/hybrid/{path:.*}", status)
     app.router.add_get("/hybrid/", asset)

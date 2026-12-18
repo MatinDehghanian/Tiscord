@@ -177,6 +177,7 @@ export class Regional {
     const body = await file?.arrayBuffer();
     const payload = encode(encoder.encode(JSON.stringify({
       device:this.route.device, stream:this.route.stream, id, kind, content, target:target?.id, base:target?.base,
+      issued: now(),
       file: file && body ? { name:file.name, size:file.size, hash:encode(await crypto.subtle.digest("SHA-256", body)) } : undefined,
     })));
     const signature = await this.device.sign("tiscord-hybrid-op-v1\n" + payload);

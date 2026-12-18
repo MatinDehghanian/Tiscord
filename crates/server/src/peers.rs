@@ -145,7 +145,11 @@ pub async fn command(
                     .bind(backend)
                     .execute(&mut *tx)
                     .await?;
-            json!({"backend":backend,"cancelled":pending.rows_affected(),"revoked":active.rows_affected()})
+            let released = sqlx::query("DELETE FROM voice_room_backends WHERE backend_id=?")
+                .bind(backend)
+                .execute(&mut *tx)
+                .await?;
+            json!({"backend":backend,"cancelled":pending.rows_affected(),"revoked":active.rows_affected(),"released_rooms":released.rows_affected()})
         }
         [op] if op == "list" => {
             type PeerRow = (String, String, String, i64, i64, Option<i64>);
@@ -166,7 +170,7 @@ pub async fn command(
             ).fetch_all(&mut *tx).await?;
             json!({"community":community,"primary":primary,"authority":pin,"peers":peers,"streams":streams,"hybrid":devices})
         }
-        _ => return Err("peer invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND | sync-grant BACKEND CHANNEL | sync-revoke BACKEND".into()),
+        _ => return Err("peer invite BACKEND NODE PUBLIC_KEY | list | revoke BACKEND | sync-grant BACKEND CHANNEL | sync-revoke BACKEND | hybrid-grant BACKEND CHANNEL VOICE|- USER PUBLIC_KEY | hybrid-revoke DEVICE | hybrid-disable BACKEND".into()),
     };
     tx.commit().await?;
     Ok(result)
@@ -203,16 +207,19 @@ struct Request {
 
 pub async fn exchange(
     State(s): State<AppState>,
+    crate::auth::ClientIp(ip): crate::auth::ClientIp,
     Json(body): Json<Envelope>,
 ) -> ApiResult<Json<Value>> {
     let authority = s.authority.as_ref().ok_or(ApiError::NotFound)?;
     if body.payload.trim() != body.payload {
+        s.auth_limiter.check(&format!("peer:{ip}"))?;
         return Err(ApiError::Unauthorized);
     }
     let raw = b64u_decode(&body.payload).map_err(|_| ApiError::Unauthorized)?;
     let r: Request = serde_json::from_slice(&raw).map_err(|_| ApiError::Unauthorized)?;
     let timestamp = now();
     if r.issued.abs_diff(timestamp) > 60 || r.nonce.len() != 32 || r.key == authority.public_b64 {
+        s.auth_limiter.check(&format!("peer:{ip}"))?;
         return Err(ApiError::Unauthorized);
     }
     // A public sender can generate arbitrary keys. Filter unknown keys before
@@ -221,11 +228,21 @@ pub async fn exchange(
         OR EXISTS(SELECT 1 FROM media_peers WHERE public_key=?1 AND backend=?2 AND revoked IS NULL)")
         .bind(&r.key).bind(&r.backend).bind(timestamp).fetch_one(&s.db).await?;
     if !known {
+        s.auth_limiter.check(&format!("peer:{ip}"))?;
         return Err(ApiError::Unauthorized);
     }
+    s.action_limiter.check(
+        "peer-exchange",
+        &r.backend,
+        std::time::Duration::from_secs(10),
+        120,
+        "too many peer exchange requests",
+    )?;
     let message = format!("tiscord-peer-request-v1\n{}", body.payload);
-    ed25519_verify_strict(&r.key, message.as_bytes(), &body.signature)
-        .map_err(|_| ApiError::Unauthorized)?;
+    if ed25519_verify_strict(&r.key, message.as_bytes(), &body.signature).is_err() {
+        s.auth_limiter.check(&format!("peer:{ip}"))?;
+        return Err(ApiError::Unauthorized);
+    }
     if !r.versions.contains(&VERSION) {
         return Err(ApiError::Conflict("unsupported peer protocol"));
     }
@@ -305,14 +322,18 @@ pub async fn exchange(
             return Err(ApiError::Conflict("peer key already used"));
         }
     }
+    let tx_now = now();
+    if r.issued.abs_diff(tx_now) > 60 {
+        return Err(ApiError::Unauthorized);
+    }
     sqlx::query("DELETE FROM peer_requests WHERE expires<?")
-        .bind(timestamp)
+        .bind(tx_now)
         .execute(&mut *tx)
         .await?;
     let request = digest(&body.payload);
     let fresh = sqlx::query("INSERT OR IGNORE INTO peer_requests(digest,expires) VALUES(?,?)")
         .bind(&request)
-        .bind(r.issued + 60)
+        .bind(r.issued + 120)
         .execute(&mut *tx)
         .await?;
     if fresh.rows_affected() != 1 {

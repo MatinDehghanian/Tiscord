@@ -35,16 +35,18 @@ services:
     environment:
       TISCORD_ROLE: ${TISCORD_ROLE:-standalone}
       TISCORD_HBBR_WS: "127.0.0.1:${TISCORD_HBBR_PORT:-21119}"
-      TISCORD_BIND: "0.0.0.0:${TISCORD_PORT:-8080}"
+      TISCORD_BIND: "${TISCORD_BIND:-0.0.0.0:${TISCORD_PORT:-8080}}"
       TISCORD_WEB_DIR: /srv/web/current
       DATABASE_URL: sqlite:///data/tiscord.db?mode=rwc
       TISCORD_UPLOAD_DIR: /data/uploads
       TISCORD_JWT_SECRET: ${TISCORD_JWT_SECRET:?set a long random secret}
+      TISCORD_TOTP_KEY: ${TISCORD_TOTP_KEY:-}
+      TISCORD_TRUSTED_PROXIES: ${TISCORD_TRUSTED_PROXIES:-}
       # URL browsers/clients use to reach LiveKit (use wss:// behind TLS)
       LIVEKIT_URL: ${LIVEKIT_URL:-ws://localhost:7880}
       LIVEKIT_HTTP_URL: ${LIVEKIT_HTTP_URL:-http://127.0.0.1:7880}
       LIVEKIT_API_KEY: ${LIVEKIT_API_KEY:-devkey}
-      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:-devsecretdevsecretdevsecretdevsecret}
+      LIVEKIT_API_SECRET: ${LIVEKIT_API_SECRET:?set a matching LiveKit secret}
       TISCORD_PUBLIC_URL: ${TISCORD_PUBLIC_URL:-}
       TISCORD_VAPID_SUBJECT: ${TISCORD_VAPID_SUBJECT:-}
       TISCORD_DOMAIN: ${TISCORD_DOMAIN:-}
@@ -59,6 +61,8 @@ services:
     volumes:
       - tiscord-data:/data
       - tiscord-web:/srv/web:ro
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
     depends_on:
       hbbr:
         condition: service_started

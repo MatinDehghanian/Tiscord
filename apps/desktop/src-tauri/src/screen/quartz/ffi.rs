@@ -23,6 +23,8 @@ unsafe extern "C" {
     pub fn CGDisplayCopyDisplayMode(display: u32) -> Ref;
     pub fn CGDisplayModeGetPixelWidth(mode: Ref) -> usize;
     pub fn CGDisplayModeGetPixelHeight(mode: Ref) -> usize;
+    pub fn CGDisplayPixelsWide(display: u32) -> usize;
+    pub fn CGDisplayPixelsHigh(display: u32) -> usize;
 }
 
 #[link(name = "IOSurface", kind = "framework")]

@@ -123,7 +123,8 @@ async fn enroll(
             let id = b
                 .backend
                 .as_deref()
-                .filter(|v| *v != media::DEFAULT)
+                .map(str::trim)
+                .filter(|v| !v.is_empty() && *v != media::DEFAULT)
                 .ok_or(ApiError::BadRequest("select a regional backend"))?;
             s.config.media.backend(id)?;
             Some(id)
@@ -428,6 +429,7 @@ struct Report {
 
 async fn poll(
     State(s): State<AppState>,
+    crate::auth::ClientIp(ip): crate::auth::ClientIp,
     Path(id): Path<String>,
     headers: HeaderMap,
     Json(b): Json<Heartbeat>,
@@ -440,10 +442,22 @@ async fn poll(
     if !commit(&b.revision) || (!b.approved.is_empty() && !commit(&b.approved)) {
         return Err(ApiError::BadRequest("invalid revision"));
     }
+    let digest = sha256_hex(secret);
+    // Reject unknown/unauthenticated agent probes on a read query before taking the SQLite writer lock.
+    let known: Option<(String,)> =
+        sqlx::query_as("SELECT id FROM managed_hosts WHERE id=? AND credential=?")
+            .bind(&id)
+            .bind(&digest)
+            .fetch_optional(&s.db)
+            .await?;
+    if known.is_none() {
+        s.auth_limiter.check(&format!("agent:{ip}"))?;
+        return Err(ApiError::Unauthorized);
+    }
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     let host: Host = sqlx::query_as("SELECT * FROM managed_hosts WHERE id=? AND credential=?")
         .bind(&id)
-        .bind(sha256_hex(secret))
+        .bind(&digest)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(ApiError::Unauthorized)?;
@@ -493,7 +507,14 @@ async fn poll(
                 .await?;
         }
     } else if b.role != host.role {
-        return Err(ApiError::Conflict("unexpected role"));
+        // Allow heartbeat/telemetry reporting during operator review of an open role-transition job
+        // whose target_role matches the host's updated role (e.g., failed post-install health check).
+        let transition_drift = job
+            .as_ref()
+            .is_some_and(|j| j.status != "draining" && j.target_role == b.role);
+        if !transition_drift {
+            return Err(ApiError::Conflict("unexpected role"));
+        }
     }
     let ts = now();
     if let Some(raw_tel) = b.telemetry {
@@ -587,7 +608,9 @@ async fn poll(
                 .bind(&j.id)
                 .execute(&mut *tx)
                 .await?;
-            dispatch = Some(j);
+            let mut dispatched = j;
+            dispatched.status = "running".into();
+            dispatch = Some(dispatched);
         }
     }
     tx.commit().await?;
