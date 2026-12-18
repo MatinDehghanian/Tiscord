@@ -88,6 +88,8 @@ pub struct Hub {
     poke_last: Arc<RwLock<HashMap<(String, String), i64>>>,
     /// Rate-limit map for soundboard `user_id -> last_unix_sec`.
     sound_last: Arc<RwLock<HashMap<String, i64>>>,
+    /// Verified voice-token grants `(user_id, channel_id) -> expires_unix_sec` for passworded channels.
+    voice_passes: Arc<RwLock<HashMap<(String, String), i64>>>,
 }
 
 #[derive(Serialize)]
@@ -435,5 +437,20 @@ impl Hub {
                 }
             }
         }
+    }
+
+    pub async fn record_voice_pass(&self, user_id: &str, channel_id: &str, expires_at: i64) {
+        let mut map = self.voice_passes.write().await;
+        if map.len() > 1024 {
+            let now_ts = crate::now();
+            map.retain(|_, exp| *exp > now_ts);
+        }
+        map.insert((user_id.to_string(), channel_id.to_string()), expires_at);
+    }
+
+    pub async fn has_voice_pass(&self, user_id: &str, channel_id: &str, now_ts: i64) -> bool {
+        let map = self.voice_passes.read().await;
+        map.get(&(user_id.to_string(), channel_id.to_string()))
+            .is_some_and(|exp| *exp > now_ts)
     }
 }

@@ -1,28 +1,40 @@
 name: Deployment checks
 on:
   push:
-    branches: ["**"]
+    branches: [main, dev]
     paths: &deployment
       - install.sh
-      - deploy/docker-compose.yml
-      - deploy/docker-compose.edge.yml
-      - deploy/Caddyfile.edge
-      - deploy/.env.example
+      - deploy/**
+      - scripts/**
+      - apps/hybrid/**
       - apps/ui/publish-web.sh
-      - scripts/test-deploy.sh
       - .github/workflows/deploy-ci.yml
   pull_request:
     paths: *deployment
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   deployment:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y python3-cryptography python3-aiohttp
       - run: bash scripts/test-deploy.sh
+      - run: |
+          python3 -m py_compile scripts/*.py
+          PYTHONPATH=scripts python3 -m unittest discover -s scripts -p 'test_*.py' -v
       - working-directory: deploy
         run: |
           docker compose --env-file .env.example --profile tls config --quiet
-          export LIVEKIT_DOMAIN=lk.example.com COMPOSE_FILE=docker-compose.edge.yml
-          test "$(docker compose --profile tls config --services | sort)" = $'caddy\nlivekit'
-          test "$(docker compose config --services)" = livekit
+          COMPOSE_FILE=docker-compose.yml:docker-compose.media.yml docker compose --env-file .env.example --profile tls config --quiet
+          LIVEKIT_DOMAIN=lk.example.com COMPOSE_FILE=docker-compose.edge.yml bash -c '
+            test "$(docker compose --profile tls config --services | sort)" = $'\''caddy\nlivekit'\''
+            test "$(docker compose config --services)" = livekit
+          '
+          TISCORD_PRIMARY_URL=https://chat.example.com LIVEKIT_URL=wss://lk.example.com LIVEKIT_API_KEY=devkey LIVEKIT_API_SECRET=replace-with-matching-livekit-secret LIVEKIT_DOMAIN=lk.example.com COMPOSE_FILE=docker-compose.hybrid.yml bash -c '
+            test "$(docker compose --profile tls config --services | sort)" = $'\''caddy\nlivekit\nregional'\''
+            test "$(docker compose config --services | sort)" = $'\''livekit\nregional'\''
+          '

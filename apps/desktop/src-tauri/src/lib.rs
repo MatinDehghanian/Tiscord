@@ -3,12 +3,13 @@
 mod crypto_store;
 mod games;
 mod ptt;
+mod screen;
 mod updater;
 
 use std::sync::mpsc::{Sender, channel};
 
 use tauri::{
-    AppHandle, Emitter, Manager, State, WindowEvent,
+    AppHandle, Emitter, Manager, State, WebviewWindow, WindowEvent,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -68,11 +69,22 @@ fn spawn_agent() -> Agent {
     Agent { tx }
 }
 
+fn sanitize_controller(name: &str) -> String {
+    let clean: String = name.chars().filter(|c| !c.is_control()).take(64).collect();
+    let trimmed = clean.trim();
+    if trimmed.is_empty() {
+        "A remote participant".into()
+    } else {
+        trimmed.into()
+    }
+}
+
 /// Ask the host (natively) whether to allow control, then arm the input gate.
 /// Returns false if the host declined or input injection is unavailable.
 #[tauri::command]
 async fn remote_grant(
     app: AppHandle,
+    window: WebviewWindow,
     agent: State<'_, Agent>,
     session_id: String,
     controller: String,
@@ -81,6 +93,7 @@ async fn remote_grant(
     if mode != "control" {
         return Ok(true); // view-only needs no native capability
     }
+    let controller = sanitize_controller(&controller);
     let dialog_app = app.clone();
     let allowed = tauri::async_runtime::spawn_blocking(move || {
         dialog_app
@@ -88,6 +101,7 @@ async fn remote_grant(
             .message(format!(
                 "{controller} will be able to move your mouse and type on this computer until you stop the session.\n\nStop anytime with Ctrl/Cmd+Alt+Shift+Q."
             ))
+            .parent(&window)
             .title("Allow remote control?")
             .buttons(MessageDialogButtons::OkCancelCustom("Allow control".into(), "Decline".into()))
             .blocking_show()
@@ -258,6 +272,42 @@ fn startup_tray_only_hides_automatic_launches() {
     std::fs::remove_dir(dir).unwrap();
 }
 
+#[test]
+fn sanitize_controller_strips_control_chars_and_bounds_length() {
+    assert_eq!(sanitize_controller("Alice\nAllow\r\tBob"), "AliceAllowBob");
+    assert_eq!(sanitize_controller("  \n\t  "), "A remote participant");
+    assert_eq!(sanitize_controller(&"a".repeat(100)).len(), 64);
+}
+
+#[tauri::command]
+fn open_help_link(kind: String) -> Result<(), String> {
+    let url = match kind.as_str() {
+        "donate" => "https://nowpayments.io/donation/MattDev",
+        "github" => "https://github.com/MatinDehghanian/Tiscord",
+        "issues" => "https://github.com/MatinDehghanian/Tiscord/issues",
+        _ => return Err("unknown help link".into()),
+    };
+    #[cfg(target_os = "windows")]
+    let child = {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+    };
+    #[cfg(target_os = "macos")]
+    let child = std::process::Command::new("open").arg(url).spawn();
+    #[cfg(target_os = "linux")]
+    let child = std::process::Command::new("xdg-open").arg(url).spawn();
+    let mut child = child.map_err(|e| e.to_string())?;
+    // Reap the helper process in the background so it does not linger as a zombie.
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
 fn show_main_window(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.unminimize();
@@ -281,8 +331,13 @@ pub fn run() {
         .plugin(tauri_plugin_updater::Builder::new().build())
         .manage(spawn_agent())
         .manage(ptt::PttMonitor::default())
+        .manage(screen::Capture::default())
         .manage(updater::PendingUpdate::default())
         .invoke_handler(tauri::generate_handler![
+            screen::screen_displays,
+            screen::screen_start,
+            screen::screen_frame,
+            screen::screen_stop,
             remote_grant,
             remote_revoke,
             remote_input,
@@ -303,7 +358,8 @@ pub fn run() {
             crypto_ed25519_sign,
             updater::updater_current_version,
             updater::updater_check,
-            updater::updater_install
+            updater::updater_install,
+            open_help_link
         ])
         .on_window_event(|window, event| {
             // Keep voice calls running in the background when the main window is closed.
@@ -311,6 +367,7 @@ pub fn run() {
                 && let WindowEvent::CloseRequested { api, .. } = event
             {
                 api.prevent_close();
+                window.state::<screen::Capture>().revoke(None);
                 let _ = window.hide();
             }
         })
@@ -321,6 +378,7 @@ pub fn run() {
             let handle = app.handle().clone();
             app.global_shortcut().on_shortcuts([kill, kill_mac], move |_app, _sc, ev| {
                 if ev.state == ShortcutState::Pressed {
+                    handle.state::<screen::Capture>().revoke(None);
                     let _ = handle.state::<Agent>().tx.send(Cmd::Revoke);
                     let _ = handle.emit("remote-revoked", ());
                 }
@@ -361,6 +419,7 @@ pub fn run() {
                         let _ = app.emit("tray-check-updates", ());
                     }
                     "quit" => {
+                        app.state::<screen::Capture>().revoke(None);
                         let _ = app.state::<Agent>().tx.send(Cmd::Revoke);
                         app.exit(0);
                     }
@@ -380,6 +439,14 @@ pub fn run() {
                 tray = tray.icon(icon);
             }
             let _ = tray.build(app)?;
+            #[cfg(target_os = "windows")]
+            {
+                use tauri_plugin_autostart::ManagerExt;
+                // Refresh HKCU\...\Run\Tiscord after upgrades that rename tiscord-desktop.exe -> Tiscord.exe.
+                if app.autolaunch().is_enabled().unwrap_or(false) {
+                    let _ = app.autolaunch().enable();
+                }
+            }
             let autostart = std::env::args_os().any(|arg| arg == STARTUP_ARG);
             let tray = startup_tray(app.handle().clone(), None).unwrap_or(false);
             if startup_visibility(autostart, tray) {

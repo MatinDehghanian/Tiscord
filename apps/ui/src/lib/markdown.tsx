@@ -4,19 +4,20 @@ import { Check, Copy } from "lucide-react";
 import { Fragment, type ReactNode, useMemo, useState } from "react";
 
 import { emojiUrl, type GuildEmoji, stickerUrl } from "./api";
+import { MessageReference } from "../components/MessageReferences";
+import { linkKind, parseInternalLink } from "./internalLinks";
 import { findLinks } from "./links";
 
 function Spoiler({ children }: { children: ReactNode }) {
   const [open, setOpen] = useState(false);
+  if (open) return <span className="md-spoiler open">{children}</span>;
   return (
-    <button
-      type="button"
-      className={"md-spoiler" + (open ? " open" : "")}
-      title={open ? undefined : "Click to reveal spoiler"}
-      onClick={() => setOpen(true)}
-    >
-      <span>{children}</span>
-    </button>
+    <span className="md-spoiler" role="button" tabIndex={0} title="Click to reveal spoiler"
+      onClick={() => setOpen(true)} onKeyDown={e => {
+        if (e.key === "Enter" || e.key === " ") { e.preventDefault(); setOpen(true); }
+      }}>
+      <span inert style={{ visibility: "hidden" }}>{children}</span>
+    </span>
   );
 }
 
@@ -204,7 +205,7 @@ function MathFormula({ tex, display }: { tex: string; display: boolean }) {
 }
 
 const MENTION_RE = /(^|[\s(،:«])@([a-zA-Z0-9_.-]{2,32})\b/g;
-const EXPLICIT_PILL_RE = /<(#|@&|@!?)([a-zA-Z0-9_-]{2,64})>/g;
+const REFERENCE_RE = /<(#|@&|@!?)([a-zA-Z0-9_-]{2,64})>|(?<![\p{L}\p{N}_/])#([\p{L}\p{N}\p{M}_\u200c-]+)/gu;
 
 export function mentionsUser(text: string, username: string): boolean {
   if (!username) return false;
@@ -244,19 +245,19 @@ function renderCustomEmojis(text: string, emojiMap: Map<string, GuildEmoji> | nu
   return out;
 }
 
-function renderExplicitPills(
+function renderReferences(
   text: string,
   emojiMap: Map<string, GuildEmoji> | null,
   keyPrefix: string,
 ): ReactNode {
-  if (!text.includes("<")) return renderCustomEmojis(text, emojiMap, keyPrefix);
+  if (!text.includes("<") && !text.includes("#")) return renderCustomEmojis(text, emojiMap, keyPrefix);
   const out: ReactNode[] = [];
   let cursor = 0;
   let i = 0;
-  for (const m of text.matchAll(EXPLICIT_PILL_RE)) {
+  for (const m of text.matchAll(REFERENCE_RE)) {
     const idx = m.index ?? 0;
-    const kind = m[1];
-    const target = m[2];
+    const kind = m[1] ?? "#";
+    const target = m[2] ?? m[3];
     if (idx > cursor) {
       out.push(
         <Fragment key={`${keyPrefix}-ep-${i}`}>
@@ -264,12 +265,7 @@ function renderExplicitPills(
         </Fragment>,
       );
     }
-    const label = kind === "#" ? `#${target}` : `@${target}`;
-    out.push(
-      <span key={`${keyPrefix}-pill-${i++}`} className="md-mention">
-        {label}
-      </span>,
-    );
+    out.push(<MessageReference key={`${keyPrefix}-pill-${i++}`} kind={kind} target={target} explicit={!!m[1]} />);
     cursor = idx + m[0].length;
   }
   if (out.length === 0) return renderCustomEmojis(text, emojiMap, keyPrefix);
@@ -301,24 +297,22 @@ function renderMentions(
     if (mentionStart > cursor) {
       out.push(
         <Fragment key={`${keyPrefix}-t-${i}`}>
-          {renderExplicitPills(text.slice(cursor, mentionStart), emojiMap, `${keyPrefix}-ct-${i}`)}
+          {renderReferences(text.slice(cursor, mentionStart), emojiMap, `${keyPrefix}-ct-${i}`)}
         </Fragment>,
       );
     }
     const low = user.toLowerCase();
     const isMe = low === selfLow || low === "everyone" || low === "here";
     out.push(
-      <span key={`${keyPrefix}-m-${i++}`} className={"md-mention" + (isMe ? " me" : "")}>
-        @{user}
-      </span>,
+      <MessageReference key={`${keyPrefix}-m-${i++}`} kind="@" target={user} me={isMe} />,
     );
     cursor = mentionStart + 1 + user.length;
   }
-  if (out.length === 0) return renderExplicitPills(text, emojiMap, keyPrefix);
+  if (out.length === 0) return renderReferences(text, emojiMap, keyPrefix);
   if (cursor < text.length) {
     out.push(
       <Fragment key={`${keyPrefix}-tail`}>
-        {renderExplicitPills(text.slice(cursor), emojiMap, `${keyPrefix}-ctail`)}
+        {renderReferences(text.slice(cursor), emojiMap, `${keyPrefix}-ctail`)}
       </Fragment>,
     );
   }
@@ -392,9 +386,10 @@ function renderLinksAndFormat(
         </Fragment>,
       );
     }
+    const internal = parseInternalLink(link.href);
     nodes.push(
       <a key={`${keyPrefix}-a-${i}`} className="msg-link" href={link.href} target="_blank" rel="noopener noreferrer">
-        {link.raw}
+        {internal ? <bdi>{linkKind(internal)} · {new URL(internal.nodeUrl).host}</bdi> : link.raw}
       </a>,
     );
     cursor = link.end;
@@ -437,7 +432,8 @@ function renderInline(
       );
     }
     if (codeSpan !== undefined) {
-      nodes.push(
+      nodes.push(codeSpan.startsWith("#") && codeSpan.length > 1 ?
+        <MessageReference key={`${keyPrefix}-c-${i}`} kind="#" target={codeSpan.slice(1)} code /> :
         <code key={`${keyPrefix}-c-${i}`} className="md-code">
           {codeSpan}
         </code>,

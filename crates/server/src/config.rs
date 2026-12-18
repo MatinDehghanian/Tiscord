@@ -19,12 +19,11 @@ pub struct Config {
     pub key_origins: Vec<String>,
     pub database_url: String,
     pub jwt_secret: String,
-    pub livekit_url: String,
-    /// HTTP(S) base URL for LiveKit server-side RoomService calls (e.g. evicting ended remote rooms).
-    /// Defaults to `livekit_url` with `ws://` -> `http://` and `wss://` -> `https://`.
-    pub livekit_http_url: String,
-    pub livekit_api_key: String,
-    pub livekit_api_secret: String,
+    /// Optional dedicated TOTP encryption key (`TISCORD_TOTP_KEY`). Falls back to `jwt_secret` if unset.
+    pub totp_key: Option<String>,
+    /// Reverse proxy IPs trusted to supply `X-Forwarded-For` (defaults to loopback `127.0.0.1` / `::1`).
+    pub trusted_proxies: Vec<std::net::IpAddr>,
+    pub media: crate::media::Registry,
     pub web_dir: String,
     pub upload_dir: String,
     /// When true, a fresh deployment with zero guilds automatically seeds the default
@@ -68,12 +67,24 @@ impl Config {
             bind: get("TISCORD_BIND", "0.0.0.0:8080"),
             database_url: get("DATABASE_URL", "sqlite://tiscord.db?mode=rwc"),
             jwt_secret: get("TISCORD_JWT_SECRET", "dev-secret-change-me"),
-            livekit_url,
-            livekit_http_url,
-            livekit_api_key: get("LIVEKIT_API_KEY", "devkey"),
-            livekit_api_secret: get(
-                "LIVEKIT_API_SECRET",
-                "devsecretdevsecretdevsecretdevsecret",
+            totp_key: opt("TISCORD_TOTP_KEY"),
+            trusted_proxies: opt("TISCORD_TRUSTED_PROXIES")
+                .map(|raw| {
+                    raw.split(',')
+                        .filter_map(|s| s.trim().parse::<std::net::IpAddr>().ok())
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    vec![
+                        std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                        std::net::IpAddr::V6(std::net::Ipv6Addr::LOCALHOST),
+                    ]
+                }),
+            media: crate::media::Registry::new(
+                livekit_url, livekit_http_url,
+                get("LIVEKIT_API_KEY", "devkey"),
+                get("LIVEKIT_API_SECRET", "devsecretdevsecretdevsecretdevsecret"),
+                opt("TISCORD_NODE_REGION").unwrap_or_else(|| "local".into()),
             ),
             web_dir: get("TISCORD_WEB_DIR", "apps/ui/dist"),
             upload_dir: get("TISCORD_UPLOAD_DIR", "uploads"),

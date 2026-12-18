@@ -488,7 +488,7 @@ pub async fn remove_group_member(
         )
         .await;
 
-    crate::livekit::remove_participant(&s.config, &format!("group-{group_id}"), &target_uid).await;
+    crate::livekit::remove_participant(&s.config.media.default, &format!("group-{group_id}"), &target_uid).await;
     if remaining.is_empty() { return Ok(Json(json!({ "deleted": true }))); }
     let out = load_group_out(&s, &group_id).await?;
     for uid in &remaining {
@@ -1260,7 +1260,7 @@ pub async fn group_call_token(
         .fetch_one(&s.db)
         .await?;
     let room = format!("group-{group_id}");
-    let token = AccessToken::with_api_key(&s.config.livekit_api_key, &s.config.livekit_api_secret)
+    let token = AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
         .with_identity(&me)
         .with_name(&username)
         .with_grants(VideoGrants {
@@ -1276,7 +1276,7 @@ pub async fn group_call_token(
         .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(Json(json!({
-        "url": s.config.livekit_url,
+        "url": s.config.media.default.public_url,
         "token": token,
         "room": room,
     })))

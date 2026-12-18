@@ -20,7 +20,8 @@ import {
   VolumeX,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
-import type { Track } from "livekit-client";
+import { TrackView } from "./TrackView";
+import { ScreenShareView } from "./ScreenShareView";
 
 import { type Channel, type Member, type VoiceMember } from "../lib/api";
 import { hasPerm, PERM } from "../lib/permissions";
@@ -36,29 +37,6 @@ export interface VoiceModPayload {
   server_deafened?: boolean;
   disconnect?: boolean;
   move_channel_id?: string;
-}
-
-export function TrackView({
-  track,
-  className,
-  onReady,
-}: {
-  track: Track;
-  className?: string;
-  onReady?: (el: HTMLVideoElement) => (() => void) | void;
-}) {
-  const ref = useRef<HTMLVideoElement>(null);
-  useEffect(() => {
-    const el = ref.current!;
-    track.attach(el);
-    el.muted = true; // screen-share audio plays through voice engine audioHost
-    const cleanup = onReady?.(el);
-    return () => {
-      track.detach(el);
-      cleanup?.();
-    };
-  }, [track]); // eslint-disable-line react-hooks/exhaustive-deps
-  return <video ref={ref} className={className} autoPlay playsInline />;
 }
 
 function PeerTile({
@@ -301,6 +279,7 @@ export function VoiceView({
           </button>
           <Volume2 size={18} strokeWidth={1.8} />
           <h2>{v.channel.name}</h2>
+          {v.region && <span className="region-badge">{v.region}{v.audioOnly && " · Audio only"}</span>}
           <span className="head-meta">
             {v.status === "connecting"
               ? "Connecting…"
@@ -356,6 +335,7 @@ export function VoiceView({
             title={v.sharing ? "Stop Stream" : "Stream"}
             aria-label={v.sharing ? "Stop Stream" : "Stream"}
             icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
+            disabled={v.audioOnly || (!v.sharing && !v.canSpeak)}
             onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
           >
             {v.sharing ? "Stop Stream" : "Stream"}
@@ -394,12 +374,13 @@ export function VoiceView({
         </div>}
         {!selected && focused?.screen && (
           <div className="stage">
-            <TrackView track={focused.screen} className="stage-video" />
-            <div className="stage-label">
-              <Monitor size={14} strokeWidth={1.8} />
-              <span>{focused.name}'s screen</span>
-              {focused.watching && <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Stop watching</Button>}
-            </div>
+            <ScreenShareView key={focused.identity} track={focused.screen}>
+              <div className="stage-label">
+                <Monitor size={14} strokeWidth={1.8} />
+                <span>{focused.name}'s screen</span>
+                {focused.watching && <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Stop watching</Button>}
+              </div>
+            </ScreenShareView>
           </div>
         )}
         {!selected && screens.length > 1 && (

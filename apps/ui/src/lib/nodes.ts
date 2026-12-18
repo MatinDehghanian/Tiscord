@@ -7,6 +7,8 @@ import { useSyncExternalStore } from "react";
 import type { Guild, User } from "./api";
 
 export interface NodeInfo {
+  community_id?: string;
+  fallback_urls?: string[];
   node_id: string;
   name: string;
   region: string;
@@ -20,6 +22,7 @@ export type NodeConnStatus = "idle" | "connecting" | "online" | "offline" | "aut
 
 export interface NodeState {
   id: string;
+  communityId?: string;
   serverNodeId: string | null;
   url: string;
   fallbackUrls: string[];
@@ -42,6 +45,7 @@ export interface NodeState {
 
 interface StoredNode {
   id: string;
+  communityId?: string;
   serverNodeId?: string | null;
   url: string;
   fallbackUrls?: string[];
@@ -245,12 +249,13 @@ class NodeManager {
                 id: n.id || makeLocalId(),
                 serverNodeId: n.serverNodeId ?? null,
                 url: norm,
-                fallbackUrls: Array.isArray(n.fallbackUrls)
+                communityId: n.communityId,
+                fallbackUrls: n.communityId && Array.isArray(n.fallbackUrls)
                   ? n.fallbackUrls.map(normalizeNodeUrl).filter((u) => Boolean(u) && u !== norm)
                   : [],
                 activeUrl: norm,
                 name: n.name || hostLabelOf(norm) || "Tiscord Node",
-                customName: n.customName || "",
+                customName: "",
                 region: n.region || "",
                 countryCode: n.countryCode || "",
                 capabilities: Array.isArray(n.capabilities) ? n.capabilities : [],
@@ -317,6 +322,7 @@ class NodeManager {
         activeNodeId: this.snap.activeNodeId,
         nodes: this.snap.nodes.map((n) => ({
           id: n.id,
+          communityId: n.communityId,
           serverNodeId: n.serverNodeId,
           url: n.url,
           fallbackUrls: n.fallbackUrls,
@@ -433,21 +439,17 @@ class NodeManager {
   /** Add or update a node entry (without requiring immediate login yet). */
   async addNode(
     rawUrl: string,
-    opts?: { customName?: string; fallbackUrls?: string[]; activate?: boolean },
+    opts?: { activate?: boolean },
   ): Promise<NodeState> {
     const norm = normalizeNodeUrl(rawUrl);
     const existing = this.findNodeByUrl(norm);
     const probe = await this.probeUrl(norm);
-    const fallbacks = (opts?.fallbackUrls ?? [])
-      .map(normalizeNodeUrl)
-      .filter((u) => Boolean(u) && u !== norm);
-
+    const fallbacks = approvedMirrors(norm, probe.info);
     if (existing) {
-      if (existing.serverNodeId && existing.serverNodeId !== probe.info?.node_id) throw new Error("Node identity changed");
+      if ((existing.serverNodeId && existing.serverNodeId !== probe.info?.node_id) || (existing.communityId && existing.communityId !== probe.info?.community_id)) throw new Error("Node identity changed");
       const patch: Partial<NodeState> = {
         activeUrl: norm,
-        fallbackUrls: fallbacks.length > 0 ? fallbacks : existing.fallbackUrls,
-        customName: opts?.customName !== undefined ? opts.customName.trim() : existing.customName,
+        ...(norm === existing.url ? {fallbackUrls: fallbacks, communityId: probe.info?.community_id} : {}),
         latencyMs: probe.latencyMs,
         lastError: null,
       };
@@ -473,7 +475,8 @@ class NodeManager {
       fallbackUrls: fallbacks,
       activeUrl: norm,
       name: probe.info?.name || hostLabelOf(norm) || "Tiscord Node",
-      customName: opts?.customName?.trim() || "",
+      customName: "",
+      communityId: probe.info?.community_id,
       region: probe.info?.region || "",
       countryCode: probe.info?.country_code || "",
       capabilities: probe.info?.capabilities ?? [],
@@ -538,23 +541,6 @@ class NodeManager {
     this.emit();
   }
 
-  updateNodeConfig(nodeId: string, patch: { customName?: string; fallbackUrls?: string[]; url?: string }) {
-    const node = this.getNode(nodeId);
-    if (!node) return;
-    const nextUrl = patch.url ? normalizeNodeUrl(patch.url) : node.url;
-    if (nextUrl !== node.url && node.token) throw new Error("Sign out before changing the node URL");
-    const nextFallbacks =
-      patch.fallbackUrls !== undefined
-        ? patch.fallbackUrls.map(normalizeNodeUrl).filter((u) => Boolean(u) && u !== nextUrl)
-        : node.fallbackUrls;
-    this.updateNode(nodeId, {
-      url: nextUrl,
-      activeUrl: nextUrl,
-      fallbackUrls: nextFallbacks,
-      customName: patch.customName !== undefined ? patch.customName.trim() : node.customName,
-    });
-  }
-
   removeNode(nodeId: string) {
     this.disconnectSocket(nodeId);
     const rest = this.snap.nodes.filter((n) => n.id !== nodeId);
@@ -596,7 +582,7 @@ class NodeManager {
   async refreshNodeInfo(nodeId: string): Promise<NodeInfo | null> {
     const node = this.getNode(nodeId);
     if (!node) return null;
-    const candidates = [node.activeUrl, node.url, ...node.fallbackUrls].filter(
+    const candidates = [node.url, node.activeUrl, ...node.fallbackUrls].filter(
       (u, i, arr) => Boolean(u) && arr.indexOf(u) === i,
     );
     let mismatch = false;
@@ -605,7 +591,7 @@ class NodeManager {
         const res = await this.probeUrl(ep, 5000);
         const current = this.getNode(nodeId);
         if (!current || current.url !== node.url) return null;
-        if (current.serverNodeId ? res.info?.node_id !== current.serverNodeId : ep !== current.url) {
+        if ((current.serverNodeId ? res.info?.node_id !== current.serverNodeId : ep !== current.url) || (current.communityId && current.communityId !== res.info?.community_id)) {
           mismatch = true;
           continue;
         }
@@ -615,6 +601,10 @@ class NodeManager {
           lastError: null,
         };
         if (res.info) {
+          if (ep === current.url) {
+            patch.communityId = res.info.community_id;
+            patch.fallbackUrls = approvedMirrors(current.url, res.info);
+          }
           patch.serverNodeId = res.info.node_id;
           patch.name = res.info.name || node.name;
           patch.region = res.info.region;
@@ -691,7 +681,7 @@ class NodeManager {
       if (base !== node.url || base !== node.activeUrl || node.lastError === "Node identity mismatch") {
         if (!node.serverNodeId) continue;
         const mirror = await this.probeUrl(base, 3500).catch(() => null);
-        if (mirror?.info?.node_id !== node.serverNodeId) {
+        if (mirror?.info?.node_id !== node.serverNodeId || (node.communityId && mirror.info.community_id !== node.communityId)) {
           if (mirror) mismatch = true;
           continue;
         }
@@ -919,3 +909,13 @@ class NodeManager {
 
 export const nodeManager = new NodeManager();
 export const useNodes = () => useSyncExternalStore(nodeManager.subscribe, nodeManager.getSnapshot);
+
+function approvedMirrors(primary: string, info: NodeInfo | null): string[] {
+  if (!info?.node_id || !info.community_id || !Array.isArray(info.fallback_urls)) return [];
+  return info.fallback_urls.slice(0, 8).filter(value => {
+    try {
+      const url = new URL(value);
+      return value !== primary && url.protocol === "https:" && value === url.origin;
+    } catch { return false; }
+  });
+}

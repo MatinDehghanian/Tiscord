@@ -231,7 +231,7 @@ pub async fn require_perm(s: &AppState, guild_id: &str, user_id: &str, perm: i64
 }
 
 /// Computes effective permissions inside a specific channel, applying per-channel
-/// `@everyone` and custom role allow/deny overrides on top of guild role permissions.
+/// `@everyone` then role and individual allow/deny overrides on top of guild role permissions.
 pub async fn effective_channel_permissions(
     s: &AppState,
     guild_id: &str,
@@ -245,44 +245,31 @@ pub async fn effective_channel_permissions(
         return Ok(Some(PERM_ALL));
     }
 
-    let mut mask = base;
-
-    // 1. Apply @everyone override first (if any).
-    let everyone_ov: Option<(i64, i64)> = sqlx::query_as(
-        "SELECT o.allow_perms, o.deny_perms
-         FROM channel_overrides o
-         JOIN guild_roles r ON r.id = o.role_id
-         WHERE o.channel_id = ? AND r.guild_id = ? AND r.is_default = 1
-         LIMIT 1",
-    )
-    .bind(channel_id)
-    .bind(guild_id)
-    .fetch_optional(&s.db)
-    .await?;
-    if let Some((allow, deny)) = everyone_ov {
-        mask = (mask & !deny) | allow;
-    }
-
-    // 2. Apply union of member's custom role overrides (allow beats deny within role tier).
-    let role_ovs: Vec<(i64, i64)> = sqlx::query_as(
-        "SELECT o.allow_perms, o.deny_perms
-         FROM channel_overrides o
-         JOIN member_roles mr ON mr.role_id = o.role_id
-         WHERE o.channel_id = ? AND mr.guild_id = ? AND mr.user_id = ?",
+    // Resolve all three tiers in one read. Within a tier, allow wins over deny.
+    let rows: Vec<(i64, i64, i64)> = sqlx::query_as(
+        "SELECT CASE WHEN r.is_default = 1 THEN 0 ELSE 1 END, o.allow_perms, o.deny_perms
+         FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+         WHERE o.channel_id = ?1 AND r.guild_id = ?2 AND (r.is_default = 1 OR EXISTS (
+             SELECT 1 FROM member_roles mr WHERE mr.guild_id = ?2 AND mr.user_id = ?3 AND mr.role_id = r.id
+         ))
+         UNION ALL
+         SELECT 2, allow_perms, deny_perms FROM channel_member_overrides
+         WHERE channel_id = ?1 AND guild_id = ?2 AND user_id = ?3",
     )
     .bind(channel_id)
     .bind(guild_id)
     .bind(user_id)
     .fetch_all(&s.db)
     .await?;
-    let mut allow_union = 0i64;
-    let mut deny_union = 0i64;
-    for (a, d) in role_ovs {
-        allow_union |= a;
-        deny_union |= d;
+    let mut tiers = [(0i64, 0i64); 3];
+    for (tier, allow, deny) in rows {
+        tiers[tier as usize].0 |= allow;
+        tiers[tier as usize].1 |= deny;
     }
-    mask = (mask & !deny_union) | allow_union;
-
+    let mut mask = base;
+    for (allow, deny) in tiers {
+        mask = (mask & !deny) | allow;
+    }
     Ok(Some(mask))
 }
 
@@ -297,7 +284,7 @@ pub async fn require_channel_perm(
     let perms = effective_channel_permissions(s, guild_id, channel_id, user_id)
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
-    if !has_perm(perms, perm) {
+    if !has_perm(perms, perm | PERM_VIEW_CHANNEL) {
         return Err(ApiError::Forbidden(msg));
     }
     Ok(perms)
@@ -344,7 +331,7 @@ pub async fn log_audit(
     .await;
 }
 
-async fn hierarchy_rank(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<Option<i64>> {
+pub(crate) async fn hierarchy_rank(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<Option<i64>> {
     let legacy: Option<(String,)> =
         sqlx::query_as("SELECT role FROM guild_members WHERE guild_id = ? AND user_id = ?")
             .bind(guild_id)
@@ -385,6 +372,7 @@ pub async fn can_act_on(s: &AppState, guild_id: &str, actor: &str, target: &str)
 pub async fn load_guild_member_roles(
     s: &AppState,
     guild_id: &str,
+    only_user: Option<&str>,
 ) -> ApiResult<(i64, HashMap<String, Vec<MemberRoleTag>>, HashMap<String, i64>)> {
     let default_perms: i64 = sqlx::query_scalar::<_, i64>(
         "SELECT permissions FROM guild_roles WHERE guild_id = ? AND is_default = 1 LIMIT 1",
@@ -398,10 +386,11 @@ pub async fn load_guild_member_roles(
         "SELECT mr.user_id, r.id, r.name, r.color, r.position, r.permissions, r.hoist, r.icon
          FROM member_roles mr
          JOIN guild_roles r ON r.id = mr.role_id
-         WHERE mr.guild_id = ?
+         WHERE mr.guild_id = ? AND (?2 IS NULL OR mr.user_id = ?2)
          ORDER BY r.position DESC, r.created_at ASC",
     )
     .bind(guild_id)
+    .bind(only_user)
     .fetch_all(&s.db)
     .await?;
 
@@ -423,6 +412,174 @@ pub async fn load_guild_member_roles(
     Ok((default_perms, tags, extra_perms))
 }
 
+pub(crate) struct GuildPermCache {
+    members: HashMap<String, String>,
+    default_perms: i64,
+    role_perms: HashMap<String, i64>,
+    member_roles: HashMap<String, Vec<String>>,
+    /// channel_id -> (default_allow, default_deny)
+    default_overrides: HashMap<String, (i64, i64)>,
+    /// (channel_id, role_id) -> (allow, deny)
+    role_overrides: HashMap<(String, String), (i64, i64)>,
+    /// (channel_id, user_id) -> (allow, deny)
+    member_overrides: HashMap<(String, String), (i64, i64)>,
+}
+
+impl GuildPermCache {
+    pub(crate) async fn load(s: &AppState, guild_id: &str, only_channel: Option<&str>) -> ApiResult<Self> {
+        let member_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, role FROM guild_members WHERE guild_id = ?")
+                .bind(guild_id)
+                .fetch_all(&s.db)
+                .await?;
+        let members: HashMap<String, String> = member_rows.into_iter().collect();
+
+        let role_rows: Vec<(String, i64, i64)> =
+            sqlx::query_as("SELECT id, permissions, is_default FROM guild_roles WHERE guild_id = ?")
+                .bind(guild_id)
+                .fetch_all(&s.db)
+                .await?;
+        let mut default_perms = DEFAULT_EVERYONE_PERMS;
+        let mut default_role_id: Option<String> = None;
+        let mut role_perms = HashMap::with_capacity(role_rows.len());
+        for (id, perms, is_def) in role_rows {
+            if is_def != 0 {
+                default_perms = perms;
+                default_role_id = Some(id.clone());
+            }
+            role_perms.insert(id, perms);
+        }
+
+        let mr_rows: Vec<(String, String)> =
+            sqlx::query_as("SELECT user_id, role_id FROM member_roles WHERE guild_id = ?")
+                .bind(guild_id)
+                .fetch_all(&s.db)
+                .await?;
+        let mut member_roles: HashMap<String, Vec<String>> = HashMap::new();
+        for (uid, rid) in mr_rows {
+            member_roles.entry(uid).or_default().push(rid);
+        }
+
+        let ov_rows: Vec<(String, String, i64, i64)> = if let Some(cid) = only_channel {
+            sqlx::query_as(
+                "SELECT o.channel_id, o.role_id, o.allow_perms, o.deny_perms
+                 FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+                 WHERE o.channel_id = ? AND r.guild_id = ?",
+            )
+            .bind(cid)
+            .bind(guild_id)
+            .fetch_all(&s.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT o.channel_id, o.role_id, o.allow_perms, o.deny_perms
+                 FROM channel_overrides o JOIN guild_roles r ON r.id = o.role_id
+                 WHERE r.guild_id = ?",
+            )
+            .bind(guild_id)
+            .fetch_all(&s.db)
+            .await?
+        };
+        let mut default_overrides: HashMap<String, (i64, i64)> = HashMap::new();
+        let mut role_overrides: HashMap<(String, String), (i64, i64)> = HashMap::new();
+        for (cid, rid, allow, deny) in ov_rows {
+            if default_role_id.as_deref() == Some(rid.as_str()) {
+                let e = default_overrides.entry(cid).or_insert((0, 0));
+                e.0 |= allow;
+                e.1 |= deny;
+            } else {
+                let e = role_overrides.entry((cid, rid)).or_insert((0, 0));
+                e.0 |= allow;
+                e.1 |= deny;
+            }
+        }
+
+        let mo_rows: Vec<(String, String, i64, i64)> = if let Some(cid) = only_channel {
+            sqlx::query_as(
+                "SELECT channel_id, user_id, allow_perms, deny_perms
+                 FROM channel_member_overrides WHERE channel_id = ? AND guild_id = ?",
+            )
+            .bind(cid)
+            .bind(guild_id)
+            .fetch_all(&s.db)
+            .await?
+        } else {
+            sqlx::query_as(
+                "SELECT channel_id, user_id, allow_perms, deny_perms
+                 FROM channel_member_overrides WHERE guild_id = ?",
+            )
+            .bind(guild_id)
+            .fetch_all(&s.db)
+            .await?
+        };
+        let mut member_overrides: HashMap<(String, String), (i64, i64)> = HashMap::new();
+        for (cid, uid, allow, deny) in mo_rows {
+            let e = member_overrides.entry((cid, uid)).or_insert((0, 0));
+            e.0 |= allow;
+            e.1 |= deny;
+        }
+
+        Ok(Self {
+            members,
+            default_perms,
+            role_perms,
+            member_roles,
+            default_overrides,
+            role_overrides,
+            member_overrides,
+        })
+    }
+
+    pub(crate) fn member_ids(&self) -> impl Iterator<Item = &str> {
+        self.members.keys().map(String::as_str)
+    }
+
+    pub(crate) fn guild_perms(&self, user_id: &str) -> Option<i64> {
+        let legacy = self.members.get(user_id)?;
+        if legacy == "owner" || legacy == "admin" {
+            return Some(PERM_ALL);
+        }
+        let mut mask = self.default_perms;
+        if let Some(rids) = self.member_roles.get(user_id) {
+            for rid in rids {
+                if let Some(&p) = self.role_perms.get(rid) {
+                    mask |= p;
+                }
+            }
+        }
+        if (mask & PERM_ADMINISTRATOR) != 0 {
+            mask = PERM_ALL;
+        }
+        Some(mask)
+    }
+
+    pub(crate) fn channel_perms(&self, user_id: &str, channel_id: &str) -> Option<i64> {
+        let base = self.guild_perms(user_id)?;
+        if (base & PERM_ADMINISTRATOR) != 0 {
+            return Some(PERM_ALL);
+        }
+        let mut mask = base;
+        if let Some(&(allow, deny)) = self.default_overrides.get(channel_id) {
+            mask = (mask & !deny) | allow;
+        }
+        if let Some(rids) = self.member_roles.get(user_id) {
+            let mut r_allow = 0i64;
+            let mut r_deny = 0i64;
+            for rid in rids {
+                if let Some(&(a, d)) = self.role_overrides.get(&(channel_id.to_string(), rid.clone())) {
+                    r_allow |= a;
+                    r_deny |= d;
+                }
+            }
+            mask = (mask & !r_deny) | r_allow;
+        }
+        if let Some(&(allow, deny)) = self.member_overrides.get(&(channel_id.to_string(), user_id.to_string())) {
+            mask = (mask & !deny) | allow;
+        }
+        Some(mask)
+    }
+}
+
 pub(crate) async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: &str, kind: &str, data: &T) {
     let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
         .bind(guild_id)
@@ -434,6 +591,56 @@ pub(crate) async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: 
     }
 }
 
+/// Broadcast a member-identifying guild event respecting `guilds.hide_members`.
+/// When `hide_members = 1`, only members who hold `PERM_MANAGE_SERVER` (plus `subject_uid`, if any) receive it.
+pub(crate) async fn broadcast_roster_viewers<T: Serialize>(
+    s: &AppState,
+    guild_id: &str,
+    subject_uid: Option<&str>,
+    kind: &str,
+    data: &T,
+) {
+    let hidden: bool = sqlx::query_scalar("SELECT hide_members FROM guilds WHERE id = ?")
+        .bind(guild_id)
+        .fetch_optional(&s.db)
+        .await
+        .ok()
+        .flatten()
+        .unwrap_or(false);
+    if !hidden {
+        broadcast_guild_event(s, guild_id, kind, data).await;
+        return;
+    }
+    let Ok(cache) = GuildPermCache::load(s, guild_id, None).await else { return };
+    for uid in cache.member_ids() {
+        if !s.hub.is_connected(uid).await {
+            continue;
+        }
+        let is_subject = subject_uid == Some(uid);
+        let can_manage = cache.guild_perms(uid).is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
+        if is_subject || can_manage {
+            s.hub.send(uid, kind, data).await;
+        }
+    }
+}
+
+pub(crate) async fn connected_channel_viewers(s: &AppState, guild_id: &str, channel_id: &str) -> Vec<(String, bool)> {
+    let Ok(cache) = GuildPermCache::load(s, guild_id, Some(channel_id)).await else {
+        return Vec::new();
+    };
+    let mut viewers = Vec::new();
+    for uid in cache.member_ids() {
+        if !s.hub.is_connected(uid).await {
+            continue;
+        }
+        if cache.channel_perms(uid, channel_id).is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL)) {
+            let can_manage = cache.guild_perms(uid).is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
+            viewers.push((uid.to_string(), can_manage));
+        }
+    }
+    viewers
+}
+
 pub(crate) async fn broadcast_channel_viewers<T: Serialize>(
     s: &AppState,
     guild_id: &str,
@@ -441,27 +648,12 @@ pub(crate) async fn broadcast_channel_viewers<T: Serialize>(
     kind: &str,
     data: &T,
 ) {
-    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-        .bind(guild_id)
-        .fetch_all(&s.db)
-        .await
-        .unwrap_or_default();
-    for (uid,) in members {
-        if !s.hub.is_connected(&uid).await {
-            continue;
-        }
-        if effective_channel_permissions(s, guild_id, channel_id, &uid)
-            .await
-            .ok()
-            .flatten()
-            .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
-        {
-            s.hub.send(&uid, kind, data).await;
-        }
+    for (uid, _) in connected_channel_viewers(s, guild_id, channel_id).await {
+        s.hub.send(&uid, kind, data).await;
     }
 }
 
-pub(crate) type VisibilitySnapshot = HashMap<String, std::collections::HashSet<String>>;
+pub(crate) type VisibilitySnapshot = HashMap<String, HashMap<String, i64>>;
 
 pub(crate) async fn snapshot_connected_visibility(
     s: &AppState,
@@ -477,6 +669,9 @@ pub(crate) async fn snapshot_connected_visibility(
     if channel_ids.is_empty() {
         return snap;
     }
+    let Ok(cache) = GuildPermCache::load(s, guild_id, None).await else {
+        return snap;
+    };
 
     let targets: Vec<String> = match only_user {
         Some(uid) => {
@@ -487,16 +682,10 @@ pub(crate) async fn snapshot_connected_visibility(
             }
         }
         None => {
-            let members: Vec<(String,)> =
-                sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-                    .bind(guild_id)
-                    .fetch_all(&s.db)
-                    .await
-                    .unwrap_or_default();
             let mut online = Vec::new();
-            for (uid,) in members {
-                if s.hub.is_connected(&uid).await {
-                    online.push(uid);
+            for uid in cache.member_ids() {
+                if s.hub.is_connected(uid).await {
+                    online.push(uid.to_string());
                 }
             }
             online
@@ -504,15 +693,10 @@ pub(crate) async fn snapshot_connected_visibility(
     };
 
     for uid in targets {
-        let mut vis = std::collections::HashSet::new();
+        let mut vis = HashMap::new();
         for (cid,) in &channel_ids {
-            if effective_channel_permissions(s, guild_id, cid, &uid)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
-            {
-                vis.insert(cid.clone());
+            if let Some(perms) = cache.channel_perms(&uid, cid).filter(|p| has_perm(*p, PERM_VIEW_CHANNEL)) {
+                vis.insert(cid.clone(), perms);
             }
         }
         snap.insert(uid, vis);
@@ -531,39 +715,42 @@ pub(crate) async fn apply_visibility_diffs(
     let Ok(channels) = crate::api::load_guild_channels(s, guild_id).await else {
         return;
     };
+    let Ok(cache) = GuildPermCache::load(s, guild_id, None).await else {
+        return;
+    };
     for (uid, old_set) in before {
         if !s.hub.is_connected(&uid).await {
             continue;
         }
-        let mut new_set = std::collections::HashSet::new();
+        let mut new_set = HashMap::new();
         for ch in &channels {
-            let can_view = effective_channel_permissions(s, guild_id, &ch.id, &uid)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL));
-            if can_view {
-                new_set.insert(ch.id.clone());
-                if !old_set.contains(&ch.id) {
+            let perms = cache.channel_perms(&uid, &ch.id).unwrap_or(0);
+            if has_perm(perms, PERM_VIEW_CHANNEL) {
+                new_set.insert(ch.id.clone(), perms);
+                if !old_set.contains_key(&ch.id) {
                     s.hub.send(&uid, "guild.channel_created", ch).await;
                 }
             }
         }
-        for old_cid in old_set {
-            if !new_set.contains(&old_cid) {
+        for (old_cid, old) in old_set {
+            if !new_set.contains_key(&old_cid) {
                 s.hub
                     .send(&uid, "guild.channel_deleted", json!({ "guild_id": guild_id, "id": old_cid }))
                     .await;
-                if let Some(vs) = s.hub.voice_get(&uid).await
-                    && vs.guild_id == guild_id
-                    && vs.channel_id == old_cid
-                {
-                    if let Some(left) = s.hub.voice_leave(&uid, None).await {
-                        crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
-                    }
-                    crate::livekit::remove_participant(&s.config, &format!("voice-{old_cid}"), &uid).await;
-                    s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
+            }
+            // Existing media tokens retain their grants. End a session that lost access.
+            let current = new_set.get(&old_cid).copied().unwrap_or(0);
+            let lost = old & !current;
+            if lost & (PERM_VIEW_CHANNEL | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK) != 0
+                && let Some(vs) = s.hub.voice_get(&uid).await
+                && vs.guild_id == guild_id
+                && vs.channel_id == old_cid
+            {
+                if let Some(left) = s.hub.voice_leave(&uid, None).await {
+                    crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
                 }
+                crate::media::evict(s, &old_cid, &uid).await;
+                s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
             }
         }
     }
@@ -643,18 +830,10 @@ pub async fn create_role(
         return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
     }
 
-    let max_owned_servers = if b.max_owned_servers != 0 {
-        if !crate::governance::is_primary_guild(&s, &guild).await?
-            || !crate::governance::is_instance_admin(&s, &me).await?
-        {
-            return Err(ApiError::Forbidden(
-                "only the main server administrator can configure server creation quotas",
-            ));
-        }
-        b.max_owned_servers.clamp(-1, 100)
-    } else {
-        0
-    };
+    if b.max_owned_servers != 0 {
+        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+    }
+    let max_owned_servers = 0;
 
     let max_pos: i64 = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(position) FROM guild_roles WHERE guild_id = ?",
@@ -788,23 +967,14 @@ pub async fn update_role(
     } else {
         b.icon.as_deref().map(clean_role_icon).unwrap_or(existing.icon)
     };
-    let max_owned_servers = match b.max_owned_servers {
-        Some(q) if q != existing.max_owned_servers => {
-            if !crate::governance::is_primary_guild(&s, &guild).await?
-                || !crate::governance::is_instance_admin(&s, &me).await?
-            {
-                return Err(ApiError::Forbidden(
-                    "only the main server administrator can configure server creation quotas",
-                ));
-            }
-            q.clamp(-1, 100)
-        }
-        _ => existing.max_owned_servers,
-    };
+    if b.max_owned_servers.is_some_and(|q| q != existing.max_owned_servers) {
+        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+    }
+    let max_owned_servers = existing.max_owned_servers;
 
     let before_vis = snapshot_connected_visibility(&s, &guild, None).await;
     sqlx::query(
-        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ?, max_owned_servers = ? WHERE id = ?",
+        "UPDATE guild_roles SET name = ?, color = ?, permissions = ?, position = ?, hoist = ?, icon = ? WHERE id = ?",
     )
     .bind(&name)
     .bind(&color)
@@ -812,7 +982,6 @@ pub async fn update_role(
     .bind(position)
     .bind(hoist as i64)
     .bind(&icon)
-    .bind(max_owned_servers)
     .bind(&role_id)
     .execute(&s.db)
     .await?;
@@ -991,20 +1160,35 @@ pub async fn assign_member_roles(
         return Err(ApiError::Forbidden("cannot modify roles for a member with equal or higher role"));
     }
 
-    // Validate all requested role IDs belong to this guild, are non-default, and obey hierarchy.
-    let valid_rows: Vec<(String, i64)> = sqlx::query_as(
-        "SELECT id, position FROM guild_roles WHERE guild_id = ? AND is_default = 0",
+    // Validate all requested role IDs belong to this guild, are non-default, obey hierarchy, and do not escalate permissions.
+    let valid_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+        "SELECT id, position, permissions FROM guild_roles WHERE guild_id = ? AND is_default = 0",
     )
     .bind(&guild)
     .fetch_all(&s.db)
     .await?;
-    let pos_map: HashMap<&str, i64> = valid_rows.iter().map(|(id, pos)| (id.as_str(), *pos)).collect();
+    let role_map: HashMap<&str, (i64, i64)> = valid_rows
+        .iter()
+        .map(|(id, pos, perms)| (id.as_str(), (*pos, *perms)))
+        .collect();
+    let existing_target_roles: Vec<(String,)> =
+        sqlx::query_as("SELECT role_id FROM member_roles WHERE guild_id = ? AND user_id = ?")
+            .bind(&guild)
+            .bind(&target)
+            .fetch_all(&s.db)
+            .await?;
+    let existing_set: std::collections::HashSet<&str> = existing_target_roles.iter().map(|(r,)| r.as_str()).collect();
     for rid in &b.role_ids {
-        let Some(&pos) = pos_map.get(rid.as_str()) else {
+        let Some(&(pos, rperms)) = role_map.get(rid.as_str()) else {
             return Err(ApiError::BadRequest("unknown role id for this server"));
         };
-        if !is_admin && pos >= actor_rank {
-            return Err(ApiError::Forbidden("cannot assign a role with equal or higher position than your own"));
+        if !is_admin {
+            if pos >= actor_rank {
+                return Err(ApiError::Forbidden("cannot assign a role with equal or higher position than your own"));
+            }
+            if !existing_set.contains(rid.as_str()) && (rperms & !actor_perms) != 0 {
+                return Err(ApiError::Forbidden("cannot assign a role granting permissions you do not hold"));
+            }
         }
     }
 
@@ -1041,7 +1225,7 @@ pub async fn assign_member_roles(
     }
 
     log_audit(&s, &guild, &me, "member.roles_updated", Some(&target), &format!("{} custom role(s)", b.role_ids.len())).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild, "user_id": target })).await;
+    broadcast_roster_viewers(&s, &guild, Some(&target), "guild.roles_updated", &json!({ "guild_id": guild, "user_id": target })).await;
     Ok(Json(json!({ "role_ids": b.role_ids })))
 }
 
@@ -1121,7 +1305,8 @@ pub async fn moderate_voice(
         {
             crate::api::broadcast_voice_state(&s, &guild, &vs, true).await;
             if sm || sd {
-                crate::livekit::mute_participant_audio(&s.config, &format!("voice-{}", vs.channel_id), &target, true).await;
+                let (backend, room) = crate::media::current(&s, &vs.channel_id).await?;
+                crate::livekit::mute_participant_audio(backend, &room, &target, true).await;
             }
         }
         s.hub
@@ -1135,9 +1320,10 @@ pub async fn moderate_voice(
                 }),
             )
             .await;
-        broadcast_guild_event(
+        broadcast_roster_viewers(
             &s,
             &guild,
+            Some(&target),
             "guild.voice_mod",
             &json!({ "guild_id": guild, "user_id": target, "server_muted": sm, "server_deafened": sd }),
         )
@@ -1160,7 +1346,7 @@ pub async fn moderate_voice(
             if let Some(old) = s.hub.voice_leave(&target, None).await {
                 crate::api::broadcast_voice_state(&s, &guild, &old, false).await;
             }
-            crate::livekit::remove_participant(&s.config, &format!("voice-{}", cur.channel_id), &target).await;
+            crate::media::evict(&s, &cur.channel_id, &target).await;
         }
         s.hub
             .send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me }))
@@ -1178,6 +1364,7 @@ pub async fn moderate_voice(
         if kind != "voice" {
             return Err(ApiError::BadRequest("destination must be a voice channel"));
         }
+        require_channel_perm(&s, &guild, dest_id, &me, PERM_VIEW_CHANNEL, "cannot view destination channel").await?;
         s.hub
             .send(
                 &target,

@@ -123,6 +123,19 @@ pub fn identity_fingerprint(pubkey_bytes: &[u8]) -> String {
     hex_encode(&digest[..16])
 }
 
+/// Strictly validates a base64url-encoded 32-byte Ed25519 public key (no whitespace, valid curve point).
+pub fn ed25519_validate_public_key(public_b64: &str) -> CryptoResult<()> {
+    if public_b64.trim() != public_b64 || public_b64.len() != 43 {
+        return Err(CryptoError::InvalidLength("ed25519 public key"));
+    }
+    let bytes: [u8; 32] = b64u_decode(public_b64)?
+        .try_into()
+        .map_err(|_| CryptoError::InvalidLength("ed25519 public key"))?;
+    VerifyingKey::from_bytes(&bytes)
+        .map_err(|_| CryptoError::InvalidLength("ed25519 public key"))?;
+    Ok(())
+}
+
 pub fn generate_identity_keypair() -> CryptoResult<IdentityKeypair> {
     let seed = Zeroizing::new(random_bytes::<32>()?);
     identity_from_seed(&seed)
@@ -150,6 +163,18 @@ pub fn ed25519_sign(secret_b64: &str, message: &[u8]) -> CryptoResult<String> {
 }
 
 pub fn ed25519_verify(public_b64: &str, message: &[u8], signature_b64: &str) -> CryptoResult<()> {
+    verify_signature(public_b64, message, signature_b64, false)
+}
+
+/// Peer keys are persisted as unique credential IDs. Reject aliases and weak keys.
+pub fn ed25519_verify_strict(public_b64: &str, message: &[u8], signature_b64: &str) -> CryptoResult<()> {
+    if public_b64.trim() != public_b64 {
+        return Err(CryptoError::InvalidSignature);
+    }
+    verify_signature(public_b64, message, signature_b64, true)
+}
+
+fn verify_signature(public_b64: &str, message: &[u8], signature_b64: &str, strict: bool) -> CryptoResult<()> {
     let pk_raw = b64u_decode(public_b64)?;
     let pk_arr: [u8; 32] = pk_raw
         .as_slice()
@@ -163,7 +188,11 @@ pub fn ed25519_verify(public_b64: &str, message: &[u8], signature_b64: &str) -> 
         .try_into()
         .map_err(|_| CryptoError::InvalidLength("ed25519 signature must be 64 bytes"))?;
     let sig = Signature::from_bytes(&sig_arr);
-    vk.verify(message, &sig).map_err(|_| CryptoError::InvalidSignature)
+    if strict {
+        vk.verify_strict(message, &sig)
+    } else {
+        vk.verify(message, &sig)
+    }.map_err(|_| CryptoError::InvalidSignature)
 }
 
 /// Canonical domain-bound auth challenge payload (prevents cross-node signature replay).

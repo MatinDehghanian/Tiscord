@@ -3,17 +3,17 @@ use std::time::Duration;
 
 use livekit_api::services::room::RoomClient;
 
-use crate::config::Config;
+use crate::media::Backend;
 
-fn client_for(config: &Config) -> Option<RoomClient> {
-    if config.livekit_http_url.is_empty() {
+pub(crate) fn client_for(config: &Backend) -> Option<RoomClient> {
+    if config.control_url.is_empty() {
         return None;
     }
     Some(
         RoomClient::with_api_key(
-            &config.livekit_http_url,
-            &config.livekit_api_key,
-            &config.livekit_api_secret,
+            &config.control_url,
+            &config.key,
+            &config.secret,
         )
         .with_failover(false)
         .with_request_timeout(Duration::from_secs(2)),
@@ -22,7 +22,7 @@ fn client_for(config: &Config) -> Option<RoomClient> {
 
 /// Best-effort room deletion so revoked/ended remote sessions or calls cannot remain connected
 /// until their short-lived LiveKit JWT expires.
-pub async fn delete_room(config: &Config, room: &str) {
+pub async fn delete_room(config: &Backend, room: &str) {
     let Some(client) = client_for(config) else { return };
     if let Err(err) = client.delete_room(room).await {
         let msg = err.to_string();
@@ -33,7 +33,7 @@ pub async fn delete_room(config: &Config, room: &str) {
 }
 
 /// Best-effort participant removal from a voice room (used for Voice Kick / Disconnect).
-pub async fn remove_participant(config: &Config, room: &str, identity: &str) {
+pub async fn remove_participant(config: &Backend, room: &str, identity: &str) {
     let Some(client) = client_for(config) else { return };
     if let Err(err) = client.remove_participant(room, identity).await {
         let msg = err.to_string();
@@ -44,7 +44,7 @@ pub async fn remove_participant(config: &Config, room: &str, identity: &str) {
 }
 
 /// Best-effort server-side microphone mute for a live participant in a LiveKit room.
-pub async fn mute_participant_audio(config: &Config, room: &str, identity: &str, muted: bool) {
+pub async fn mute_participant_audio(config: &Backend, room: &str, identity: &str, muted: bool) {
     let Some(client) = client_for(config) else { return };
     let Ok(info) = client.get_participant(room, identity).await else { return };
     for track in info.tracks {
@@ -57,7 +57,7 @@ pub async fn mute_participant_audio(config: &Config, room: &str, identity: &str,
 
 /// Only acknowledge enforcement after the SFU confirms the track update.
 pub async fn mute_published_track(
-    config: &Config, room: &str, identity: &str, track_sid: &str, muted: bool,
+    config: &Backend, room: &str, identity: &str, track_sid: &str, muted: bool,
 ) -> crate::error::ApiResult<()> {
     use crate::error::ApiError;
     let client = client_for(config).ok_or_else(|| ApiError::Internal("LiveKit RoomService unavailable".into()))?;

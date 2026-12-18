@@ -167,6 +167,12 @@ export class MicProcessor implements TrackProcessor<Track.Kind.Audio, AudioProce
     }
   }
 
+  // Only for the unpublished test track. Tap after the gate and input gain.
+  connectMonitor(analyser: AnalyserNode) {
+    if (!this.gainNode) throw new Error("Microphone processor unavailable");
+    this.gainNode.connect(analyser);
+  }
+
   async restart(opts: AudioProcessorOptions) {
     // LiveKit restores the mute state only after the new input has been connected.
     if (opts.localTrack?.isMuted) opts.track.enabled = false;

@@ -23,11 +23,12 @@ import {
   type SoundboardClip,
 } from "../lib/api";
 import { on } from "../lib/events";
+import { shareDisplays, type ShareDisplay } from "../lib/nativeScreen";
 import { notifyDesktop, playPokeSound, playSoundboardClip } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { type StreamShareOptions, useVoice, voice } from "../lib/voice";
 import { Avatar } from "./Avatar";
-import { Button, Input, Modal, Segmented, Switch } from "./ui";
+import { Button, Input, Modal, Segmented, Select, Switch } from "./ui";
 
 // ---------- 1. Stream Quality Picker (720p/1080p/Source, 5/15/30/60 FPS, System Audio) ----------
 
@@ -54,14 +55,30 @@ export function StreamPickerModal({
   open,
   onClose,
   onStart,
+  allowNative = true,
 }: {
   open: boolean;
   onClose: () => void;
   onStart: (opts: StreamShareOptions) => void;
+  allowNative?: boolean;
 }) {
   const [opts, setOpts] = useState<StreamShareOptions>(loadStreamPref);
+  const [displays, setDisplays] = useState<ShareDisplay[]>([]);
+  const [display, setDisplay] = useState("");
+  const [nativeAudio, setNativeAudio] = useState(false);
+  const supportsAudio = displays.find(d => d.id === display)?.audio;
 
-  useEffect(() => { if (open) setOpts(loadStreamPref()); }, [open]);
+  useEffect(() => {
+    setDisplay("");
+    setNativeAudio(false);
+    setDisplays([]);
+    if (!open) return;
+    setOpts(loadStreamPref());
+    if (!allowNative) return;
+    let active = true;
+    void shareDisplays().then(list => { if (active) setDisplays(list); });
+    return () => { active = false; };
+  }, [open, allowNative]);
 
   function go() {
     try {
@@ -70,12 +87,27 @@ export function StreamPickerModal({
       /* ignore */
     }
     onClose();
-    onStart(opts);
+    onStart(display ? { ...opts, display, audio: !!supportsAudio && nativeAudio } : opts);
   }
 
   return (
     <Modal open={open} onClose={onClose} title="Screen Share Quality" size="sm">
       <div className="modal-stack">
+        <div className="set-hint">Screen video uses RustDesk. Each viewer uses a separate connection.</div>
+        {displays.length > 0 && (
+          <div className="field">
+            <label>Capture source</label>
+            <Select
+              aria-label="Capture source"
+              value={display}
+              onValueChange={id => { setDisplay(id); setNativeAudio(false); }}
+              items={[
+                { value: "", label: "Standard screen picker" },
+                ...displays.map(d => ({ value: d.id, label: `RustDesk · ${d.label} (${d.width} × ${d.height})` })),
+              ]}
+            />
+          </div>
+        )}
         <div className="field">
           <label>Resolution</label>
           <Segmented
@@ -105,17 +137,23 @@ export function StreamPickerModal({
             ]}
           />
         </div>
-        <div className="set-toggle">
+        {display && (
+          <div className="set-hint" role="note">
+            This shares the entire display, including notifications. Confirm on your desktop to start.
+            {!supportsAudio && " System audio is unavailable for this source."}
+          </div>
+        )}
+        {(!display || supportsAudio) && <div className="set-toggle">
           <div>
             <div className="set-title">Share System / App Audio</div>
-            <div className="set-hint">Include game or browser tab audio alongside video.</div>
+            <div className="set-hint">{display ? "Include sound from other apps on this Mac." : "Include game or browser tab audio alongside video."}</div>
           </div>
           <Switch
             aria-label="Share system audio"
-            checked={opts.audio}
-            onCheckedChange={(audio) => setOpts((o) => ({ ...o, audio }))}
+            checked={display ? nativeAudio : opts.audio}
+            onCheckedChange={display ? setNativeAudio : (audio) => setOpts((o) => ({ ...o, audio }))}
           />
-        </div>
+        </div>}
         <div className="ui-dialog-actions">
           <Button variant="ghost" onClick={onClose}>Cancel</Button>
           <Button variant="primary" icon={<Monitor size={15} strokeWidth={1.8} />} onClick={go}>

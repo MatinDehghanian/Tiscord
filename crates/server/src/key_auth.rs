@@ -27,6 +27,8 @@ struct PendingChallenge {
     expires_at: i64,
 }
 
+const MAX_PENDING_CHALLENGES: usize = 4096;
+
 #[derive(Clone, Default)]
 pub struct ChallengeStore {
     inner: Arc<Mutex<HashMap<String, PendingChallenge>>>,
@@ -41,6 +43,9 @@ impl ChallengeStore {
         let cur = now();
         if map.len() > 1024 {
             map.retain(|_, v| v.expires_at > cur);
+        }
+        if map.len() >= MAX_PENDING_CHALLENGES {
+            return Err(ApiError::TooManyRequests("too many pending authentication challenges, try again shortly"));
         }
         map.insert(
             nonce.clone(),

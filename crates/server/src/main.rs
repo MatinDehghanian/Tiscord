@@ -1,7 +1,12 @@
+mod operations;
+mod hub_admin;
+mod admin;
+mod totp;
 mod api;
 mod auth;
 mod bots;
 mod calls;
+mod channel_sync;
 mod community;
 mod config;
 mod dm;
@@ -12,11 +17,17 @@ mod governance;
 mod groups;
 mod guild_extras;
 mod hub;
+mod hybrid;
 mod key_auth;
 mod livekit;
+mod screen;
+mod media;
+#[cfg(test)]
+mod media_tests;
 mod node_info;
 mod notifications;
 mod parser;
+mod peers;
 mod recovery;
 mod remote;
 mod rich;
@@ -28,6 +39,7 @@ mod unreads;
 mod uploads;
 mod voice_ingress;
 mod webhooks;
+mod writer;
 
 use std::{
     net::SocketAddr,
@@ -46,7 +58,10 @@ use tower_http::{cors::CorsLayer, services::ServeDir, trace::TraceLayer};
 
 #[derive(Clone)]
 pub struct AppState {
+    hub_guard: std::sync::Arc<tokio::sync::RwLock<()>>,
+    admin_sessions: admin::Sessions,
     pub db: SqlitePool,
+    pub authority: Option<std::sync::Arc<tiscord_crypto::IdentityKeypair>>,
     pub config: config::Config,
     pub hub: hub::Hub,
     pub auth_limiter: auth::AuthRateLimiter,
@@ -72,8 +87,11 @@ pub fn router(state: AppState) -> Router {
     let trace = TraceLayer::new_for_http().make_span_with(|req: &Request<_>| {
         tracing::info_span!("http", method = %req.method(), path = %req.uri().path())
     });
-    Router::new()
-        .route("/api/node/info", get(node_info::get_node_info).patch(node_info::update_node_info))
+    let (hub_api, hub_panel) = hub_admin::routes(&state);
+    let public = Router::new()
+        .merge(hub_api)
+        .route("/api/peers/exchange", post(peers::exchange).layer(DefaultBodyLimit::max(320 * 1024)))
+        .route("/api/node/info", get(node_info::get_node_info))
         .route("/api/auth/register", post(api::register))
         .route("/api/auth/login", post(api::login))
         .route("/api/auth/reset-password", post(recovery::reset))
@@ -93,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/guilds/{id}/e2ee/devices", get(e2ee::guild_e2ee_devices))
         .route("/api/guilds/{id}/e2ee/admission", post(e2ee::request_admission))
         .route("/api/guilds/{id}/e2ee/admissions/{did}", post(e2ee::decide_admission))
+        .route("/api/me/hybrid", get(hybrid::discover))
         .route("/api/me", get(api::me).patch(rich::update_profile))
         .route(
             "/api/me/avatar",
@@ -111,93 +130,28 @@ pub fn router(state: AppState) -> Router {
         .route("/api/me/notifications/{scope}/{target}", put(notifications::set_preference))
         .route("/api/me/push/key", get(notifications::public_key))
         .route("/api/me/push", put(notifications::subscribe).delete(notifications::unsubscribe))
-        .route("/api/instance/policy", get(governance::get_instance_policy).put(governance::update_instance_policy))
+        .route("/api/instance/policy", get(governance::get_instance_policy))
+        .route("/api/users/{id}/profile", get(api::profile_summary))
         .route("/api/users/{id}/avatar", get(rich::get_avatar))
         .route("/api/users/{id}/banner", get(server_pro::get_user_banner))
         .route("/api/guilds", get(api::list_guilds).post(api::create_guild))
         .route("/api/guilds/join", post(api::join_guild))
-        .route("/api/guilds/{id}", patch(api::update_guild).delete(api::delete_guild))
-        .route("/api/guilds/{id}/transfer", post(governance::transfer_ownership))
+        .route("/api/guilds/invite-preview", get(api::preview_invite))
         .route("/api/guilds/{id}/me/avatar", post(rich::upload_guild_avatar)
             .delete(rich::delete_guild_avatar).layer(DefaultBodyLimit::max(rich::MAX_AVATAR_BYTES + 1024 * 1024)))
         .route("/api/guild-avatars/{id}", get(rich::get_guild_avatar))
-        .route(
-            "/api/guilds/{id}/icon",
-            get(server_pro::get_guild_icon)
-                .post(server_pro::upload_guild_icon)
-                .delete(server_pro::delete_guild_icon)
-                .layer(DefaultBodyLimit::max(server_pro::MAX_ICON_BYTES + 512 * 1024)),
-        )
-        .route(
-            "/api/guilds/{id}/banner",
-            get(server_pro::get_guild_banner)
-                .post(server_pro::upload_guild_banner)
-                .delete(server_pro::delete_guild_banner)
-                .layer(DefaultBodyLimit::max(server_pro::MAX_BANNER_BYTES + 512 * 1024)),
-        )
-        .route("/api/guilds/{id}/automod", get(server_pro::get_automod).put(server_pro::update_automod))
-        .route(
-            "/api/guilds/{id}/stickers",
-            get(server_pro::list_stickers)
-                .post(server_pro::upload_sticker)
-                .layer(DefaultBodyLimit::max(server_pro::MAX_STICKER_BYTES + 512 * 1024)),
-        )
-        .route("/api/guilds/{id}/stickers/{sid}", delete(server_pro::delete_sticker))
         .route("/api/stickers/{sid}", get(server_pro::get_sticker))
-        .route("/api/guilds/{id}/templates", get(server_pro::list_templates).post(server_pro::create_template))
-        .route("/api/guilds/{id}/templates/{code}", delete(server_pro::delete_template))
         .route("/api/templates/{code}", get(server_pro::get_template))
         .route("/api/templates/{code}/apply", post(server_pro::apply_template))
         .route("/api/guilds/{id}/leave", post(api::leave_guild))
-        .route("/api/guilds/{id}/invite", post(api::regenerate_invite))
-        .route("/api/guilds/{id}/invites", get(guild_extras::list_invites).post(guild_extras::create_invite))
-        .route("/api/guilds/{id}/invites/{code}", delete(guild_extras::delete_invite))
-        .route("/api/guilds/{id}/categories", get(guild_extras::list_categories).post(guild_extras::create_category))
-        .route("/api/guilds/{id}/categories/reorder", put(guild_extras::reorder_categories))
-        .route("/api/guilds/{id}/categories/{cat}", patch(guild_extras::update_category).delete(guild_extras::delete_category))
-        .route("/api/guilds/{id}/channels", get(api::list_channels).post(api::create_channel))
-        .route("/api/guilds/{id}/channels/reorder", put(api::reorder_channels))
-        .route("/api/guilds/{id}/channels/{cid}", patch(api::update_channel).delete(api::delete_channel))
-        .route("/api/guilds/{id}/channels/{cid}/overrides", get(guild_extras::list_overrides))
-        .route(
-            "/api/guilds/{id}/channels/{cid}/overrides/{rid}",
-            put(guild_extras::set_override).delete(guild_extras::delete_override),
-        )
-        .route("/api/guilds/{id}/members", get(api::list_members))
         .route("/api/guilds/{id}/online", get(api::online_summary))
-        .route("/api/guilds/{id}/members/{uid}", delete(api::kick_member))
-        .route("/api/guilds/{id}/members/{uid}/nickname", put(api::set_nickname))
-        .route("/api/guilds/{id}/members/{uid}/role", put(api::set_member_role))
-        .route("/api/guilds/{id}/members/{uid}/roles", put(roles::assign_member_roles))
-        .route("/api/guilds/{id}/members/{uid}/timeout", put(guild_extras::timeout_member))
-        .route("/api/guilds/{id}/bans", get(guild_extras::list_bans))
-        .route("/api/guilds/{id}/bans/{uid}", delete(guild_extras::unban_member))
-        .route("/api/guilds/{id}/audit-logs", get(guild_extras::list_audit_logs))
-        .route("/api/guilds/{id}/roles", get(roles::list_roles).post(roles::create_role))
-        .route("/api/guilds/{id}/roles/reorder", put(roles::reorder_roles))
-        .route("/api/guilds/{id}/roles/{rid}", patch(roles::update_role).delete(roles::delete_role))
-        .route(
-            "/api/guilds/{id}/emojis",
-            get(community::list_emojis)
-                .post(community::upload_emoji)
-                .layer(DefaultBodyLimit::max(community::MAX_EMOJI_BYTES + 256 * 1024)),
-        )
-        .route("/api/guilds/{id}/emojis/{eid}", delete(community::delete_emoji))
         .route("/api/emojis/{eid}", get(community::get_emoji))
-        .route(
-            "/api/guilds/{id}/soundboard",
-            get(community::list_sounds)
-                .post(community::upload_sound)
-                .layer(DefaultBodyLimit::max(community::MAX_SOUND_BYTES + 512 * 1024)),
-        )
         .route("/api/guilds/{id}/soundboard/play", post(community::play_sound))
-        .route("/api/guilds/{id}/soundboard/{sid}", delete(community::delete_sound))
         .route("/api/sounds/{sid}", get(community::get_sound))
         .route("/api/guilds/{id}/voice", get(api::voice_snapshot))
         .route("/api/guilds/{id}/voice/afk", post(community::move_self_afk))
         .route("/api/guilds/{id}/voice/whisper/start", post(community::whisper_start))
         .route("/api/guilds/{id}/voice/whisper/stop", post(community::whisper_stop))
-        .route("/api/guilds/{id}/voice/{uid}", post(roles::moderate_voice))
         .route("/api/channels/{id}/messages", get(api::list_messages).post(api::post_message))
         .route("/api/channels/{id}/messages/{mid}", patch(api::edit_message).delete(api::delete_message))
         .route("/api/channels/{id}/messages/{mid}/reactions", put(rich::toggle_channel_reaction))
@@ -205,14 +159,13 @@ pub fn router(state: AppState) -> Router {
         .route("/api/channels/{id}/pins", get(community::list_pins))
         .route("/api/channels/{id}/pins/{mid}", put(community::pin_message).delete(community::unpin_message))
         .route("/api/channels/{id}/threads", get(community::list_threads))
-        .route("/api/channels/{id}/webhooks", get(webhooks::list_channel_webhooks).post(webhooks::create_channel_webhook))
-        .route("/api/webhooks/{id}", patch(webhooks::update_webhook).delete(webhooks::delete_webhook))
         .route("/api/webhooks/{id}/{token}", post(webhooks::execute_webhook))
         .route("/api/bots", get(bots::list_my_bots).post(bots::create_bot))
         .route("/api/bots/{id}", delete(bots::delete_bot))
         .route("/api/bots/{id}/regenerate-token", post(bots::regenerate_bot_token))
         .route("/api/bots/{id}/invite", post(bots::invite_bot_to_guild))
         .route("/api/threads/{tid}/messages", get(community::list_thread_messages).post(community::post_thread_message))
+        .route("/api/channels/{id}/voice-policy", get(api::voice_policy))
         .route("/api/channels/{id}/voice-token", post(api::voice_token))
         .route("/api/poke/{uid}", post(community::poke_user))
         .route("/api/friends", get(api::list_friends).post(api::friend_request))
@@ -259,8 +212,16 @@ pub fn router(state: AppState) -> Router {
         .route("/api/remote/{id}/token", post(remote::token))
         .route("/api/remote/{id}/end", post(remote::end))
         .route("/ws", get(api::ws))
+        .route("/ws/screen", get(screen::upgrade))
+        .route("/api/screen/renew", post(screen::renew))
         .fallback_service(web)
-        .layer(CorsLayer::permissive())
+        .layer(CorsLayer::permissive());
+    // Admin console, Hub delegation, and Host Agent endpoints are same-origin/non-browser only:
+    // never attach wildcard CorsLayer::permissive() to them.
+    Router::new()
+        .merge(admin::routes())
+        .merge(hub_panel)
+        .merge(public)
         .layer(trace)
         .with_state(state)
 }
@@ -286,19 +247,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .unwrap_or_else(|_| "tiscord_server=info,tower_http=info".into()),
         )
         .init();
-    let config = config::Config::from_env();
+    let mut config = config::Config::from_env();
+    if let Some(path) = std::env::var_os("TISCORD_MEDIA_REGISTRY") {
+        config.media.load(std::path::Path::new(&path))?;
+    }
+    let args: Vec<_> = std::env::args().skip(1).collect();
+    if args.as_slice() == ["replica-version"] {
+        println!("tiscord-replica-v1");
+        return Ok(());
+    }
+    let code = args.as_slice() == ["admin-code"];
+    let admin = code || args.first().is_some_and(|arg| arg == "peer");
+    if !args.is_empty() && !admin {
+        return Err(format!("unrecognized command: {}", args.join(" ")).into());
+    }
+    let options = SqliteConnectOptions::from_str(&config.database_url)?
+        .foreign_keys(true)
+        .busy_timeout(Duration::from_secs(5));
+    let _lease = writer::acquire(options.get_filename(), admin)?;
+    if admin {
+        let db = SqlitePoolOptions::new()
+            .max_connections(2)
+            .connect_with(options)
+            .await?;
+        if code {
+            println!("{}", admin::issue_code(&db).await?);
+        } else {
+            println!("{}", peers::command(&db, &config.media, &args[1..]).await?);
+        }
+        return Ok(());
+    }
     if config.jwt_secret == "dev-secret-change-me" {
         tracing::warn!("TISCORD_JWT_SECRET is not set; using an insecure development secret");
     }
     let db = connect(&config.database_url).await?;
     node_info::init_node_info(&db, &config).await?;
+    let authority = match std::env::var_os("TISCORD_PEER_KEY_FILE") {
+        Some(path) => Some(peers::authority(&db, std::path::Path::new(&path)).await?),
+        None => None,
+    };
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
     let mut state = AppState {
         db,
+        authority,
         config,
         hub: hub::Hub::default(),
         auth_limiter: auth::AuthRateLimiter::default(),
+        hub_guard: Default::default(),
+        admin_sessions: admin::Sessions::default(),
         action_limiter: governance::ActionRateLimiter::default(),
         unfurl_cache: unfurl::UnfurlCache::default(),
         challenges: key_auth::ChallengeStore::default(),
@@ -308,6 +305,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     notifications::Push::initialize(&mut state).await?;
     seed::bootstrap_default_instance(&state).await;
+    media::spawn_reaper(state.clone());
     uploads::spawn_orphan_reaper(state.clone());
     unreads::spawn_acker_flusher(state.clone());
     axum::serve(listener, router(state).into_make_service_with_connect_info::<SocketAddr>()).await?;
@@ -326,7 +324,7 @@ mod tests {
 
     use super::*;
 
-    async fn test_state() -> AppState {
+    pub(super) async fn test_state() -> AppState {
         let path = std::env::temp_dir().join(format!("tiscord-test-{}.db", new_id()));
         let uploads = std::env::temp_dir().join(format!("tiscord-uploads-{}", new_id()));
         let mut config = config::Config::from_env();
@@ -334,15 +332,18 @@ mod tests {
         config.key_origins = vec!["https://iran.tiscord.local".into(), "https://ir.example".into()];
         config.web_dir = "does-not-exist".into();
         config.upload_dir = uploads.display().to_string();
-        config.livekit_http_url = String::new(); // disabled unless a test mounts a mock LiveKit
+        config.media.default.control_url = String::new(); // disabled unless a test mounts a mock LiveKit
         config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
         node_info::init_node_info(&db, &config).await.unwrap();
         AppState {
             db,
+            authority: None,
             config,
             hub: hub::Hub::default(),
             auth_limiter: auth::AuthRateLimiter::default(),
+            hub_guard: Default::default(),
+        admin_sessions: admin::Sessions::default(),
             action_limiter: governance::ActionRateLimiter::default(),
             unfurl_cache: unfurl::UnfurlCache::default(),
             challenges: key_auth::ChallengeStore::default(),
@@ -352,7 +353,14 @@ mod tests {
         }
     }
 
-    async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
+    // Exercise ordinary guild management with a separate Hub on the installation.
+    pub(super) async fn reserve_primary(s:&AppState){
+        sqlx::query("INSERT INTO guilds (id,name,owner_id,invite_code,created_at)
+          SELECT 'reserved','Hub',instance_owner_id,'reserved',0 FROM app_settings WHERE id=1").execute(&s.db).await.unwrap();
+        sqlx::query("UPDATE app_settings SET primary_guild_id='reserved' WHERE id=1").execute(&s.db).await.unwrap();
+    }
+
+    pub(super) async fn call(app: &Router, method: &str, uri: &str, token: Option<&str>, body: Value) -> (StatusCode, Value) {
         let mut req = Request::builder().method(method).uri(uri).header("content-type", "application/json");
         if let Some(t) = token {
             req = req.header("authorization", format!("Bearer {t}"));
@@ -363,10 +371,55 @@ mod tests {
         (status, serde_json::from_slice(&bytes).unwrap_or(Value::Null))
     }
 
-    async fn register(app: &Router, name: &str) -> (String, String) {
+    pub(super) async fn register(app: &Router, name: &str) -> (String, String) {
         let (st, v) = call(app, "POST", "/api/auth/register", None, json!({"username": name, "password": "password123"})).await;
         assert_eq!(st, StatusCode::OK, "{v}");
         (v["token"].as_str().unwrap().into(), v["user"]["id"].as_str().unwrap().into())
+    }
+
+    pub(super) async fn admin_login(app: &Router, username: &str) -> String {
+        let (st, res) = call(app, "POST", "/api/admin/session", None, json!({"username": username, "password":"password123"})).await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+        res["token"].as_str().unwrap().into()
+    }
+
+    #[tokio::test]
+    async fn panel_sessions_are_scoped_revocable_and_bound_to_the_installation() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (chat, uid) = register(&app, "operator").await;
+        let (other_token, other) = register(&app, "other").await;
+        let (_, hub) = call(&app, "POST", "/api/guilds", Some(&chat), json!({"name":"Hub"})).await;
+        let gid = hub["id"].as_str().unwrap();
+        call(&app,"POST","/api/guilds/join",Some(&other_token),json!({"code":hub["invite_code"]})).await;
+        let panel = admin_login(&app, "operator").await;
+        assert_eq!(call(&app,"POST",&format!("/api/guilds/{gid}/transfer"),Some(&chat),
+            json!({"target_user_id":other,"password":"password123"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app,"POST",&format!("/api/admin/hub/guilds/{gid}/transfer"),Some(&panel),
+            json!({"target_user_id":other,"password":"password123"})).await.0, StatusCode::OK);
+        let login = "/api/admin/session";
+        let overview = "/api/admin/overview";
+        assert_eq!(call(&app,"POST",login,None,json!({"username":"other","password":"password123"})).await.0,StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app,"GET",overview,Some(&chat),Value::Null).await.0,StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app,"PATCH","/api/admin/node",Some(&chat),json!({"name":"X"})).await.0,StatusCode::UNAUTHORIZED);
+        let token = admin_login(&app, "operator").await;
+        assert_eq!(call(&app,"GET","/api/me",Some(&token),Value::Null).await.0,StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app,"PUT","/api/admin/policy",Some(&token),json!({"max_upload_mb":51})).await.0,StatusCode::BAD_REQUEST);
+        assert_eq!(call(&app,"PUT","/api/admin/policy",Some(&token),json!({"max_upload_mb":8})).await.0,StatusCode::OK);
+        let (status, data) = call(&app,"GET",overview,Some(&token),Value::Null).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(data["settings"]["instance_owner_id"],uid);
+        assert_eq!(data["settings"]["max_upload_mb"],8);
+        assert_eq!(data["events"].as_array().unwrap().len(),2);
+        assert!(!data.to_string().contains(&state.config.media.default.secret));
+        assert_eq!(call(&app,"DELETE",login,Some(&token),Value::Null).await.0,StatusCode::OK);
+        assert_eq!(call(&app,"GET",overview,Some(&token),Value::Null).await.0,StatusCode::UNAUTHORIZED);
+        let code = admin::issue_code(&state.db).await.unwrap();
+        let (st, res) = call(&app,"POST",login,None,json!({"code":code})).await;
+        assert_eq!(st,StatusCode::OK);
+        assert_eq!(call(&app,"POST",login,None,json!({"code":code})).await.0,StatusCode::UNAUTHORIZED);
+        sqlx::query("UPDATE users SET session_version=session_version+1 WHERE id=?").bind(uid).execute(&state.db).await.unwrap();
+        assert_eq!(call(&app,"GET",overview,res["token"].as_str(),Value::Null).await.0,StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]
@@ -375,6 +428,7 @@ mod tests {
         let app = router(state.clone());
         let (alice, alice_id) = register(&app, "prefs_alice").await;
         let (bob, _) = register(&app, "prefs_bob").await;
+        reserve_primary(&state).await;
         let (_, guild) = call(&app, "POST", "/api/guilds", Some(&alice), json!({"name": "Profiles"})).await;
         let guild_id = guild["id"].as_str().unwrap();
         let (_, channel) = call(&app, "POST", &format!("/api/guilds/{guild_id}/channels"), Some(&alice),
@@ -671,7 +725,7 @@ mod tests {
         });
 
         let mut state = test_state().await;
-        state.config.livekit_http_url = format!("http://{addr}");
+        state.config.media.default.control_url = format!("http://{addr}");
         let hub = state.hub.clone();
         let app = router(state.clone());
         let (ta, ida) = register(&app, "hostuser").await;
@@ -727,11 +781,12 @@ mod tests {
     #[tokio::test]
     async fn guild_roles_moderation_and_message_lifecycle() {
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
         let (to, ido) = register(&app, "owner1").await;
         let (ta, ida) = register(&app, "admin1").await;
         let (tm, idm) = register(&app, "member1").await;
 
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "OldName"})).await;
         let gid = g["id"].as_str().unwrap().to_string();
         let code = g["invite_code"].as_str().unwrap().to_string();
@@ -782,8 +837,14 @@ mod tests {
         assert_eq!(st, StatusCode::OK);
         let (st, _) = call(&app, "POST", &format!("/api/guilds/{gid}/leave"), Some(&to), Value::Null).await;
         assert_eq!(st, StatusCode::BAD_REQUEST);
-        let (st, _) = call(&app, "DELETE", &format!("/api/guilds/{gid}"), Some(&to), Value::Null).await;
-        assert_eq!(st, StatusCode::OK);
+        let panel = admin_login(&app, "owner1").await;
+        assert_eq!(call(&app,"PUT","/api/admin/policy",Some(&panel),json!({"primary_guild_id":gid})).await.0,StatusCode::OK);
+        assert_eq!(call(&app,"DELETE",&format!("/api/guilds/{gid}"),Some(&to),Value::Null).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(call(&app,"DELETE",&format!("/api/admin/hub/guilds/{gid}"),Some(&panel),Value::Null).await.0,StatusCode::CONFLICT);
+        let (_, replacement) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name":"New hub"})).await;
+        assert_eq!(call(&app,"PUT","/api/admin/policy",Some(&panel),json!({"primary_guild_id":replacement["id"]})).await.0,StatusCode::OK);
+        assert_eq!(call(&app,"PATCH",&format!("/api/admin/hub/guilds/{gid}"),Some(&panel),json!({"name":"stale"})).await.0,StatusCode::CONFLICT);
+        assert_eq!(call(&app, "DELETE", &format!("/api/guilds/{gid}"), Some(&to), Value::Null).await.0, StatusCode::OK);
     }
 
     #[tokio::test]
@@ -792,6 +853,11 @@ mod tests {
         let app = router(state);
         let (ta, ida) = register(&app, "dm_alice").await;
         let (tb, idb) = register(&app, "dm_bob").await;
+
+        let profile = format!("/api/users/{idb}/profile");
+        let (st, card) = call(&app, "GET", &profile, Some(&ta), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(card, json!({"id": idb, "username": "dm_bob", "avatar_updated_at": null}));
 
         // cannot DM before being friends
         let (st, _) = call(&app, "POST", &format!("/api/dms/{idb}/messages"), Some(&ta), json!({"content": "hi"})).await;
@@ -820,6 +886,7 @@ mod tests {
         // block removes friendship and blocks future friend requests & DMs
         let (st, _) = call(&app, "POST", &format!("/api/blocks/{idb}"), Some(&ta), Value::Null).await;
         assert_eq!(st, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &profile, Some(&ta), Value::Null).await.0, StatusCode::NOT_FOUND);
         let (st, _) = call(&app, "POST", "/api/friends", Some(&tb), json!({"username": "dm_alice"})).await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         let (st, _) = call(&app, "POST", &format!("/api/dms/{ida}/messages"), Some(&tb), json!({"content": "hey"})).await;
@@ -1027,6 +1094,110 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn private_channels_and_member_overrides() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (owner, _) = register(&app, "private_owner").await;
+        let (alice, aid) = register(&app, "private_alice").await;
+        let (bob, bid) = register(&app, "private_bob").await;
+        reserve_primary(&state).await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&owner), json!({"name":"Access"})).await;
+        let guild = g["id"].as_str().unwrap();
+        let base = format!("/api/guilds/{guild}");
+        let create = format!("{base}/private-channels");
+        let join = json!({"code":g["invite_code"]});
+        for token in [&alice, &bob] {
+            call(&app, "POST", "/api/guilds/join", Some(token), join.clone()).await;
+        }
+        let (_, role) = call(&app, "POST", &format!("{base}/roles"), Some(&owner),
+            json!({"name":"Team", "color":"#5865f2", "permissions":0})).await;
+        let team = role["id"].as_str().unwrap();
+        assert_eq!(call(&app, "PUT", &format!("{base}/members/{aid}/roles"), Some(&owner),
+            json!({"role_ids":[team]})).await.0, StatusCode::OK);
+        let invalid = json!({"name":"rollback","kind":"voice","user_ids":[aid,"not-a-member"]});
+        assert_eq!(call(&app, "POST", &create, Some(&owner), invalid).await.0, StatusCode::BAD_REQUEST);
+        let (_, list) = call(&app, "GET", &format!("{base}/channels"), Some(&owner), Value::Null).await;
+        assert!(!list.as_array().unwrap().iter().any(|c| c["name"] == "rollback"));
+        let mut ws = state.hub.register(&bid).await;
+        let req = json!({"name":"private","kind":"text","role_ids":[team]});
+        assert_eq!(call(&app, "POST", &create, Some(&alice), req.clone()).await.0, StatusCode::FORBIDDEN);
+        let (status, channel) = call(&app, "POST", &create, Some(&owner), req).await;
+        assert_eq!(status, StatusCode::OK);
+        let id = channel["id"].as_str().unwrap();
+        assert_eq!(channel["is_private"], true);
+        assert!(ws.try_recv().is_err(), "creation must not be announced to outsiders");
+        let messages = format!("/api/channels/{id}/messages");
+        let target = |uid: &str| format!("{base}/channels/{id}/member-overrides/{uid}");
+        let send = json!({"content":"test"});
+        assert_eq!(call(&app, "POST", &messages, Some(&alice), send.clone()).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &messages, Some(&bob), send.clone()).await.0, StatusCode::FORBIDDEN);
+        let view = roles::PERM_VIEW_CHANNEL;
+        let read_only = json!({"allow_perms":view, "deny_perms":roles::PERM_SEND_MESSAGES});
+        assert_eq!(call(&app, "PUT", &target(&bid), Some(&bob), read_only.clone()).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "PUT", &target(&bid), Some(&owner), read_only).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&bob), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &messages, Some(&bob), send).await.0, StatusCode::FORBIDDEN);
+        let hide = json!({"allow_perms":0,"deny_perms":view});
+        assert_eq!(call(&app, "PUT", &target(&aid), Some(&owner), hide).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&alice), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "DELETE", &target(&aid), Some(&owner), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "GET", &messages, Some(&alice), Value::Null).await.0, StatusCode::OK);
+        let (_, vc) = call(&app, "POST", &create, Some(&owner),
+            json!({"name":"private-call","kind":"voice","user_ids":[bid]})).await;
+        let vc_id = vc["id"].as_str().unwrap();
+        let token = format!("/api/channels/{vc_id}/voice-token");
+        assert_eq!(call(&app, "POST", &token, Some(&alice), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(call(&app, "POST", &token, Some(&bob), Value::Null).await.0, StatusCode::OK);
+        let voice_access = format!("{base}/channels/{vc_id}/member-overrides/{bid}");
+        let no_join = json!({"allow_perms":view, "deny_perms":roles::PERM_VOICE_CONNECT});
+        assert_eq!(call(&app, "PUT", &voice_access, Some(&owner), no_join).await.0, StatusCode::OK);
+        assert_eq!(call(&app, "POST", &token, Some(&bob), Value::Null).await.0, StatusCode::FORBIDDEN);
+        call(&app, "POST", &format!("{base}/leave"), Some(&bob), Value::Null).await;
+        call(&app, "POST", "/api/guilds/join", Some(&bob), join).await;
+        assert_eq!(call(&app, "GET", &messages, Some(&bob), Value::Null).await.0, StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn hidden_roster_is_enforced_for_members_and_online_previews() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (owner, owner_id) = register(&app, "roster_owner").await;
+        let (member, member_id) = register(&app, "roster_member").await;
+        reserve_primary(&state).await;
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&owner), json!({"name":"Private"})).await;
+        assert_eq!(g["hide_members"], false);
+        let id = g["id"].as_str().unwrap();
+        let path = format!("/api/guilds/{id}");
+        let roster = format!("{path}/members");
+        let preview = format!("{path}/online");
+        let _ws = state.hub.register(&owner_id).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.0, StatusCode::FORBIDDEN);
+        call(&app, "POST", "/api/guilds/join", Some(&member), json!({"code":g["invite_code"]})).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), 2);
+        let (_, updated) = call(&app, "PATCH", &path, Some(&owner), json!({"hide_members":true})).await;
+        assert_eq!(updated["hide_members"], true);
+        let disable = json!({"hide_members":false});
+        assert_eq!(call(&app, "PATCH", &path, Some(&member), disable.clone()).await.0, StatusCode::FORBIDDEN);
+        let (_, renamed) = call(&app, "PATCH", &path, Some(&owner), json!({"name":"Renamed"})).await;
+        assert_eq!(renamed["hide_members"], true);
+        let (_, visible) = call(&app, "GET", &roster, Some(&member), Value::Null).await;
+        assert_eq!(visible.as_array().unwrap().len(), 1);
+        assert_eq!(visible[0]["id"], member_id);
+        assert!(visible[0]["permissions"].is_number());
+        let (_, counts) = call(&app, "GET", &preview, Some(&member), Value::Null).await;
+        assert_eq!(counts, json!({"total":2, "online":1, "members":[]}));
+        assert_eq!(call(&app, "GET", &preview, Some(&owner), Value::Null).await.1["members"][0]["id"], owner_id);
+        assert_eq!(call(&app, "GET", &roster, Some(&owner), Value::Null).await.1.as_array().unwrap().len(), 2);
+        let role = format!("{roster}/{member_id}/role");
+        for (name, count) in [("admin", 2), ("member", 1)] {
+            assert_eq!(call(&app, "PUT", &role, Some(&owner), json!({"role":name})).await.0, StatusCode::OK);
+            assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), count);
+        }
+        call(&app, "PATCH", &path, Some(&owner), disable).await;
+        assert_eq!(call(&app, "GET", &roster, Some(&member), Value::Null).await.1.as_array().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
     async fn friend_voice_and_online_summary_respect_visibility() {
         let state = test_state().await;
         let app = router(state.clone());
@@ -1034,6 +1205,7 @@ mod tests {
         let (tb, _) = register(&app, "voice_bob").await;
         call(&app, "POST", "/api/friends", Some(&ta), json!({"username": "voice_bob"})).await;
         call(&app, "POST", &format!("/api/friends/{a}/accept"), Some(&tb), Value::Null).await;
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&ta), json!({"name":"Squad"})).await;
         let gid = g["id"].as_str().unwrap();
         let (_, channels) = call(&app, "GET", &format!("/api/guilds/{gid}/channels"), Some(&ta), Value::Null).await;
@@ -1131,6 +1303,7 @@ mod tests {
         let (tm, idm) = register(&app, "rb_mod").await;
         let (tu, idu) = register(&app, "rb_user").await;
 
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "RBAC Guild"})).await;
         let gid = g["id"].as_str().unwrap().to_string();
         let code = g["invite_code"].as_str().unwrap().to_string();
@@ -1233,6 +1406,7 @@ mod tests {
         let (tu, idu) = register(&app, "suite_member").await;
         let (tb, idb) = register(&app, "suite_banned").await;
 
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "ProGuild"})).await;
         let gid = g["id"].as_str().unwrap().to_string();
 
@@ -1247,8 +1421,14 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{inv}");
         let mcode = inv["code"].as_str().unwrap().to_string();
+        let preview = format!("/api/guilds/invite-preview?code={mcode}");
+        let (st, card) = call(&app, "GET", &preview, Some(&tu), Value::Null).await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(card, json!({"name": "ProGuild", "members": 1}));
         assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tu), json!({"code": mcode})).await.0, StatusCode::OK);
         assert_eq!(call(&app, "POST", "/api/guilds/join", Some(&tb), json!({"code": mcode})).await.0, StatusCode::BAD_REQUEST);
+
+        assert_eq!(call(&app, "GET", &preview, Some(&tb), Value::Null).await.0, StatusCode::BAD_REQUEST);
 
         // Ban + List Bans + Unban flow
         let base_code = g["invite_code"].as_str().unwrap().to_string();
@@ -1414,10 +1594,11 @@ mod tests {
     #[tokio::test]
     async fn server_pro_suite_end_to_end() {
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
         let (to, _ido) = register(&app, "pro_owner").await;
         let (tu, idu) = register(&app, "pro_member").await;
 
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&to), json!({"name": "AlphaHQ"})).await;
         let gid = g["id"].as_str().unwrap().to_string();
         let invite = g["invite_code"].as_str().unwrap().to_string();
@@ -1597,20 +1778,26 @@ mod tests {
         let (_, mem_guilds) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
         assert_eq!(mem_guilds[0]["invite_code"], "");
 
-        // Admin grants a role with max_owned_servers = 2 inside MainHub
+        let panel = admin_login(&app,"hub_admin").await;
+        assert_eq!(call(&app,"POST",&format!("/api/admin/hub/guilds/{main_id}/roles"), Some(&panel),
+            json!({"name":"Creator","max_owned_servers":2})).await.0,StatusCode::FORBIDDEN);
         let (st, creator_role) = call(
             &app,
             "POST",
-            &format!("/api/guilds/{main_id}/roles"),
-            Some(&t_admin),
-            json!({"name": "Creator", "color": "#23a55a", "permissions": 0, "position": 20, "max_owned_servers": 2}),
+            &format!("/api/admin/hub/guilds/{main_id}/roles"),
+            Some(&panel),
+            json!({"name": "Creator", "color": "#23a55a", "permissions": 0, "position": 20}),
         )
         .await;
         assert_eq!(st, StatusCode::OK, "{creator_role}");
-        assert_eq!(creator_role["max_owned_servers"], 2);
+        assert_eq!(creator_role["max_owned_servers"], 0);
         let creator_rid = creator_role["id"].as_str().unwrap().to_string();
+        assert_eq!(call(&app,"PUT",&format!("/api/admin/roles/{creator_rid}/quota"),Some(&panel),
+            json!({"max_owned_servers":2})).await.0,StatusCode::OK);
+        assert_eq!(call(&app,"PATCH",&format!("/api/guilds/{main_id}/roles/{creator_rid}"),Some(&t_admin),
+            json!({"max_owned_servers":3})).await.0,StatusCode::FORBIDDEN);
         assert_eq!(
-            call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mem}/roles"), Some(&t_admin), json!({"role_ids": [creator_rid]})).await.0,
+            call(&app, "PUT", &format!("/api/admin/hub/guilds/{main_id}/members/{id_mem}/roles"), Some(&panel), json!({"role_ids": [creator_rid]})).await.0,
             StatusCode::OK
         );
 
@@ -1638,13 +1825,13 @@ mod tests {
         let (_, helper_role) = call(
             &app,
             "POST",
-            &format!("/api/guilds/{main_id}/roles"),
-            Some(&t_admin),
+            &format!("/api/admin/hub/guilds/{main_id}/roles"),
+            Some(&panel),
             json!({"name": "JuniorMod", "permissions": roles::PERM_MANAGE_ROLES, "position": 5}),
         )
         .await;
         let helper_rid = helper_role["id"].as_str().unwrap().to_string();
-        call(&app, "PUT", &format!("/api/guilds/{main_id}/members/{id_mod}/roles"), Some(&t_admin), json!({"role_ids": [helper_rid]})).await;
+        call(&app, "PUT", &format!("/api/admin/hub/guilds/{main_id}/members/{id_mod}/roles"), Some(&panel), json!({"role_ids": [helper_rid]})).await;
 
         // JuniorMod cannot grant PERM_ADMINISTRATOR (does not hold it)
         assert_eq!(
@@ -1671,7 +1858,7 @@ mod tests {
 
         // Verification level 1 blocks brand-new accounts from chatting; owner bypasses
         assert_eq!(
-            call(&app, "PATCH", &format!("/api/guilds/{main_id}"), Some(&t_admin), json!({"verification_level": 1, "invites_paused": true})).await.0,
+            call(&app, "PATCH", &format!("/api/admin/hub/guilds/{main_id}"), Some(&panel), json!({"verification_level": 1, "invites_paused": true})).await.0,
             StatusCode::OK
         );
         assert_eq!(
@@ -1689,11 +1876,11 @@ mod tests {
 
         // 4. Instance Policy: Closed Registration & Auto-Join Primary
         assert_eq!(
-            call(&app, "PUT", "/api/instance/policy", Some(&t_mem), json!({"registration_mode": "closed"})).await.0,
-            StatusCode::FORBIDDEN
+            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "closed"})).await.0,
+            StatusCode::METHOD_NOT_ALLOWED
         );
         assert_eq!(
-            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "closed"})).await.0,
+            call(&app, "PUT", "/api/admin/policy", Some(&panel), json!({"registration_mode": "closed"})).await.0,
             StatusCode::OK
         );
         let (st, _) = call(&app, "POST", "/api/auth/register", None, json!({"username": "blocked_reg", "password": "password123"})).await;
@@ -1701,7 +1888,7 @@ mod tests {
 
         // Re-open with auto_join_primary = true -> new user automatically joins MainHub!
         assert_eq!(
-            call(&app, "PUT", "/api/instance/policy", Some(&t_admin), json!({"registration_mode": "open", "auto_join_primary": true})).await.0,
+            call(&app, "PUT", "/api/admin/policy", Some(&panel), json!({"registration_mode": "open", "auto_join_primary": true})).await.0,
             StatusCode::OK
         );
         let (t_auto, _) = register(&app, "auto_joined_user").await;
@@ -1734,6 +1921,7 @@ mod tests {
 
         // 1. First user registers on fresh deploy -> automatically gets default Squad Hub Server!
         let (t_owner, owner_id) = register(&app, "founder1").await;
+        let panel=admin_login(&app,"founder1").await;
         let (st, gs) = call(&app, "GET", "/api/guilds", Some(&t_owner), Value::Null).await;
         assert_eq!(st, StatusCode::OK);
         let arr = gs.as_array().unwrap();
@@ -1789,7 +1977,7 @@ mod tests {
             call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_mem), json!({"ids": cat_ids})).await.0,
             StatusCode::FORBIDDEN
         );
-        let (st, _) = call(&app, "PUT", &format!("/api/guilds/{gid}/categories/reorder"), Some(&t_owner), json!({"ids": cat_ids})).await;
+        let (st, _) = call(&app, "PUT", &format!("/api/admin/hub/guilds/{gid}/categories/reorder"), Some(&panel), json!({"ids": cat_ids})).await;
         assert_eq!(st, StatusCode::OK);
         let (_, cats2) = call(&app, "GET", &format!("/api/guilds/{gid}/categories"), Some(&t_owner), Value::Null).await;
         assert_eq!(cats2[0]["id"], cat_ids[0]);
@@ -1802,8 +1990,8 @@ mod tests {
         let (st, _) = call(
             &app,
             "PUT",
-            &format!("/api/guilds/{gid}/channels/reorder"),
-            Some(&t_owner),
+            &format!("/api/admin/hub/guilds/{gid}/channels/reorder"),
+            Some(&panel),
             json!({
                 "items": [
                     { "id": c_offtopic, "category_id": target_cat, "position": 0 },
@@ -1833,8 +2021,8 @@ mod tests {
         let (st, roles_after) = call(
             &app,
             "PUT",
-            &format!("/api/guilds/{gid}/roles/reorder"),
-            Some(&t_owner),
+            &format!("/api/admin/hub/guilds/{gid}/roles/reorder"),
+            Some(&panel),
             json!({ "ids": flipped }),
         )
         .await;
@@ -1866,7 +2054,8 @@ mod tests {
         assert!(caps.contains(&"voice-sframe-256"));
 
         // First registered user becomes instance owner; second user is regular member.
-        let (t_admin, _) = register(&app, "node_admin").await;
+        register(&app, "node_admin").await;
+        let panel = admin_login(&app,"node_admin").await;
         let (t_user, _) = register(&app, "node_member").await;
 
         let (st, _) = call(
@@ -1877,13 +2066,13 @@ mod tests {
             json!({ "name": "Hijacked", "region": "Mars", "country_code": "XX" }),
         )
         .await;
-        assert_eq!(st, StatusCode::FORBIDDEN);
+        assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
 
         let (st, updated) = call(
             &app,
             "PATCH",
-            "/api/node/info",
-            Some(&t_admin),
+            "/api/admin/node",
+            Some(&panel),
             json!({ "name": "Tehran Private Node", "region": "Tehran, IR", "country_code": "ir" }),
         )
         .await;
@@ -1902,7 +2091,7 @@ mod tests {
         };
 
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
         let kp = generate_identity_keypair().unwrap();
 
         let denied = call(&app, "POST", "/api/auth/key/challenge", None,
@@ -1975,7 +2164,9 @@ mod tests {
         assert_eq!(auth1["user"]["username"], "matin_key");
         assert_eq!(auth1["user"]["identity_pubkey"], kp.public_b64);
         let uid1 = auth1["user"]["id"].as_str().unwrap().to_string();
-        let tok1 = auth1["token"].as_str().unwrap().to_string();
+        let code = admin::issue_code(&state.db).await.unwrap();
+        let (_, session) = call(&app,"POST","/api/admin/session",None,json!({"code":code})).await;
+        let panel = session["token"].as_str().unwrap();
 
         // Replaying the consumed nonce is rejected.
         let (st, _) = call(
@@ -1996,8 +2187,8 @@ mod tests {
         let (st, _) = call(
             &app,
             "PUT",
-            "/api/instance/policy",
-            Some(&tok1),
+            "/api/admin/policy",
+            Some(panel),
             json!({ "registration_mode": "closed" }),
         )
         .await;
@@ -2067,7 +2258,7 @@ mod tests {
 
         // 4. Re-open registrations -> link a Master Identity to a legacy password user.
         assert_eq!(
-            call(&app, "PUT", "/api/instance/policy", Some(&tok1), json!({ "registration_mode": "open" }))
+            call(&app, "PUT", "/api/admin/policy", Some(panel), json!({ "registration_mode": "open" }))
                 .await
                 .0,
             StatusCode::OK
@@ -2137,7 +2328,7 @@ mod tests {
         };
 
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
 
         // Helper: key-auth login + return (token, user_id, master_kp)
         async fn key_login(app: &Router, uname: &str) -> (String, String, tiscord_crypto::IdentityKeypair) {
@@ -2274,6 +2465,7 @@ mod tests {
         assert_eq!(c2["xwing_pubkey"], dev_b_xw.public_b64);
 
         // Alice creates an encrypted guild (permanent PQ-E2EE, admin_approve mode).
+        reserve_primary(&state).await;
         let (st, g) = call(
             &app,
             "POST",
@@ -2447,6 +2639,20 @@ mod tests {
         .await;
         assert_eq!(st, StatusCode::OK, "{adm_ok}");
         assert_eq!(adm_ok["status"], "admitted");
+
+        // A hidden guild still distributes the keys needed to encrypt for a shared channel.
+        let base = format!("/api/guilds/{gid}");
+        assert_eq!(call(&app, "PATCH", &base, Some(&ta), json!({"hide_members":true})).await.0, StatusCode::OK);
+        let devices = format!("{base}/e2ee/devices");
+        let (_, own) = call(&app, "GET", &devices, Some(&tb), Value::Null).await;
+        assert_eq!(own.as_array().unwrap().len(), 1);
+        assert_eq!(own[0]["user_id"], idb);
+        let scoped = format!("{devices}?group_id={general}");
+        let (_, keys) = call(&app, "GET", &scoped, Some(&tb), Value::Null).await;
+        let peer = keys.as_array().unwrap().iter().find(|r| r["device_id"] == "dev-a1").unwrap();
+        assert_eq!(peer["username"], "");
+        assert_eq!(peer["device_label"], "");
+        assert_eq!(peer["identity_pubkey"], master_a.public_b64);
 
         assert_eq!(call(&app, "POST", &format!("/api/channels/{general}/messages"), Some(&ta),
             json!({"content": signed(&env1,&general), "encryption_version":1,"sender_device_id":"dev-a1","e2ee_epoch":1})).await.0,
@@ -2910,6 +3116,7 @@ mod tests {
         // 2. Private channel event isolation + Dynamic Channel Visibility Diffing + MsgPack fanout!
         let (t_owner, id_owner) = register(&app, "gw_owner").await;
         let (t_bob, id_bob) = register(&app, "gw_bob").await;
+        reserve_primary(&state).await;
         let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "Fortress"})).await;
         let gid = g["id"].as_str().unwrap().to_string();
         call(&app, "POST", "/api/guilds/join", Some(&t_bob), json!({"code": g["invite_code"]})).await;
@@ -3177,8 +3384,8 @@ mod tests {
 
         let state = test_state().await;
         let hub = state.hub.clone();
-        let lk_key = state.config.livekit_api_key.clone();
-        let lk_secret = state.config.livekit_api_secret.clone();
+        let lk_key = state.config.media.default.key.clone();
+        let lk_secret = state.config.media.default.secret.clone();
         let app = router(state.clone());
 
         let (t_alice, id_alice) = register(&app, "vi_alice").await;
@@ -3563,6 +3770,7 @@ mod tests {
         let (t_member, _id_member) = register(&app, "p6_member").await;
 
         // 1. Standard server + Encrypted PQ-E2EE server (to prove Zero-Knowledge isolation!).
+        reserve_primary(&state).await;
         let (_, g_std) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name": "OpenHub"})).await;
         let gid_std = g_std["id"].as_str().unwrap().to_string();
         call(&app, "POST", "/api/guilds/join", Some(&t_member), json!({"code": g_std["invite_code"]})).await;
@@ -3804,5 +4012,118 @@ mod tests {
         assert_eq!(deleted, StatusCode::OK);
         let (revoked, _) = call_as_bot(new_bot_token, "GET", "/api/me", Value::Null).await;
         assert_eq!(revoked, StatusCode::UNAUTHORIZED);
+    }
+
+    #[tokio::test]
+    async fn v040_security_hardening_regression_checks() {
+        let state = test_state().await;
+        let app = router(state.clone());
+        let (t_owner, owner_id) = register(&app, "sec_owner").await;
+        let (_t_pol, pol_id) = register(&app, "sec_policy").await;
+        let (t_mod, mod_id) = register(&app, "sec_mod").await;
+        let (t_mem, mem_id) = register(&app, "sec_mem").await;
+        reserve_primary(&state).await;
+
+        let (_, g) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name":"SecGuild"})).await;
+        let gid = g["id"].as_str().unwrap();
+        let code = g["invite_code"].as_str().unwrap();
+        let (_, g2) = call(&app, "POST", "/api/guilds", Some(&t_owner), json!({"name":"OtherGuild"})).await;
+        let gid2 = g2["id"].as_str().unwrap();
+
+        // 1. Path traversal in guild icon / guild banner / user banner must return 404.
+        let secret_file = std::path::Path::new(&state.config.upload_dir).join("secret.txt");
+        std::fs::create_dir_all(&state.config.upload_dir).unwrap();
+        std::fs::write(&secret_file, b"TOP_SECRET").unwrap();
+        for uri in [
+            "/api/guilds/..%2Fsecret.txt/icon",
+            "/api/guilds/..%2Fsecret.txt/banner",
+            "/api/users/..%2Fsecret.txt/banner",
+            "/api/users/%2Fetc%2Fpasswd/banner",
+        ] {
+            let (st, _) = call(&app, "GET", uri, None, Value::Null).await;
+            assert_eq!(st, StatusCode::NOT_FOUND, "traversal must fail on {uri}");
+        }
+
+        // 2. Joining with invite must NOT leak permanent invite_code to regular members.
+        let (st_join, joined) = call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": code})).await;
+        assert_eq!(st_join, StatusCode::OK);
+        assert_eq!(joined["invite_code"], "");
+
+        // 3. PolicyAdmin cannot transfer or delete the Primary Hub or swap primary_guild_id.
+        let owner_panel = admin_login(&app, "sec_owner").await;
+        assert_eq!(
+            call(&app, "PUT", "/api/admin/policy", Some(&owner_panel), json!({"primary_guild_id": gid})).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(&app, "POST", "/api/admin/members", Some(&owner_panel), json!({
+                "user_id": pol_id, "role": "policy_admin", "reason": "delegate", "password": "password123"
+            })).await.0,
+            StatusCode::OK
+        );
+        let pol_panel = admin_login(&app, "sec_policy").await;
+        assert_eq!(
+            call(&app, "POST", &format!("/api/admin/hub/guilds/{gid}/transfer"), Some(&pol_panel), json!({
+                "target_user_id": pol_id, "password": "password123"
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "DELETE", &format!("/api/admin/hub/guilds/{gid}"), Some(&pol_panel), Value::Null).await.0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(&app, "PUT", "/api/admin/policy", Some(&pol_panel), json!({"primary_guild_id": gid2})).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Channel override cannot self-escalate permissions the actor does not hold.
+        call(&app, "POST", "/api/guilds/join", Some(&t_mod), json!({"code": g2["invite_code"]})).await;
+        call(&app, "POST", "/api/guilds/join", Some(&t_mem), json!({"code": g2["invite_code"]})).await;
+        let (_, ch_list) = call(&app, "GET", &format!("/api/guilds/{gid2}/channels"), Some(&t_owner), Value::Null).await;
+        let cid = ch_list.as_array().unwrap().iter().find(|c| c["kind"] == "text").unwrap()["id"].as_str().unwrap();
+        let (_, mod_role) = call(&app, "POST", &format!("/api/guilds/{gid2}/roles"), Some(&t_owner), json!({
+            "name": "ChMod", "color": "#5865f2", "permissions": roles::PERM_MANAGE_CHANNELS | roles::PERM_VIEW_CHANNEL
+        })).await;
+        let mod_rid = mod_role["id"].as_str().unwrap();
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/members/{mod_id}/roles"), Some(&t_owner), json!({"role_ids": [mod_rid]})).await.0,
+            StatusCode::OK
+        );
+        // Self-escalation to MANAGE_WEBHOOKS must be rejected.
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/channels/{cid}/member-overrides/{mod_id}"), Some(&t_mod), json!({
+                "allow_perms": roles::PERM_MANAGE_WEBHOOKS, "deny_perms": 0
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+        // Granting MANAGE_WEBHOOKS to another member when actor doesn't hold it must also be rejected.
+        assert_eq!(
+            call(&app, "PUT", &format!("/api/guilds/{gid2}/channels/{cid}/member-overrides/{mem_id}"), Some(&t_mod), json!({
+                "allow_perms": roles::PERM_MANAGE_WEBHOOKS, "deny_perms": 0
+            })).await.0,
+            StatusCode::FORBIDDEN
+        );
+
+        // 5. Password change invalidates old JWT and returns a fresh working JWT.
+        let (st_pw, pw_res) = call(&app, "POST", "/api/me/password", Some(&t_mem), json!({
+            "current_password": "password123", "new_password": "new_password123"
+        })).await;
+        assert_eq!(st_pw, StatusCode::OK);
+        let new_mem_tok = pw_res["token"].as_str().expect("fresh token");
+        assert_eq!(call(&app, "GET", "/api/me", Some(&t_mem), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(call(&app, "GET", "/api/me", Some(new_mem_tok), Value::Null).await.0, StatusCode::OK);
+
+        // 6. Admin endpoints must not return wildcard Access-Control-Allow-Origin.
+        let req = Request::builder()
+            .method("GET")
+            .uri("/api/admin/overview")
+            .header("origin", "https://evil.example")
+            .header("authorization", format!("Bearer {owner_panel}"))
+            .body(Body::empty())
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert!(res.headers().get("access-control-allow-origin").is_none());
+        let _ = owner_id;
     }
 }

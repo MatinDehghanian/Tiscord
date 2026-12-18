@@ -112,12 +112,16 @@ pub async fn resolve_auth_credential(
         .bind(id).bind(version).fetch_optional(db).await.ok().flatten()
 }
 
+const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;
+
+type RateLimitBuckets = HashMap<String, (Instant, u32)>;
+
 /// Per-key fixed-window rate limiter for authentication endpoints.
 #[derive(Clone)]
 pub struct AuthRateLimiter {
     window: Duration,
     max_requests: u32,
-    buckets: Arc<Mutex<HashMap<String, (Instant, u32)>>>,
+    buckets: Arc<Mutex<(Instant, RateLimitBuckets)>>,
 }
 
 impl Default for AuthRateLimiter {
@@ -128,14 +132,19 @@ impl Default for AuthRateLimiter {
 
 impl AuthRateLimiter {
     pub fn new(window: Duration, max_requests: u32) -> Self {
-        Self { window, max_requests, buckets: Arc::new(Mutex::new(HashMap::new())) }
+        Self { window, max_requests, buckets: Arc::new(Mutex::new((Instant::now(), HashMap::new()))) }
     }
 
     pub fn check(&self, key: &str) -> Result<(), ApiError> {
         let now = Instant::now();
-        let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
-        if map.len() > 1024 {
+        let mut guard = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
+        let (last_prune, map) = &mut *guard;
+        if map.len() > 1024 && (now.duration_since(*last_prune) >= Duration::from_secs(5) || map.len() >= MAX_RATE_LIMIT_BUCKETS) {
             map.retain(|_, (start, _)| now.duration_since(*start) < self.window);
+            *last_prune = now;
+        }
+        if !map.contains_key(key) && map.len() >= MAX_RATE_LIMIT_BUCKETS {
+            return Err(ApiError::TooManyRequests("too many authentication attempts, try again shortly"));
         }
         let entry = map.entry(key.to_string()).or_insert((now, 0));
         if now.duration_since(entry.0) >= self.window {
@@ -149,25 +158,31 @@ impl AuthRateLimiter {
     }
 }
 
-/// Best-effort client identifier for rate limiting (`X-Forwarded-For`, then peer socket IP).
+/// Client IP identifier for rate limiting.
+/// Uses peer socket IP directly unless the immediate peer is a configured trusted reverse proxy,
+/// in which case it selects the rightmost untrusted IP from `X-Forwarded-For`.
 pub struct ClientIp(pub String);
 
 impl FromRequestParts<AppState> for ClientIp {
     type Rejection = std::convert::Infallible;
 
-    async fn from_request_parts(parts: &mut Parts, _state: &AppState) -> Result<Self, Self::Rejection> {
-        if let Some(ip) = parts
-            .headers
-            .get("x-forwarded-for")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|v| v.split(',').next())
-            .map(str::trim)
-            .filter(|v| !v.is_empty())
-        {
-            return Ok(ClientIp(ip.to_string()));
-        }
+    async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, Self::Rejection> {
         if let Some(ConnectInfo(addr)) = parts.extensions.get::<ConnectInfo<SocketAddr>>() {
-            return Ok(ClientIp(addr.ip().to_string()));
+            let peer_ip = addr.ip();
+            let trusted = &state.config.trusted_proxies;
+            if trusted.contains(&peer_ip)
+                && let Some(xff) = parts.headers.get("x-forwarded-for").and_then(|v| v.to_str().ok())
+            {
+                for raw in xff.rsplit(',') {
+                    let candidate = raw.trim();
+                    if let Ok(ip) = candidate.parse::<std::net::IpAddr>()
+                        && !trusted.contains(&ip)
+                    {
+                        return Ok(ClientIp(ip.to_string()));
+                    }
+                }
+            }
+            return Ok(ClientIp(peer_ip.to_string()));
         }
         Ok(ClientIp("local".to_string()))
     }
@@ -180,6 +195,9 @@ impl FromRequestParts<AppState> for AuthUser {
     type Rejection = ApiError;
 
     async fn from_request_parts(parts: &mut Parts, state: &AppState) -> Result<Self, ApiError> {
+        if let Some(actor) = parts.extensions.get::<crate::hub_admin::Delegation>() {
+            return Ok(AuthUser(actor.guild_owner.clone()));
+        }
         let header = parts
             .headers
             .get("authorization")

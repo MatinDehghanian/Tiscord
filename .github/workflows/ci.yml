@@ -1,15 +1,22 @@
 name: Client CI
 on:
   push:
-    branches: ["**"]
+    branches: [main, dev]
     paths: &client
-      - apps/**
+      - apps/ui/**
+      - apps/hybrid/**
+      - apps/admin/**
+      - apps/desktop/**
       - crates/crypto/**
       - scripts/version.mjs
       - .github/workflows/ci.yml
       - .github/workflows/release.yml
   pull_request:
     paths: *client
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' && github.ref != 'refs/heads/dev' }}
 
 jobs:
   ui:
@@ -19,9 +26,11 @@ jobs:
       - uses: actions/setup-node@v4
         with: { node-version: 22, cache: npm, cache-dependency-path: apps/ui/package-lock.json }
       - run: node scripts/version.mjs client
-      - run: npm ci && npm run build && npm run test:voice
+      - run: node --check apps/admin/app.js apps/hybrid/app.js apps/ui/public/sw.js
+      - run: npm ci && npm run build && npm run test:voice && npm run test:hybrid && npm run test:references
         working-directory: apps/ui
   desktop:
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:

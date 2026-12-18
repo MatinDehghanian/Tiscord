@@ -58,7 +58,7 @@ const DEFAULTS: Settings = {
   outputVolume: 100,
   noiseSuppression: "strong",
   echoCancellation: "built-in",
-  autoGainControl: "built-in",
+  autoGainControl: "sonora",
   sensitivity: 0,
   pttEnabled: false,
   pttKey: "KeyV",
@@ -72,7 +72,7 @@ const DEFAULTS: Settings = {
   gameDetectionEnabled: true,
   manualGameId: null,
   autoCheckUpdates: true,
-  updateIncludePrerelease: true,
+  updateIncludePrerelease: false,
 };
 
 const KEY = "tiscord.settings";
@@ -83,16 +83,18 @@ let pendingSave: ReturnType<typeof setTimeout> | undefined;
 function save() {
   clearTimeout(pendingSave);
   pendingSave = undefined;
-  try { localStorage.setItem(KEY, JSON.stringify(current)); } catch { /* storage unavailable */ }
+  try { localStorage.setItem(KEY, JSON.stringify({ ...current, devUpdatesConfirmed: current.updateIncludePrerelease })); } catch { /* storage unavailable */ }
 }
 window.addEventListener("pagehide", () => { if (pendingSave) save(); });
 
 function safeParse(s: string | null): Partial<Settings> {
   try {
     if (!s) return {};
-    const { autoGainControl, echoCancellation, ...rest } = JSON.parse(s);
+    const { autoGainControl, echoCancellation, devUpdatesConfirmed, ...rest } = JSON.parse(s);
     return {
       ...rest,
+      // Older versions saved true by default, without an explicit opt-in.
+      updateIncludePrerelease: devUpdatesConfirmed === true && rest.updateIncludePrerelease === true,
       autoGainControl: audioEffectMode(autoGainControl) ?? DEFAULTS.autoGainControl,
       echoCancellation: audioEffectMode(echoCancellation) ?? DEFAULTS.echoCancellation,
     };

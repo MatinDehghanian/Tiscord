@@ -445,9 +445,10 @@ pub async fn request_admission(
     .await?;
 
     if created.rows_affected() != 0 && actual_status == "pending" {
-        broadcast_guild_event(
+        crate::roles::broadcast_roster_viewers(
             &s,
             &guild_id,
+            Some(&me),
             "e2ee.admission_requested",
             &json!({
                 "guild_id": guild_id,
@@ -488,9 +489,10 @@ pub async fn guild_e2ee_devices(
     Path(guild_id): Path<String>,
     Query(q): Query<DirectoryQuery>,
 ) -> ApiResult<Json<Vec<GuildDeviceDirectoryRow>>> {
-    if !is_guild_member(&s, &guild_id, &me).await? {
-        return Err(ApiError::Forbidden("not a member of this server"));
-    }
+    // Encrypted channels need the authorized recipients' keys for epoch changes.
+    // The unscoped device directory must follow the guild roster policy.
+    let full = crate::api::can_list_members(&s, &guild_id, &me).await?;
+    let only_user = (!full && q.group_id.is_none()).then_some(me.as_str());
     let rows: Vec<GuildDeviceDirectoryRow> = sqlx::query_as(
         "SELECT m.user_id, u.username, m.role,
                 ui.identity_pubkey, ui.fingerprint,
@@ -502,16 +504,28 @@ pub async fn guild_e2ee_devices(
          JOIN user_devices d ON d.user_id = m.user_id AND d.revoked_at IS NULL
          JOIN user_identities ui ON ui.user_id = m.user_id
          LEFT JOIN e2ee_admission_requests ar ON ar.guild_id = m.guild_id AND ar.device_id = d.id
-         WHERE m.guild_id = ?
+         WHERE m.guild_id = ? AND (?2 IS NULL OR m.user_id = ?2)
          ORDER BY m.joined_at ASC, d.created_at ASC",
     )
     .bind(&guild_id)
+    .bind(only_user)
     .fetch_all(&s.db)
     .await?;
     if let Some(group) = q.group_id {
         let scope = if group.starts_with("voice:") { "voice" } else { "text" };
         let (_, allowed) = authorize_group_access(&s, &me, &group, scope, Some(&guild_id)).await?;
-        return Ok(Json(rows.into_iter().filter(|row| allowed.contains(&row.user_id)).collect()));
+        let recipients = rows.into_iter().filter(|row| allowed.contains(&row.user_id));
+        return Ok(Json(recipients.filter_map(|mut row| {
+            if !full && row.user_id != me {
+                if row.admission_status.as_deref() != Some("admitted") {
+                    return None;
+                }
+                row.username.clear();
+                row.role.clear();
+                row.device_label.clear();
+            }
+            Some(row)
+        }).collect()));
     }
     Ok(Json(rows))
 }
@@ -569,9 +583,17 @@ pub async fn decide_admission(
         return Err(ApiError::NotFound);
     }
 
-    broadcast_guild_event(
+    let req_user: Option<String> = sqlx::query_scalar(
+        "SELECT user_id FROM e2ee_admission_requests WHERE guild_id = ? AND device_id = ?",
+    )
+    .bind(&guild_id)
+    .bind(&device_id)
+    .fetch_optional(&s.db)
+    .await?;
+    crate::roles::broadcast_roster_viewers(
         &s,
         &guild_id,
+        req_user.as_deref(),
         "e2ee.admission_updated",
         &json!({
             "guild_id": guild_id,

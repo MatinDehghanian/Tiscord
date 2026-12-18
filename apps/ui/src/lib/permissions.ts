@@ -99,7 +99,7 @@ export const PERMISSION_LIST: PermSpec[] = [
 ];
 
 export const CHANNEL_OVERRIDE_PERMS: { bit: number; label: string; desc: string; kind?: "text" | "voice" }[] = [
-  { bit: PERM.VIEW_CHANNEL, label: "View Channel", desc: "Allow or hide this channel from this role." },
+  { bit: PERM.VIEW_CHANNEL, label: "View Channel", desc: "Control who can see this channel." },
   { bit: PERM.SEND_MESSAGES, label: "Send Messages", desc: "Allow or block posting messages here." },
   { bit: PERM.ATTACH_FILES, label: "Attach Files", desc: "Allow or block uploading files & images here." },
   { bit: PERM.ADD_REACTIONS, label: "Add Reactions", desc: "Allow or block emoji reactions here." },

@@ -330,14 +330,35 @@ pub(crate) async fn broadcast_user_profile(s: &AppState, user_id: &str) {
     targets.extend(friends.into_iter().map(|(id,)| id));
     let peers: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT gm2.user_id FROM guild_members gm1
+         JOIN guilds g ON g.id = gm1.guild_id
          JOIN guild_members gm2 ON gm2.guild_id = gm1.guild_id
-         WHERE gm1.user_id = ?",
+         WHERE gm1.user_id = ? AND g.hide_members = 0",
     )
     .bind(user_id)
     .fetch_all(&s.db)
     .await
     .unwrap_or_default();
     targets.extend(peers.into_iter().map(|(id,)| id));
+    let hidden_guilds: Vec<(String,)> = sqlx::query_as(
+        "SELECT gm.guild_id FROM guild_members gm
+         JOIN guilds g ON g.id = gm.guild_id
+         WHERE gm.user_id = ? AND g.hide_members = 1",
+    )
+    .bind(user_id)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
+    for (gid,) in hidden_guilds {
+        if let Ok(cache) = crate::roles::GuildPermCache::load(s, &gid, None).await {
+            for uid in cache.member_ids() {
+                if s.hub.is_connected(uid).await
+                    && cache.guild_perms(uid).is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_MANAGE_SERVER))
+                {
+                    targets.insert(uid.to_string());
+                }
+            }
+        }
+    }
 
     let payload = json!({
         "id": user_id,
@@ -530,7 +551,7 @@ pub async fn upload_guild_avatar(
         .bind(&key).bind(data).bind(mime).bind(&guild).bind(&me).execute(&s.db).await?;
     if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
     let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": key });
-    crate::roles::broadcast_guild_event(&s, &guild, "guild.avatar", &event).await;
+    crate::roles::broadcast_roster_viewers(&s, &guild, Some(&me), "guild.avatar", &event).await;
     Ok(Json(event))
 }
 
@@ -541,7 +562,7 @@ pub async fn delete_guild_avatar(
         .bind(&guild).bind(&me).execute(&s.db).await?;
     if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
     let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": null });
-    crate::roles::broadcast_guild_event(&s, &guild, "guild.avatar", &event).await;
+    crate::roles::broadcast_roster_viewers(&s, &guild, Some(&me), "guild.avatar", &event).await;
     Ok(Json(event))
 }
 

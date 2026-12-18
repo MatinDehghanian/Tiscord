@@ -7,6 +7,7 @@ on:
       - Cargo.toml
       - Cargo.lock
       - crates/server/**
+      - apps/admin/**
       - crates/crypto/**
       - deploy/Dockerfile
       - deploy/Dockerfile.dockerignore
