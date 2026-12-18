@@ -53,20 +53,13 @@ jobs:
           - language: javascript-typescript
             build_mode: none
           - language: rust
-            build_mode: manual
+            build_mode: none
     steps:
       - uses: actions/checkout@v4
-      - if: matrix.language == 'rust'
-        uses: dtolnay/rust-toolchain@stable
-      - if: matrix.language == 'rust'
-        uses: Swatinem/rust-cache@v2
       - uses: github/codeql-action/init@v3
         with:
           languages: ${{ matrix.language }}
           build-mode: ${{ matrix.build_mode }}
-      - if: matrix.language == 'rust'
-        name: Build Rust workspace for CodeQL
-        run: cargo check --workspace --locked
       - uses: github/codeql-action/analyze@v3
 
   trivy-fs:
@@ -78,7 +71,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - name: Run Trivy vulnerability & misconfiguration scanner
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: fs
           scan-ref: .
