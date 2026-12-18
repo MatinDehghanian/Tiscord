@@ -3,7 +3,9 @@
  * and Recoverable Disconnect Handling — used identically in Settings preview and live calls.
  */
 import { Track, type LocalParticipant, type LocalTrackPublication } from "livekit-client";
+import type { ImageSegmenter } from "@mediapipe/tasks-vision";
 import type { CameraBackgroundMode, CameraQuality, Settings } from "./settings";
+import { loadPersonSegmenter, PersonMasker } from "./personSegmentation";
 
 export interface CameraConfig {
   deviceId: string;
@@ -111,6 +113,8 @@ export class CameraPipeline {
   private stopped = false;
   private onDisconnected?: (info: CameraErrorInfo) => void;
   private onDeviceChangeBound: (() => void) | null = null;
+  private masker: PersonMasker | null = null;
+  private segmenter: ImageSegmenter | null = null;
 
   constructor(config: CameraConfig, onDisconnected?: (info: CameraErrorInfo) => void) {
     this.config = { ...config };
@@ -199,19 +203,43 @@ export class CameraPipeline {
     this.canvas = canvas;
     this.video = video;
 
-    const drawCover = () => {
-      if (!this.video || !this.canvas) return;
+    // Person layer: the camera frame masked down to just the user (from ML segmentation).
+    const personCanvas = document.createElement("canvas");
+    personCanvas.width = preset.width;
+    personCanvas.height = preset.height;
+    const pctx = personCanvas.getContext("2d");
+    this.masker = pctx ? PersonMasker.create(preset.width / preset.height) : null;
+    if (this.masker) {
+      void loadPersonSegmenter().then((seg) => {
+        if (!this.stopped) this.segmenter = seg;
+      });
+    }
+
+    const drawCover = (target: CanvasRenderingContext2D, cw: number, ch: number) => {
+      if (!this.video) return;
       const vw = this.video.videoWidth;
       const vh = this.video.videoHeight;
-      const cw = this.canvas.width;
-      const ch = this.canvas.height;
       if (!vw || !vh) return;
       const scale = Math.max(cw / vw, ch / vh);
       const sw = cw / scale;
       const sh = ch / scale;
       const sx = (vw - sw) / 2;
       const sy = (vh - sh) / 2;
-      ctx.drawImage(this.video, sx, sy, sw, sh, 0, 0, cw, ch);
+      target.drawImage(this.video, sx, sy, sw, sh, 0, 0, cw, ch);
+    };
+
+    const drawBackdrop = (w: number, h: number, mode: CameraBackgroundMode) => {
+      if (mode === "blur") {
+        ctx.filter = `blur(${Math.max(8, Math.round(w / 80))}px)`;
+        drawCover(ctx, w, h);
+        ctx.filter = "none";
+      } else {
+        const grad = ctx.createLinearGradient(0, 0, w, h);
+        grad.addColorStop(0, this.config.backgroundColor || "#1e293b");
+        grad.addColorStop(1, "#0f172a");
+        ctx.fillStyle = grad;
+        ctx.fillRect(0, 0, w, h);
+      }
     };
 
     const renderFrame = () => {
@@ -223,28 +251,32 @@ export class CameraPipeline {
       ctx.save();
       ctx.clearRect(0, 0, w, h);
 
-      if (mode === "blur") {
-        // Blurred full frame as backdrop + centered oval portrait vignette (no ML segmentation).
-        ctx.filter = "blur(12px)";
-        drawCover();
-        ctx.filter = "none";
-        ctx.beginPath();
-        ctx.ellipse(w / 2, h * 0.52, w * 0.34, h * 0.46, 0, 0, Math.PI * 2);
-        ctx.clip();
-        drawCover();
-      } else if (mode === "virtual") {
-        // Virtual backdrop gradient + centered oval portrait vignette (no ML segmentation).
-        const grad = ctx.createLinearGradient(0, 0, w, h);
-        grad.addColorStop(0, this.config.backgroundColor || "#1e293b");
-        grad.addColorStop(1, "#0f172a");
-        ctx.fillStyle = grad;
-        ctx.fillRect(0, 0, w, h);
-        ctx.beginPath();
-        ctx.ellipse(w / 2, h * 0.52, w * 0.34, h * 0.46, 0, 0, Math.PI * 2);
-        ctx.clip();
-        drawCover();
+      if (mode === "blur" || mode === "virtual") {
+        const mask =
+          this.segmenter && this.masker && pctx ? this.masker.update(this.segmenter, drawCover) : null;
+        drawBackdrop(w, h, mode);
+        if (mask && pctx) {
+          // Real person segmentation: keep only the user sharp/visible on top of the backdrop.
+          pctx.save();
+          pctx.globalCompositeOperation = "source-over";
+          pctx.clearRect(0, 0, w, h);
+          drawCover(pctx, w, h);
+          pctx.globalCompositeOperation = "destination-in";
+          pctx.imageSmoothingEnabled = true;
+          pctx.imageSmoothingQuality = "high";
+          pctx.filter = `blur(${Math.max(2, Math.round(w / 480))}px)`; // feather mask edges
+          pctx.drawImage(mask, 0, 0, w, h);
+          pctx.restore();
+          ctx.drawImage(personCanvas, 0, 0);
+        } else {
+          // Fallback while the model loads (or if ML is unsupported): centered oval portrait.
+          ctx.beginPath();
+          ctx.ellipse(w / 2, h * 0.52, w * 0.34, h * 0.46, 0, 0, Math.PI * 2);
+          ctx.clip();
+          drawCover(ctx, w, h);
+        }
       } else {
-        drawCover();
+        drawCover(ctx, w, h);
       }
       ctx.restore();
     };
@@ -285,6 +317,8 @@ export class CameraPipeline {
       this.video = null;
     }
     this.canvas = null;
+    this.masker = null;
+    this.segmenter = null;
     this.rawStream = null;
     this.rawTrack = null;
     this.outputTrack = null;
