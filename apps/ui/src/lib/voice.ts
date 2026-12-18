@@ -26,6 +26,7 @@ import { streamWatch } from "./streamWatch";
 export type { StreamShareOptions } from "./streams";
 import { tauri, wsUrl } from "./session";
 import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
+import { isWebRtcSupported, notifyWebRtcUnavailable } from "./webrtc";
 
 export interface Peer {
   identity: string;
@@ -394,6 +395,10 @@ class VoiceEngine {
   // ---- connection ----
   async join(channel: Channel, password?: string, explicitNodeId?: string, encrypted = false, backendId?: string) {
     const targetNodeId = explicitNodeId ?? nodeManager.getActiveNodeId();
+    if (!isWebRtcSupported()) {
+      notifyWebRtcUnavailable(targetNodeId);
+      return;
+    }
     if (!this.closing && this.snap.channel?.id === channel.id && this.snap.nodeId === targetNodeId && this.snap.status !== "idle") return;
     preloadMicProcessing(getSettings());
     encrypted ||= !!targetNodeId && e2eeManager.requiresEncryption(targetNodeId, channel.guild_id);

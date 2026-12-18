@@ -11,6 +11,18 @@ export function Toasts() {
         <div key={t.id} className={"toast " + t.kind}>
           {t.kind === "error" ? <AlertCircle size={16} strokeWidth={2} /> : <CheckCircle2 size={16} strokeWidth={2} />}
           <span>{t.text}</span>
+          {t.action && (
+            <button
+              type="button"
+              className="toast-action"
+              onClick={() => {
+                t.action!.onClick();
+                dismiss(t.id);
+              }}
+            >
+              {t.action.label}
+            </button>
+          )}
           <button type="button" className="toast-x" aria-label="Dismiss" onClick={() => dismiss(t.id)}>
             <X size={14} strokeWidth={2} />
           </button>
