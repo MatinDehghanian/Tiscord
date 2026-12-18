@@ -4,6 +4,25 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.7] - 2026-12-19
+
+### Added
+- **Interactive Bot Apps & Music Player UI**: First-class embedded Bot Apps panel (`Music & Bot Apps` button in the guild sidebar, `Music` shortcut in voice channels, and a live `MusicMiniDock` above the user bar) with 5 tabs (`Music Player`, `Artists`, `Playlists`, `DJ & Roles`, `Bots & Apps`) and personal bot account management wired to `/api/bots`.
+- **100% Pure-Rust Native Media Resolver** (`crates/server/src/media_resolver.rs`): Zero external binaries (`yt-dlp`, Python, `ffmpeg` removed from `deploy/Dockerfile`). Supports YouTube & YouTube Music via InnerTube (`WEB`, `WEB_REMIX`, `ANDROID_VR`, `ANDROID`, `IOS`, `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, playlist `playlistVideoRenderer` + `lockupViewModel`, chunked HTTP Range downloads), SoundCloud API v2 (auto `client_id` discovery, progressive MP3 & unencrypted HLS `.m3u8` segment concatenation), Spotify track/album/playlist auto-conversion (optional official API + key-free embed/oEmbed fallback), SSRF-safe direct audio URLs, optional `TISCORD_YOUTUBE_COOKIE`, and optional `TISCORD_INVIDIOUS_INSTANCES` / `TISCORD_PIPED_INSTANCES` fallbacks.
+- **Artist Radio & Multi-Artist Shuffle**: Verify official artist profiles (`YT Music` / `SoundCloud`) before queuing their top songs, or select up to 10 artists for round-robin shuffled mixes (`GET /api/guilds/{id}/music/artists`, `POST /api/guilds/{id}/music/artist-radio`).
+- **DJ Role & Collaborative Queue**: Added `PERM_MANAGE_MUSIC` (`1 << 27`), per-guild `dj_role_id`, JMusicBot-style `FairQueue` interleaving (`linear`/`fair`), `Vote Skip`, requester track ownership, persistent SQLite queue, `Auto-Playlist` fallback, LRU disk cache, and Muse-style speaking auto-ducking.
+- **Windows Native Self-Excluding Screen-Share Audio**: Added WASAPI Process Loopback capture (`PROCESS_LOOPBACK_MODE_EXCLUDE_TARGET_PROCESS_TREE`) for native DXGI/GDI screen sharing on Windows 10 2004+ / Windows 11 so Tiscord's own audio is excluded automatically, matching macOS ScreenCaptureKit.
+
+### Changed & Fixed
+- Unified smart search automatically searches YouTube Music first and falls back to SoundCloud without requiring a manual source toggle.
+- Skipped and finished tracks are automatically removed from the queue (respecting `Repeat 1` replay and `Repeat All` queue rotation).
+- Seamless YouTube → SoundCloud fallback across all YouTube, YT Music, Spotify, and Artist Radio tracks, rejecting unwanted variants (`remix`, `cover`, `slowed`, `reverb`, `live`, etc.) unless requested, and updating real matched title, artist, duration, thumbnail, and source badge in the database.
+- Proactive sequential lookahead worker pre-resolves and caches up to 6 upcoming tracks ahead of playback.
+- Failed tracks stop the playback clock, hide the `Play` button, and expose `Retry`, `Search Alternative`, and `Delete` actions; unknown durations read real duration from `<audio>` metadata so seeking works reliably.
+- Artwork uses `<TrackArt />` with `referrerPolicy="no-referrer"` and clean icon fallbacks to prevent broken Google/YouTube CDN thumbnails.
+- Browser/WebView2 screen-share audio now requests `restrictOwnAudio: true`, `suppressLocalAudioPlayback: true`, and `selfBrowserSurface: "exclude"` (with safe fallback on older browsers/WebViews) to prevent Tiscord audio echo, and defaults `suppressLocalAudioPlayback` to `true`.
+- Settings modals (user, server, and channel) now scroll the sidebar navigation and content pane independently on desktop and mobile.
+
 ## [0.4.6] - 2026-12-18
 
 ### Added
