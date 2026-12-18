@@ -10,6 +10,7 @@ import {
   useState,
 } from "react";
 import { AnchoredPopup } from "./AnchoredPopup";
+import { getFocusableElements, handleTrapKeyDown } from "../lib/a11y";
 import { createPortal } from "react-dom";
 
 export function Spinner({ size = 16 }: { size?: number }) {
@@ -426,17 +427,31 @@ export function Modal({
   children: ReactNode;
 }) {
   const backdrop = useRef<HTMLDivElement>(null);
+  const previousFocus = useRef<HTMLElement | null>(null);
   useEffect(() => {
-    if (!open || !dismissible) return;
+    if (!open) return;
+    previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = backdrop.current;
+    if (container) {
+      const first = getFocusableElements(container)[0];
+      if (first && !container.contains(document.activeElement)) {
+        first.focus();
+      }
+    }
     const onKey = (e: KeyboardEvent) => {
-      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (e.defaultPrevented || !backdrop.current) return;
       const dialogs = document.querySelectorAll(".ui-backdrop, .lightbox, .mini-profile");
       if (dialogs[dialogs.length - 1] !== backdrop.current) return;
-      e.preventDefault();
-      onClose();
+      handleTrapKeyDown(e, backdrop.current, dismissible ? onClose : undefined);
     };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      const prev = previousFocus.current;
+      if (prev && document.contains(prev)) {
+        prev.focus();
+      }
+    };
   }, [dismissible, onClose, open]);
 
   if (!open) return null;

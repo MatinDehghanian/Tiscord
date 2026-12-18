@@ -1,0 +1,22 @@
+id: dev.tiscord.app
+runtime: org.gnome.Platform
+runtime-version: "46"
+sdk: org.gnome.Sdk
+command: tiscord-desktop
+finish-args:
+  - --share=ipc
+  - --share=network
+  - --socket=fallback-x11
+  - --socket=wayland
+  - --socket=pulseaudio
+  - --device=dri
+  - --talk-name=org.freedesktop.Notifications
+  - --talk-name=org.freedesktop.portal.Desktop
+modules:
+  - name: tiscord
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 tiscord-desktop /app/bin/tiscord-desktop
+    sources:
+      - type: file
+        path: tiscord-desktop

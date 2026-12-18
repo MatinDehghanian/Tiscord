@@ -19,7 +19,7 @@ import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { wsUrl } from "./session";
 import { screenTicket } from "./rustdesk";
-import { Streams, type StreamShareOptions } from "./streams";
+import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
 import { notifyDesktop, playVoiceJoinSound, playVoiceLeaveSound, startRingtone, stopRingtone } from "./sound";
 import { voice } from "./voice";
 
@@ -423,7 +423,8 @@ class CallEngine {
       if (this.streams === streams) this.set({ notice });
     };
     await streams.toggleShare(opts, report).catch((e) => {
-      report(e instanceof Error ? e.message : "Screen share cancelled");
+      const info = classifyScreenShareError(e);
+      report(info.message);
     });
     this.refresh();
   }

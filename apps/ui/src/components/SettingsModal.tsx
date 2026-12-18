@@ -1,5 +1,5 @@
 import { Bell, Bot, Camera, Copy, Download, ExternalLink, Gamepad2, Heart, HelpCircle, Image as ImageIcon, Keyboard, KeyRound, Laptop, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Star, Trash2, User as UserIcon, Volume2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
 import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
@@ -538,7 +538,7 @@ export function SettingsModal({
             </div>
           )}
 
-          {open && tab === "password" && <PasswordSettings key={user.id} />}
+          {open && tab === "password" && <PasswordSettings key={user.id} onLogout={onLogout} />}
           {isDesktop && tab === "server" && <div className="set-section">
             <SettingRow title="Connected server" hint="Changing servers signs you out and opens the server address screen.">
               <strong style={{overflowWrap: "anywhere"}}>{getServer()}</strong>
@@ -1011,6 +1011,38 @@ export function SettingsModal({
                   <li>Installation owners and delegated admins can manage the instance, Primary Hub, voice routing, and hosts at <code>/admin/</code>.</li>
                 </ul>
               </SettingRow>
+
+              <SettingRow
+                title="Local diagnostics report"
+                hint="Exports redacted desktop logs and runtime metadata for troubleshooting. Tokens, keys, and message text are stripped automatically."
+              >
+                <Button
+                  variant="secondary"
+                  icon={<Download size={15} />}
+                  onClick={async () => {
+                    try {
+                      const bridge = tauri();
+                      const content = bridge
+                        ? await bridge.core.invoke<string>("diagnostics_export")
+                        : `Tiscord Web Diagnostics\nTimestamp: ${new Date().toISOString()}\nUserAgent: ${navigator.userAgent}\nPlatform: ${navigator.platform}\n`;
+                      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = "tiscord-diagnostics.txt";
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+                      toast("Diagnostics report exported (redacted)");
+                    } catch (e) {
+                      toast((e as Error).message || "Failed to export diagnostics", "error");
+                    }
+                  }}
+                >
+                  Export diagnostics report
+                </Button>
+              </SettingRow>
+
+              <SystemPermissionsPanel />
             </div>
           )}
         </div>
@@ -1160,13 +1192,136 @@ function StartupSettings() {
   </div>;
 }
 
-function PasswordSettings() {
+interface ActiveSession {
+  id: string;
+  user_agent: string | null;
+  created_at: number;
+  last_seen_at: number;
+  is_current: boolean;
+}
+
+function SystemPermissionsPanel() {
+  const [mic, setMic] = useState<string>("unknown");
+  const [cam, setCam] = useState<string>("unknown");
+
+  useEffect(() => {
+    const perms = navigator.permissions;
+    if (!perms?.query) return;
+    const cleanups: (() => void)[] = [];
+    const watch = async (name: "microphone" | "camera", set: (v: string) => void) => {
+      try {
+        const status = await perms.query({ name: name as PermissionName });
+        set(status.state);
+        const onChange = () => set(status.state);
+        status.addEventListener("change", onChange);
+        cleanups.push(() => status.removeEventListener("change", onChange));
+      } catch {
+        set("prompt");
+      }
+    };
+    void watch("microphone", setMic);
+    void watch("camera", setCam);
+    return () => { cleanups.forEach((fn) => fn()); };
+  }, []);
+
+  const openOs = (kind: "microphone" | "camera" | "screen" | "accessibility") => {
+    const bridge = tauri();
+    if (!bridge) {
+      toast("Open your browser site settings to manage permissions.");
+      return;
+    }
+    void bridge.core.invoke("open_system_permission_settings", { kind }).catch((e) => {
+      toast((e as Error).message || "Could not open system settings", "error");
+    });
+  };
+
+  const rows: { kind: "microphone" | "camera" | "screen" | "accessibility"; label: string; state: string }[] = [
+    { kind: "microphone", label: "Microphone", state: mic },
+    { kind: "camera", label: "Camera", state: cam },
+    { kind: "screen", label: "Screen Recording", state: isDesktop ? "OS managed" : "prompt on share" },
+    { kind: "accessibility", label: "Accessibility (Global PTT / Remote)", state: isDesktop ? "OS managed" : "desktop only" },
+  ];
+
+  return (
+    <SettingRow
+      title="System permissions"
+      hint="Check media and accessibility permissions. Changes made in OS settings reflect automatically."
+    >
+      <div className="pw-form" style={{ gap: "8px" }}>
+        {rows.map((r) => (
+          <div
+            key={r.kind}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              padding: "8px 10px",
+              borderRadius: "8px",
+              background: "var(--bg-2)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <div>
+              <div style={{ fontSize: "13px", fontWeight: 500 }}>{r.label}</div>
+              <small style={{ color: r.state === "denied" ? "var(--bad, #f87171)" : "var(--muted)" }}>
+                Status: {r.state}
+              </small>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => openOs(r.kind)}>
+              Open settings
+            </Button>
+          </div>
+        ))}
+      </div>
+    </SettingRow>
+  );
+}
+
+function PasswordSettings({ onLogout }: { onLogout: () => void }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [verify, setVerify] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sessions, setSessions] = useState<ActiveSession[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const list = await api<ActiveSession[]>("/auth/sessions");
+      setSessions(Array.isArray(list) ? list : []);
+    } catch {
+      setSessions([]);
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  async function revokeSession(s: ActiveSession) {
+    if (revokingId) return;
+    setRevokingId(s.id);
+    try {
+      await api(`/auth/sessions/${encodeURIComponent(s.id)}`, "DELETE");
+      if (s.is_current) {
+        onLogout();
+        return;
+      }
+      setSessions((prev) => prev.filter((item) => item.id !== s.id));
+      toast("Session revoked");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setRevokingId(null);
+    }
+  }
 
   async function save(generate: boolean) {
     if (busy) return;
@@ -1211,6 +1366,48 @@ function PasswordSettings() {
         <Input type="password" aria-label="Verify password for recovery" placeholder="Current password" value={verify} onValueChange={setVerify} autoComplete="current-password" />
         <Button type="submit" variant="secondary" disabled={busy || !verify}>Generate recovery code</Button>
       </form>}
+    </SettingRow>
+    <SettingRow title="Active sessions" hint="Signed-in devices on this server. Revoking a session immediately invalidates its token.">
+      <div className="pw-form" style={{ gap: "8px" }}>
+        {sessionsLoading && sessions.length === 0 ? (
+          <small style={{ color: "var(--muted)" }}>Loading sessions…</small>
+        ) : sessions.length === 0 ? (
+          <small style={{ color: "var(--muted)" }}>No tracked sessions found.</small>
+        ) : (
+          sessions.map((s) => (
+            <div
+              key={s.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                padding: "8px 10px",
+                borderRadius: "8px",
+                background: "var(--bg-2)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "13px", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {s.user_agent || "Unknown device"} {s.is_current ? "(This device)" : ""}
+                </div>
+                <small style={{ color: "var(--muted)" }}>
+                  ID: {s.id.slice(0, 8)} · Active {new Date(s.last_seen_at * 1000).toLocaleDateString()}
+                </small>
+              </div>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={revokingId === s.id}
+                onClick={() => void revokeSession(s)}
+              >
+                {s.is_current ? "Log out" : "Revoke"}
+              </Button>
+            </div>
+          ))
+        )}
+      </div>
     </SettingRow>
   </div>;
 }

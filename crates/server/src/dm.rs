@@ -54,12 +54,14 @@ pub async fn block_user(
         return Err(ApiError::NotFound);
     }
     let mut tx = s.db.begin().await?;
-    sqlx::query("INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)")
-        .bind(&me)
-        .bind(&target)
-        .bind(now())
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT OR IGNORE INTO blocks (blocker_id, blocked_id, created_at) VALUES (?, ?, ?)",
+    )
+    .bind(&me)
+    .bind(&target)
+    .bind(now())
+    .execute(&mut *tx)
+    .await?;
     sqlx::query(
         "DELETE FROM friendships WHERE (owner_id = ?1 AND friend_id = ?2) OR (owner_id = ?2 AND friend_id = ?1)",
     )
@@ -219,7 +221,12 @@ pub struct DmBody {
     sender_device_id: Option<String>,
 }
 
-async fn load_dm_reply(s: &AppState, a: &str, b: &str, reply_id: &str) -> ApiResult<crate::rich::ReplyRef> {
+async fn load_dm_reply(
+    s: &AppState,
+    a: &str,
+    b: &str,
+    reply_id: &str,
+) -> ApiResult<crate::rich::ReplyRef> {
     let row: Option<(String, String, String, i64)> = sqlx::query_as(
         "SELECT m.id, u.username, m.content, m.encryption_version FROM dm_messages m JOIN users u ON u.id = m.sender_id
          WHERE m.id = ?1 AND ((m.sender_id = ?2 AND m.recipient_id = ?3) OR (m.sender_id = ?3 AND m.recipient_id = ?2))",
@@ -229,12 +236,20 @@ async fn load_dm_reply(s: &AppState, a: &str, b: &str, reply_id: &str) -> ApiRes
     .bind(b)
     .fetch_optional(&s.db)
     .await?;
-    let (id, author, content, enc_ver) =
-        row.ok_or(ApiError::BadRequest("referenced message not found in this conversation"))?;
+    let (id, author, content, enc_ver) = row.ok_or(ApiError::BadRequest(
+        "referenced message not found in this conversation",
+    ))?;
     if enc_ver > 0 {
-        return Ok(crate::rich::ReplyRef { id, author, content: String::new() });
+        return Ok(crate::rich::ReplyRef {
+            id,
+            author,
+            content: String::new(),
+        });
     }
-    Ok(crate::rich::make_reply_ref(Some(id), Some(author), Some(content)).expect("id and author present"))
+    Ok(
+        crate::rich::make_reply_ref(Some(id), Some(author), Some(content))
+            .expect("id and author present"),
+    )
 }
 
 #[derive(sqlx::FromRow)]
@@ -246,7 +261,10 @@ struct ConversationRow {
     last_at: i64,
 }
 
-pub async fn list_conversations(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+pub async fn list_conversations(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+) -> ApiResult<Json<Value>> {
     let rows: Vec<ConversationRow> = sqlx::query_as(
         "SELECT u.id, u.username, u.status_text, u.avatar_updated_at, MAX(m.created_at) AS last_at
          FROM dm_messages m
@@ -321,7 +339,9 @@ pub async fn list_dm_messages(
     let lim = q.limit.unwrap_or(50).clamp(1, 100);
     let search = q.q.as_deref().map(str::trim).filter(|t| !t.is_empty());
 
-    let rows: Vec<DmMessageRow> = if let Some(nearby_id) = q.nearby.as_deref().map(str::trim).filter(|v| !v.is_empty()) {
+    let rows: Vec<DmMessageRow> = if let Some(nearby_id) =
+        q.nearby.as_deref().map(str::trim).filter(|v| !v.is_empty())
+    {
         let target: Option<(i64, i64)> = sqlx::query_as(
             "SELECT created_at, rowid FROM dm_messages
              WHERE id = ?1 AND ((sender_id = ?2 AND recipient_id = ?3) OR (sender_id = ?3 AND recipient_id = ?2))",
@@ -474,7 +494,23 @@ async fn post_dm_message_inner(
             return Err(ApiError::Forbidden("cannot message this user"));
         }
         if !are_friends(s, me, &peer).await? {
-            return Err(ApiError::Forbidden("you can only message friends"));
+            let shared_guild: bool = sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM guild_members a
+                 JOIN guild_members b ON a.guild_id = b.guild_id
+                 WHERE a.user_id = ? AND b.user_id = ?",
+            )
+            .bind(me)
+            .bind(&peer)
+            .fetch_one(&s.db)
+            .await?
+                > 0;
+            if !shared_guild
+                || !crate::p2_features::recipient_allows_non_friend_dm(&s.db, &peer).await
+            {
+                return Err(ApiError::Forbidden(
+                    "you can only message friends or mutual guild members who allow DMs",
+                ));
+            }
         }
     }
     let enc_ver = b.encryption_version.clamp(0, 1);
@@ -519,8 +555,21 @@ async fn post_dm_message_inner(
     let id = new_id();
     let created_at = now();
     let e2ee_epoch = if enc_ver > 0 { b.e2ee_epoch } else { None };
-    let sender_device_id = if enc_ver > 0 { b.sender_device_id } else { None };
-    let mut tx = crate::e2ee::message_write(s, me, &crate::e2ee::dm_group(me, &peer), enc_ver > 0, e2ee_epoch, sender_device_id.as_deref(), content).await?;
+    let sender_device_id = if enc_ver > 0 {
+        b.sender_device_id
+    } else {
+        None
+    };
+    let mut tx = crate::e2ee::message_write(
+        s,
+        me,
+        &crate::e2ee::dm_group(me, &peer),
+        enc_ver > 0,
+        e2ee_epoch,
+        sender_device_id.as_deref(),
+        content,
+    )
+    .await?;
     sqlx::query(
         "INSERT INTO dm_messages (id, sender_id, recipient_id, content, created_at, attachment_id, reply_to_id, encryption_version, e2ee_epoch, sender_device_id)
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -601,9 +650,15 @@ pub async fn edit_dm_message(
     .await?;
     let existing = row.ok_or(ApiError::NotFound)?;
     if b.encryption_version != existing.encryption_version {
-        return Err(ApiError::BadRequest("editing cannot change message encryption"));
+        return Err(ApiError::BadRequest(
+            "editing cannot change message encryption",
+        ));
     }
-    let max_len = if existing.encryption_version > 0 { 24_000 } else { 4000 };
+    let max_len = if existing.encryption_version > 0 {
+        24_000
+    } else {
+        4000
+    };
     if content.is_empty() || content.len() > max_len {
         return Err(ApiError::BadRequest("message size out of range"));
     }
@@ -611,9 +666,26 @@ pub async fn edit_dm_message(
         return Err(ApiError::Forbidden("you can only edit your own messages"));
     }
     let edited_at = now();
-    let next_epoch = if existing.encryption_version > 0 { b.e2ee_epoch.or(existing.e2ee_epoch) } else { existing.e2ee_epoch };
-    let next_dev = if existing.encryption_version > 0 { b.sender_device_id.or(existing.sender_device_id) } else { existing.sender_device_id };
-    let mut tx = crate::e2ee::message_write(&s, &me, &crate::e2ee::dm_group(&me, &peer), existing.encryption_version > 0, next_epoch, next_dev.as_deref(), content).await?;
+    let next_epoch = if existing.encryption_version > 0 {
+        b.e2ee_epoch.or(existing.e2ee_epoch)
+    } else {
+        existing.e2ee_epoch
+    };
+    let next_dev = if existing.encryption_version > 0 {
+        b.sender_device_id.or(existing.sender_device_id)
+    } else {
+        existing.sender_device_id
+    };
+    let mut tx = crate::e2ee::message_write(
+        &s,
+        &me,
+        &crate::e2ee::dm_group(&me, &peer),
+        existing.encryption_version > 0,
+        next_epoch,
+        next_dev.as_deref(),
+        content,
+    )
+    .await?;
     sqlx::query("UPDATE dm_messages SET content = ?, edited_at = ?, e2ee_epoch = ?, sender_device_id = ? WHERE id = ?")
         .bind(content)
         .bind(edited_at)
@@ -630,7 +702,8 @@ pub async fn edit_dm_message(
             .await?;
     let att_kind = "dm";
     let mut att_map =
-        crate::uploads::load_message_attachments_map(&s, att_kind, std::slice::from_ref(&msg_id)).await?;
+        crate::uploads::load_message_attachments_map(&s, att_kind, std::slice::from_ref(&msg_id))
+            .await?;
     let mut attachments = att_map.remove(&msg_id).unwrap_or_default();
     if attachments.is_empty()
         && let Some(aid) = existing.attachment_id
@@ -643,7 +716,8 @@ pub async fn edit_dm_message(
         Some(rid) => load_dm_reply(&s, &me, &peer, &rid).await.ok(),
         None => None,
     };
-    let mut rx_map = crate::rich::load_reactions(&s, true, std::slice::from_ref(&msg_id), &me).await?;
+    let mut rx_map =
+        crate::rich::load_reactions(&s, true, std::slice::from_ref(&msg_id), &me).await?;
     let reactions = rx_map.remove(&msg_id).unwrap_or_default();
     let msg = DmMessageOut {
         id: msg_id,
@@ -687,7 +761,10 @@ pub async fn delete_dm_message(
     if sender_id != me {
         return Err(ApiError::Forbidden("you can only delete your own messages"));
     }
-    sqlx::query("DELETE FROM dm_messages WHERE id = ?").bind(&msg_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM dm_messages WHERE id = ?")
+        .bind(&msg_id)
+        .execute(&s.db)
+        .await?;
     let att_kind = "dm";
     crate::uploads::cleanup_message_attachments(&s, att_kind, &msg_id, att_id.as_deref()).await;
     let payload = json!({ "id": msg_id, "sender_id": sender_id, "recipient_id": recipient_id });

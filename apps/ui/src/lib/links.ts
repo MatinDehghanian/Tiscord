@@ -152,3 +152,71 @@ export function hostnameOf(url: string): string {
     return url;
   }
 }
+
+export const DEEP_LINK_EVENT = "tiscord:deep-link";
+
+/** Validates `tiscord://join?code=...` deep links; rejects empty or malformed invite codes. */
+export function parseDeepLinkInvite(raw: string): { raw: string; code: string } | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 2048 || !/^tiscord:\/\//i.test(trimmed)) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "tiscord:") return null;
+  const action = (parsed.hostname || parsed.pathname.replace(/^\/+/, "")).toLowerCase();
+  if (action !== "join") return null;
+  const code = (parsed.searchParams.get("code") ?? "").trim();
+  if (!code || code.length > 128 || /\s/.test(code)) return null;
+  return { raw: parsed.toString(), code };
+}
+
+/** Validates an external URL for opening in the system browser (HTTP/HTTPS only). */
+export function validateExternalUrl(raw: string): string | null {
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed.length > 4096) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  if (!parsed.hostname) return null;
+  return parsed.toString();
+}
+
+/**
+ * Single validated path for opening links from Help, Chat, and Markdown.
+ * - `tiscord://join?code=...` routes to the internal D02 invite preview handler.
+ * - `http://` and `https://` open via the OS default browser on desktop or a safe new tab on web.
+ * - All other schemes (`file:`, `javascript:`, `data:`, etc.) are rejected.
+ */
+export function openValidatedLink(raw: string, onInternalInvite?: (inviteUrl: string) => void): boolean {
+  const deep = parseDeepLinkInvite(raw);
+  if (deep) {
+    if (onInternalInvite) {
+      onInternalInvite(deep.raw);
+    } else if (typeof window !== "undefined") {
+      window.dispatchEvent(new CustomEvent(DEEP_LINK_EVENT, { detail: deep.raw }));
+    }
+    return true;
+  }
+  const safe = validateExternalUrl(raw);
+  if (!safe) return false;
+  if (typeof window !== "undefined") {
+    const tauriGlobal = (window as unknown as {
+      __TAURI__?: { core: { invoke: <T = unknown>(cmd: string, args?: Record<string, unknown>) => Promise<T> } };
+    }).__TAURI__;
+    if (tauriGlobal?.core?.invoke) {
+      void tauriGlobal.core.invoke("open_external_url", { url: safe }).catch(() => {
+        window.open(safe, "_blank", "noopener,noreferrer");
+      });
+      return true;
+    }
+    window.open(safe, "_blank", "noopener,noreferrer");
+  }
+  return true;
+}

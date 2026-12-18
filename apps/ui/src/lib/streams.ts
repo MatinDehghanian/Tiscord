@@ -1,4 +1,5 @@
-import { Room, RoomEvent, Track, type Participant, type RemoteParticipant } from "livekit-client";
+import { Room, RoomEvent, Track, type LocalParticipant, type Participant, type RemoteParticipant } from "livekit-client";
+import { tauri } from "./session";
 import { notifyDesktop, playStreamSound } from "./sound";
 import { NativeScreen } from "./nativeScreen";
 import {
@@ -6,18 +7,117 @@ import {
   type Codec, type ScreenRoute,
 } from "./rustdesk";
 
+export type CaptureSurface = "monitor" | "window" | "browser";
+
 export interface StreamShareOptions {
   resolution: "720p" | "1080p" | "source";
   fps: 5 | 15 | 30 | 60;
   audio: boolean;
   display?: string;
+  /** V05: Request window-only vs full monitor capture when supported by the picker/portal. */
+  displaySurface?: CaptureSurface;
+  /** V05: Request application-scoped audio without capturing local playback echo. */
+  suppressLocalAudioPlayback?: boolean;
 }
 
-export async function captureBrowser({ resolution, fps, audio }: StreamShareOptions) {
+export interface ScreenCaptureCapabilities {
+  platform: string;
+  session_type: "wayland" | "x11" | "quartz" | "win32" | "web";
+  portal_available: boolean;
+  pipewire_available: boolean;
+  window_capture_supported: boolean;
+  app_audio_capture_supported: boolean;
+  limitations: string[];
+}
+
+export async function getScreenCaptureCapabilities(): Promise<ScreenCaptureCapabilities> {
+  const bridge = tauri();
+  if (bridge) {
+    try {
+      return await bridge.core.invoke<ScreenCaptureCapabilities>("screen_capture_capabilities");
+    } catch {
+      /* fall through to web defaults */
+    }
+  }
+  return {
+    platform: "web",
+    session_type: "web",
+    portal_available: false,
+    pipewire_available: false,
+    window_capture_supported: true,
+    app_audio_capture_supported: false,
+    limitations: [
+      "Browser getDisplayMedia controls surface and audio options; per-application audio depends on the host browser and OS.",
+    ],
+  };
+}
+
+export function buildScreenCaptureOptions(
+  { resolution, fps, audio, displaySurface, suppressLocalAudioPlayback }: StreamShareOptions = {
+    resolution: "1080p",
+    fps: 30,
+    audio: true,
+  },
+) {
+  const [width, height] = resolution === "720p" ? [1280, 720] : resolution === "1080p" ? [1920, 1080] : [2560, 1440];
+  return {
+    audio,
+    resolution: { width, height, frameRate: fps },
+    ...(displaySurface ? { surfaceSwitching: "include" as const, preferCurrentTab: displaySurface === "browser" } : {}),
+    ...(audio && suppressLocalAudioPlayback ? { suppressLocalAudioPlayback: true } : {}),
+  };
+}
+
+export function classifyScreenShareError(err: unknown): { cancelled: boolean; message: string } {
+  const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+  const msg = err instanceof Error ? err.message : String(err ?? "");
+  if (
+    name === "NotAllowedError" ||
+    name === "AbortError" ||
+    /cancel|dismiss|denied by user|portal.*cancel/i.test(msg)
+  ) {
+    return { cancelled: true, message: "Screen share selection cancelled." };
+  }
+  return { cancelled: false, message: msg || "Failed to start screen share." };
+}
+
+/**
+ * V03/V05: Stop all local screen-share video/audio tracks explicitly so Wayland xdg-desktop-portal
+ * PipeWire streams, X11 capture handles, and macOS ScreenCaptureKit sessions release immediately.
+ */
+export async function stopScreenShare(participant: LocalParticipant) {
+  const pubs = [
+    participant.getTrackPublication(Track.Source.ScreenShare),
+    participant.getTrackPublication(Track.Source.ScreenShareAudio),
+  ];
+  try {
+    await participant.setScreenShareEnabled(false);
+  } finally {
+    for (const pub of pubs) {
+      try {
+        pub?.track?.mediaStreamTrack?.stop();
+      } catch {
+        /* ignore already stopped tracks */
+      }
+    }
+  }
+}
+
+export async function captureBrowser(opts: StreamShareOptions) {
+  const { resolution, fps, audio, displaySurface, suppressLocalAudioPlayback } = opts;
   const size = resolution === "720p" ? [1280, 720] : resolution === "1080p" ? [1920, 1080] : [2560, 1440];
-  const stream = await navigator.mediaDevices.getDisplayMedia({
-    video: { width: { max: size[0] }, height: { max: size[1] }, frameRate: { max: fps } }, audio,
-  });
+  const videoConstraints: MediaTrackConstraints & { displaySurface?: CaptureSurface } = {
+    width: { max: size[0] },
+    height: { max: size[1] },
+    frameRate: { max: fps },
+    ...(displaySurface ? { displaySurface } : {}),
+  };
+  const displayOpts: DisplayMediaStreamOptions & { suppressLocalAudioPlayback?: boolean } = {
+    video: videoConstraints,
+    audio,
+    ...(audio && suppressLocalAudioPlayback ? { suppressLocalAudioPlayback: true } : {}),
+  };
+  const stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
   const stop = () => stream.getTracks().forEach(track => track.stop());
   const [video] = stream.getVideoTracks();
   if (!video) { stop(); throw Error("No display selected."); }

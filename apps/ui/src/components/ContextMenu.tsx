@@ -129,7 +129,7 @@ function buildDefaultMenu(target: EventTarget | null): CtxItem[] {
       {
         label: "Open Link",
         icon: <ExternalLink size={14} strokeWidth={1.8} />,
-        onSelect: () => window.open(anchor.href, "_blank", "noopener,noreferrer"),
+        onSelect: () => { void import("../lib/links").then((m) => m.openValidatedLink(anchor.href)); },
       },
       {
         label: "Copy Link Address",
@@ -187,10 +187,24 @@ export function ContextMenuHost() {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
-  // Intercept every native context menu globally so right-click is always custom.
+  // Intercept native context menu globally except inside editable inputs/textareas so native spellcheck is preserved.
   useEffect(() => {
     const onCtx = (e: MouseEvent) => {
       if (e.defaultPrevented) return;
+      const el = e.target instanceof HTMLElement ? e.target : null;
+      const editable = el?.closest("input, textarea, [contenteditable='true']") as
+        | HTMLInputElement
+        | HTMLTextAreaElement
+        | HTMLElement
+        | null;
+      if (
+        editable &&
+        !("readOnly" in editable && editable.readOnly) &&
+        !("disabled" in editable && editable.disabled)
+      ) {
+        closeContextMenu();
+        return;
+      }
       const items = buildDefaultMenu(e.target);
       openContextMenu(e, items);
     };

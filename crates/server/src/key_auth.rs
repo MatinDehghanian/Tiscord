@@ -15,7 +15,7 @@ use tiscord_crypto::{
 
 use crate::{
     AppState,
-    auth::{AuthUser, ClientIp, hash_password, issue_token},
+    auth::{AuthUser, ClientIp, create_session, hash_password, issue_token_with_session},
     error::{ApiError, ApiResult},
     new_id, now,
 };
@@ -35,7 +35,12 @@ pub struct ChallengeStore {
 }
 
 impl ChallengeStore {
-    fn issue(&self, identity_pubkey: String, node_id: String, host: String) -> ApiResult<(String, i64)> {
+    fn issue(
+        &self,
+        identity_pubkey: String,
+        node_id: String,
+        host: String,
+    ) -> ApiResult<(String, i64)> {
         let nonce_bytes = random_bytes::<24>().map_err(|e| ApiError::Internal(e.to_string()))?;
         let nonce = b64u_encode(&nonce_bytes);
         let expires_at = now() + 120;
@@ -45,11 +50,18 @@ impl ChallengeStore {
             map.retain(|_, v| v.expires_at > cur);
         }
         if map.len() >= MAX_PENDING_CHALLENGES {
-            return Err(ApiError::TooManyRequests("too many pending authentication challenges, try again shortly"));
+            return Err(ApiError::TooManyRequests(
+                "too many pending authentication challenges, try again shortly",
+            ));
         }
         map.insert(
             nonce.clone(),
-            PendingChallenge { identity_pubkey, node_id, host, expires_at },
+            PendingChallenge {
+                identity_pubkey,
+                node_id,
+                host,
+                expires_at,
+            },
         );
         Ok((nonce, expires_at))
     }
@@ -61,9 +73,12 @@ impl ChallengeStore {
 }
 
 fn validate_ed25519_pubkey(b64: &str) -> ApiResult<(String, String)> {
-    let raw = b64u_decode(b64).map_err(|_| ApiError::BadRequest("invalid identity_pubkey encoding"))?;
+    let raw =
+        b64u_decode(b64).map_err(|_| ApiError::BadRequest("invalid identity_pubkey encoding"))?;
     if raw.len() != 32 {
-        return Err(ApiError::BadRequest("identity_pubkey must be a 32-byte Ed25519 key"));
+        return Err(ApiError::BadRequest(
+            "identity_pubkey must be a 32-byte Ed25519 key",
+        ));
     }
     let norm = b64u_encode(&raw);
     let fp = identity_fingerprint(&raw);
@@ -111,9 +126,13 @@ pub async fn issue_challenge(
     let node = crate::node_info::load_node_info(&s).await?;
     let host = b.host.trim().to_ascii_lowercase();
     if !s.config.key_origins.contains(&host) {
-        return Err(ApiError::Forbidden("unconfigured key origin; set TISCORD_PUBLIC_URL"));
+        return Err(ApiError::Forbidden(
+            "unconfigured key origin; set TISCORD_PUBLIC_URL",
+        ));
     }
-    let (nonce, expires_at) = s.challenges.issue(norm_pk, node.node_id.clone(), host.clone())?;
+    let (nonce, expires_at) = s
+        .challenges
+        .issue(norm_pk, node.node_id.clone(), host.clone())?;
     Ok(Json(ChallengeOut {
         nonce,
         node_id: node.node_id,
@@ -182,7 +201,8 @@ pub async fn verify_key_auth(
         let base = sanitize_preferred_username(b.preferred_username.as_deref(), &fp);
         let uid = new_id();
         // Random unguessable password hash so key-only accounts cannot be password-guessed.
-        let rand_pw = b64u_encode(&random_bytes::<32>().map_err(|e| ApiError::Internal(e.to_string()))?);
+        let rand_pw =
+            b64u_encode(&random_bytes::<32>().map_err(|e| ApiError::Internal(e.to_string()))?);
         let pw_hash = hash_password(rand_pw).await?;
 
         // Pick base username, or append short fingerprint suffix if already taken on this node.
@@ -197,19 +217,21 @@ pub async fn verify_key_auth(
         }
 
         let mut tx = s.db.begin().await?;
-        sqlx::query("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)")
-            .bind(&uid)
-            .bind(&chosen_name)
-            .bind(&pw_hash)
-            .bind(now())
-            .execute(&mut *tx)
-            .await
-            .map_err(|e| match e {
-                sqlx::Error::Database(de) if de.is_unique_violation() => {
-                    ApiError::Conflict("username or identity key already registered")
-                }
-                other => other.into(),
-            })?;
+        sqlx::query(
+            "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+        )
+        .bind(&uid)
+        .bind(&chosen_name)
+        .bind(&pw_hash)
+        .bind(now())
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| match e {
+            sqlx::Error::Database(de) if de.is_unique_violation() => {
+                ApiError::Conflict("username or identity key already registered")
+            }
+            other => other.into(),
+        })?;
         sqlx::query(
             "INSERT INTO user_identities (user_id, identity_pubkey, fingerprint, created_at)
              VALUES (?, ?, ?, ?)",
@@ -234,7 +256,9 @@ pub async fn verify_key_auth(
     .fetch_one(&s.db)
     .await?;
 
-    let token = issue_token(&s.config.jwt_secret, &r.id, r.session_version)?;
+    let sid = create_session(&s.db, &r.id, None).await?;
+    let token =
+        issue_token_with_session(&s.config.jwt_secret, &r.id, r.session_version, Some(&sid))?;
     Ok(Json(json!({
         "token": token,
         "created": created,
@@ -267,7 +291,12 @@ pub async fn link_identity(
     if ch.expires_at < now() || ch.identity_pubkey != norm_pk {
         return Err(ApiError::BadRequest("challenge mismatch"));
     }
-    let msg = auth_challenge_message(&ch.node_id, &format!("{}\nlink:{me}", ch.host), b.nonce.trim(), ch.expires_at);
+    let msg = auth_challenge_message(
+        &ch.node_id,
+        &format!("{}\nlink:{me}", ch.host),
+        b.nonce.trim(),
+        ch.expires_at,
+    );
     ed25519_verify(&norm_pk, msg.as_bytes(), b.signature.trim())
         .map_err(|_| ApiError::Forbidden("invalid identity signature"))?;
 
@@ -278,9 +307,13 @@ pub async fn link_identity(
             .await?;
     if let Some((existing_pk,)) = cur {
         if existing_pk == norm_pk {
-            return Ok(Json(json!({ "linked": true, "identity_pubkey": norm_pk, "fingerprint": fp })));
+            return Ok(Json(
+                json!({ "linked": true, "identity_pubkey": norm_pk, "fingerprint": fp }),
+            ));
         }
-        return Err(ApiError::Conflict("account already has a different cryptographic identity linked"));
+        return Err(ApiError::Conflict(
+            "account already has a different cryptographic identity linked",
+        ));
     }
 
     let res = sqlx::query(
@@ -293,10 +326,12 @@ pub async fn link_identity(
     .execute(&s.db)
     .await;
     match res {
-        Ok(_) => Ok(Json(json!({ "linked": true, "identity_pubkey": norm_pk, "fingerprint": fp }))),
-        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => {
-            Err(ApiError::Conflict("this cryptographic identity is already linked to another user"))
-        }
+        Ok(_) => Ok(Json(
+            json!({ "linked": true, "identity_pubkey": norm_pk, "fingerprint": fp }),
+        )),
+        Err(sqlx::Error::Database(e)) if e.is_unique_violation() => Err(ApiError::Conflict(
+            "this cryptographic identity is already linked to another user",
+        )),
         Err(e) => Err(e.into()),
     }
 }
@@ -335,7 +370,10 @@ pub async fn put_key_vault(
     AuthUser(me): AuthUser,
     Json(b): Json<KeyVaultBody>,
 ) -> ApiResult<Json<Value>> {
-    if b.kdf_params.len() > 2048 || b.encrypted_vault.is_empty() || b.encrypted_vault.len() > 256 * 1024 {
+    if b.kdf_params.len() > 2048
+        || b.encrypted_vault.is_empty()
+        || b.encrypted_vault.len() > 256 * 1024
+    {
         return Err(ApiError::BadRequest("invalid key vault payload size"));
     }
     let ts = now();

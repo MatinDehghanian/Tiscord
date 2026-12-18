@@ -1,0 +1,17 @@
+PackageIdentifier: Tiscord.Tiscord
+PackageVersion: 0.4.0
+PackageName: Tiscord
+Publisher: Tiscord Contributors
+License: AGPL-3.0-or-later
+ShortDescription: Self-hosted, post-quantum end-to-end encrypted voice and chat.
+Installers:
+  - Architecture: x64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64-setup.exe
+    InstallerSha256: REPLACE_FROM_SHA256SUMS
+  - Architecture: arm64
+    InstallerType: nullsoft
+    InstallerUrl: https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_arm64-setup.exe
+    InstallerSha256: REPLACE_FROM_SHA256SUMS
+ManifestType: singleton
+ManifestVersion: 1.6.0

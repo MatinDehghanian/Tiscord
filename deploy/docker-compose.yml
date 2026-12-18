@@ -42,6 +42,7 @@ services:
       TISCORD_JWT_SECRET: ${TISCORD_JWT_SECRET:?set a long random secret}
       TISCORD_TOTP_KEY: ${TISCORD_TOTP_KEY:-}
       TISCORD_TRUSTED_PROXIES: ${TISCORD_TRUSTED_PROXIES:-}
+      TISCORD_CORS_ORIGINS: ${TISCORD_CORS_ORIGINS:-}
       # URL browsers/clients use to reach LiveKit (use wss:// behind TLS)
       LIVEKIT_URL: ${LIVEKIT_URL:-ws://localhost:7880}
       LIVEKIT_HTTP_URL: ${LIVEKIT_HTTP_URL:-http://127.0.0.1:7880}
@@ -70,6 +71,12 @@ services:
         condition: service_started
       web:
         condition: service_completed_successfully
+    healthcheck:
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/${TISCORD_PORT:-8080} && printf 'GET /readyz HTTP/1.1\\r\\nHost: localhost\\r\\nConnection: close\\r\\n\\r\\n' >&3 && head -n 1 <&3 | grep -q ' 200 '"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
     restart: unless-stopped
 
   caddy:

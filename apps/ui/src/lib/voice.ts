@@ -20,7 +20,7 @@ import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { screenTicket } from "./rustdesk";
-import { Streams, type StreamShareOptions } from "./streams";
+import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
 export type { StreamShareOptions } from "./streams";
 import { tauri, wsUrl } from "./session";
 import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
@@ -1038,7 +1038,8 @@ class VoiceEngine {
     try {
       await streams.toggleShare(opts, report);
     } catch (e) {
-      report(e instanceof Error ? e.message : "Screen share failed");
+      const info = classifyScreenShareError(e);
+      if (!info.cancelled) report(info.message);
     }
     this.refresh();
   }
