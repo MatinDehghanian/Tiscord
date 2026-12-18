@@ -13,6 +13,7 @@ use std::{
     collections::HashMap,
     sync::{
         Mutex,
+        atomic::{AtomicBool, Ordering},
         mpsc::{Sender, channel},
     },
 };
@@ -259,7 +260,11 @@ struct HotkeyCapabilities {
 
 #[tauri::command]
 fn hotkey_capabilities() -> HotkeyCapabilities {
-    let wayland = cfg!(target_os = "linux") && std::env::var_os("WAYLAND_DISPLAY").is_some();
+    let wayland = cfg!(target_os = "linux")
+        && (std::env::var_os("WAYLAND_DISPLAY").is_some()
+            || std::env::var("XDG_SESSION_TYPE")
+                .map(|v| v.eq_ignore_ascii_case("wayland"))
+                .unwrap_or(false));
     HotkeyCapabilities {
         platform: std::env::consts::OS,
         wayland,
@@ -336,19 +341,28 @@ fn screen_capture_capabilities() -> ScreenCaptureCapabilities {
     }
     #[cfg(target_os = "windows")]
     {
-        let wasapi_ok = screen::dxgi::probe_wasapi_loopback().is_ok();
+        let wasapi_probe_ok = screen::dxgi::probe_wasapi_loopback().is_ok();
+        let mut limitations = vec![
+            "Native display capture prefers DXGI Desktop Duplication with automatic GDI fallback on UAC/RDP/mode switches.",
+            "Window-only capture uses Chromium/WebView2 getDisplayMedia (Windows.Graphics.Capture) when selecting an individual window.",
+        ];
+        if wasapi_probe_ok {
+            limitations.push(
+                "WASAPI loopback endpoint is available on this device, but native Rust display audio streaming is not yet wired; use browser/WebView2 tab or window audio where available.",
+            );
+        } else {
+            limitations.push(
+                "No default WASAPI loopback render endpoint detected; native display audio capture is unavailable.",
+            );
+        }
         ScreenCaptureCapabilities {
             platform: "windows",
             session_type: "win32",
             portal_available: false,
             pipewire_available: false,
             window_capture_supported: true,
-            app_audio_capture_supported: wasapi_ok,
-            limitations: vec![
-                "Native display capture prefers DXGI Desktop Duplication with automatic GDI fallback on UAC/RDP/mode switches.",
-                "Per-application audio isolation requires Windows 10 2004+ WASAPI Process Loopback; system audio uses WASAPI shared loopback.",
-                "Window-only capture uses Chromium/WebView2 getDisplayMedia (Windows.Graphics.Capture) when selecting an individual window.",
-            ],
+            app_audio_capture_supported: false,
+            limitations,
         }
     }
 }
@@ -414,6 +428,47 @@ pub(crate) fn parse_global_shortcut(binding: &str) -> Option<Shortcut> {
                     "F12" => Code::F12,
                     "Space" => Code::Space,
                     "Backquote" => Code::Backquote,
+                    "Minus" => Code::Minus,
+                    "Equal" => Code::Equal,
+                    "BracketLeft" => Code::BracketLeft,
+                    "BracketRight" => Code::BracketRight,
+                    "Backslash" => Code::Backslash,
+                    "Semicolon" => Code::Semicolon,
+                    "Quote" => Code::Quote,
+                    "Comma" => Code::Comma,
+                    "Period" => Code::Period,
+                    "Slash" => Code::Slash,
+                    "Enter" => Code::Enter,
+                    "Tab" => Code::Tab,
+                    "Backspace" => Code::Backspace,
+                    "Escape" => Code::Escape,
+                    "CapsLock" => Code::CapsLock,
+                    "Insert" => Code::Insert,
+                    "Delete" => Code::Delete,
+                    "Home" => Code::Home,
+                    "End" => Code::End,
+                    "PageUp" => Code::PageUp,
+                    "PageDown" => Code::PageDown,
+                    "ArrowUp" => Code::ArrowUp,
+                    "ArrowDown" => Code::ArrowDown,
+                    "ArrowLeft" => Code::ArrowLeft,
+                    "ArrowRight" => Code::ArrowRight,
+                    "Numpad0" => Code::Numpad0,
+                    "Numpad1" => Code::Numpad1,
+                    "Numpad2" => Code::Numpad2,
+                    "Numpad3" => Code::Numpad3,
+                    "Numpad4" => Code::Numpad4,
+                    "Numpad5" => Code::Numpad5,
+                    "Numpad6" => Code::Numpad6,
+                    "Numpad7" => Code::Numpad7,
+                    "Numpad8" => Code::Numpad8,
+                    "Numpad9" => Code::Numpad9,
+                    "NumpadAdd" => Code::NumpadAdd,
+                    "NumpadSubtract" => Code::NumpadSubtract,
+                    "NumpadMultiply" => Code::NumpadMultiply,
+                    "NumpadDivide" => Code::NumpadDivide,
+                    "NumpadDecimal" => Code::NumpadDecimal,
+                    "NumpadEnter" => Code::NumpadEnter,
                     _ => return None,
                 };
                 key_code = Some(c);
@@ -465,50 +520,112 @@ fn global_hotkeys_sync(
     Ok(failed)
 }
 
+/// Opens an already-validated URI (`http://`, `https://`, `ms-settings:`, or `x-apple.systempreferences:`)
+/// directly via the OS shell API without invoking `cmd.exe` or any command interpreter.
+fn open_uri_os(target: &str) -> Result<(), String> {
+    if target.contains('\0') || target.chars().any(|c| c.is_control()) {
+        return Err("invalid URI characters".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::ptr::{null, null_mut};
+        use windows_sys::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+        let op: Vec<u16> = "open".encode_utf16().chain(Some(0)).collect();
+        let uri: Vec<u16> = target.encode_utf16().chain(Some(0)).collect();
+        // SAFETY: Both strings are valid null-terminated UTF-16 buffers.
+        let rc = unsafe {
+            ShellExecuteW(
+                null_mut(),
+                op.as_ptr(),
+                uri.as_ptr(),
+                null(),
+                null(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (rc as isize) <= 32 {
+            return Err(format!("ShellExecuteW failed with code {}", rc as isize));
+        }
+        Ok(())
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut child = std::process::Command::new("open")
+            .arg("--")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("failed to launch system handler: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        let mut child = std::process::Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|e| format!("failed to launch system handler: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
+}
+
 #[tauri::command]
 fn open_system_permission_settings(kind: String) -> Result<(), String> {
+    if !matches!(
+        kind.as_str(),
+        "microphone" | "camera" | "screen" | "accessibility"
+    ) {
+        return Err("unknown permission kind".to_string());
+    }
     #[cfg(target_os = "windows")]
-    let target = match kind.as_str() {
-        "microphone" => "ms-settings:privacy-microphone",
-        "camera" => "ms-settings:privacy-webcam",
-        "screen" => "ms-settings:privacy-graphicsCaptureProgrammatic",
-        "accessibility" => "ms-settings:easeofaccess",
-        _ => return Err("unknown permission kind".to_string()),
-    };
+    {
+        let target = match kind.as_str() {
+            "microphone" => "ms-settings:privacy-microphone",
+            "camera" => "ms-settings:privacy-webcam",
+            "screen" => "ms-settings:privacy-graphicsCaptureProgrammatic",
+            "accessibility" => "ms-settings:easeofaccess",
+            _ => unreachable!(),
+        };
+        open_uri_os(target).map_err(|e| format!("failed to open system settings: {e}"))
+    }
     #[cfg(target_os = "macos")]
-    let target = match kind.as_str() {
-        "microphone" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
-        }
-        "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
-        "screen" => "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture",
-        "accessibility" => {
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
-        }
-        _ => return Err("unknown permission kind".to_string()),
-    };
+    {
+        let target = match kind.as_str() {
+            "microphone" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone"
+            }
+            "camera" => "x-apple.systempreferences:com.apple.preference.security?Privacy_Camera",
+            "screen" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture"
+            }
+            "accessibility" => {
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"
+            }
+            _ => unreachable!(),
+        };
+        open_uri_os(target).map_err(|e| format!("failed to open system settings: {e}"))
+    }
     #[cfg(all(unix, not(target_os = "macos")))]
-    let _ = &kind;
-
-    #[cfg(target_os = "windows")]
-    let res = std::process::Command::new("cmd")
-        .args(["/C", "start", "", target])
-        .status();
-    #[cfg(target_os = "macos")]
-    let res = std::process::Command::new("open").arg(target).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let res = std::process::Command::new("gnome-control-center")
-        .arg("privacy")
-        .status()
-        .or_else(|_| std::process::Command::new("systemsettings").status());
-
-    res.map_err(|e| format!("failed to open system settings: {e}"))
-        .map(|_| ())
+    {
+        let mut child = std::process::Command::new("gnome-control-center")
+            .arg("privacy")
+            .spawn()
+            .or_else(|_| std::process::Command::new("systemsettings").spawn())
+            .map_err(|e| format!("failed to open system settings: {e}"))?;
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+        Ok(())
+    }
 }
 
 #[tauri::command]
 fn window_set_zoom(app: AppHandle, factor: f64) -> Result<f64, String> {
-    let clamped = factor.clamp(0.7, 1.5);
+    let clamped = factor.clamp(0.7, 2.0);
     if let Some(w) = app.get_webview_window("main") {
         w.set_zoom(clamped).map_err(|e| e.to_string())?;
     }
@@ -693,7 +810,10 @@ fn startup_tray_only_hides_automatic_launches() {
 }
 
 #[derive(Default)]
-struct PendingDeepLink(Mutex<Option<String>>);
+struct PendingDeepLink {
+    pending: Mutex<Option<String>>,
+    frontend_ready: AtomicBool,
+}
 
 fn extract_deep_link(args: &[String]) -> Option<String> {
     args.iter().find_map(|arg| {
@@ -720,29 +840,18 @@ fn validate_external_url(raw: &str) -> Result<String, String> {
 
 #[tauri::command]
 fn take_pending_deep_link(state: State<'_, PendingDeepLink>) -> Option<String> {
-    state.0.lock().unwrap_or_else(|e| e.into_inner()).take()
+    state.frontend_ready.store(true, Ordering::Release);
+    state
+        .pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
 }
 
 #[tauri::command]
 fn open_external_url(url: String) -> Result<(), String> {
     let safe = validate_external_url(&url)?;
-    #[cfg(target_os = "windows")]
-    let status = std::process::Command::new("cmd")
-        .args(["/C", "start", "", &safe])
-        .status();
-    #[cfg(target_os = "macos")]
-    let status = std::process::Command::new("open").arg(&safe).status();
-    #[cfg(all(unix, not(target_os = "macos")))]
-    let status = std::process::Command::new("xdg-open").arg(&safe).status();
-    status
-        .map_err(|e| format!("failed to launch system browser: {e}"))
-        .and_then(|s| {
-            if s.success() {
-                Ok(())
-            } else {
-                Err(format!("system browser exited with status {s}"))
-            }
-        })
+    open_uri_os(&safe).map_err(|e| format!("failed to launch system browser: {e}"))
 }
 
 #[tauri::command]
@@ -767,14 +876,6 @@ fn window_set_badge_count(app: AppHandle, count: u64) {
     if let Some(w) = app.get_webview_window("main") {
         let _ = w.set_badge_count(if count == 0 { None } else { Some(count as i64) });
     }
-    if let Some(tray) = app.tray_by_id("main-tray") {
-        let tip = if count == 0 {
-            "Tiscord".to_string()
-        } else {
-            format!("Tiscord ({count} unread)")
-        };
-        let _ = tray.set_tooltip(Some(&tip));
-    }
 }
 
 #[tauri::command]
@@ -793,7 +894,8 @@ fn diagnostics_log(app: AppHandle, level: String, message: String) {
             "ERROR" | "WARN" | "INFO" => level.to_ascii_uppercase(),
             _ => "INFO".to_string(),
         };
-        diagnostics::append_log(&dir, &lvl, &message);
+        let bounded: String = message.chars().take(4096).collect();
+        diagnostics::append_log(&dir, &lvl, &bounded);
     }
 }
 
@@ -861,10 +963,12 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if let Some(link) = extract_deep_link(&args) {
-                if let Ok(mut slot) = app.state::<PendingDeepLink>().0.lock() {
-                    *slot = Some(link.clone());
+                let state = app.state::<PendingDeepLink>();
+                if state.frontend_ready.load(Ordering::Acquire) {
+                    let _ = app.emit("deep-link", link);
+                } else if let Ok(mut slot) = state.pending.lock() {
+                    *slot = Some(link);
                 }
-                let _ = app.emit("deep-link", link);
                 show_main_window(app);
                 return;
             }
@@ -887,6 +991,7 @@ pub fn run() {
         .manage(updater::PendingUpdate::default())
         .manage(PendingDeepLink::default())
         .manage(ManagedHotkeys::default())
+        .manage(window_state::WindowStateStore::default())
         .invoke_handler(tauri::generate_handler![
             screen::screen_displays,
             screen::screen_start,
@@ -938,16 +1043,19 @@ pub fn run() {
             match event {
                 WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
                     if let Some(w) = window.app_handle().get_webview_window("main") {
-                        window_state::persist_window(window.app_handle(), &w);
+                        window_state::persist_window(window.app_handle(), &w, false);
                     }
                 }
-                // Keep voice calls running in the background when the main window is closed.
+                // Keep voice calls running in the background when the main window is closed,
+                // but immediately revoke any active screen capture or remote control grant.
                 WindowEvent::CloseRequested { api, .. } => {
                     if let Some(w) = window.app_handle().get_webview_window("main") {
-                        window_state::persist_window(window.app_handle(), &w);
+                        window_state::persist_window(window.app_handle(), &w, true);
                     }
                     api.prevent_close();
                     window.state::<screen::Capture>().revoke(None);
+                    let _ = window.state::<Agent>().tx.send(Cmd::Revoke);
+                    let _ = window.app_handle().emit("remote-revoked", ());
                     let _ = window.hide();
                 }
                 _ => {}
@@ -976,8 +1084,8 @@ pub fn run() {
             // System tray with quick voice controls, presence, updater, and clean exit.
             let show_i = MenuItem::with_id(app, "show", "Show / Hide Tiscord", true, None::<&str>)?;
             let sep1 = PredefinedMenuItem::separator(app)?;
-            let mute_i = MenuItem::with_id(app, "mute", "Toggle Mute", true, None::<&str>)?;
-            let deafen_i = MenuItem::with_id(app, "deafen", "Toggle Deafen", true, None::<&str>)?;
+            let mute_i = MenuItem::with_id(app, "mute", "Toggle Mute", false, None::<&str>)?;
+            let deafen_i = MenuItem::with_id(app, "deafen", "Toggle Deafen", false, None::<&str>)?;
             let sep_status = PredefinedMenuItem::separator(app)?;
             let online_i = MenuItem::with_id(app, "status-online", "● Online", true, None::<&str>)?;
             let idle_i = MenuItem::with_id(app, "status-idle", "Idle", true, None::<&str>)?;
@@ -1147,7 +1255,7 @@ pub fn run() {
             }
             let args: Vec<String> = std::env::args().collect();
             if let Some(link) = extract_deep_link(&args)
-                && let Ok(mut slot) = app.state::<PendingDeepLink>().0.lock()
+                && let Ok(mut slot) = app.state::<PendingDeepLink>().pending.lock()
             {
                 *slot = Some(link);
             }
@@ -1169,6 +1277,7 @@ pub fn run() {
                 show_main_window(app);
             }
             if let tauri::RunEvent::Exit = event {
+                window_state::flush_cached(app);
                 app.state::<screen::Capture>().revoke(None);
                 let _ = app.state::<Agent>().tx.send(Cmd::Revoke);
             }
@@ -1183,25 +1292,7 @@ fn open_help_link(kind: String) -> Result<(), String> {
         "issues" => "https://github.com/MatinDehghanian/Tiscord/issues",
         _ => return Err("unknown help link".into()),
     };
-    #[cfg(target_os = "windows")]
-    let child = {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", url])
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-    };
-    #[cfg(target_os = "macos")]
-    let child = std::process::Command::new("open").arg(url).spawn();
-    #[cfg(target_os = "linux")]
-    let child = std::process::Command::new("xdg-open").arg(url).spawn();
-    let mut child = child.map_err(|e| e.to_string())?;
-    // Reap the helper process in the background so it does not linger as a zombie.
-    std::thread::spawn(move || {
-        let _ = child.wait();
-    });
-    Ok(())
+    open_uri_os(url)
 }
 
 #[test]

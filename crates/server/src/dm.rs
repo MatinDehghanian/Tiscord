@@ -505,7 +505,7 @@ async fn post_dm_message_inner(
             .await?
                 > 0;
             if !shared_guild
-                || !crate::p2_features::recipient_allows_non_friend_dm(&s.db, &peer).await
+                || !crate::p2_features::recipient_allows_non_friend_dm(&s.db, &peer).await?
             {
                 return Err(ApiError::Forbidden(
                     "you can only message friends or mutual guild members who allow DMs",

@@ -17,6 +17,12 @@ export interface VoiceChannelStatusSnapshot {
   thumbnails: Record<string, StreamThumbnailEntry>;
 }
 
+const SAFE_THUMBNAIL_RE = /^data:image\/(?:jpeg|webp);base64,[A-Za-z0-9+/=]+$/;
+
+export function isSafeThumbnailDataUrl(url: string | null | undefined): url is string {
+  return typeof url === "string" && url.length <= 65_536 && SAFE_THUMBNAIL_RE.test(url);
+}
+
 export async function fetchVoiceChannelStatus(
   channelId: string,
   nodeId?: string | null,
@@ -62,7 +68,7 @@ export function captureVideoThumbnail(
   ctx.drawImage(video, 0, 0, w, h);
   try {
     const url = canvas.toDataURL("image/jpeg", quality);
-    if (!url.startsWith("data:image/jpeg;base64,") || url.length > 65_536) return null;
+    if (!isSafeThumbnailDataUrl(url)) return null;
     return url;
   } catch {
     return null;
@@ -85,15 +91,24 @@ export interface PiPDocumentLike {
 export interface PiPVideoLike {
   requestPictureInPicture?: () => Promise<unknown>;
   srcObject?: MediaProvider | null;
+  addEventListener?: (event: string, listener: () => void, options?: { once?: boolean }) => void;
+  removeEventListener?: (event: string, listener: () => void) => void;
 }
 
 export class StreamWatchController {
   private popout: PopoutWindowLike | null = null;
   private pipActive = false;
+  private pipVideo: PiPVideoLike | null = null;
+  private onLeavePiP: (() => void) | null = null;
   private doc: PiPDocumentLike | null;
 
   constructor(doc?: PiPDocumentLike | null) {
     this.doc = doc !== undefined ? doc : (typeof document !== "undefined" ? (document as unknown as PiPDocumentLike) : null);
+    if (typeof window !== "undefined" && typeof window.addEventListener === "function") {
+      window.addEventListener("beforeunload", () => {
+        this.closePopout();
+      });
+    }
   }
 
   hasPopout(): boolean {
@@ -154,6 +169,14 @@ export class StreamWatchController {
     }
   }
 
+  private detachPiPListener() {
+    if (this.pipVideo && this.onLeavePiP) {
+      this.pipVideo.removeEventListener?.("leavepictureinpicture", this.onLeavePiP);
+    }
+    this.pipVideo = null;
+    this.onLeavePiP = null;
+  }
+
   async togglePiP(video: PiPVideoLike | null): Promise<boolean> {
     if (!this.doc) return false;
     if (this.doc.pictureInPictureElement || this.pipActive) {
@@ -164,13 +187,21 @@ export class StreamWatchController {
       return false;
     }
     await video.requestPictureInPicture();
+    this.detachPiPListener();
     this.pipActive = true;
+    this.pipVideo = video;
+    this.onLeavePiP = () => {
+      this.pipActive = false;
+      this.detachPiPListener();
+    };
+    video.addEventListener?.("leavepictureinpicture", this.onLeavePiP, { once: true });
     return true;
   }
 
   async exitPiP(): Promise<void> {
     const wasActive = this.pipActive || Boolean(this.doc?.pictureInPictureElement);
     this.pipActive = false;
+    this.detachPiPListener();
     if (wasActive && this.doc?.exitPictureInPicture) {
       try {
         await this.doc.exitPictureInPicture();

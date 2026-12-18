@@ -102,20 +102,32 @@ export function E2eeSecurityModal({
   }, [nodeId]);
 
   useEffect(() => {
-    if (open) {
-      setConfirmRevokeId(null);
-      void e2eeManager.ensureIdentity(nodeId).catch(err => toast(String(err), "error"));
-      void loadDirectory();
-      void loadMyDevices();
-    }
+    if (!open) return;
+    let cancelled = false;
+    setConfirmRevokeId(null);
+    void e2eeManager
+      .ensureIdentity(nodeId)
+      .catch(err => toast(String(err), "error"))
+      .finally(() => {
+        if (cancelled) return;
+        void loadDirectory();
+        void loadMyDevices();
+      });
+    return () => { cancelled = true; };
   }, [open, loadDirectory, loadMyDevices, nodeId]);
 
   async function revokeMyDevice(d: MyE2eeDevice) {
     setBusyId(d.id);
     try {
+      const revokingCurrent = d.id === e2ee.deviceId;
       await nodeApi(nodeId, `/e2ee/devices/${encodeURIComponent(d.id)}`, "DELETE");
       setConfirmRevokeId(null);
-      toast(`Revoked E2EE device "${d.label}"`);
+      if (revokingCurrent) {
+        e2eeManager.clearSession(nodeId);
+        toast(`Revoked this device ("${d.label}"). Sign back in or re-initialize E2EE to register a new device.`);
+      } else {
+        toast(`Revoked E2EE device "${d.label}"`);
+      }
       await loadMyDevices();
       if (guild?.is_encrypted) {
         await loadDirectory();

@@ -59,19 +59,17 @@ export default function App() {
     };
   }, []);
 
-  // D11: Native zoom shortcuts (Ctrl/Cmd + +, -, 0) for desktop WebView and web.
+  // D11: Native zoom shortcuts (Ctrl/Cmd + +, -, 0) for desktop WebView (0.7–2.0).
+  // In regular web browsers, leave native browser zoom shortcuts untouched.
   useEffect(() => {
+    const bridge = isDesktop ? tauri() : null;
+    if (!bridge) return;
     let zoom = Number(localStorage.getItem("tiscord.zoom") ?? "1");
-    if (!Number.isFinite(zoom) || zoom < 0.7 || zoom > 1.5) zoom = 1;
+    if (!Number.isFinite(zoom) || zoom < 0.7 || zoom > 2.0) zoom = 1;
     const applyZoom = (next: number) => {
-      zoom = Math.round(Math.min(1.5, Math.max(0.7, next)) * 10) / 10;
+      zoom = Math.round(Math.min(2.0, Math.max(0.7, next)) * 10) / 10;
       localStorage.setItem("tiscord.zoom", String(zoom));
-      const bridge = tauri();
-      if (bridge) {
-        void bridge.core.invoke("window_set_zoom", { factor: zoom }).catch(() => {});
-      } else {
-        document.documentElement.style.zoom = zoom === 1 ? "" : String(zoom);
-      }
+      void bridge.core.invoke("window_set_zoom", { factor: zoom }).catch(() => {});
     };
     if (zoom !== 1) applyZoom(zoom);
     const onKeyDown = (e: KeyboardEvent) => {
@@ -195,6 +193,12 @@ export default function App() {
     if (phase === "boot") void boot();
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const handleUserUpdate = useCallback((patch: Partial<User>) => {
+    setUser((u) => (u ? { ...u, ...patch } : u));
+    const aid = nodeManager.getActiveNodeId();
+    if (aid) nodeManager.updateNodeUser(aid, patch);
+  }, []);
+
   const selected = nodes.find(n => n.id === activeNodeId);
   return (
     <div className="app-root">
@@ -210,11 +214,7 @@ export default function App() {
       {phase === "app" && user && (
         <Shell
           user={user}
-          onUserUpdate={(patch) => {
-            setUser((u) => (u ? { ...u, ...patch } : u));
-            const aid = nodeManager.getActiveNodeId();
-            if (aid) nodeManager.updateNodeUser(aid, patch);
-          }}
+          onUserUpdate={handleUserUpdate}
           onLogout={() => void logout()}
           onChangeServer={() => void logout(true)}
         />

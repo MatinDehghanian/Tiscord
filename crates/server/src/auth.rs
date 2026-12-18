@@ -147,12 +147,23 @@ pub async fn resolve_auth_credential(
     jwt_secret: &str,
     raw: &str,
 ) -> Option<String> {
+    resolve_auth_credential_with_session(db, jwt_secret, raw)
+        .await
+        .map(|(uid, _)| uid)
+}
+
+/// Resolves credentials and returns `(user_id, session_id)` so WebSockets can be bound to a session.
+pub async fn resolve_auth_credential_with_session(
+    db: &sqlx::SqlitePool,
+    jwt_secret: &str,
+    raw: &str,
+) -> Option<(String, Option<String>)> {
     let t = raw.trim();
     if let Some(rest) = t.strip_prefix("Bot ").or_else(|| t.strip_prefix("bot ")) {
-        return verify_bot_token(db, rest.trim()).await;
+        return verify_bot_token(db, rest.trim()).await.map(|id| (id, None));
     }
     if t.starts_with("tbot_") {
-        return verify_bot_token(db, t).await;
+        return verify_bot_token(db, t).await.map(|id| (id, None));
     }
     let jwt = t
         .strip_prefix("Bearer ")
@@ -180,7 +191,7 @@ pub async fn resolve_auth_credential(
         .flatten();
         active?;
     }
-    Some(user_id)
+    Some((user_id, sid))
 }
 
 const MAX_RATE_LIMIT_BUCKETS: usize = 16_384;

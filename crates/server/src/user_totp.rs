@@ -1,7 +1,8 @@
 //! RFC 6238 TOTP two-factor authentication for regular user accounts.
-//! - Zero external crates (pure-Rust RFC 3174 SHA-1 + HMAC-SHA1 + RFC 4648 Base32)
+//! - Reuses shared `crate::totp` primitives (RFC 4226/6238 SHA-1 + Base32 + `otpauth_uri`)
+//! - AES-256-GCM at-rest secret wrapping with dedicated key separation from `admin_totp`
 //! - Single-use time-step enforcement (`last_used_step`) prevents code replay
-//! - Single-use SHA-256 hashed recovery codes
+//! - Single-use 80-bit CSPRNG recovery codes with per-user salted SHA-256 + atomic CAS consumption
 
 use axum::{Json, extract::State};
 use serde::Deserialize;
@@ -14,26 +15,8 @@ use crate::{
     now,
 };
 
-const B32_ALPHABET: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZ234567";
-
 pub fn base32_encode(data: &[u8]) -> String {
-    let mut out = String::new();
-    let mut buffer: u32 = 0;
-    let mut bits: u8 = 0;
-    for &b in data {
-        buffer = (buffer << 8) | (b as u32);
-        bits += 8;
-        while bits >= 5 {
-            bits -= 5;
-            let idx = ((buffer >> bits) & 0x1f) as usize;
-            out.push(B32_ALPHABET[idx] as char);
-        }
-    }
-    if bits > 0 {
-        let idx = ((buffer << (5 - bits)) & 0x1f) as usize;
-        out.push(B32_ALPHABET[idx] as char);
-    }
-    out
+    crate::totp::base32_encode(data)
 }
 
 pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
@@ -56,104 +39,12 @@ pub fn base32_decode(input: &str) -> Option<Vec<u8>> {
             out.push(((buffer >> bits) & 0xff) as u8);
         }
     }
-    Some(out)
+    if out.is_empty() { None } else { Some(out) }
 }
 
-fn sha1(data: &[u8]) -> [u8; 20] {
-    let mut h0: u32 = 0x6745_2301;
-    let mut h1: u32 = 0xEFCD_AB89;
-    let mut h2: u32 = 0x98BA_DCFE;
-    let mut h3: u32 = 0x1032_5476;
-    let mut h4: u32 = 0xC3D2_E1F0;
-
-    let bit_len = (data.len() as u64) * 8;
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while (msg.len() % 64) != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-
-    for chunk in msg.as_chunks::<64>().0 {
-        let mut w = [0u32; 80];
-        for i in 0..16 {
-            w[i] = u32::from_be_bytes([
-                chunk[i * 4],
-                chunk[i * 4 + 1],
-                chunk[i * 4 + 2],
-                chunk[i * 4 + 3],
-            ]);
-        }
-        for i in 16..80 {
-            w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
-        }
-        let (mut a, mut b, mut c, mut d, mut e) = (h0, h1, h2, h3, h4);
-        for (i, &wi) in w.iter().enumerate() {
-            let (f, k) = match i {
-                0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
-                20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
-                40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDC),
-                _ => (b ^ c ^ d, 0xCA62_C1D6),
-            };
-            let temp = a
-                .rotate_left(5)
-                .wrapping_add(f)
-                .wrapping_add(e)
-                .wrapping_add(k)
-                .wrapping_add(wi);
-            e = d;
-            d = c;
-            c = b.rotate_left(30);
-            b = a;
-            a = temp;
-        }
-        h0 = h0.wrapping_add(a);
-        h1 = h1.wrapping_add(b);
-        h2 = h2.wrapping_add(c);
-        h3 = h3.wrapping_add(d);
-        h4 = h4.wrapping_add(e);
-    }
-
-    let mut digest = [0u8; 20];
-    for (i, h) in [h0, h1, h2, h3, h4].iter().enumerate() {
-        digest[i * 4..(i + 1) * 4].copy_from_slice(&h.to_be_bytes());
-    }
-    digest
-}
-
-fn hmac_sha1(key: &[u8], msg: &[u8]) -> [u8; 20] {
-    let mut k = [0u8; 64];
-    if key.len() > 64 {
-        let hashed = sha1(key);
-        k[..20].copy_from_slice(&hashed);
-    } else {
-        k[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k[i];
-        opad[i] ^= k[i];
-    }
-    let mut inner = Vec::with_capacity(64 + msg.len());
-    inner.extend_from_slice(&ipad);
-    inner.extend_from_slice(msg);
-    let inner_hash = sha1(&inner);
-    let mut outer = Vec::with_capacity(84);
-    outer.extend_from_slice(&opad);
-    outer.extend_from_slice(&inner_hash);
-    sha1(&outer)
-}
-
+#[cfg(test)]
 pub fn totp_at_step(secret: &[u8], step: i64) -> String {
-    let counter = (step as u64).to_be_bytes();
-    let hash = hmac_sha1(secret, &counter);
-    let offset = (hash[19] & 0x0f) as usize;
-    let bin = (((hash[offset] & 0x7f) as u32) << 24)
-        | ((hash[offset + 1] as u32) << 16)
-        | ((hash[offset + 2] as u32) << 8)
-        | (hash[offset + 3] as u32);
-    format!("{:06}", bin % 1_000_000)
+    format!("{:06}", crate::totp::hotp(secret, step.max(0) as u64))
 }
 
 /// Checks `code` against steps `[now_step - 1, now_step, now_step + 1]`, rejecting any step
@@ -164,28 +55,24 @@ pub fn verify_totp_code(
     unix_secs: i64,
     last_used_step: Option<i64>,
 ) -> Option<i64> {
-    let clean: String = code.chars().filter(|c| c.is_ascii_digit()).collect();
-    if clean.len() != 6 {
-        return None;
-    }
     let secret = base32_decode(secret_b32)?;
-    let now_step = unix_secs / 30;
-    let mut matched = None;
-    for delta in [-1i64, 0, 1] {
-        let step = now_step + delta;
-        if last_used_step.is_some_and(|prev| step <= prev) {
-            continue;
-        }
-        let expected = totp_at_step(&secret, step);
-        let mut diff = 0u8;
-        for (a, b) in expected.as_bytes().iter().zip(clean.as_bytes().iter()) {
-            diff |= a ^ b;
-        }
-        if diff == 0 {
-            matched = Some(step);
-        }
+    crate::totp::verify_code(&secret, code, unix_secs, last_used_step.unwrap_or(0))
+}
+
+fn ct_eq_str(a: &str, b: &str) -> bool {
+    let (ab, bb) = (a.as_bytes(), b.as_bytes());
+    if ab.len() != bb.len() {
+        return false;
     }
-    matched
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn hash_recovery_code(user_id: &str, normalized_code: &str) -> String {
+    sha256_hex(&format!("tiscord-rc-v1:{user_id}:{normalized_code}"))
 }
 
 fn user_totp_wrap_key(s: &AppState) -> ApiResult<[u8; 32]> {
@@ -213,10 +100,9 @@ fn seal_user_secret(s: &AppState, user_id: &str, secret_b32: &str) -> ApiResult<
 }
 
 fn open_user_secret(s: &AppState, user_id: &str, stored: &str) -> ApiResult<String> {
-    let Some(rest) = stored.strip_prefix("enc:") else {
-        // Backward compatibility with legacy plaintext base32 rows.
-        return Ok(stored.to_string());
-    };
+    let rest = stored
+        .strip_prefix("enc:")
+        .ok_or_else(|| ApiError::Internal("unencrypted or corrupt user totp secret".into()))?;
     let (nonce_b64, ct_b64) = rest
         .split_once('.')
         .ok_or_else(|| ApiError::Internal("corrupt encrypted user totp secret".into()))?;
@@ -234,20 +120,25 @@ fn open_user_secret(s: &AppState, user_id: &str, stored: &str) -> ApiResult<Stri
         .map_err(|_| ApiError::Internal("invalid utf-8 in decrypted user totp secret".into()))
 }
 
-fn generate_recovery_codes() -> (Vec<String>, Vec<String>) {
+fn generate_recovery_codes(user_id: &str) -> ApiResult<(Vec<String>, Vec<String>)> {
     let mut plain = Vec::with_capacity(8);
     let mut hashes = Vec::with_capacity(8);
     for _ in 0..8 {
-        let raw = uuid::Uuid::new_v4().simple().to_string();
+        // 80 bits of CSPRNG entropy -> 16 Base32 characters formatted as XXXX-XXXX-XXXX-XXXX.
+        let raw =
+            tiscord_crypto::random_bytes::<10>().map_err(|e| ApiError::Internal(e.to_string()))?;
+        let b32 = base32_encode(&raw);
         let code = format!(
-            "{}-{}",
-            raw[..5].to_ascii_uppercase(),
-            raw[5..10].to_ascii_uppercase()
+            "{}-{}-{}-{}",
+            &b32[0..4],
+            &b32[4..8],
+            &b32[8..12],
+            &b32[12..16]
         );
-        hashes.push(sha256_hex(&code));
+        hashes.push(hash_recovery_code(user_id, &code));
         plain.push(code);
     }
-    (plain, hashes)
+    Ok((plain, hashes))
 }
 
 pub async fn status(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
@@ -276,6 +167,17 @@ pub async fn status(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiRes
 
 pub async fn setup(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
+    s.auth_limiter.check(&format!("totp:setup:{me}"))?;
+    let already_enabled: Option<i64> =
+        sqlx::query_scalar("SELECT enabled FROM user_totp WHERE user_id = ?")
+            .bind(&me)
+            .fetch_optional(&s.db)
+            .await?;
+    if already_enabled == Some(1) {
+        return Err(ApiError::Conflict(
+            "2FA is already enabled; disable it before starting a new setup",
+        ));
+    }
     let username: String = sqlx::query_scalar("SELECT username FROM users WHERE id = ?")
         .bind(&me)
         .fetch_optional(&s.db)
@@ -286,7 +188,7 @@ pub async fn setup(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResu
     let secret_b32 = base32_encode(&bytes);
     let sealed_secret = seal_user_secret(&s, &me, &secret_b32)?;
     let ts = now();
-    sqlx::query(
+    let res = sqlx::query(
         "INSERT INTO user_totp (user_id, secret_b32, enabled, last_used_step, recovery_hashes_json, created_at, enabled_at)
          VALUES (?, ?, 0, NULL, '[]', ?, NULL)
          ON CONFLICT(user_id) DO UPDATE SET
@@ -295,13 +197,19 @@ pub async fn setup(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResu
            last_used_step = NULL,
            recovery_hashes_json = '[]',
            created_at = excluded.created_at,
-           enabled_at = NULL",
+           enabled_at = NULL
+         WHERE user_totp.enabled = 0",
     )
     .bind(&me)
     .bind(&sealed_secret)
     .bind(ts)
     .execute(&s.db)
     .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::Conflict(
+            "2FA is already enabled; disable it before starting a new setup",
+        ));
+    }
     let otpauth_uri = crate::totp::otpauth_uri("Tiscord", &username, &secret_b32);
     Ok(Json(json!({
         "secret": secret_b32,
@@ -320,20 +228,27 @@ pub async fn enable(
     Json(body): Json<VerifyTotpIn>,
 ) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
-    let row: Option<(String, Option<i64>)> =
-        sqlx::query_as("SELECT secret_b32, last_used_step FROM user_totp WHERE user_id = ?")
-            .bind(&me)
-            .fetch_optional(&s.db)
-            .await?;
-    let (stored_secret, last_used) = row.ok_or(ApiError::BadRequest("start 2FA setup first"))?;
+    s.auth_limiter.check(&format!("totp:enable:{me}"))?;
+    let row: Option<(String, i64, Option<i64>)> = sqlx::query_as(
+        "SELECT secret_b32, enabled, last_used_step FROM user_totp WHERE user_id = ?",
+    )
+    .bind(&me)
+    .fetch_optional(&s.db)
+    .await?;
+    let (stored_secret, enabled, last_used) =
+        row.ok_or(ApiError::BadRequest("start 2FA setup first"))?;
+    if enabled != 0 {
+        return Err(ApiError::Conflict("2FA is already enabled"));
+    }
     let secret_b32 = open_user_secret(&s, &me, &stored_secret)?;
     let ts = now();
     let step = verify_totp_code(&secret_b32, &body.code, ts, last_used)
         .ok_or(ApiError::BadRequest("invalid or already-used TOTP code"))?;
-    let (plain_codes, hashes) = generate_recovery_codes();
+    let (plain_codes, hashes) = generate_recovery_codes(&me)?;
     let hashes_json = serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into());
-    sqlx::query(
-        "UPDATE user_totp SET enabled = 1, last_used_step = ?, recovery_hashes_json = ?, enabled_at = ? WHERE user_id = ?",
+    let res = sqlx::query(
+        "UPDATE user_totp SET enabled = 1, last_used_step = ?, recovery_hashes_json = ?, enabled_at = ?
+         WHERE user_id = ? AND enabled = 0",
     )
     .bind(step)
     .bind(&hashes_json)
@@ -341,6 +256,9 @@ pub async fn enable(
     .bind(&me)
     .execute(&s.db)
     .await?;
+    if res.rows_affected() == 0 {
+        return Err(ApiError::Conflict("2FA is already enabled"));
+    }
     Ok(Json(json!({
         "enabled": true,
         "recovery_codes": plain_codes,
@@ -362,12 +280,13 @@ pub async fn disable(
     Json(body): Json<DisableTotpIn>,
 ) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
+    s.auth_limiter.check(&format!("totp:disable:{me}"))?;
     let pw_hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
         .bind(&me)
         .fetch_optional(&s.db)
         .await?
         .ok_or(ApiError::Unauthorized)?;
-    if !verify_password(body.current_password, pw_hash).await {
+    if body.current_password.len() > 128 || !verify_password(body.current_password, pw_hash).await {
         return Err(ApiError::Unauthorized);
     }
     verify_for_user(&s, &me, body.code.as_deref(), body.recovery_code.as_deref()).await?;
@@ -398,6 +317,7 @@ pub async fn verify_for_user(
     if enabled == 0 {
         return Ok(());
     }
+    s.auth_limiter.check(&format!("totp:verify:{user_id}"))?;
     let secret_b32 = open_user_secret(s, user_id, &stored_secret)?;
     if let Some(code) = totp_code.map(str::trim).filter(|c| !c.is_empty()) {
         let step =
@@ -417,16 +337,30 @@ pub async fn verify_for_user(
     }
     if let Some(rc) = recovery_code.map(str::trim).filter(|c| !c.is_empty()) {
         let norm = rc.to_ascii_uppercase();
-        let digest = sha256_hex(&norm);
+        let salted = hash_recovery_code(user_id, &norm);
+        let legacy = sha256_hex(&norm);
         let mut hashes: Vec<String> = serde_json::from_str(&hashes_json).unwrap_or_default();
-        if let Some(pos) = hashes.iter().position(|h| h == &digest) {
+        let mut matched_pos: Option<usize> = None;
+        for (idx, h) in hashes.iter().enumerate() {
+            if (ct_eq_str(h, &salted) || ct_eq_str(h, &legacy)) && matched_pos.is_none() {
+                matched_pos = Some(idx);
+            }
+        }
+        if let Some(pos) = matched_pos {
             hashes.remove(pos);
             let next_json = serde_json::to_string(&hashes).unwrap_or_else(|_| "[]".into());
-            sqlx::query("UPDATE user_totp SET recovery_hashes_json = ? WHERE user_id = ?")
-                .bind(&next_json)
-                .bind(user_id)
-                .execute(&s.db)
-                .await?;
+            // Optimistic CAS prevents concurrent recovery-code double consumption.
+            let res = sqlx::query(
+                "UPDATE user_totp SET recovery_hashes_json = ? WHERE user_id = ? AND recovery_hashes_json = ?",
+            )
+            .bind(&next_json)
+            .bind(user_id)
+            .bind(&hashes_json)
+            .execute(&s.db)
+            .await?;
+            if res.rows_affected() != 1 {
+                return Err(ApiError::Unauthorized);
+            }
             return Ok(());
         }
         return Err(ApiError::Unauthorized);
@@ -451,7 +385,8 @@ mod tests {
         assert_eq!(step, 1);
         // Replaying the same step must be rejected
         assert!(verify_totp_code(&b32, &code, 59, Some(step)).is_none());
-        // Invalid code must be rejected
+        // Invalid or polluted code must be rejected
         assert!(verify_totp_code(&b32, "000000", 59, None).is_none());
+        assert!(verify_totp_code(&b32, &format!("abc{code}xyz"), 59, None).is_none());
     }
 }

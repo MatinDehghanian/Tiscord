@@ -87,7 +87,7 @@ import {
   type VoiceMember,
   type VoicePolicy,
 } from "../lib/api";
-import { callEngine } from "../lib/call";
+import { callEngine, useCall } from "../lib/call";
 import { e2eeManager } from "../lib/crypto/e2eeManager";
 import { connectionStatus, on, onAnyNode, onStatus } from "../lib/events";
 import { DEEP_LINK_EVENT, openValidatedLink, parseDeepLinkInvite } from "../lib/links";
@@ -99,7 +99,7 @@ import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { actionIds, chord, describe, type Action } from "../lib/keybinds";
 import { getSettings, updateSettings, useHotkeys } from "../lib/settings";
-import { tauri } from "../lib/session";
+import { isDesktop, tauri } from "../lib/session";
 import { notifyDesktop, playMessageSound, setDndMode, syncUnreadTitleAndBadge } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
@@ -323,17 +323,22 @@ export function Shell({
       if (typeof detail === "string") handleDeepLink(detail);
     };
     window.addEventListener(DEEP_LINK_EVENT, onDom);
+    let cancelled = false;
     let unlisten: (() => void) | null = null;
     const bridge = tauri();
     if (bridge) {
       void bridge.core.invoke<string | null>("take_pending_deep_link").then((link) => {
-        if (link) handleDeepLink(link);
+        if (!cancelled && link) handleDeepLink(link);
       }).catch(() => {});
       void bridge.event.listen("deep-link", (e) => {
-        if (typeof e.payload === "string") handleDeepLink(e.payload);
-      }).then((fn) => { unlisten = fn; }).catch(() => {});
+        if (!cancelled && typeof e.payload === "string") handleDeepLink(e.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      }).catch(() => {});
     }
     return () => {
+      cancelled = true;
       window.removeEventListener(DEEP_LINK_EVENT, onDom);
       unlisten?.();
     };
@@ -360,8 +365,32 @@ export function Shell({
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
 
   const v = useVoice();
+  const callSnap = useCall();
   const hotkeys = useHotkeys();
+  const globalSyncedActionsRef = useRef<Set<Action>>(new Set());
   const shortcutHint = (action: Action) => hotkeys[action] ? " (" + describe(hotkeys[action]) + ")" : "";
+  // D07: Register configured global shortcuts at desktop startup and whenever hotkeys change.
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    let cancelled = false;
+    void bridge.core
+      .invoke<string[]>("global_hotkeys_sync", { bindings: hotkeys })
+      .then((failed) => {
+        if (cancelled) return;
+        const failedSet = new Set((failed ?? []).map((f) => f.split(":")[0]));
+        const synced = new Set<Action>();
+        for (const id of actionIds) {
+          if (hotkeys[id] && !failedSet.has(id)) synced.add(id);
+        }
+        globalSyncedActionsRef.current = synced;
+      })
+      .catch(() => {
+        if (!cancelled) globalSyncedActionsRef.current = new Set();
+      });
+    return () => { cancelled = true; };
+  }, [hotkeys]);
+
   useEffect(() => {
     function hotkey(e: KeyboardEvent) {
       if (e.repeat || e.isComposing || e.defaultPrevented) return;
@@ -372,6 +401,8 @@ export function Shell({
       const pressed = chord(e, e.code);
       const action = actionIds.find(id => keys[id] && keys[id] === pressed);
       if (!action) return;
+      // Avoid double-firing when Tauri's OS-level global shortcut already handles this action.
+      if (tauri() && globalSyncedActionsRef.current.has(action)) return;
       const direct = callEngine.getSnapshot().active;
       if ((!direct && !voice.getSnapshot().channel) || document.querySelector('.ui-backdrop, .lightbox, .mini-profile, [role="menu"]')) return;
       switch (action) {
@@ -1517,10 +1548,10 @@ export function Shell({
   }, [homeBadge]);
 
   // D07 + D09: Sync global shortcuts & tray state (two-way presence, mute, deafen, unread).
+  const activeCall = callSnap.active;
   useEffect(() => {
     const bridge = tauri();
     if (!bridge) return;
-    const activeCall = callEngine.getSnapshot().active;
     const inCall = v.status !== "idle" || Boolean(activeCall);
     const muted = activeCall ? activeCall.muted : v.muted;
     const deafened = activeCall ? activeCall.deafened : v.deafened;
@@ -1533,25 +1564,38 @@ export function Shell({
         presence: user.presence_status ?? "online",
       })
       .catch(() => {});
-  }, [v.status, v.muted, v.deafened, homeBadge, user.presence_status]);
+  }, [v.status, v.muted, v.deafened, activeCall?.id, activeCall?.muted, activeCall?.deafened, homeBadge, user.presence_status]);
+
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+  const presenceRef = useRef<PresenceStatus>(user.presence_status ?? "online");
+  presenceRef.current = user.presence_status ?? "online";
+  const autoIdledRef = useRef(false);
 
   useEffect(() => {
     const bridge = tauri();
     if (!bridge) return;
+    let cancelled = false;
     const unsubs: (() => void)[] = [];
     void bridge.event
       .listen("tray-set-presence", (ev) => {
+        if (cancelled) return;
         const next = ev.payload;
         if (next === "online" || next === "idle" || next === "dnd" || next === "invisible") {
+          autoIdledRef.current = false;
           void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: next })
-            .then((res) => onUserUpdate({ presence_status: res.presence_status }))
+            .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
             .catch(() => {});
         }
       })
-      .then((fn) => unsubs.push(fn))
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      })
       .catch(() => {});
     void bridge.event
       .listen("global-action", (ev) => {
+        if (cancelled) return;
         const act = ev.payload;
         if (act === "mute") {
           if (callEngine.getSnapshot().active) void callEngine.toggleMute();
@@ -1567,22 +1611,27 @@ export function Shell({
           else if (voice.getSnapshot().status !== "idle") void voice.leave();
         }
       })
-      .then((fn) => unsubs.push(fn))
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      })
       .catch(() => {});
-    return () => { unsubs.forEach((fn) => fn()); };
-  }, [onUserUpdate]);
+    return () => {
+      cancelled = true;
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
 
-  // D08: Auto-idle presence based on OS idle time; preserves manual DND and Invisible.
+  // D08: Auto-idle presence based on OS idle time; preserves manual DND and Invisible and recovers to Online on activity.
   useEffect(() => {
-    let autoIdled = false;
     let lastDomInput = Date.now();
     const markActive = () => { lastDomInput = Date.now(); };
     window.addEventListener("pointerdown", markActive, { passive: true });
     window.addEventListener("keydown", markActive, { passive: true });
     const timer = window.setInterval(async () => {
-      const current = user.presence_status ?? "online";
+      const current = presenceRef.current;
       if (current === "dnd" || current === "invisible") {
-        autoIdled = false;
+        autoIdledRef.current = false;
         return;
       }
       const bridge = tauri();
@@ -1590,16 +1639,16 @@ export function Shell({
         ? await bridge.core.invoke<number | null>("system_idle_ms").catch(() => null)
         : null;
       const idleMs = osIdle ?? (Date.now() - lastDomInput);
-      if (!autoIdled && current === "online" && idleMs >= 5 * 60 * 1000) {
-        autoIdled = true;
+      if (!autoIdledRef.current && current === "online" && idleMs >= 5 * 60 * 1000) {
+        autoIdledRef.current = true;
         void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: "idle" })
-          .then((res) => onUserUpdate({ presence_status: res.presence_status }))
-          .catch(() => { autoIdled = false; });
-      } else if (autoIdled && idleMs < 30 * 1000) {
-        autoIdled = false;
+          .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
+          .catch(() => { autoIdledRef.current = false; });
+      } else if (autoIdledRef.current && current === "idle" && idleMs < 30 * 1000) {
+        autoIdledRef.current = false;
         void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: "online" })
-          .then((res) => onUserUpdate({ presence_status: res.presence_status }))
-          .catch(() => {});
+          .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
+          .catch(() => { autoIdledRef.current = true; });
       }
     }, 30_000);
     return () => {
@@ -1607,18 +1656,22 @@ export function Shell({
       window.removeEventListener("pointerdown", markActive);
       window.removeEventListener("keydown", markActive);
     };
-  }, [user.presence_status, onUserUpdate]);
+  }, []);
 
   // D11: MediaSession integration during active voice channels and direct calls.
   useEffect(() => {
     if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
     const ms = navigator.mediaSession;
-    const activeCall = callEngine.getSnapshot().active;
     const inVoice = v.status !== "idle" && v.channel;
     const inDirect = Boolean(activeCall);
     if (!inVoice && !inDirect) {
       ms.metadata = null;
       ms.playbackState = "none";
+      try {
+        ms.setActionHandler("play", null);
+        ms.setActionHandler("pause", null);
+        ms.setActionHandler("stop", null);
+      } catch { /* ignore */ }
       return;
     }
     const title = inDirect
@@ -1644,7 +1697,7 @@ export function Shell({
     } catch {
       /* browser may restrict optional MediaSession actions */
     }
-  }, [v.status, v.channel?.name, v.muted]);
+  }, [v.status, v.channel?.name, v.muted, activeCall?.id, activeCall?.peerName, activeCall?.muted]);
   const activeGroup = dmGroups.find((g) => g.id === activeGroupId) ?? null;
 
   const profiles = useMemo(() => {
@@ -2792,7 +2845,8 @@ export function Shell({
 
   return (
     <div className={"shell" + (mobileNav ? " mobile-nav-open" : "")} onClickCapture={e => {
-      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
+      if (!(e.target instanceof Element)) return;
+      if (!isDesktop && (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) return;
       const anchor = e.target.closest<HTMLAnchorElement>("a.msg-link, a.internal-card, a.link-card");
       if (!anchor) return;
       const href = anchor.getAttribute("href") ?? anchor.href;

@@ -428,6 +428,11 @@ export function Modal({
 }) {
   const backdrop = useRef<HTMLDivElement>(null);
   const previousFocus = useRef<HTMLElement | null>(null);
+  const onCloseRef = useRef(onClose);
+  const dismissibleRef = useRef(dismissible);
+  onCloseRef.current = onClose;
+  dismissibleRef.current = dismissible;
+
   useEffect(() => {
     if (!open) return;
     previousFocus.current = document.activeElement instanceof HTMLElement ? document.activeElement : null;
@@ -442,7 +447,7 @@ export function Modal({
       if (e.defaultPrevented || !backdrop.current) return;
       const dialogs = document.querySelectorAll(".ui-backdrop, .lightbox, .mini-profile");
       if (dialogs[dialogs.length - 1] !== backdrop.current) return;
-      handleTrapKeyDown(e, backdrop.current, dismissible ? onClose : undefined);
+      handleTrapKeyDown(e, backdrop.current, dismissibleRef.current ? () => onCloseRef.current() : undefined);
     };
     window.addEventListener("keydown", onKey);
     return () => {
@@ -452,7 +457,7 @@ export function Modal({
         prev.focus();
       }
     };
-  }, [dismissible, onClose, open]);
+  }, [open]);
 
   if (!open) return null;
   return (

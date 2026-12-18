@@ -8,11 +8,15 @@ on:
       - apps/admin/**
       - apps/desktop/**
       - crates/crypto/**
+      - crates/server/**
       - scripts/version.mjs
       - .github/workflows/ci.yml
       - .github/workflows/release.yml
   pull_request:
     paths: *client
+
+permissions:
+  contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
@@ -21,6 +25,7 @@ concurrency:
 jobs:
   ui:
     runs-on: ubuntu-latest
+    timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
@@ -30,7 +35,17 @@ jobs:
       - run: node scripts/version.mjs client
       - run: node --check apps/admin/app.js apps/hybrid/app.js apps/ui/public/sw.js
       - run: cargo build --locked -p tiscord-server
-      - run: npm ci && npm run lint && npm run format:check && npm run build && npm run test:unit && npm run test:voice && npm run test:hybrid && npm run test:references && npm run test:protocol
+      - run: >-
+          npm ci &&
+          npm run lint &&
+          npm run format:check &&
+          npm run build &&
+          npm run test:coverage &&
+          npm run test:voice &&
+          npm run test:hybrid &&
+          npm run test:references &&
+          npm run test:protocol &&
+          node --test tests/error-boundary.test.mjs tests/links-and-desktop.test.mjs tests/p1-ui.test.mjs tests/wave2-ui.test.mjs
         working-directory: apps/ui
   desktop:
     timeout-minutes: 30
@@ -55,5 +70,4 @@ jobs:
         run: cargo fmt --manifest-path apps/desktop/Cargo.toml -- --check
       - run: cargo test --manifest-path apps/desktop/Cargo.toml --workspace --locked
       - run: cargo build --manifest-path apps/desktop/Cargo.toml --locked -p tiscord-desktop
-      - if: runner.os == 'Linux'
-        run: cargo clippy --manifest-path apps/desktop/Cargo.toml --locked -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings
+      - run: cargo clippy --manifest-path apps/desktop/Cargo.toml --locked -p tiscord-remote -p tiscord-desktop --all-targets -- -D warnings

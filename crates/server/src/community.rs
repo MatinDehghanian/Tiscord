@@ -249,7 +249,7 @@ pub async fn list_threads(
         .fetch_optional(&s.db)
         .await?;
     let (guild_id,) = ch.ok_or(ApiError::NotFound)?;
-    require_channel_perm(
+    let perms = require_channel_perm(
         &s,
         &guild_id,
         &channel_id,
@@ -258,17 +258,33 @@ pub async fn list_threads(
         "cannot view this channel",
     )
     .await?;
+    let can_see_all_private = has_perm(perms, crate::roles::PERM_MANAGE_CHANNELS);
 
-    let rows: Vec<ThreadRow> = sqlx::query_as(
-        "SELECT t.id, t.guild_id, t.channel_id, t.parent_message_id, t.name, t.created_by, t.created_at, t.archived,
-                (SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id) AS message_count
-         FROM threads t
-         WHERE t.channel_id = ?
-         ORDER BY t.created_at DESC, t.id DESC",
-    )
-    .bind(&channel_id)
-    .fetch_all(&s.db)
-    .await?;
+    let rows: Vec<ThreadRow> = if can_see_all_private {
+        sqlx::query_as(
+            "SELECT t.id, t.guild_id, t.channel_id, t.parent_message_id, t.name, t.created_by, t.created_at, t.archived,
+                    (SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id) AS message_count
+             FROM threads t
+             WHERE t.channel_id = ?
+             ORDER BY t.created_at DESC, t.id DESC",
+        )
+        .bind(&channel_id)
+        .fetch_all(&s.db)
+        .await?
+    } else {
+        sqlx::query_as(
+            "SELECT t.id, t.guild_id, t.channel_id, t.parent_message_id, t.name, t.created_by, t.created_at, t.archived,
+                    (SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id) AS message_count
+             FROM threads t
+             WHERE t.channel_id = ?
+               AND (t.is_private = 0 OR EXISTS (SELECT 1 FROM thread_members tm WHERE tm.thread_id = t.id AND tm.user_id = ?))
+             ORDER BY t.created_at DESC, t.id DESC",
+        )
+        .bind(&channel_id)
+        .bind(&me)
+        .fetch_all(&s.db)
+        .await?
+    };
     let items: Vec<ThreadOut> = rows.into_iter().map(ThreadOut::from).collect();
     Ok(Json(crate::pagination::respond_maybe_paginated(
         items,
@@ -311,7 +327,7 @@ pub async fn open_or_create_thread(
     )
     .await?;
 
-    // If thread already exists on this message, return it.
+    // If thread already exists on this message, verify access (blocks private-thread leakage) before returning it.
     if let Some(existing) = sqlx::query_as::<_, ThreadRow>(
         "SELECT t.id, t.guild_id, t.channel_id, t.parent_message_id, t.name, t.created_by, t.created_at, t.archived,
                 (SELECT COUNT(*) FROM thread_messages tm WHERE tm.thread_id = t.id) AS message_count
@@ -322,6 +338,7 @@ pub async fn open_or_create_thread(
     .fetch_optional(&s.db)
     .await?
     {
+        crate::threads_bots_rpc::check_thread_access(&s, &existing.id, &me, false).await?;
         return Ok(Json(ThreadOut::from(existing)));
     }
 
@@ -474,12 +491,14 @@ async fn post_thread_message_inner(
     thread_id: String,
     b: ThreadMsgBody,
 ) -> ApiResult<ThreadMessageOut> {
-    let t: Option<(String, String, String)> =
-        sqlx::query_as("SELECT guild_id, channel_id, parent_message_id FROM threads WHERE id = ?")
-            .bind(&thread_id)
-            .fetch_optional(&s.db)
-            .await?;
-    let (guild_id, channel_id, parent_message_id) = t.ok_or(ApiError::NotFound)?;
+    let t: Option<(String, String, String, i64)> = sqlx::query_as(
+        "SELECT guild_id, channel_id, parent_message_id, is_private FROM threads WHERE id = ?",
+    )
+    .bind(&thread_id)
+    .fetch_optional(&s.db)
+    .await?;
+    let (guild_id, channel_id, parent_message_id, is_private_flag) = t.ok_or(ApiError::NotFound)?;
+    let is_private = is_private_flag != 0;
     s.action_limiter.check_message(me)?;
     let perms = require_channel_perm(
         s,
@@ -558,6 +577,11 @@ async fn post_thread_message_inner(
     .bind(&sender_device_id)
     .execute(&mut *tx)
     .await?;
+    sqlx::query("UPDATE threads SET last_activity_at = ? WHERE id = ?")
+        .bind(ts)
+        .bind(&thread_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     let (author, avatar_updated_at): (String, Option<i64>) =
@@ -597,7 +621,51 @@ async fn post_thread_message_inner(
         .ok()
         .flatten()
         .unwrap_or(false);
-    if !hidden {
+    if is_private {
+        // C09: Strictly scope private thread broadcasts to thread members + channel moderators.
+        let members: std::collections::HashSet<String> = sqlx::query_scalar::<_, String>(
+            "SELECT user_id FROM thread_members WHERE thread_id = ?",
+        )
+        .bind(&thread_id)
+        .fetch_all(&s.db)
+        .await
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+        let viewers = crate::roles::connected_channel_viewers(s, &guild_id, &channel_id).await;
+        for (uid, can_manage) in viewers {
+            if !can_manage && !members.contains(&uid) {
+                continue;
+            }
+            let scoped_mentions: Vec<&str> = if can_manage {
+                mentions
+                    .mentioned_user_ids
+                    .iter()
+                    .map(String::as_str)
+                    .collect()
+            } else if mentions.mentioned_user_ids.iter().any(|m| m == &uid) {
+                vec![uid.as_str()]
+            } else {
+                Vec::new()
+            };
+            s.hub
+                .send(
+                    &uid,
+                    "thread.message",
+                    &json!({
+                        "guild_id": guild_id,
+                        "channel_id": channel_id,
+                        "thread_id": thread_id,
+                        "parent_message_id": parent_message_id,
+                        "message_count": count,
+                        "mentioned_user_ids": scoped_mentions,
+                        "mentions_everyone": false,
+                        "message": out,
+                    }),
+                )
+                .await;
+        }
+    } else if !hidden {
         broadcast_channel_viewers(
             s,
             &guild_id,
@@ -606,6 +674,7 @@ async fn post_thread_message_inner(
             &json!({
                 "guild_id": guild_id,
                 "channel_id": channel_id,
+                "thread_id": thread_id,
                 "parent_message_id": parent_message_id,
                 "message_count": count,
                 "mentioned_user_ids": mentions.mentioned_user_ids,
@@ -635,6 +704,7 @@ async fn post_thread_message_inner(
                     &json!({
                         "guild_id": guild_id,
                         "channel_id": channel_id,
+                        "thread_id": thread_id,
                         "parent_message_id": parent_message_id,
                         "message_count": count,
                         "mentioned_user_ids": scoped_mentions,
@@ -645,8 +715,10 @@ async fn post_thread_message_inner(
                 .await;
         }
     }
-    s.push
-        .channel(&guild_id, &channel_id, me, &parent_message_id, mentions);
+    if !is_private {
+        s.push
+            .channel(&guild_id, &channel_id, me, &parent_message_id, mentions);
+    }
     Ok(out)
 }
 

@@ -67,12 +67,15 @@ jobs:
           - platform: ubuntu-24.04-arm
             args: "--target aarch64-unknown-linux-gnu"
             rust_target: aarch64-unknown-linux-gnu
+            no_strip: "true"
           - platform: windows-latest
             args: ""
             rust_target: ""
+            no_strip: ""
           - platform: windows-11-arm
-            args: "--target aarch64-pc-windows-msvc"
+            args: "--target aarch64-pc-windows-msvc --bundles nsis"
             rust_target: aarch64-pc-windows-msvc
+            no_strip: ""
     runs-on: ${{ matrix.platform }}
     steps:
       - uses: actions/checkout@v4
@@ -119,8 +122,8 @@ jobs:
           '
           ARGS="$BASE_ARGS"
           # WiX MSI rejects alphanumeric SemVer prereleases (e.g. 0.4.0-dev.2); build NSIS-only
-          # on Windows prereleases so latest.json keeps exact SemVer across all platforms.
-          if [ "$RUNNER_OS" = "Windows" ] && [ "$PRERELEASE" = "true" ]; then
+          # on Windows prereleases (if not already forced) so latest.json keeps exact SemVer.
+          if [ "$RUNNER_OS" = "Windows" ] && [ "$PRERELEASE" = "true" ] && [[ "$ARGS" != *"--bundles"* ]]; then
             ARGS="${ARGS:+$ARGS }--bundles nsis"
           fi
           echo "args=$ARGS" >> "$GITHUB_OUTPUT"
@@ -136,6 +139,7 @@ jobs:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ""
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY || '-' }}
+          NO_STRIP: ${{ matrix.no_strip }}
         with:
           projectPath: apps/desktop
           tagName: ${{ needs.prepare.outputs.tag }}
@@ -159,7 +163,8 @@ jobs:
           (
             cd release-assets
             rm -f SHA256SUMS
-            sha256sum * > SHA256SUMS
+            LC_ALL=C sha256sum -- * > ../SHA256SUMS
+            mv ../SHA256SUMS SHA256SUMS
             sha256sum -c SHA256SUMS
           )
           gh release upload "$TAG" release-assets/SHA256SUMS --repo "${{ github.repository }}" --clobber

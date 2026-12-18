@@ -14,8 +14,8 @@ use crate::{
     error::{ApiError, ApiResult},
     new_id, now,
     roles::{
-        PERM_MANAGE_CHANNELS, PERM_SEND_MESSAGES, PERM_VIEW_CHANNEL, effective_channel_permissions,
-        has_perm, require_channel_perm,
+        PERM_CREATE_THREADS, PERM_MANAGE_CHANNELS, PERM_SEND_MESSAGES, PERM_VIEW_CHANNEL,
+        effective_channel_permissions, has_perm, require_channel_perm,
     },
 };
 
@@ -38,39 +38,64 @@ pub async fn create_channel_thread(
     Path(channel_id): Path<String>,
     Json(body): Json<CreatePrivateThreadIn>,
 ) -> ApiResult<Json<Value>> {
-    let guild_id: String = sqlx::query_scalar("SELECT guild_id FROM channels WHERE id = ?")
-        .bind(&channel_id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    s.action_limiter.check_message(&me)?;
+    let ch: Option<(String, String)> =
+        sqlx::query_as("SELECT guild_id, kind FROM channels WHERE id = ?")
+            .bind(&channel_id)
+            .fetch_optional(&s.db)
+            .await?;
+    let (guild_id, kind) = ch.ok_or(ApiError::NotFound)?;
+    if kind != "text" && kind != "voice" {
+        return Err(ApiError::BadRequest("not a text or voice channel"));
+    }
     require_channel_perm(
         &s,
         &guild_id,
         &channel_id,
         &me,
-        PERM_SEND_MESSAGES,
+        PERM_CREATE_THREADS | PERM_SEND_MESSAGES,
         "cannot create threads here",
     )
     .await?;
+    crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
 
     let name = body.name.trim();
     if name.is_empty() || name.chars().count() > 100 {
         return Err(ApiError::BadRequest("thread name must be 1-100 characters"));
     }
+    if body.member_ids.len() > 50 {
+        return Err(ApiError::BadRequest(
+            "at most 50 initial thread members allowed",
+        ));
+    }
     let tid = new_id();
     let ts = now();
     let auto_mins = body.auto_archive_mins.unwrap_or(1440).clamp(1, 10080);
 
-    // Create a placeholder parent message ID if needed, or link to latest message in channel.
+    // Find an existing message without an attached thread, or create a dedicated anchor in unencrypted guilds.
     let parent_mid: Option<String> = sqlx::query_scalar(
-        "SELECT id FROM messages WHERE channel_id = ? ORDER BY created_at DESC LIMIT 1",
+        "SELECT m.id FROM messages m
+         LEFT JOIN threads t ON t.parent_message_id = m.id
+         WHERE m.channel_id = ? AND t.id IS NULL
+         ORDER BY m.created_at DESC LIMIT 1",
     )
     .bind(&channel_id)
     .fetch_optional(&s.db)
     .await?;
+
     let parent_id = match parent_mid {
         Some(m) => m,
         None => {
+            let is_enc: i64 = sqlx::query_scalar("SELECT is_encrypted FROM guilds WHERE id = ?")
+                .bind(&guild_id)
+                .fetch_optional(&s.db)
+                .await?
+                .unwrap_or(0);
+            if is_enc != 0 {
+                return Err(ApiError::BadRequest(
+                    "encrypted channels require an existing message anchor to start a thread",
+                ));
+            }
             let mid = new_id();
             sqlx::query("INSERT INTO messages (id, channel_id, author_id, content, created_at) VALUES (?, ?, ?, ?, ?)")
                 .bind(&mid)
@@ -109,15 +134,27 @@ pub async fn create_channel_thread(
     .bind(ts)
     .execute(&s.db)
     .await?;
+
     for uid in body.member_ids {
-        let _ = sqlx::query(
+        let uid = uid.trim();
+        if uid.is_empty() || uid == me {
+            continue;
+        }
+        // Only add actual guild members who can view the parent channel.
+        let target_perms = effective_channel_permissions(&s, &guild_id, &channel_id, uid)
+            .await?
+            .unwrap_or(0);
+        if !has_perm(target_perms, PERM_VIEW_CHANNEL) {
+            continue;
+        }
+        sqlx::query(
             "INSERT OR IGNORE INTO thread_members (thread_id, user_id, added_at) VALUES (?, ?, ?)",
         )
         .bind(&tid)
         .bind(uid)
         .bind(ts)
         .execute(&s.db)
-        .await;
+        .await?;
     }
 
     Ok(Json(json!({
@@ -155,9 +192,19 @@ pub async fn update_thread_state(
     let (gid, cid, creator, cur_arch, cur_lock) = row.ok_or(ApiError::NotFound)?;
     let perms = effective_channel_permissions(&s, &gid, &cid, &me)
         .await?
-        .unwrap_or(0);
-    if creator != me && !has_perm(perms, PERM_MANAGE_CHANNELS) {
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_VIEW_CHANNEL) {
+        return Err(ApiError::Forbidden("cannot view this channel"));
+    }
+    let is_mod = has_perm(perms, PERM_MANAGE_CHANNELS);
+    if creator != me && !is_mod {
         return Err(ApiError::Forbidden("cannot modify thread state"));
+    }
+    // Only moderators may lock or unlock a thread once locked.
+    if body.locked.is_some() && !is_mod {
+        return Err(ApiError::Forbidden(
+            "missing Manage Channels permission to lock or unlock thread",
+        ));
     }
     let next_arch = body
         .archived
@@ -249,6 +296,13 @@ pub async fn register_slash_command(
             "only bot accounts can register slash commands",
         ));
     }
+    if let Some(ref gid) = body.guild_id
+        && !crate::api::is_member(&s, gid, &bot_id).await?
+    {
+        return Err(ApiError::Forbidden(
+            "bot must be a member of the target guild",
+        ));
+    }
     let name = body.name.trim().to_ascii_lowercase();
     if name.is_empty()
         || name.len() > 32
@@ -258,29 +312,81 @@ pub async fn register_slash_command(
     {
         return Err(ApiError::BadRequest("invalid slash command name"));
     }
-    let id = new_id();
-    let ts = now();
+    let desc = body.description.trim();
+    if desc.is_empty() || desc.chars().count() > 200 {
+        return Err(ApiError::BadRequest("description must be 1-200 characters"));
+    }
     let opts = if body.options.is_null() {
         "[]".to_string()
     } else {
         body.options.to_string()
     };
-    sqlx::query(
-        "INSERT INTO bot_slash_commands (id, bot_id, guild_id, name, description, options_json, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(bot_id, guild_id, name) DO UPDATE SET description = excluded.description, options_json = excluded.options_json",
-    )
-    .bind(&id)
-    .bind(&bot_id)
-    .bind(body.guild_id.as_deref())
-    .bind(&name)
-    .bind(body.description.trim())
-    .bind(&opts)
-    .bind(ts)
-    .execute(&s.db)
-    .await?;
+    if opts.len() > 16 * 1024 {
+        return Err(ApiError::BadRequest("command options payload too large"));
+    }
+    let ts = now();
+    let id = if let Some(ref gid) = body.guild_id {
+        let new_cmd_id = new_id();
+        sqlx::query(
+            "INSERT INTO bot_slash_commands (id, bot_id, guild_id, name, description, options_json, created_at)
+             VALUES (?, ?, ?, ?, ?, ?, ?)
+             ON CONFLICT(bot_id, guild_id, name) DO UPDATE SET description = excluded.description, options_json = excluded.options_json",
+        )
+        .bind(&new_cmd_id)
+        .bind(&bot_id)
+        .bind(gid)
+        .bind(&name)
+        .bind(desc)
+        .bind(&opts)
+        .bind(ts)
+        .execute(&s.db)
+        .await?;
+        sqlx::query_scalar::<_, String>(
+            "SELECT id FROM bot_slash_commands WHERE bot_id = ? AND guild_id = ? AND name = ?",
+        )
+        .bind(&bot_id)
+        .bind(gid)
+        .bind(&name)
+        .fetch_one(&s.db)
+        .await?
+    } else {
+        // SQLite treats NULLs as distinct in UNIQUE(bot_id, guild_id, name), so upsert global commands explicitly.
+        let existing: Option<String> = sqlx::query_scalar(
+            "SELECT id FROM bot_slash_commands WHERE bot_id = ? AND guild_id IS NULL AND name = ?",
+        )
+        .bind(&bot_id)
+        .bind(&name)
+        .fetch_optional(&s.db)
+        .await?;
+        if let Some(eid) = existing {
+            sqlx::query(
+                "UPDATE bot_slash_commands SET description = ?, options_json = ? WHERE id = ?",
+            )
+            .bind(desc)
+            .bind(&opts)
+            .bind(&eid)
+            .execute(&s.db)
+            .await?;
+            eid
+        } else {
+            let new_cmd_id = new_id();
+            sqlx::query(
+                "INSERT INTO bot_slash_commands (id, bot_id, guild_id, name, description, options_json, created_at)
+                 VALUES (?, ?, NULL, ?, ?, ?, ?)",
+            )
+            .bind(&new_cmd_id)
+            .bind(&bot_id)
+            .bind(&name)
+            .bind(desc)
+            .bind(&opts)
+            .bind(ts)
+            .execute(&s.db)
+            .await?;
+            new_cmd_id
+        }
+    };
     Ok(Json(
-        json!({ "id": id, "bot_id": bot_id, "name": name, "description": body.description.trim() }),
+        json!({ "id": id, "bot_id": bot_id, "name": name, "description": desc }),
     ))
 }
 
@@ -301,6 +407,7 @@ pub async fn invoke_interaction(
     Path(channel_id): Path<String>,
     Json(body): Json<InvokeInteractionIn>,
 ) -> ApiResult<Json<Value>> {
+    s.action_limiter.check_message(&me)?;
     let guild_id: String = sqlx::query_scalar("SELECT guild_id FROM channels WHERE id = ?")
         .bind(&channel_id)
         .fetch_optional(&s.db)
@@ -318,6 +425,40 @@ pub async fn invoke_interaction(
     if !matches!(body.kind.as_str(), "slash" | "button" | "select" | "modal") {
         return Err(ApiError::BadRequest("invalid interaction kind"));
     }
+    let bot_id = body.bot_id.trim();
+    let bot_row: Option<(i64, Option<String>)> =
+        sqlx::query_as("SELECT is_bot, bot_owner_id FROM users WHERE id = ?")
+            .bind(bot_id)
+            .fetch_optional(&s.db)
+            .await?;
+    let (is_bot, bot_owner_id) = bot_row.ok_or(ApiError::NotFound)?;
+    if is_bot == 0 {
+        return Err(ApiError::BadRequest("target user is not a bot"));
+    }
+    if !crate::api::is_member(&s, &guild_id, bot_id).await? {
+        return Err(ApiError::Forbidden("bot is not a member of this guild"));
+    }
+    let payload_str = body.payload.to_string();
+    if payload_str.len() > 16 * 1024 {
+        return Err(ApiError::BadRequest("interaction payload too large"));
+    }
+    // Only the bot itself (or its owner for inline slash testing) may attach a direct response_content;
+    // regular users cannot spoof public messages from another user's bot.
+    let response_content = match body.response_content.as_deref() {
+        Some(resp) => {
+            if resp.chars().count() > 4000 {
+                return Err(ApiError::BadRequest("response_content exceeds 4000 chars"));
+            }
+            if me != bot_id && bot_owner_id.as_deref() != Some(me.as_str()) {
+                return Err(ApiError::Forbidden(
+                    "only the bot or its owner may supply response_content",
+                ));
+            }
+            Some(resp)
+        }
+        None => None,
+    };
+
     let id = new_id();
     let ts = now();
     sqlx::query(
@@ -325,23 +466,40 @@ pub async fn invoke_interaction(
          VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
     )
     .bind(&id)
-    .bind(&body.bot_id)
+    .bind(bot_id)
     .bind(&channel_id)
     .bind(&me)
     .bind(&body.kind)
-    .bind(body.payload.to_string())
-    .bind(body.response_content.as_deref())
+    .bind(&payload_str)
+    .bind(response_content)
     .bind(if body.ephemeral { 1i64 } else { 0i64 })
     .bind(ts)
     .execute(&s.db)
     .await?;
+
+    // Dispatch interaction event to the bot over WebSocket if connected.
+    s.hub
+        .send(
+            bot_id,
+            "interaction.create",
+            json!({
+                "id": id,
+                "guild_id": guild_id,
+                "channel_id": channel_id,
+                "requester_id": me,
+                "kind": body.kind,
+                "payload": body.payload,
+                "created_at": ts,
+            }),
+        )
+        .await;
 
     Ok(Json(json!({
         "id": id,
         "kind": body.kind,
         "ephemeral": body.ephemeral,
         "requester_id": me,
-        "response_content": body.response_content,
+        "response_content": response_content,
     })))
 }
 
@@ -420,6 +578,29 @@ pub async fn set_rich_presence(
     if app.is_empty() || app.chars().count() > 80 {
         return Err(ApiError::BadRequest("app_name must be 1-80 characters"));
     }
+    let details = body
+        .details
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let state_txt = body
+        .state
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    let join_secret = body
+        .join_secret
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if details.is_some_and(|v| v.chars().count() > 128)
+        || state_txt.is_some_and(|v| v.chars().count() > 128)
+        || join_secret.is_some_and(|v| v.chars().count() > 128)
+    {
+        return Err(ApiError::BadRequest(
+            "rich presence fields must be at most 128 characters",
+        ));
+    }
     let ts = now();
     sqlx::query(
         "INSERT INTO user_rich_presence (user_id, app_name, details, state, join_secret, enabled, updated_at)
@@ -430,18 +611,18 @@ pub async fn set_rich_presence(
     )
     .bind(&me)
     .bind(app)
-    .bind(body.details.as_deref())
-    .bind(body.state.as_deref())
-    .bind(body.join_secret.as_deref())
+    .bind(details)
+    .bind(state_txt)
+    .bind(join_secret)
     .bind(ts)
     .execute(&s.db)
     .await?;
     Ok(Json(json!({
         "active": true,
         "app_name": app,
-        "details": body.details,
-        "state": body.state,
-        "join_secret": body.join_secret,
+        "details": details,
+        "state": state_txt,
+        "join_secret": join_secret,
     })))
 }
 

@@ -174,15 +174,21 @@ impl Drop for GdiCapturer {
 }
 
 /// Windows capturer that prefers DXGI Desktop Duplication (hardware compositor, supports
-/// fullscreen DirectX/Vulkan games and zero-copy idle skip) and automatically falls back
-/// to GDI (`GdiCapturer`) if DXGI is unavailable or loses access (UAC/RDP/mode switch).
+/// fullscreen DirectX/Vulkan games and zero-copy idle skip), falls back to GDI (`GdiCapturer`)
+/// during UAC/RDP/mode switches, and periodically attempts to re-acquire DXGI once available.
 pub enum Capturer {
     Dxgi {
         dxgi: super::dxgi::DxgiCapturer,
         display: Display,
         format: Format,
     },
-    Gdi(GdiCapturer),
+    Gdi {
+        gdi: GdiCapturer,
+        display: Display,
+        format: Format,
+        retry_dxgi_at: std::time::Instant,
+        transient_failures: u8,
+    },
 }
 
 impl Capturer {
@@ -193,7 +199,13 @@ impl Capturer {
                 display: display.clone(),
                 format,
             }),
-            Err(_) => Ok(Self::Gdi(GdiCapturer::new(display, format)?)),
+            Err(_) => Ok(Self::Gdi {
+                gdi: GdiCapturer::new(display, format)?,
+                display: display.clone(),
+                format,
+                retry_dxgi_at: std::time::Instant::now() + std::time::Duration::from_secs(3),
+                transient_failures: 0,
+            }),
         }
     }
 
@@ -206,13 +218,60 @@ impl Capturer {
             } => match dxgi.frame() {
                 Ok(bytes) => Ok(bytes),
                 Err(_) => {
-                    let mut gdi = GdiCapturer::new(display, *format)?;
-                    let first = gdi.frame();
-                    *self = Self::Gdi(gdi);
+                    let disp = display.clone();
+                    let fmt = *format;
+                    // First attempt immediate DXGI re-creation (handles fast mode switches).
+                    if let Ok(new_dxgi) = super::dxgi::DxgiCapturer::new(&disp, fmt) {
+                        *dxgi = new_dxgi;
+                        return Ok(Vec::new());
+                    }
+                    // Otherwise fall back to GDI and retry DXGI after 3s.
+                    let mut gdi = GdiCapturer::new(&disp, fmt)?;
+                    let first = gdi.frame().or_else(|_| Ok(Vec::new()));
+                    *self = Self::Gdi {
+                        gdi,
+                        display: disp,
+                        format: fmt,
+                        retry_dxgi_at: std::time::Instant::now()
+                            + std::time::Duration::from_secs(3),
+                        transient_failures: 0,
+                    };
                     first
                 }
             },
-            Self::Gdi(gdi) => gdi.frame(),
+            Self::Gdi {
+                gdi,
+                display,
+                format,
+                retry_dxgi_at,
+                transient_failures,
+            } => {
+                if std::time::Instant::now() >= *retry_dxgi_at {
+                    let disp = display.clone();
+                    let fmt = *format;
+                    if let Ok(new_dxgi) = super::dxgi::DxgiCapturer::new(&disp, fmt) {
+                        *self = Self::Dxgi {
+                            dxgi: new_dxgi,
+                            display: disp,
+                            format: fmt,
+                        };
+                        return Ok(Vec::new());
+                    }
+                    *retry_dxgi_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                }
+                match gdi.frame() {
+                    Ok(bytes) => {
+                        *transient_failures = 0;
+                        Ok(bytes)
+                    }
+                    Err(e) if *transient_failures < 45 && !e.contains("configuration changed") => {
+                        // Tolerate brief secure-desktop (UAC) transitions without killing the session.
+                        *transient_failures += 1;
+                        Ok(Vec::new())
+                    }
+                    Err(e) => Err(e),
+                }
+            }
         }
     }
 }

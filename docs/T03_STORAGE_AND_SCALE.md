@@ -1,7 +1,7 @@
 # T03 — ذخیره‌سازی و مقیاس (SQLite/Local در برابر PostgreSQL/S3/Redis)
 
 ## ۱. وضعیت فعلی (با شاهد کد)
-- **دیتابیس**: `sqlx::SqlitePool` با WAL و ۲۵ مایگریشن در [crates/server/src/main.rs](../crates/server/src/main.rs) و [crates/server/migrations/](../crates/server/migrations/).
+- **دیتابیس**: `sqlx::SqlitePool` با WAL و ۳۹ مایگریشن در [crates/server/src/main.rs](../crates/server/src/main.rs) و [crates/server/migrations/](../crates/server/migrations/).
 - **فایل‌ها**: ذخیره‌سازی CAS محلی زیر `TISCORD_UPLOAD_DIR` در [crates/server/src/uploads.rs](../crates/server/src/uploads.rs).
 - **Realtime Fan-Out**: `Hub` کاملاً درون‌حافظه‌ای (in-memory) در [crates/server/src/hub.rs](../crates/server/src/hub.rs).
 - **محدودیت مقیاس**: عالی برای استقرار تک‌نود sovereign (نصب تک‌باینری با صفر وابستگی)، اما برای چند replica پشت Load Balancer، `Hub` درون‌حافظه‌ای و فایل‌های محلی بین replicaها همگام نیستند.

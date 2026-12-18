@@ -148,6 +148,7 @@ class VoiceEngine {
   private speaking = new SpeakingMonitor(() => this.refresh());
   getRoom = () => this.room;
   watch(identity: string | null, joining = false) {
+    if (!identity) void streamWatch.closeAll();
     const watching = this.streams?.watch(identity, joining);
     if (identity && !watching) this.set({ notice: "This stream has ended" });
   }
@@ -1053,8 +1054,9 @@ class VoiceEngine {
 
   async toggleCamera() {
     if (this.snap.audioOnly) return;
-    const lp = this.room?.localParticipant;
-    if (!lp) return;
+    const room = this.room;
+    const lp = room?.localParticipant;
+    if (!room || !lp) return;
     try {
       if (lp.isCameraEnabled || this.activeCamera) {
         const cur = this.activeCamera;
@@ -1062,15 +1064,22 @@ class VoiceEngine {
         await disableCallCamera(lp, cur);
       } else {
         const cfg = cameraConfigFromSettings(getSettings());
-        this.activeCamera = await enableCallCamera(lp, cfg, (info) => {
-          this.activeCamera = null;
-          this.set({ error: info.message });
-          this.refresh();
+        const cam = await enableCallCamera(lp, cfg, (info) => {
+          if (this.activeCamera === cam) this.activeCamera = null;
+          if (this.room === room) {
+            this.set({ error: info.message });
+            this.refresh();
+          }
         });
+        if (this.room !== room) {
+          await disableCallCamera(lp, cam).catch(() => {});
+          return;
+        }
+        this.activeCamera = cam;
       }
     } catch (e) {
       this.activeCamera = null;
-      this.set({ error: classifyCameraError(e).message });
+      if (this.room === room) this.set({ error: classifyCameraError(e).message });
     }
     this.refresh();
   }

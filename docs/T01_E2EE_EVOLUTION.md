@@ -3,8 +3,8 @@
 ## ۱. وضعیت فعلی (با شاهد کد)
 - **کریپتوگرافی پایه**: [crates/crypto/src/lib.rs](../crates/crypto/src/lib.rs) از X-Wing (`ML-KEM-768 + X25519`)، `AES-256-GCM`، `Ed25519` و `HKDF-SHA256` استفاده می‌کند.
 - **مدل گروهی فعلی**: در [crates/server/src/e2ee.rs](../crates/server/src/e2ee.rs) و [apps/ui/src/lib/crypto/e2eeManager.ts](../apps/ui/src/lib/crypto/e2eeManager.ts) هر کانال/گروه رمزنگاری‌شده یک `epoch` خطی دارد که هنگام عضویت/لغو دستگاه یا هر ۵۰ پیام (auto-ratchet) کلید جدید تولید و با X-Wing برای تک‌تک دستگاه‌های پذیرفته‌شده (`fan-out` خطی $O(N)$) بسته‌بندی (`wrapped_secret`) می‌شود.
-- **Prekey / KeyPackage**: مصرف تک‌بارهٔ `key_packages` هنگام commit و حذف محلی کلید پس از unwrap ([apps/ui/tests/protocol.test.mjs](../apps/ui/tests/protocol.test.mjs#L230-L231)).
-- **محدودیت‌های فعلی**: هزینهٔ commit به‌صورت خطی $O(N)$ با تعداد دستگاه‌ها رشد می‌کند (سقف عملی چند ده تا چند صد دستگاه)، و اگر دستگاهی برای مدت طولانی آفلاین باشد و `key_packages` آن تمام شود، commit جدید تا زمان شارژ مجدد با کلید identity/last-resort با کاهش Forward Secrecy مواجه می‌شود.
+- **Prekey / KeyPackage**: مصرف تک‌بارهٔ `pq_key_packages` هنگام commit و حذف محلی کلید پس از unwrap ([apps/ui/tests/protocol.test.mjs](../apps/ui/tests/protocol.test.mjs#L230-L231)).
+- **محدودیت‌های فعلی**: هزینهٔ commit به‌صورت خطی $O(N)$ با تعداد دستگاه‌ها رشد می‌کند (سقف سخت‌کدشدهٔ سمت سرور `1000` دستگاه در [crates/server/src/e2ee.rs](../crates/server/src/e2ee.rs#L934) و سقف عملی چند ده تا چند صد دستگاه)، و اگر دستگاهی برای مدت طولانی آفلاین باشد و `pq_key_packages` آن تمام شود، commit جدید تا زمان شارژ مجدد با کلید identity/last-resort با کاهش Forward Secrecy مواجه می‌شود.
 
 ## ۲. گزینه‌ها و مقایسه
 

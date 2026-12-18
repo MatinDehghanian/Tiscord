@@ -5,13 +5,16 @@
   "license": "AGPL-3.0-or-later",
   "architecture": {
     "64bit": {
-      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64-setup.exe",
-      "hash": "REPLACE_FROM_SHA256SUMS"
+      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64-setup.exe#/dl.7z",
+      "hash": "REPLACE_WITH_X64_SHA256_FROM_SHA256SUMS"
     },
     "arm64": {
-      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_arm64-setup.exe",
-      "hash": "REPLACE_FROM_SHA256SUMS"
+      "url": "https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_arm64-setup.exe#/dl.7z",
+      "hash": "REPLACE_WITH_ARM64_SHA256_FROM_SHA256SUMS"
     }
   },
+  "post_install": [
+    "Remove-Item \"$dir\\`$PLUGINSDIR\", \"$dir\\uninstall.exe\" -Force -Recurse -ErrorAction SilentlyContinue"
+  ],
   "shortcuts": [["Tiscord.exe", "Tiscord"]]
 }

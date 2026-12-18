@@ -1,4 +1,4 @@
-//! A06: Passkey / WebAuthn registration, login, challenge replay/expiry defense, and revocation.
+//! A06: Passkey / key-credential registration, login, challenge replay/expiry defense, and revocation.
 //! Account recovery path: `/api/me/recovery-code` + `/api/auth/reset-password` and E2EE Recovery Vault.
 
 use std::{
@@ -16,12 +16,13 @@ use serde_json::{Value, json};
 
 use crate::{
     AppState,
-    auth::{AuthUser, create_session, issue_token_with_session},
+    auth::{AuthUser, ClientIp, create_session, issue_token_with_session},
     error::{ApiError, ApiResult},
     new_id, now,
 };
 
 const CHALLENGE_TTL_SECS: i64 = 120;
+const MAX_PENDING_CHALLENGES: usize = 4096;
 
 #[derive(Clone)]
 struct PendingChallenge {
@@ -36,11 +37,21 @@ pub struct PasskeyChallengeStore {
 }
 
 impl PasskeyChallengeStore {
-    fn issue(&self, user_id: Option<String>, purpose: &'static str, expires_at: i64) -> String {
+    fn issue(
+        &self,
+        user_id: Option<String>,
+        purpose: &'static str,
+        expires_at: i64,
+    ) -> ApiResult<String> {
         let challenge = new_id();
         let mut map = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         let ts = now();
         map.retain(|_, v| v.expires_at > ts);
+        if map.len() >= MAX_PENDING_CHALLENGES {
+            return Err(ApiError::TooManyRequests(
+                "too many pending passkey challenges, try again shortly",
+            ));
+        }
         map.insert(
             challenge.clone(),
             PendingChallenge {
@@ -49,7 +60,7 @@ impl PasskeyChallengeStore {
                 expires_at,
             },
         );
-        challenge
+        Ok(challenge)
     }
 
     fn consume(
@@ -89,8 +100,11 @@ pub async fn register_options(
     AuthUser(me): AuthUser,
 ) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
+    s.auth_limiter.check(&format!("pk:reg:{me}"))?;
     let expires_at = now() + CHALLENGE_TTL_SECS;
-    let challenge = s.passkey_challenges.issue(Some(me), "register", expires_at);
+    let challenge = s
+        .passkey_challenges
+        .issue(Some(me), "register", expires_at)?;
     Ok(Json(json!({
         "challenge": challenge,
         "expires_at": expires_at,
@@ -115,6 +129,7 @@ pub async fn register_verify(
     Json(body): Json<RegisterVerifyIn>,
 ) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
+    s.auth_limiter.check(&format!("pk:regv:{me}"))?;
     s.passkey_challenges
         .consume(&body.challenge, "register", Some(&me))?;
     let cid = body.credential_id.trim();
@@ -159,9 +174,13 @@ pub async fn register_verify(
     })))
 }
 
-pub async fn login_options(State(s): State<AppState>) -> ApiResult<Json<Value>> {
+pub async fn login_options(
+    State(s): State<AppState>,
+    ClientIp(ip): ClientIp,
+) -> ApiResult<Json<Value>> {
+    s.auth_limiter.check(&format!("pk:opt:{ip}"))?;
     let expires_at = now() + CHALLENGE_TTL_SECS;
-    let challenge = s.passkey_challenges.issue(None, "login", expires_at);
+    let challenge = s.passkey_challenges.issue(None, "login", expires_at)?;
     Ok(Json(json!({
         "challenge": challenge,
         "expires_at": expires_at,
@@ -173,35 +192,53 @@ pub struct LoginVerifyIn {
     pub challenge: String,
     pub credential_id: String,
     pub signature_b64: String,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    #[serde(default)]
+    pub recovery_code: Option<String>,
 }
 
 pub async fn login_verify(
     State(s): State<AppState>,
+    ClientIp(ip): ClientIp,
     headers: HeaderMap,
     Json(body): Json<LoginVerifyIn>,
 ) -> ApiResult<Json<Value>> {
+    s.auth_limiter.check(&format!("pk:login:{ip}"))?;
     s.passkey_challenges
         .consume(&body.challenge, "login", None)?;
+    let cid = body.credential_id.trim();
     let row: Option<(String, String, Option<i64>)> = sqlx::query_as(
         "SELECT user_id, public_key_b64, revoked_at FROM user_passkeys WHERE credential_id = ?",
     )
-    .bind(body.credential_id.trim())
+    .bind(cid)
     .fetch_optional(&s.db)
     .await?;
     let (user_id, pk_b64, revoked_at) = row.ok_or(ApiError::Unauthorized)?;
     if revoked_at.is_some() {
         return Err(ApiError::Unauthorized);
     }
-    let msg = passkey_challenge_payload("login", &body.challenge, body.credential_id.trim());
+    let msg = passkey_challenge_payload("login", &body.challenge, cid);
     tiscord_crypto::ed25519_verify(&pk_b64, msg.as_bytes(), &body.signature_b64)
         .map_err(|_| ApiError::Unauthorized)?;
 
+    // Require active TOTP/recovery code if user has 2FA enabled (no WebAuthn hardware UV here).
+    crate::user_totp::verify_for_user(
+        &s,
+        &user_id,
+        body.totp_code.as_deref(),
+        body.recovery_code.as_deref(),
+    )
+    .await?;
+
     let ts = now();
-    sqlx::query("UPDATE user_passkeys SET sign_count = sign_count + 1, last_used_at = ? WHERE credential_id = ?")
-        .bind(ts)
-        .bind(body.credential_id.trim())
-        .execute(&s.db)
-        .await?;
+    sqlx::query(
+        "UPDATE user_passkeys SET sign_count = sign_count + 1, last_used_at = ? WHERE credential_id = ?",
+    )
+    .bind(ts)
+    .bind(cid)
+    .execute(&s.db)
+    .await?;
 
     let (username, session_version): (String, i64) =
         sqlx::query_as("SELECT username, session_version FROM users WHERE id = ? AND is_bot = 0")
@@ -223,6 +260,7 @@ pub async fn list_passkeys(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
 ) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
     let rows: Vec<(String, String, i64, i64, Option<i64>)> = sqlx::query_as(
         "SELECT credential_id, label, sign_count, created_at, last_used_at
          FROM user_passkeys WHERE user_id = ? AND revoked_at IS NULL ORDER BY created_at DESC",
@@ -244,11 +282,13 @@ pub async fn revoke_passkey(
     AuthUser(me): AuthUser,
     Path(cid): Path<String>,
 ) -> ApiResult<Json<Value>> {
+    crate::bots::ensure_human_caller(&s, &me).await?;
+    let cid = cid.trim();
     let res = sqlx::query(
         "UPDATE user_passkeys SET revoked_at = ? WHERE credential_id = ? AND user_id = ? AND revoked_at IS NULL",
     )
     .bind(now())
-    .bind(&cid)
+    .bind(cid)
     .bind(&me)
     .execute(&s.db)
     .await?;

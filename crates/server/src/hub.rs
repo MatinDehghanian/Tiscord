@@ -27,6 +27,8 @@ pub struct BufferedEvent {
     pub seq: u64,
     pub guild_id: Option<String>,
     pub channel_id: Option<String>,
+    pub group_id: Option<String>,
+    pub thread_id: Option<String>,
     pub json: String,
 }
 
@@ -87,6 +89,7 @@ impl SocketChan {
 
 struct SocketSink {
     id: u64,
+    session_id: Option<String>,
     chan: SocketChan,
 }
 
@@ -132,6 +135,8 @@ pub struct Hub {
 pub struct Event<'a, T: Serialize> {
     pub t: &'a str,
     pub d: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub seq: Option<u64>,
 }
 
 #[inline]
@@ -152,6 +157,7 @@ impl Hub {
         let (tx, rx) = mpsc::channel(cap.max(1));
         let sink = SocketSink {
             id: SINK_IDS.fetch_add(1, Ordering::Relaxed),
+            session_id: None,
             chan: SocketChan::Json(tx),
         };
         let mut map = self.inner.write().await;
@@ -164,9 +170,18 @@ impl Hub {
     /// Registers a JSON WebSocket and returns `(rx, went_online)` where `went_online` is true
     /// when the user transitioned from offline (0 live sockets) to online.
     pub async fn register_with_status(&self, user_id: &str) -> (mpsc::Receiver<String>, bool) {
+        self.register_with_session(user_id, None).await
+    }
+
+    pub async fn register_with_session(
+        &self,
+        user_id: &str,
+        session_id: Option<String>,
+    ) -> (mpsc::Receiver<String>, bool) {
         let (tx, rx) = mpsc::channel(SOCKET_QUEUE_CAPACITY);
         let sink = SocketSink {
             id: SINK_IDS.fetch_add(1, Ordering::Relaxed),
+            session_id,
             chan: SocketChan::Json(tx),
         };
         let mut map = self.inner.write().await;
@@ -178,13 +193,23 @@ impl Hub {
     }
 
     /// Registers a binary MessagePack WebSocket and returns `(rx, went_online)`.
+    #[allow(dead_code)]
     pub async fn register_msgpack_with_status(
         &self,
         user_id: &str,
     ) -> (mpsc::Receiver<Vec<u8>>, bool) {
+        self.register_msgpack_with_session(user_id, None).await
+    }
+
+    pub async fn register_msgpack_with_session(
+        &self,
+        user_id: &str,
+        session_id: Option<String>,
+    ) -> (mpsc::Receiver<Vec<u8>>, bool) {
         let (tx, rx) = mpsc::channel(SOCKET_QUEUE_CAPACITY);
         let sink = SocketSink {
             id: SINK_IDS.fetch_add(1, Ordering::Relaxed),
+            session_id,
             chan: SocketChan::MsgPack(tx),
         };
         let mut map = self.inner.write().await;
@@ -193,6 +218,21 @@ impl Hub {
         let went_online = entry.is_empty();
         entry.push(sink);
         (rx, went_online)
+    }
+
+    /// Closes all active WebSockets bound to a specific revoked session ID.
+    pub async fn close_session(&self, user_id: &str, session_id: &str) -> usize {
+        let mut map = self.inner.write().await;
+        let Some(v) = map.get_mut(user_id) else {
+            return 0;
+        };
+        let before = v.len();
+        v.retain(|s| s.session_id.as_deref() != Some(session_id));
+        let closed = before - v.len();
+        if v.is_empty() {
+            map.remove(user_id);
+        }
+        closed
     }
 
     pub async fn disconnect_user(&self, user_id: &str) {
@@ -435,82 +475,90 @@ impl Hub {
         let mut evict_ids: Vec<u64> = Vec::new();
         let mut has_closed = false;
 
+        let (need_json, need_msgpack, has_sinks) = {
+            let guard = self.inner.read().await;
+            match guard.get(user_id) {
+                Some(sinks) => {
+                    let mut nj = false;
+                    let mut nm = false;
+                    for s in sinks {
+                        match &s.chan {
+                            SocketChan::Json(tx) if !tx.is_closed() => nj = true,
+                            SocketChan::MsgPack(tx) if !tx.is_closed() => nm = true,
+                            _ => has_closed = true,
+                        }
+                    }
+                    (nj, nm, true)
+                }
+                None => (false, false, false),
+            }
+        };
+
+        if !need_json && !need_msgpack {
+            if !droppable && (has_sinks || self.replay.read().await.contains_key(user_id)) {
+                let _ = self.record_replay_event(user_id, kind, &data).await;
+            }
+            if has_closed {
+                let _ = self.prune(user_id).await;
+            }
+            return;
+        }
+
+        let (seq_opt, pre_json) = if !droppable {
+            match self.record_replay_event(user_id, kind, &data).await {
+                Some((s, j)) => (Some(s), Some(j)),
+                None => (None, None),
+            }
+        } else {
+            (None, None)
+        };
+
+        let evt = Event {
+            t: kind,
+            d: &data,
+            seq: seq_opt,
+        };
+        let json_payload = if need_json {
+            pre_json.or_else(|| serde_json::to_string(&evt).ok())
+        } else {
+            None
+        };
+        let msgpack_payload = if need_msgpack {
+            rmp_serde::to_vec_named(&evt).ok()
+        } else {
+            None
+        };
+
         {
             let guard = self.inner.read().await;
-            let Some(sinks) = guard.get(user_id) else {
-                drop(guard);
-                if !droppable && self.replay.read().await.contains_key(user_id) {
-                    let evt = Event { t: kind, d: &data };
-                    if let Ok(payload) = serde_json::to_string(&evt) {
-                        self.record_replay(user_id, &payload).await;
-                    }
-                }
-                return;
-            };
-            let mut need_json = false;
-            let mut need_msgpack = false;
-            for s in sinks {
-                match &s.chan {
-                    SocketChan::Json(tx) if !tx.is_closed() => need_json = true,
-                    SocketChan::MsgPack(tx) if !tx.is_closed() => need_msgpack = true,
-                    _ => has_closed = true,
-                }
-            }
-            if !need_json && !need_msgpack {
-                drop(guard);
-                if !droppable {
-                    let evt = Event { t: kind, d: &data };
-                    if let Ok(payload) = serde_json::to_string(&evt) {
-                        self.record_replay(user_id, &payload).await;
-                    }
-                }
-                if has_closed {
-                    let _ = self.prune(user_id).await;
-                }
-                return;
-            }
-
-            let evt = Event { t: kind, d: &data };
-            let json_payload = if need_json || !droppable {
-                serde_json::to_string(&evt).ok()
-            } else {
-                None
-            };
-            if !droppable && let Some(ref payload) = json_payload {
-                self.record_replay(user_id, payload).await;
-            }
-            let msgpack_payload = if need_msgpack {
-                rmp_serde::to_vec_named(&evt).ok()
-            } else {
-                None
-            };
-
-            for sink in sinks {
-                match &sink.chan {
-                    SocketChan::Json(tx) => {
-                        let Some(ref text) = json_payload else {
-                            continue;
-                        };
-                        match tx.try_send(text.clone()) {
-                            Ok(()) => {}
-                            Err(TrySendError::Closed(_)) => has_closed = true,
-                            Err(TrySendError::Full(_)) => {
-                                if !droppable {
-                                    evict_ids.push(sink.id);
+            if let Some(sinks) = guard.get(user_id) {
+                for sink in sinks {
+                    match &sink.chan {
+                        SocketChan::Json(tx) => {
+                            let Some(ref text) = json_payload else {
+                                continue;
+                            };
+                            match tx.try_send(text.clone()) {
+                                Ok(()) => {}
+                                Err(TrySendError::Closed(_)) => has_closed = true,
+                                Err(TrySendError::Full(_)) => {
+                                    if !droppable {
+                                        evict_ids.push(sink.id);
+                                    }
                                 }
                             }
                         }
-                    }
-                    SocketChan::MsgPack(tx) => {
-                        let Some(ref bin) = msgpack_payload else {
-                            continue;
-                        };
-                        match tx.try_send(bin.clone()) {
-                            Ok(()) => {}
-                            Err(TrySendError::Closed(_)) => has_closed = true,
-                            Err(TrySendError::Full(_)) => {
-                                if !droppable {
-                                    evict_ids.push(sink.id);
+                        SocketChan::MsgPack(tx) => {
+                            let Some(ref bin) = msgpack_payload else {
+                                continue;
+                            };
+                            match tx.try_send(bin.clone()) {
+                                Ok(()) => {}
+                                Err(TrySendError::Closed(_)) => has_closed = true,
+                                Err(TrySendError::Full(_)) => {
+                                    if !droppable {
+                                        evict_ids.push(sink.id);
+                                    }
                                 }
                             }
                         }
@@ -545,26 +593,43 @@ impl Hub {
             .is_some_and(|exp| *exp > now_ts)
     }
 
-    /// Records a non-droppable event into the user's bounded replay buffer for WS resume.
-    async fn record_replay(&self, user_id: &str, payload: &str) {
+    /// Allocates a monotonic `seq`, stamps it into the serialized event, and appends to the
+    /// user's bounded replay buffer for WS resume (with periodic expired-entry pruning).
+    async fn record_replay_event<T: Serialize>(
+        &self,
+        user_id: &str,
+        kind: &str,
+        data: &T,
+    ) -> Option<(u64, String)> {
         let now_ts = crate::now();
-        let (guild_id, channel_id) = serde_json::from_str::<serde_json::Value>(payload)
-            .ok()
-            .and_then(|v| {
-                let d = v.get("d")?;
-                let gid = d
-                    .get("guild_id")
+        let data_val = serde_json::to_value(data).ok()?;
+        let guild_id = data_val
+            .get("guild_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let channel_id = data_val
+            .get("channel_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let group_id = data_val
+            .get("group_id")
+            .and_then(|x| x.as_str())
+            .map(str::to_string);
+        let thread_id = data_val
+            .get("thread_id")
+            .and_then(|x| x.as_str())
+            .or_else(|| {
+                data_val
+                    .get("message")
+                    .and_then(|m| m.get("thread_id"))
                     .and_then(|x| x.as_str())
-                    .map(str::to_string);
-                let cid = d
-                    .get("channel_id")
-                    .and_then(|x| x.as_str())
-                    .map(str::to_string);
-                Some((gid, cid))
             })
-            .unwrap_or((None, None));
+            .map(str::to_string);
 
         let mut map = self.replay.write().await;
+        if map.len() > 256 {
+            map.retain(|_, entry| now_ts - entry.updated_at <= REPLAY_TTL_SECS);
+        }
         let entry = map
             .entry(user_id.to_string())
             .or_insert_with(|| UserReplay {
@@ -576,6 +641,12 @@ impl Hub {
         let seq = entry.next_seq;
         entry.next_seq += 1;
         entry.updated_at = now_ts;
+        let payload = serde_json::to_string(&Event {
+            t: kind,
+            d: &data_val,
+            seq: Some(seq),
+        })
+        .ok()?;
         if entry.events.len() >= REPLAY_BUFFER_CAPACITY {
             entry.events.pop_front();
         }
@@ -583,8 +654,11 @@ impl Hub {
             seq,
             guild_id,
             channel_id,
-            json: payload.to_string(),
+            group_id,
+            thread_id,
+            json: payload.clone(),
         });
+        Some((seq, payload))
     }
 
     /// Returns `(session_id, latest_seq)` for a fresh `ready` payload, creating a session if needed.
@@ -656,8 +730,9 @@ impl Hub {
         }
     }
 
-    /// Drops all registered WebSocket senders for a single user.
+    /// Drops all registered WebSocket senders and replay buffer for a single user.
     pub async fn close_user(&self, user_id: &str) -> usize {
+        self.replay.write().await.remove(user_id);
         let mut map = self.inner.write().await;
         map.remove(user_id).map(|v| v.len()).unwrap_or(0)
     }
@@ -746,5 +821,9 @@ impl Hub {
         if let Some(entry) = map.get_mut(channel_id) {
             entry.thumbnails.clear();
         }
+    }
+
+    pub async fn remove_voice_channel_status(&self, channel_id: &str) {
+        self.voice_channel_status.write().await.remove(channel_id);
     }
 }

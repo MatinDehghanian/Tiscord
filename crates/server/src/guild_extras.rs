@@ -817,7 +817,7 @@ pub async fn list_audit_logs(
         .fetch_all(&s.db)
         .await?
         };
-    if q.cursor.is_some() {
+    if q.cursor.is_some() || q.limit.is_some() {
         let page_q = crate::pagination::CursorQuery {
             cursor: q.cursor,
             limit: q.limit,
@@ -832,8 +832,7 @@ pub async fn list_audit_logs(
         )?;
         return Ok(Json(json!({ "items": items, "next_cursor": next_cursor })));
     }
-    let limit = q.limit.unwrap_or(80).clamp(1, 200);
-    let trimmed: Vec<AuditLogOut> = rows.into_iter().take(limit).collect();
+    let trimmed: Vec<AuditLogOut> = rows.into_iter().take(80).collect();
     Ok(Json(json!(trimmed)))
 }
 

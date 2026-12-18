@@ -28,6 +28,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
 
   componentDidCatch(error: unknown, info: ErrorInfo) {
     console.error("[ErrorBoundary] Render error caught:", error, info.componentStack);
+    if (typeof window !== "undefined") {
+      const bridge = (window as { __TAURI__?: { core?: { invoke?: (cmd: string, args?: Record<string, unknown>) => Promise<unknown> } } }).__TAURI__;
+      if (bridge?.core?.invoke) {
+        const msg = error instanceof Error ? `${error.name}: ${error.message}` : String(error ?? "Unknown error");
+        void bridge.core.invoke("diagnostics_log", { level: "ERROR", message: `[ErrorBoundary] ${msg}` }).catch(() => {});
+      }
+    }
   }
 
   componentDidUpdate(prevProps: ErrorBoundaryProps) {
@@ -67,7 +74,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           maxWidth: "460px",
           width: "100%",
           textAlign: "center",
-          color: "var(--text, #e6e8ec)",
+          color: "var(--txt, #e6e8ec)",
         }}
       >
         <div
@@ -87,7 +94,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           !
         </div>
         <h3 style={{ margin: 0, fontSize: "16px", fontWeight: 600 }}>{title}</h3>
-        <p style={{ margin: 0, fontSize: "13px", lineHeight: 1.5, color: "var(--muted, #9aa4b2)" }}>
+        <p style={{ margin: 0, fontSize: "13px", lineHeight: 1.5, color: "var(--mut, #9aa4b2)" }}>
           {description}
         </p>
         {error.message && (
@@ -110,7 +117,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
         <div style={{ display: "flex", gap: "8px", marginTop: "4px" }}>
           <button
             type="button"
-            className="btn btn-primary"
+            className="ui-btn ui-btn-primary"
             onClick={this.handleRetry}
           >
             Try again
@@ -118,7 +125,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
           {this.props.showReload && (
             <button
               type="button"
-              className="btn btn-secondary"
+              className="ui-btn ui-btn-secondary"
               onClick={() => window.location.reload()}
             >
               Reload app

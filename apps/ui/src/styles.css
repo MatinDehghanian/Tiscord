@@ -3294,8 +3294,8 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
 .role-ico-inline { margin-right: 4px; font-style: normal; }
 .role-ico-tag { font-size: 11px; line-height: 1; }
 
-.rail-btn.has-icon { padding: 0; overflow: hidden; background: transparent; }
-.rail-icon { width: 100%; height: 100%; object-fit: cover; display: block; }
+.rail-btn.has-icon { padding: 0; background: transparent; }
+.rail-icon { width: 100%; height: 100%; object-fit: cover; display: block; border-radius: inherit; }
 
 .side-head.has-banner {
   height: 118px;
@@ -3728,12 +3728,14 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
 .rail-btn { position: relative; }
 .rail-node-pill {
   position: absolute;
-  right: -3px;
-  bottom: -3px;
+  right: -4px;
+  bottom: -4px;
+  z-index: 1;
   padding: 1px 4px;
   border-radius: 5px;
   background: var(--bg-rail, #111214);
   border: 1px solid var(--border-strong);
+  box-shadow: 0 0 0 1.5px var(--bg-rail, #111214);
   color: var(--txt);
   font-size: 8.5px;
   font-weight: 800;
@@ -4479,7 +4481,7 @@ body.sorting .chan-acts { display: none; }
   --txt-2: #111827;
   --mut: #374151;
 }
-:root[data-density="compact"] .msg-row {
+:root[data-density="compact"] .msg {
   padding-top: 2px;
   padding-bottom: 2px;
 }
@@ -4493,10 +4495,10 @@ body.sorting .chan-acts { display: none; }
 }
 
 /* U04: Mixed RTL/LTR bidi isolation for Persian/English chat, code, and URLs */
-.msg-body, .msg-text {
+.body, .msg-rich {
   unicode-bidi: plaintext;
 }
-.msg-body code, .msg-body pre, .msg-link {
+.body code, .body pre, .msg-rich code, .msg-rich pre, .msg-link {
   direction: ltr;
   unicode-bidi: isolate;
 }

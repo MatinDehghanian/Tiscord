@@ -135,6 +135,10 @@ export class CameraPipeline {
         cameraInfo: classifyCameraError(e),
       });
     }
+    if (this.stopped) {
+      stream.getTracks().forEach((t) => t.stop());
+      throw Object.assign(new Error("Camera start cancelled."), { name: "AbortError" });
+    }
     const [track] = stream.getVideoTracks();
     if (!track) {
       stream.getTracks().forEach((t) => t.stop());
@@ -160,7 +164,7 @@ export class CameraPipeline {
         if (this.stopped || !activeDeviceId) return;
         void listVideoInputs().then((devices) => {
           if (this.stopped) return;
-          if (devices.length > 0 && !devices.some((d) => d.deviceId === activeDeviceId)) {
+          if (!devices.some((d) => d.deviceId === activeDeviceId)) {
             handleDisconnect();
           }
         });
@@ -195,8 +199,24 @@ export class CameraPipeline {
     this.canvas = canvas;
     this.video = video;
 
+    const drawCover = () => {
+      if (!this.video || !this.canvas) return;
+      const vw = this.video.videoWidth;
+      const vh = this.video.videoHeight;
+      const cw = this.canvas.width;
+      const ch = this.canvas.height;
+      if (!vw || !vh) return;
+      const scale = Math.max(cw / vw, ch / vh);
+      const sw = cw / scale;
+      const sh = ch / scale;
+      const sx = (vw - sw) / 2;
+      const sy = (vh - sh) / 2;
+      ctx.drawImage(this.video, sx, sy, sw, sh, 0, 0, cw, ch);
+    };
+
     const renderFrame = () => {
       if (this.stopped || !this.canvas || !this.video) return;
+      if (this.video.readyState < 2 || !this.video.videoWidth || !this.video.videoHeight) return;
       const w = this.canvas.width;
       const h = this.canvas.height;
       const mode = this.config.background;
@@ -204,16 +224,16 @@ export class CameraPipeline {
       ctx.clearRect(0, 0, w, h);
 
       if (mode === "blur") {
-        // Blurred full frame as backdrop + crisp centered subject portrait ellipse.
+        // Blurred full frame as backdrop + centered oval portrait vignette (no ML segmentation).
         ctx.filter = "blur(12px)";
-        ctx.drawImage(this.video, 0, 0, w, h);
+        drawCover();
         ctx.filter = "none";
         ctx.beginPath();
         ctx.ellipse(w / 2, h * 0.52, w * 0.34, h * 0.46, 0, 0, Math.PI * 2);
         ctx.clip();
-        ctx.drawImage(this.video, 0, 0, w, h);
+        drawCover();
       } else if (mode === "virtual") {
-        // Virtual backdrop gradient + framed subject portrait.
+        // Virtual backdrop gradient + centered oval portrait vignette (no ML segmentation).
         const grad = ctx.createLinearGradient(0, 0, w, h);
         grad.addColorStop(0, this.config.backgroundColor || "#1e293b");
         grad.addColorStop(1, "#0f172a");
@@ -222,9 +242,9 @@ export class CameraPipeline {
         ctx.beginPath();
         ctx.ellipse(w / 2, h * 0.52, w * 0.34, h * 0.46, 0, 0, Math.PI * 2);
         ctx.clip();
-        ctx.drawImage(this.video, 0, 0, w, h);
+        drawCover();
       } else {
-        ctx.drawImage(this.video, 0, 0, w, h);
+        drawCover();
       }
       ctx.restore();
     };
@@ -308,14 +328,20 @@ export async function enableCallCamera(
     return { pipeline: null, publication: pub ?? undefined, detachEnded };
   }
 
+  let published: LocalTrackPublication | undefined;
   const pipeline = new CameraPipeline(cfg, (info) => {
-    void lp.setCameraEnabled(false).catch(() => {});
+    const pub = published ?? lp.getTrackPublication(Track.Source.Camera);
+    if (pub?.track && typeof lp.unpublishTrack === "function") {
+      void lp.unpublishTrack(pub.track, true).catch(() => {});
+    } else {
+      void lp.setCameraEnabled(false).catch(() => {});
+    }
     onDisconnected(info);
   });
   const processedTrack = await pipeline.start();
   try {
-    const pub = await lp.publishTrack(processedTrack, { source: Track.Source.Camera });
-    return { pipeline, publication: pub };
+    published = await lp.publishTrack(processedTrack, { source: Track.Source.Camera });
+    return { pipeline, publication: published };
   } catch (e) {
     pipeline.stop();
     throw e;

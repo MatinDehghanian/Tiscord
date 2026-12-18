@@ -219,7 +219,8 @@ pub async fn refresh(
     })))
 }
 
-/// Revokes the caller's current session (or bumps `session_version` for legacy tokens without `sid`).
+/// Revokes the caller's current session (or bumps `session_version` for legacy tokens without `sid`)
+/// and terminates any active WebSocket bound to the revoked session.
 pub async fn logout(State(s): State<AppState>, auth: AuthSession) -> ApiResult<Json<Value>> {
     let ts = now();
     if let Some(sid) = auth.session_id {
@@ -229,6 +230,7 @@ pub async fn logout(State(s): State<AppState>, auth: AuthSession) -> ApiResult<J
             .bind(&auth.user_id)
             .execute(&s.db)
             .await?;
+        let _ = s.hub.close_session(&auth.user_id, &sid).await;
     } else {
         // Legacy JWT without a session ID: invalidate via session_version bump.
         sqlx::query("UPDATE users SET session_version = session_version + 1 WHERE id = ?")
@@ -242,6 +244,7 @@ pub async fn logout(State(s): State<AppState>, auth: AuthSession) -> ApiResult<J
         .bind(&auth.user_id)
         .execute(&s.db)
         .await?;
+        let _ = s.hub.close_user(&auth.user_id).await;
     }
     Ok(Json(json!({ "ok": true })))
 }
@@ -296,6 +299,7 @@ pub async fn revoke_session(
     if res.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
+    let _ = s.hub.close_session(&auth.user_id, &sid).await;
     Ok(Json(json!({ "ok": true, "revoked_id": sid })))
 }
 
@@ -410,6 +414,10 @@ pub struct DeleteAccountIn {
     pub confirm_username: String,
     #[serde(default)]
     pub current_password: Option<String>,
+    #[serde(default)]
+    pub totp_code: Option<String>,
+    #[serde(default)]
+    pub recovery_code: Option<String>,
 }
 
 /// A07: Permanently deletes the authenticated account after explicit re-confirmation,
@@ -420,19 +428,13 @@ pub async fn delete_my_account(
     Json(body): Json<DeleteAccountIn>,
 ) -> ApiResult<Json<Value>> {
     crate::bots::ensure_human_caller(&s, &me).await?;
+    s.auth_limiter.check(&format!("del:{me}"))?;
     let row: Option<(String, String)> =
         sqlx::query_as("SELECT username, password_hash FROM users WHERE id = ? AND is_bot = 0")
             .bind(&me)
             .fetch_optional(&s.db)
             .await?;
     let (username, password_hash) = row.ok_or(ApiError::Unauthorized)?;
-    let has_key_identity: bool =
-        sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM user_identities WHERE user_id = ?")
-            .bind(&me)
-            .fetch_one(&s.db)
-            .await
-            .unwrap_or(0)
-            > 0;
 
     if body.confirm_username.trim() != username {
         return Err(ApiError::BadRequest(
@@ -440,15 +442,34 @@ pub async fn delete_my_account(
         ));
     }
 
-    // Require password verification for password-based accounts (key-only accounts have no user-chosen password).
-    if !has_key_identity || body.current_password.is_some() {
-        let pw = body
-            .current_password
-            .as_deref()
-            .ok_or(ApiError::Unauthorized)?;
-        if !verify_password(pw.to_string(), password_hash).await {
-            return Err(ApiError::Unauthorized);
-        }
+    // Always require password re-authentication (never allow bare confirm_username alone).
+    let pw = body
+        .current_password
+        .as_deref()
+        .filter(|p| p.len() <= 128)
+        .ok_or(ApiError::Unauthorized)?;
+    if !verify_password(pw.to_string(), password_hash).await {
+        return Err(ApiError::Unauthorized);
+    }
+
+    // Enforce active 2FA before permanent account deletion.
+    crate::user_totp::verify_for_user(
+        &s,
+        &me,
+        body.totp_code.as_deref(),
+        body.recovery_code.as_deref(),
+    )
+    .await?;
+
+    // Guilds have a strict non-cascading owner_id FK; require explicit transfer or deletion first.
+    let owned_guilds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds WHERE owner_id = ?")
+        .bind(&me)
+        .fetch_one(&s.db)
+        .await?;
+    if owned_guilds > 0 {
+        return Err(ApiError::Conflict(
+            "transfer or delete owned servers before deleting your account",
+        ));
     }
 
     let ts = now();
@@ -485,6 +506,20 @@ pub async fn delete_my_account(
         .execute(&mut *tx)
         .await?;
     sqlx::query("DELETE FROM guild_members WHERE user_id = ?")
+        .bind(&me)
+        .execute(&mut *tx)
+        .await?;
+    // Clean non-cascading FKs from 0001_init.sql before deleting the user row.
+    sqlx::query("DELETE FROM remote_sessions WHERE controller_id = ? OR host_id = ?")
+        .bind(&me)
+        .bind(&me)
+        .execute(&mut *tx)
+        .await?;
+    let _ = sqlx::query("UPDATE messages SET pinned_by = NULL WHERE pinned_by = ?")
+        .bind(&me)
+        .execute(&mut *tx)
+        .await;
+    sqlx::query("DELETE FROM messages WHERE author_id = ?")
         .bind(&me)
         .execute(&mut *tx)
         .await?;
@@ -1672,6 +1707,7 @@ pub async fn delete_channel(
         .execute(&mut *tx)
         .await?;
     tx.commit().await?;
+    s.hub.remove_voice_channel_status(&cid).await;
     crate::media::close_rooms(&s, rooms).await;
     crate::roles::log_audit(&s, &guild, &me, "channel.deleted", Some(&cid), &cname).await;
     let payload = json!({ "guild_id": guild, "id": cid });
@@ -2206,6 +2242,38 @@ pub struct VoiceChannelStatusIn {
     pub clear_thumbnail: bool,
 }
 
+fn validate_stream_thumbnail_data_url(raw: &str) -> Result<(), ApiError> {
+    use base64::Engine as _;
+    if raw.len() > 65_536 {
+        return Err(ApiError::BadRequest(
+            "thumbnail must be a JPEG or WebP data URL under 64 KiB",
+        ));
+    }
+    let (is_jpeg, b64) = if let Some(rest) = raw.strip_prefix("data:image/jpeg;base64,") {
+        (true, rest)
+    } else if let Some(rest) = raw.strip_prefix("data:image/webp;base64,") {
+        (false, rest)
+    } else {
+        return Err(ApiError::BadRequest(
+            "thumbnail must be a JPEG or WebP data URL under 64 KiB",
+        ));
+    };
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64)
+        .map_err(|_| ApiError::BadRequest("invalid base64 in thumbnail data URL"))?;
+    let valid_magic = if is_jpeg {
+        bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF
+    } else {
+        bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP"
+    };
+    if !valid_magic {
+        return Err(ApiError::BadRequest(
+            "thumbnail payload is not a valid JPEG or WebP image",
+        ));
+    }
+    Ok(())
+}
+
 /// V07: Returns voice channel status and pre-Watch stream thumbnails strictly for authorized viewers.
 pub async fn get_voice_channel_status(
     State(s): State<AppState>,
@@ -2216,7 +2284,7 @@ pub async fn get_voice_channel_status(
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
     }
-    crate::roles::require_channel_perm(
+    let perms = crate::roles::require_channel_perm(
         &s,
         &c.guild_id,
         &channel_id,
@@ -2225,17 +2293,25 @@ pub async fn get_voice_channel_status(
         "cannot view this voice channel",
     )
     .await?;
+    if c.has_password
+        && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_CHANNELS)
+        && !s.hub.has_voice_pass(&me, &channel_id, now()).await
+    {
+        return Err(ApiError::Forbidden("voice channel password required"));
+    }
     Ok(Json(s.hub.get_voice_channel_status(&channel_id).await))
 }
 
 /// V07: Updates voice channel status text and/or caller's pre-Watch stream thumbnail, broadcasting
-/// only to users with `PERM_VIEW_CHANNEL`.
+/// only to users with `PERM_VIEW_CHANNEL`. Rejects plaintext thumbnails in E2EE encrypted guilds
+/// and requires active voice membership for thumbnail uploads.
 pub async fn set_voice_channel_status(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(channel_id): Path<String>,
     Json(body): Json<VoiceChannelStatusIn>,
 ) -> ApiResult<Json<crate::hub::VoiceChannelStatus>> {
+    s.action_limiter.check_message(&me)?;
     let c = channel_info(&s, &channel_id, &me).await?;
     if c.kind != "voice" {
         return Err(ApiError::BadRequest("not a voice channel"));
@@ -2252,6 +2328,12 @@ pub async fn set_voice_channel_status(
         return Err(ApiError::Forbidden(
             "missing Connect or Manage Channels permission",
         ));
+    }
+    if c.has_password
+        && !crate::roles::has_perm(perms, crate::roles::PERM_MANAGE_CHANNELS)
+        && !s.hub.has_voice_pass(&me, &channel_id, now()).await
+    {
+        return Err(ApiError::Forbidden("voice channel password required"));
     }
 
     if let Some(raw_status) = body.status {
@@ -2276,14 +2358,22 @@ pub async fn set_voice_channel_status(
         if trimmed.is_empty() {
             s.hub.set_stream_thumbnail(&channel_id, &me, None).await;
         } else {
-            if trimmed.len() > 65_536
-                || (!trimmed.starts_with("data:image/jpeg;base64,")
-                    && !trimmed.starts_with("data:image/webp;base64,"))
-            {
+            if guild_is_encrypted(&s, &c.guild_id).await? {
                 return Err(ApiError::BadRequest(
-                    "thumbnail must be a JPEG or WebP data URL under 64 KiB",
+                    "plaintext stream thumbnails are disabled in E2EE encrypted servers",
                 ));
             }
+            let in_channel = s
+                .hub
+                .voice_get(&me)
+                .await
+                .is_some_and(|v| v.channel_id == channel_id);
+            if !in_channel {
+                return Err(ApiError::Forbidden(
+                    "must be connected to this voice channel to publish a stream thumbnail",
+                ));
+            }
+            validate_stream_thumbnail_data_url(trimmed)?;
             s.hub
                 .set_stream_thumbnail(&channel_id, &me, Some(trimmed.to_string()))
                 .await;
@@ -2580,6 +2670,7 @@ pub async fn list_messages(
         let fts_tokens: Vec<String> = term
             .split(|c: char| !c.is_alphanumeric())
             .filter(|tok| !tok.is_empty())
+            .take(8)
             .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
             .collect();
         let mut r: Vec<MessageRow> = if !fts_tokens.is_empty() {
@@ -2591,14 +2682,12 @@ pub async fn list_messages(
                    AND m.encryption_version = 0
                    AND (m.created_at, m.rowid) < (?, COALESCE((SELECT rowid FROM messages WHERE id = ?), 0))
                    AND messages_fts MATCH ?
-                   AND m.content LIKE ? ESCAPE '\\'
                  ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?"
             )))
             .bind(&channel)
             .bind(q.before.unwrap_or(i64::MAX))
             .bind(&q.before_id)
             .bind(fts_query)
-            .bind(crate::rich::escape_like(term))
             .bind(lim)
             .fetch_all(&s.db)
             .await?
@@ -3093,10 +3182,10 @@ pub(crate) async fn edit_inner(
         .bind(&msg_id)
         .execute(&mut *tx)
         .await?;
-    tx.commit().await?;
     if !is_enc && r.content != content {
-        crate::p2_features::record_edit_version(&s.db, &msg_id, &r.content, edited_at).await;
+        crate::p2_features::record_edit_version_tx(&mut tx, &msg_id, &r.content, edited_at).await?;
     }
+    tx.commit().await?;
     let (raw_author, author_avatar_updated_at, author_is_bot): (String, Option<i64>, i64) =
         sqlx::query_as("SELECT username, avatar_updated_at, is_bot FROM users WHERE id = ?")
             .bind(&me)
@@ -3782,7 +3871,7 @@ pub async fn ws(
 ) -> Result<Response, ApiError> {
     let preauth = match q.token {
         Some(t) => Some(
-            crate::auth::resolve_auth_credential(&s.db, &s.config.jwt_secret, &t)
+            crate::auth::resolve_auth_credential_with_session(&s.db, &s.config.jwt_secret, &t)
                 .await
                 .ok_or(ApiError::Unauthorized)?,
         ),
@@ -4046,11 +4135,34 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
                 })
                 .await
             {
+                if msg.d.get("sharing").and_then(Value::as_bool) == Some(false) {
+                    let snap = s
+                        .hub
+                        .set_stream_thumbnail(&updated.channel_id, user, None)
+                        .await;
+                    crate::roles::broadcast_channel_viewers(
+                        s,
+                        &updated.guild_id,
+                        &updated.channel_id,
+                        "voice.channel_status",
+                        &snap,
+                    )
+                    .await;
+                }
                 broadcast_voice(s, &updated.guild_id.clone(), &updated, true).await;
             }
         }
         "voice.leave" => {
             if let Some(old) = s.hub.voice_leave(user, Some(socket_id)).await {
+                let snap = s.hub.get_voice_channel_status(&old.channel_id).await;
+                crate::roles::broadcast_channel_viewers(
+                    s,
+                    &old.guild_id,
+                    &old.channel_id,
+                    "voice.channel_status",
+                    &snap,
+                )
+                .await;
                 broadcast_voice(s, &old.guild_id.clone(), &old, false).await;
             }
         }
@@ -4181,7 +4293,10 @@ async fn handle_client_parsed_msg(s: &AppState, user: &str, socket_id: u64, msg:
     }
 }
 
-async fn authenticate_socket(s: &AppState, socket: &mut WebSocket) -> Option<String> {
+async fn authenticate_socket(
+    s: &AppState,
+    socket: &mut WebSocket,
+) -> Option<(String, Option<String>)> {
     let frame = tokio::time::timeout(Duration::from_secs(5), socket.recv())
         .await
         .ok()??;
@@ -4194,7 +4309,7 @@ async fn authenticate_socket(s: &AppState, socket: &mut WebSocket) -> Option<Str
         return None;
     }
     let token = msg.d.get("token").and_then(Value::as_str)?;
-    crate::auth::resolve_auth_credential(&s.db, &s.config.jwt_secret, token).await
+    crate::auth::resolve_auth_credential_with_session(&s.db, &s.config.jwt_secret, token).await
 }
 
 async fn build_ready_payload(
@@ -4231,7 +4346,8 @@ async fn build_ready_payload(
     json!({ "t": "ready", "d": d })
 }
 
-/// Filters replayed WebSocket events against the user's current guild/channel permissions.
+/// Filters replayed WebSocket events against the user's current guild/channel/thread/group permissions.
+/// Fails closed if a channel, thread, or group no longer exists or access was revoked.
 pub(crate) async fn filter_resumed_events(
     s: &AppState,
     user: &str,
@@ -4239,27 +4355,39 @@ pub(crate) async fn filter_resumed_events(
 ) -> Vec<crate::hub::BufferedEvent> {
     let mut allowed = Vec::with_capacity(events.len());
     for ev in events {
+        if let Some(ref tid) = ev.thread_id
+            && crate::threads_bots_rpc::check_thread_access(s, tid, user, false)
+                .await
+                .is_err()
+        {
+            continue;
+        }
+        if let Some(ref group_id) = ev.group_id
+            && !crate::groups::is_group_member(s, group_id, user)
+                .await
+                .unwrap_or(false)
+        {
+            continue;
+        }
         if let Some(ref cid) = ev.channel_id {
-            let gid = match ev.guild_id.as_deref() {
-                Some(g) => Some(g.to_string()),
-                None => {
-                    sqlx::query_scalar::<_, String>("SELECT guild_id FROM channels WHERE id = ?")
-                        .bind(cid)
-                        .fetch_optional(&s.db)
-                        .await
-                        .ok()
-                        .flatten()
-                }
-            };
-            if let Some(gid) = gid {
-                let perms = crate::roles::effective_channel_permissions(s, &gid, cid, user)
+            let gid: Option<String> =
+                sqlx::query_scalar::<_, String>("SELECT guild_id FROM channels WHERE id = ?")
+                    .bind(cid)
+                    .fetch_optional(&s.db)
                     .await
                     .ok()
-                    .flatten()
-                    .unwrap_or(0);
-                if !crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL) {
-                    continue;
-                }
+                    .flatten();
+            // Fail closed if the channel was deleted while disconnected.
+            let Some(gid) = gid else {
+                continue;
+            };
+            let perms = crate::roles::effective_channel_permissions(s, &gid, cid, user)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            if !crate::roles::has_perm(perms, crate::roles::PERM_VIEW_CHANNEL) {
+                continue;
             }
         } else if let Some(ref gid) = ev.guild_id
             && !is_member(s, gid, user).await.unwrap_or(false)
@@ -4273,16 +4401,16 @@ pub(crate) async fn filter_resumed_events(
 
 async fn handle_socket(
     s: AppState,
-    preauth: Option<String>,
+    preauth: Option<(String, Option<String>)>,
     wire_fmt: crate::hub::WireFormat,
     ready_flags: String,
     resume: Option<(String, u64)>,
     mut socket: WebSocket,
 ) {
-    let user = match preauth {
-        Some(u) => u,
+    let (user, auth_session_id) = match preauth {
+        Some(pair) => pair,
         None => match authenticate_socket(&s, &mut socket).await {
-            Some(u) => u,
+            Some(pair) => pair,
             None => {
                 let _ = socket
                     .send(Message::Close(Some(CloseFrame {
@@ -4315,21 +4443,41 @@ async fn handle_socket(
                 Self::MsgPack(rx) => rx.recv().await.map(|b| Message::Binary(b.into())),
             }
         }
+
+        fn frame_seq(msg: &Message) -> Option<u64> {
+            match msg {
+                Message::Text(t) => serde_json::from_str::<Value>(t.as_str())
+                    .ok()
+                    .and_then(|v| v.get("seq")?.as_u64()),
+                Message::Binary(b) => rmp_serde::from_slice::<Value>(b)
+                    .ok()
+                    .and_then(|v| v.get("seq")?.as_u64()),
+                _ => None,
+            }
+        }
     }
 
     let (mut rx, went_online) = match wire_fmt {
         crate::hub::WireFormat::Json => {
-            let (r, w) = s.hub.register_with_status(&user).await;
+            let (r, w) = s
+                .hub
+                .register_with_session(&user, auth_session_id.clone())
+                .await;
             (BoundRx::Json(r), w)
         }
         crate::hub::WireFormat::MsgPack => {
-            let (r, w) = s.hub.register_msgpack_with_status(&user).await;
+            let (r, w) = s
+                .hub
+                .register_msgpack_with_session(&user, auth_session_id.clone())
+                .await;
             (BoundRx::MsgPack(r), w)
         }
     };
 
+    let mut replayed_watermark: u64 = 0;
     let resumed = if let Some((ref sid, last_seq)) = resume {
         if let Some((missed, latest_seq)) = s.hub.resume_events(&user, sid, last_seq).await {
+            replayed_watermark = latest_seq;
             let permitted = filter_resumed_events(&s, &user, missed).await;
             let replayed_count = permitted.len();
             let mut failed = false;
@@ -4407,14 +4555,32 @@ async fn handle_socket(
     loop {
         tokio::select! {
             out = rx.recv_frame() => match out {
-                Some(frame) => if socket.send(frame).await.is_err() { break },
+                Some(frame) => {
+                    // Drop any in-flight frames already delivered during the resume replay window.
+                    if replayed_watermark > 0
+                        && let Some(fseq) = BoundRx::frame_seq(&frame)
+                        && fseq <= replayed_watermark
+                    {
+                        continue;
+                    }
+                    if socket.send(frame).await.is_err() {
+                        break;
+                    }
+                }
                 None => {
-                    let _ = socket
-                        .send(Message::Close(Some(CloseFrame {
+                    let shutting_down = s.shutting_down.load(std::sync::atomic::Ordering::Relaxed);
+                    let close = if shutting_down {
+                        CloseFrame {
                             code: 1001,
                             reason: "server shutting down".into(),
-                        })))
-                        .await;
+                        }
+                    } else {
+                        CloseFrame {
+                            code: 4001,
+                            reason: "session closed".into(),
+                        }
+                    };
+                    let _ = socket.send(Message::Close(Some(close))).await;
                     break;
                 }
             },
@@ -4451,9 +4617,18 @@ async fn handle_socket(
     let went_offline = s.hub.prune(&user).await;
     // A dropped connection leaves the voice channel.
     if let Some(old) = s.hub.voice_leave(&user, Some(socket_id)).await {
+        let snap = s.hub.get_voice_channel_status(&old.channel_id).await;
+        crate::roles::broadcast_channel_viewers(
+            &s,
+            &old.guild_id,
+            &old.channel_id,
+            "voice.channel_status",
+            &snap,
+        )
+        .await;
         broadcast_voice(&s, &old.guild_id.clone(), &old, false).await;
     }
-    // If the user now has no active connections, broadcast offline presence, clear activity/whisper, and end open sessions/calls.
+    // If the user now has no active connections, broadcast offline presence, clear activity/rich presence/whisper, and end open sessions/calls.
     if went_offline {
         broadcast_presence_status(&s, &user).await;
         if let Some((old_guild, targets)) = s.hub.clear_whisper(&user).await {
@@ -4470,6 +4645,10 @@ async fn handle_socket(
         if s.hub.clear_activity(&user, None).await {
             crate::games::broadcast_activity(&s, &user, None).await;
         }
+        let _ = sqlx::query("DELETE FROM user_rich_presence WHERE user_id = ?")
+            .bind(&user)
+            .execute(&s.db)
+            .await;
         let _ = crate::remote::end_sessions_for_user(&s, &user).await;
         let _ = crate::calls::end_calls_for_user(&s, &user).await;
     }

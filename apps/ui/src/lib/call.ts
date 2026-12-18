@@ -315,8 +315,8 @@ class CallEngine {
       if (this.room !== room) return;
       if (startVideo) {
         const cfg = cameraConfigFromSettings(getSettings());
-        this.activeCamera = await enableCallCamera(room.localParticipant, cfg, (info) => {
-          this.activeCamera = null;
+        const cam = await enableCallCamera(room.localParticipant, cfg, (info) => {
+          if (this.activeCamera === cam) this.activeCamera = null;
           if (this.room === room) {
             this.set({ notice: info.message });
             this.refresh();
@@ -325,6 +325,11 @@ class CallEngine {
           if (this.room === room) this.set({ notice: classifyCameraError(e).message });
           return null;
         });
+        if (cam && this.room !== room) {
+          await disableCallCamera(room.localParticipant, cam).catch(() => {});
+          return;
+        }
+        this.activeCamera = cam;
       }
       if (this.room !== room) return;
       playVoiceJoinSound();
@@ -430,13 +435,18 @@ class CallEngine {
         await disableCallCamera(lp, active);
       } else {
         const cfg = cameraConfigFromSettings(getSettings());
-        this.activeCamera = await enableCallCamera(lp, cfg, (info) => {
-          this.activeCamera = null;
+        const cam = await enableCallCamera(lp, cfg, (info) => {
+          if (this.activeCamera === cam) this.activeCamera = null;
           if (this.room === room) {
             this.set({ notice: info.message });
             this.refresh();
           }
         });
+        if (this.room !== room) {
+          await disableCallCamera(lp, cam).catch(() => {});
+          return;
+        }
+        this.activeCamera = cam;
       }
     } catch (e) {
       this.activeCamera = null;

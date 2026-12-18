@@ -7,6 +7,7 @@ import { readTheme, type ThemeFont } from "../lib/appearance";
 import { nodeManager, useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
+import { openValidatedLink } from "../lib/links";
 import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type CameraBackgroundMode, type CameraQuality, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
 import { CAMERA_PRESETS, CameraPipeline, cameraConfigFromSettings, classifyCameraError } from "../lib/camera";
 import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
@@ -43,10 +44,10 @@ function openHelpUrl(kind: "donate" | "github" | "issues", url: string) {
   const bridge = isDesktop ? tauri() : null;
   if (bridge) {
     void bridge.core.invoke("open_help_link", { kind }).catch(() => {
-      window.open(url, "_blank", "noopener,noreferrer");
+      openValidatedLink(url);
     });
   } else {
-    window.open(url, "_blank", "noopener,noreferrer");
+    openValidatedLink(url);
   }
 }
 
@@ -1244,7 +1245,12 @@ function CameraSettingsPanel({ cameras }: { cameras: { value: string; label: str
   useEffect(() => {
     if (!previewing) return;
     void startPreview();
-  }, [s.cameraDeviceId, s.cameraQuality, s.cameraFps, s.cameraBackground, s.cameraBackgroundColor]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [s.cameraDeviceId, s.cameraQuality, s.cameraFps, s.cameraBackground]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!previewing || !pipelineRef.current) return;
+    pipelineRef.current.updateBackground(s.cameraBackground, s.cameraBackgroundColor);
+  }, [previewing, s.cameraBackground, s.cameraBackgroundColor]);
 
   useEffect(() => stopPreview, [stopPreview]);
 
@@ -1295,7 +1301,7 @@ function CameraSettingsPanel({ cameras }: { cameras: { value: string; label: str
                     height: 24,
                     borderRadius: 6,
                     background: color,
-                    border: s.cameraBackgroundColor === color ? "2px solid var(--accent)" : "1px solid var(--border)",
+                    border: s.cameraBackgroundColor === color ? "2px solid var(--acc)" : "1px solid var(--border)",
                     cursor: "pointer",
                   }}
                 />
@@ -1359,21 +1365,28 @@ function SystemPermissionsPanel() {
   useEffect(() => {
     const perms = navigator.permissions;
     if (!perms?.query) return;
+    let cancelled = false;
     const cleanups: (() => void)[] = [];
     const watch = async (name: "microphone" | "camera", set: (v: string) => void) => {
       try {
         const status = await perms.query({ name: name as PermissionName });
+        if (cancelled) return;
         set(status.state);
-        const onChange = () => set(status.state);
+        const onChange = () => {
+          if (!cancelled) set(status.state);
+        };
         status.addEventListener("change", onChange);
         cleanups.push(() => status.removeEventListener("change", onChange));
       } catch {
-        set("prompt");
+        if (!cancelled) set("prompt");
       }
     };
     void watch("microphone", setMic);
     void watch("camera", setCam);
-    return () => { cleanups.forEach((fn) => fn()); };
+    return () => {
+      cancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
   }, []);
 
   const openOs = (kind: "microphone" | "camera" | "screen" | "accessibility") => {
@@ -1410,13 +1423,13 @@ function SystemPermissionsPanel() {
               gap: "8px",
               padding: "8px 10px",
               borderRadius: "8px",
-              background: "var(--bg-2)",
+              background: "var(--bg-elev)",
               border: "1px solid var(--border)",
             }}
           >
             <div>
               <div style={{ fontSize: "13px", fontWeight: 500 }}>{r.label}</div>
-              <small style={{ color: r.state === "denied" ? "var(--bad, #f87171)" : "var(--muted)" }}>
+              <small style={{ color: r.state === "denied" ? "var(--bad, #f87171)" : "var(--mut)" }}>
                 Status: {r.state}
               </small>
             </div>
@@ -1522,9 +1535,9 @@ function PasswordSettings({ onLogout }: { onLogout: () => void }) {
     <SettingRow title="Active sessions" hint="Signed-in devices on this server. Revoking a session immediately invalidates its token.">
       <div className="pw-form" style={{ gap: "8px" }}>
         {sessionsLoading && sessions.length === 0 ? (
-          <small style={{ color: "var(--muted)" }}>Loading sessions…</small>
+          <small style={{ color: "var(--mut)" }}>Loading sessions…</small>
         ) : sessions.length === 0 ? (
-          <small style={{ color: "var(--muted)" }}>No tracked sessions found.</small>
+          <small style={{ color: "var(--mut)" }}>No tracked sessions found.</small>
         ) : (
           sessions.map((s) => (
             <div
@@ -1536,7 +1549,7 @@ function PasswordSettings({ onLogout }: { onLogout: () => void }) {
                 gap: "8px",
                 padding: "8px 10px",
                 borderRadius: "8px",
-                background: "var(--bg-2)",
+                background: "var(--bg-elev)",
                 border: "1px solid var(--border)",
               }}
             >
@@ -1544,7 +1557,7 @@ function PasswordSettings({ onLogout }: { onLogout: () => void }) {
                 <div style={{ fontSize: "13px", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {s.user_agent || "Unknown device"} {s.is_current ? "(This device)" : ""}
                 </div>
-                <small style={{ color: "var(--muted)" }}>
+                <small style={{ color: "var(--mut)" }}>
                   ID: {s.id.slice(0, 8)} · Active {new Date(s.last_seen_at * 1000).toLocaleDateString()}
                 </small>
               </div>

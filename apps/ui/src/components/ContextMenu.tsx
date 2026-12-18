@@ -1,6 +1,7 @@
 import { Clipboard, Copy, ExternalLink, RefreshCw, Scissors, SunMoon, Type } from "lucide-react";
 import { type ReactNode, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
 
+import { openValidatedLink } from "../lib/links";
 import { getSettings, updateSettings } from "../lib/settings";
 import { toast } from "../lib/toast";
 
@@ -129,7 +130,9 @@ function buildDefaultMenu(target: EventTarget | null): CtxItem[] {
       {
         label: "Open Link",
         icon: <ExternalLink size={14} strokeWidth={1.8} />,
-        onSelect: () => { void import("../lib/links").then((m) => m.openValidatedLink(anchor.href)); },
+        onSelect: () => {
+          if (!openValidatedLink(anchor.href)) toast("Blocked unsupported link scheme", "error");
+        },
       },
       {
         label: "Copy Link Address",
@@ -187,8 +190,9 @@ export function ContextMenuHost() {
   const ref = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState<{ left: number; top: number }>({ left: 0, top: 0 });
 
-  // Intercept native context menu globally except inside editable inputs/textareas so native spellcheck is preserved.
+  // Intercept native context menu globally except inside editable text controls so native spellcheck is preserved.
   useEffect(() => {
+    const TEXT_INPUT_TYPES = new Set(["", "text", "search", "email", "url", "tel", "password", "number"]);
     const onCtx = (e: MouseEvent) => {
       if (e.defaultPrevented) return;
       const el = e.target instanceof HTMLElement ? e.target : null;
@@ -197,11 +201,14 @@ export function ContextMenuHost() {
         | HTMLTextAreaElement
         | HTMLElement
         | null;
-      if (
+      const isTextControl =
         editable &&
-        !("readOnly" in editable && editable.readOnly) &&
-        !("disabled" in editable && editable.disabled)
-      ) {
+        (editable instanceof HTMLTextAreaElement
+          ? !editable.readOnly && !editable.disabled
+          : editable instanceof HTMLInputElement
+            ? !editable.readOnly && !editable.disabled && TEXT_INPUT_TYPES.has((editable.type || "text").toLowerCase())
+            : editable.isContentEditable);
+      if (isTextControl) {
         closeContextMenu();
         return;
       }

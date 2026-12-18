@@ -9,17 +9,27 @@ const FOCUSABLE_SELECTOR = [
   "[tabindex]:not([tabindex='-1'])",
 ].join(",");
 
+function isElementVisible(el: HTMLElement): boolean {
+  if (el.hasAttribute("hidden") || el.hasAttribute("inert")) return false;
+  if (typeof el.closest === "function" && el.closest("[hidden],[inert]")) return false;
+  if (typeof window !== "undefined" && typeof window.getComputedStyle === "function") {
+    const style = window.getComputedStyle(el);
+    if (style.display === "none" || style.visibility === "hidden") return false;
+  }
+  return true;
+}
+
 export function getFocusableElements(container: HTMLElement): HTMLElement[] {
-  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(
-    (el) => !el.hasAttribute("inert") && el.offsetParent !== null,
-  );
+  return Array.from(container.querySelectorAll<HTMLElement>(FOCUSABLE_SELECTOR)).filter(isElementVisible);
 }
 
 /** Handles Tab / Shift+Tab wrapping inside `container` and Escape dismissal. */
 export function handleTrapKeyDown(e: KeyboardEvent, container: HTMLElement, onEscape?: () => void): void {
   if (e.key === "Escape") {
-    e.preventDefault();
-    onEscape?.();
+    if (onEscape) {
+      e.preventDefault();
+      onEscape();
+    }
     return;
   }
   if (e.key !== "Tab") return;

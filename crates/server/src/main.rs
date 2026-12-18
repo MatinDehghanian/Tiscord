@@ -87,6 +87,7 @@ pub struct AppState {
     pub obs: observability::Observability,
     pub passkey_challenges: passkey::PasskeyChallengeStore,
     pub oidc_states: oidc::OidcStateStore,
+    pub shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 pub fn now() -> i64 {
@@ -110,6 +111,19 @@ async fn healthz() -> impl axum::response::IntoResponse {
 async fn readyz(
     axum::extract::State(state): axum::extract::State<AppState>,
 ) -> impl axum::response::IntoResponse {
+    if state
+        .shutting_down
+        .load(std::sync::atomic::Ordering::Relaxed)
+    {
+        return (
+            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+            axum::Json(serde_json::json!({
+                "status": "shutting_down",
+                "checks": { "database": "draining", "storage": "draining" }
+            })),
+        );
+    }
+
     let db_ok = tokio::time::timeout(
         std::time::Duration::from_secs(2),
         sqlx::query_scalar::<_, i64>("SELECT 1").fetch_one(&state.db),
@@ -118,10 +132,15 @@ async fn readyz(
     .map(|r| r.is_ok())
     .unwrap_or(false);
 
-    let storage_ok = tokio::fs::metadata(&state.config.upload_dir)
-        .await
-        .map(|m| m.is_dir())
-        .unwrap_or(false);
+    let storage_ok = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        tokio::fs::metadata(&state.config.upload_dir),
+    )
+    .await
+    .ok()
+    .and_then(Result::ok)
+    .map(|m| m.is_dir() && !m.permissions().readonly())
+    .unwrap_or(false);
 
     let ready = db_ok && storage_ok;
     let status = if ready {
@@ -155,6 +174,7 @@ fn cors_layer(config: &config::Config) -> CorsLayer {
         header::CONTENT_TYPE,
         header::ACCEPT,
         HeaderName::from_static("idempotency-key"),
+        observability::HEADER_REQUEST_ID.clone(),
     ];
     let allow_origin = if config.cors_origins.iter().any(|o| o == "*") {
         AllowOrigin::any()
@@ -170,6 +190,7 @@ fn cors_layer(config: &config::Config) -> CorsLayer {
         .allow_origin(allow_origin)
         .allow_methods(methods)
         .allow_headers(headers)
+        .expose_headers([observability::HEADER_REQUEST_ID.clone()])
 }
 
 async fn security_headers(
@@ -511,16 +532,16 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", public_api)
         .route("/healthz", get(healthz))
         .route("/readyz", get(readyz))
-        .route("/metrics", get(observability::metrics_handler))
         .route("/ws", get(api::ws))
         .route("/ws/screen", get(screen::upgrade))
         .fallback_service(web)
         .layer(cors);
-    // Admin console, Hub delegation, and Host Agent endpoints are same-origin/non-browser only:
+    // Admin console, Hub delegation, Host Agent, and Prometheus /metrics are non-browser/internal:
     // never attach CORS to them.
     Router::new()
         .merge(admin::routes())
         .merge(hub_panel)
+        .route("/metrics", get(observability::metrics_handler))
         .merge(public)
         .layer(middleware::from_fn(security_headers))
         .layer(middleware::from_fn_with_state(
@@ -614,6 +635,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         obs: observability::Observability::default(),
         passkey_challenges: passkey::PasskeyChallengeStore::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     notifications::Push::initialize(&mut state).await?;
     seed::bootstrap_default_instance(&state).await;
@@ -699,6 +721,7 @@ where
     F: std::future::Future<Output = ()> + Send + 'static,
 {
     let shutdown_hub = state.hub.clone();
+    let shutdown_flag = state.shutting_down.clone();
     let (sig_tx, sig_rx) = tokio::sync::oneshot::channel::<()>();
     let server = std::future::IntoFuture::into_future(
         axum::serve(
@@ -707,6 +730,7 @@ where
         )
         .with_graceful_shutdown(async move {
             shutdown.await;
+            shutdown_flag.store(true, std::sync::atomic::Ordering::Relaxed);
             let closed = shutdown_hub.close_all().await;
             tracing::info!(
                 closed_websockets = closed,
@@ -786,6 +810,7 @@ mod tests {
             obs: observability::Observability::default(),
             passkey_challenges: passkey::PasskeyChallengeStore::default(),
             oidc_states: oidc::OidcStateStore::default(),
+            shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
 
@@ -8991,6 +9016,17 @@ mod tests {
         let state = test_state().await;
         let app = router(state.clone());
 
+        let (st, b) = call(
+            &app,
+            "POST",
+            "/api/auth/register",
+            None,
+            json!({"username": "export_bob", "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let tok_b = b["token"].as_str().unwrap().to_string();
+
         let (st, a) = call(
             &app,
             "POST",
@@ -9003,16 +9039,63 @@ mod tests {
         let tok_a = a["token"].as_str().unwrap().to_string();
         let uid_a = a["user"]["id"].as_str().unwrap().to_string();
 
-        let (st, b) = call(
+        // Bob (instance owner) creates two guilds, invites Alice, transfers one to Alice, and Alice sends messages in both.
+        reserve_primary(&state).await;
+        let (st_g, g) = call(
             &app,
             "POST",
-            "/api/auth/register",
-            None,
-            json!({"username": "export_bob", "password": "password123"}),
+            "/api/guilds",
+            Some(&tok_b),
+            json!({"name": "Alice Guild"}),
         )
         .await;
-        assert_eq!(st, StatusCode::OK);
-        let tok_b = b["token"].as_str().unwrap().to_string();
+        assert_eq!(st_g, StatusCode::OK);
+        let gid_a = g["id"].as_str().unwrap().to_string();
+        let inv_a = g["invite_code"].as_str().unwrap().to_string();
+        let (st_ja, _) = call(
+            &app,
+            "POST",
+            "/api/guilds/join",
+            Some(&tok_a),
+            json!({"code": inv_a}),
+        )
+        .await;
+        assert_eq!(st_ja, StatusCode::OK);
+        let (st_xfer_a, _) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid_a}/transfer"),
+            Some(&tok_b),
+            json!({"target_user_id": uid_a, "password": "password123"}),
+        )
+        .await;
+        assert_eq!(st_xfer_a, StatusCode::OK);
+        let (_, g_chans) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid_a}/channels"),
+            Some(&tok_a),
+            Value::Null,
+        )
+        .await;
+        let cid_a = g_chans
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "text")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st_msg, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{cid_a}/messages"),
+            Some(&tok_a),
+            json!({"content": "hello before deletion"}),
+        )
+        .await;
+        assert_eq!(st_msg, StatusCode::OK);
 
         // Export is strictly scoped to Alice and omits password hashes.
         let (st_exp, exp) = call(&app, "GET", "/api/v1/me/export", Some(&tok_a), Value::Null).await;
@@ -9025,7 +9108,7 @@ mod tests {
                 .is_some_and(|a| !a.is_empty())
         );
 
-        // Deletion rejects mismatched username or wrong password.
+        // Deletion rejects mismatched username, wrong password, or active guild ownership.
         let (st_bad_u, _) = call(
             &app,
             "DELETE",
@@ -9046,7 +9129,74 @@ mod tests {
         .await;
         assert_eq!(st_bad_p, StatusCode::UNAUTHORIZED);
 
-        // Register a WS sink for Alice, then delete with valid confirmation.
+        let (st_owns_guild, _) = call(
+            &app,
+            "DELETE",
+            "/api/v1/me",
+            Some(&tok_a),
+            json!({"confirm_username": "export_alice", "current_password": "password123"}),
+        )
+        .await;
+        assert_eq!(st_owns_guild, StatusCode::CONFLICT);
+
+        // Bob creates a second guild where Alice joins and posts a message, then Alice deletes her own guild.
+        let (st_g2, g_b) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&tok_b),
+            json!({"name": "Bob Guild"}),
+        )
+        .await;
+        assert_eq!(st_g2, StatusCode::OK);
+        let gid_b = g_b["id"].as_str().unwrap().to_string();
+        let inv_b = g_b["invite_code"].as_str().unwrap().to_string();
+        let (st_join_b, _) = call(
+            &app,
+            "POST",
+            "/api/guilds/join",
+            Some(&tok_a),
+            json!({"code": inv_b}),
+        )
+        .await;
+        assert_eq!(st_join_b, StatusCode::OK);
+        let (_, gb_chans) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid_b}/channels"),
+            Some(&tok_b),
+            Value::Null,
+        )
+        .await;
+        let cid_b = gb_chans
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["kind"] == "text")
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_string();
+        let (st_msg_b, _) = call(
+            &app,
+            "POST",
+            &format!("/api/channels/{cid_b}/messages"),
+            Some(&tok_a),
+            json!({"content": "alice message in bob guild"}),
+        )
+        .await;
+        assert_eq!(st_msg_b, StatusCode::OK);
+        let (st_del_g, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid_a}"),
+            Some(&tok_a),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_del_g, StatusCode::OK);
+
+        // Register a WS sink for Alice, then delete with valid confirmation (even with authored messages in Bob's guild).
         let mut ws_rx = state.hub.register(&uid_a).await;
         let (st_del, del_body) = call(
             &app,
@@ -9056,7 +9206,7 @@ mod tests {
             json!({"confirm_username": "export_alice", "current_password": "password123"}),
         )
         .await;
-        assert_eq!(st_del, StatusCode::OK);
+        assert_eq!(st_del, StatusCode::OK, "delete failed: {del_body}");
         assert_eq!(del_body["deleted"], true);
 
         // Alice's token is immediately rejected on HTTP & WS, and her WS sink closed.
@@ -9312,6 +9462,19 @@ mod tests {
         assert_eq!(hits_en.as_array().unwrap().len(), 1);
         assert_eq!(hits_en[0]["id"], m_en_id);
 
+        // Non-contiguous multi-word FTS5 query matches both Persian and English.
+        let (st_multi_en, hits_multi_en) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{cid}/messages?q=sovereign%20engine"),
+            Some(&tok),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_multi_en, StatusCode::OK);
+        assert_eq!(hits_multi_en.as_array().unwrap().len(), 1);
+        assert_eq!(hits_multi_en[0]["id"], m_en_id);
+
         // Unauthorized outsider cannot search channel.
         let (st_unauth, _) = call(
             &app,
@@ -9467,6 +9630,11 @@ mod tests {
             .map(|v| v.as_str().unwrap().to_string())
             .collect();
         assert_eq!(recovery_codes.len(), 8);
+
+        // Calling /auth/2fa/setup again while 2FA is enabled must fail with 409 and NOT disable 2FA.
+        let (st_re_setup, _) =
+            call(&app, "POST", "/api/auth/2fa/setup", Some(&tok), Value::Null).await;
+        assert_eq!(st_re_setup, StatusCode::CONFLICT);
 
         // Login without TOTP code is blocked (403).
         let (st_no_code, _) = call(
@@ -9933,10 +10101,10 @@ mod tests {
     #[tokio::test]
     async fn oidc_sso_cancellation_and_duplicate_subject_defense() {
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
 
-        // Cancelled SSO flow returns 400 and does NOT create an account.
-        let (_, st_start) = call(
+        // Unconfigured provider fails closed with 403 Forbidden (no unauthenticated bypass).
+        let (st_unconf, _) = call(
             &app,
             "POST",
             "/api/auth/sso/start",
@@ -9944,6 +10112,87 @@ mod tests {
             json!({"provider": "okta"}),
         )
         .await;
+        assert_eq!(st_unconf, StatusCode::FORBIDDEN);
+
+        // Spin up a local mock OIDC token endpoint returning a signed HS256 ID token.
+        let hs256_secret = "test-oidc-hs256-signing-secret-32bytes!";
+        let mock_nonces: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, String>>,
+        > = std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
+        let mock_nonces_srv = mock_nonces.clone();
+        let mock_router = Router::new().route(
+            "/token",
+            axum::routing::post(move |body: String| {
+                let nonces = mock_nonces_srv.clone();
+                async move {
+                    let params: std::collections::HashMap<String, String> =
+                        url::form_urlencoded::parse(body.as_bytes())
+                            .into_owned()
+                            .collect();
+                    let code = params.get("code").cloned().unwrap_or_default();
+                    let nonce = nonces
+                        .lock()
+                        .unwrap()
+                        .remove(&code)
+                        .unwrap_or_else(|| "missing".into());
+                    let claims = json!({
+                        "iss": "https://idp.corp.example",
+                        "aud": "tiscord-client",
+                        "sub": "sub-123",
+                        "exp": (now() + 300) as usize,
+                        "nonce": nonce,
+                        "email": "a@corp.example",
+                        "preferred_username": "corp_alice",
+                    });
+                    let id_token = jsonwebtoken::encode(
+                        &jsonwebtoken::Header::new(jsonwebtoken::Algorithm::HS256),
+                        &claims,
+                        &jsonwebtoken::EncodingKey::from_secret(hs256_secret.as_bytes()).unwrap(),
+                    )
+                    .unwrap();
+                    axum::Json(json!({ "id_token": id_token, "token_type": "Bearer" }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let mock_addr = listener.local_addr().unwrap();
+        let mock_task = tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_router).await;
+        });
+
+        state
+            .oidc_states
+            .register_provider(oidc::OidcProviderConfig {
+                id: "okta".into(),
+                issuer: "https://idp.corp.example".into(),
+                authorization_endpoint: format!("http://{mock_addr}/authorize"),
+                token_endpoint: format!("http://{mock_addr}/token"),
+                jwks_uri: None,
+                hs256_secret: Some(hs256_secret.into()),
+                client_id: "tiscord-client".into(),
+                client_secret: "tiscord-secret".into(),
+                redirect_uri: "https://app.example/sso/callback".into(),
+            });
+
+        let extract_nonce = |auth_url: &str| -> String {
+            let parsed = url::Url::parse(auth_url).unwrap();
+            parsed
+                .query_pairs()
+                .find(|(k, _)| k == "nonce")
+                .map(|(_, v)| v.into_owned())
+                .unwrap()
+        };
+
+        // Cancelled SSO flow returns 400 and does NOT create an account.
+        let (st_s0, st_start) = call(
+            &app,
+            "POST",
+            "/api/auth/sso/start",
+            None,
+            json!({"provider": "okta"}),
+        )
+        .await;
+        assert_eq!(st_s0, StatusCode::OK);
         let (st_cancel, _) = call(
             &app,
             "POST",
@@ -9954,8 +10203,8 @@ mod tests {
         .await;
         assert_eq!(st_cancel, StatusCode::BAD_REQUEST);
 
-        // Successful SSO login creates/binds account.
-        let (_, st1) = call(
+        // Forged callback without authorization code is rejected (400).
+        let (_, st_forged) = call(
             &app,
             "POST",
             "/api/auth/sso/start",
@@ -9963,15 +10212,39 @@ mod tests {
             json!({"provider": "okta"}),
         )
         .await;
+        let (st_no_code, _) = call(
+            &app,
+            "POST",
+            "/api/auth/sso/callback",
+            None,
+            json!({"state": st_forged["state"], "subject": "sub-123"}),
+        )
+        .await;
+        assert_eq!(st_no_code, StatusCode::BAD_REQUEST);
+
+        // Successful SSO login exchanges authorization code with IdP and verifies signed ID token.
+        let (st_s1, st1) = call(
+            &app,
+            "POST",
+            "/api/auth/sso/start",
+            None,
+            json!({"provider": "okta"}),
+        )
+        .await;
+        assert_eq!(st_s1, StatusCode::OK);
+        mock_nonces.lock().unwrap().insert(
+            "code-alice-1".into(),
+            extract_nonce(st1["authorization_url"].as_str().unwrap()),
+        );
         let (st_ok, sso_a) = call(
             &app,
             "POST",
             "/api/auth/sso/callback",
             None,
-            json!({"state": st1["state"], "subject": "sub-123", "email": "a@corp.example", "preferred_username": "corp_alice"}),
+            json!({"state": st1["state"], "code": "code-alice-1"}),
         )
         .await;
-        assert_eq!(st_ok, StatusCode::OK);
+        assert_eq!(st_ok, StatusCode::OK, "sso login failed: {sso_a}");
         assert!(sso_a["token"].is_string());
 
         // Another user trying to link the same duplicate subject gets 409 Conflict (no hijack).
@@ -9984,7 +10257,7 @@ mod tests {
         )
         .await;
         let tb = bob["token"].as_str().unwrap().to_string();
-        let (_, st_link) = call(
+        let (st_sl, st_link) = call(
             &app,
             "POST",
             "/api/auth/sso/link",
@@ -9992,15 +10265,21 @@ mod tests {
             json!({"provider": "okta"}),
         )
         .await;
+        assert_eq!(st_sl, StatusCode::OK);
+        mock_nonces.lock().unwrap().insert(
+            "code-bob-dup".into(),
+            extract_nonce(st_link["authorization_url"].as_str().unwrap()),
+        );
         let (st_dup, _) = call(
             &app,
             "POST",
             "/api/auth/sso/callback",
             None,
-            json!({"state": st_link["state"], "subject": "sub-123"}),
+            json!({"state": st_link["state"], "code": "code-bob-dup"}),
         )
         .await;
         assert_eq!(st_dup, StatusCode::CONFLICT);
+        mock_task.abort();
     }
 
     #[tokio::test]
@@ -10239,7 +10518,7 @@ mod tests {
     #[tokio::test]
     async fn c09_b01_b02_private_threads_ephemeral_bots_and_rich_presence() {
         let state = test_state().await;
-        let app = router(state);
+        let app = router(state.clone());
 
         let (_, a) = call(
             &app,
@@ -10259,6 +10538,7 @@ mod tests {
         )
         .await;
         let tb = b["token"].as_str().unwrap().to_string();
+        reserve_primary(&state).await;
 
         let (_, g) = call(
             &app,
@@ -10296,7 +10576,7 @@ mod tests {
             .unwrap()
             .to_string();
 
-        // C09: Private thread — Alice creates private thread without Bob -> Bob gets 403.
+        // C09: Private thread — Alice creates private thread without Bob -> Bob gets 403 and does not see it in list_threads.
         let (st_pt, pt) = call(
             &app,
             "POST",
@@ -10307,6 +10587,33 @@ mod tests {
         .await;
         assert_eq!(st_pt, StatusCode::OK);
         let tid = pt["id"].as_str().unwrap();
+
+        // Creating a second private thread in the same channel must NOT fail with a UNIQUE error.
+        let (st_pt2, _) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/channels/{cid}/threads/private"),
+            Some(&ta),
+            json!({"name": "Secret Ops 2", "is_private": true}),
+        )
+        .await;
+        assert_eq!(st_pt2, StatusCode::OK);
+
+        // Bob must NOT see Alice's private threads in GET /api/channels/{cid}/threads.
+        let (st_bob_list, bob_threads) = call(
+            &app,
+            "GET",
+            &format!("/api/channels/{cid}/threads"),
+            Some(&tb),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_bob_list, StatusCode::OK);
+        assert!(
+            bob_threads.as_array().unwrap().is_empty(),
+            "non-member Bob must not see private threads"
+        );
+
         let (st_bob_view, _) = call(
             &app,
             "GET",
@@ -10345,7 +10652,7 @@ mod tests {
         .await;
         assert_eq!(st_after_lock, StatusCode::FORBIDDEN);
 
-        // B01: Bot slash command + ephemeral response visible ONLY to requester (Alice), hidden from Bob.
+        // B01: Bot must be invited to guild before registering guild commands or handling interactions.
         let (_, bot) = call(
             &app,
             "POST",
@@ -10356,6 +10663,15 @@ mod tests {
         .await;
         let bot_id = bot["bot"]["id"].as_str().unwrap();
         let bot_tok = bot["token"].as_str().unwrap();
+        let (st_inv_bot, _) = call(
+            &app,
+            "POST",
+            &format!("/api/bots/{bot_id}/invite"),
+            Some(&ta),
+            json!({"guild_id": gid}),
+        )
+        .await;
+        assert_eq!(st_inv_bot, StatusCode::OK);
         let req_reg = Request::builder()
             .method("POST")
             .uri("/api/bots/commands")
@@ -10367,6 +10683,17 @@ mod tests {
             .unwrap();
         let res_reg = app.clone().oneshot(req_reg).await.unwrap();
         assert_eq!(res_reg.status(), StatusCode::OK);
+
+        // Non-owner Bob cannot spoof a bot's response_content.
+        let (st_spoof, _) = call(
+            &app,
+            "POST",
+            &format!("/api/v1/channels/{cid}/interactions"),
+            Some(&tb),
+            json!({"bot_id": bot_id, "kind": "slash", "payload": {"cmd": "ping"}, "response_content": "spoofed", "ephemeral": false}),
+        )
+        .await;
+        assert_eq!(st_spoof, StatusCode::FORBIDDEN);
 
         let (st_int, _) = call(
             &app,
@@ -10543,6 +10870,36 @@ mod tests {
             .to_string();
 
         let tiny_jpeg = "data:image/jpeg;base64,/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAACf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AVN//2Q==";
+        // Uploading a thumbnail while NOT active in the voice channel is rejected (403).
+        let (st_not_in_voice, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/v1/channels/{voice_cid}/voice-status"),
+            Some(&t_owner),
+            json!({"thumbnail": tiny_jpeg}),
+        )
+        .await;
+        assert_eq!(st_not_in_voice, StatusCode::FORBIDDEN);
+
+        // Join voice channel first, then status + thumbnail update succeeds.
+        state
+            .hub
+            .voice_join(crate::hub::VoiceState {
+                user_id: owner_id.clone(),
+                username: "s05_owner".into(),
+                guild_id: gid.clone(),
+                channel_id: voice_cid.clone(),
+                camera_on: false,
+                sharing: true,
+                self_muted: false,
+                self_deafened: false,
+                server_muted: false,
+                server_deafened: false,
+                priority: false,
+                socket: 42,
+            })
+            .await;
+
         let (st_put, vs_res) = call(
             &app,
             "PUT",
@@ -10592,23 +10949,6 @@ mod tests {
         assert_eq!(bad_body["code"], "BAD_REQUEST");
 
         // Leaving voice clears the caller's pre-Watch thumbnail automatically.
-        state
-            .hub
-            .voice_join(crate::hub::VoiceState {
-                user_id: owner_id.clone(),
-                username: "s05_owner".into(),
-                guild_id: gid.clone(),
-                channel_id: voice_cid.clone(),
-                camera_on: false,
-                sharing: true,
-                self_muted: false,
-                self_deafened: false,
-                server_muted: false,
-                server_deafened: false,
-                priority: false,
-                socket: 42,
-            })
-            .await;
         state.hub.voice_leave(&owner_id, Some(42)).await;
         let after_leave = state.hub.get_voice_channel_status(&voice_cid).await;
         assert!(after_leave.thumbnails.is_empty());

@@ -29,9 +29,11 @@ import { hasPerm, PERM } from "../lib/permissions";
 import {
   captureVideoThumbnail,
   fetchVoiceChannelStatus,
+  isSafeThumbnailDataUrl,
   updateVoiceChannelStatus,
   type VoiceChannelStatusSnapshot,
 } from "../lib/streamWatch";
+import { toast } from "../lib/toast";
 import { type Peer, useUserVolume, useVoice, voice } from "../lib/voice";
 import { LiveBadge } from "./LiveBadge";
 import { Avatar } from "./Avatar";
@@ -164,7 +166,7 @@ function PeerTile({
     >
       {peer.camera ? (
         <TrackView track={peer.camera} className="v-tile-video" />
-      ) : peer.sharing && !peer.watching && thumbnail ? (
+      ) : peer.sharing && !peer.watching && isSafeThumbnailDataUrl(thumbnail) ? (
         <div
           style={{
             position: "relative",
@@ -312,11 +314,12 @@ export function VoiceView({
   }, [v.channel?.id, v.nodeId]);
 
   // V07: Periodically publish a compact pre-Watch JPEG thumbnail while sharing screen.
+  // Never upload plaintext thumbnails in PQ-E2EE voice channels, and only capture the local peer's own screen.
   useEffect(() => {
     const channelId = v.channel?.id;
-    if (!channelId || !v.sharing) return;
+    if (!channelId || !v.sharing || v.e2eeActive) return;
     const publishThumb = () => {
-      const vid = bodyRef.current?.querySelector<HTMLVideoElement>(".stage-video");
+      const vid = bodyRef.current?.querySelector<HTMLVideoElement>('.stage[data-local-share="true"] .stage-video');
       if (!vid) return;
       const thumb = captureVideoThumbnail(vid);
       if (thumb) {
@@ -330,7 +333,7 @@ export function VoiceView({
       window.clearTimeout(initial);
       void updateVoiceChannelStatus(channelId, { clear_thumbnail: true }, v.nodeId).catch(() => {});
     };
-  }, [v.channel?.id, v.nodeId, v.sharing]);
+  }, [v.channel?.id, v.nodeId, v.sharing, v.e2eeActive]);
   const [expanded, setExpanded] = useState<string | null>(null);
   const bodyRef = useRef<HTMLDivElement>(null);
   const selected = v.peers.find(p => p.identity === expanded);
@@ -383,7 +386,9 @@ export function VoiceView({
                     setChannelStatus(snap);
                     setEditingStatus(false);
                   })
-                  .catch(() => {});
+                  .catch((err) => {
+                    toast(err instanceof Error ? err.message : "Could not update voice status", "error");
+                  });
               }}
             >
               <input
@@ -397,18 +402,18 @@ export function VoiceView({
                   padding: "2px 8px",
                   borderRadius: 6,
                   border: "1px solid var(--border)",
-                  background: "var(--bg-2)",
+                  background: "var(--bg-input)",
                   color: "var(--txt)",
                 }}
               />
               <Button type="submit" size="sm" variant="primary">Save</Button>
               <Button type="button" size="sm" variant="ghost" onClick={() => setEditingStatus(false)}>Cancel</Button>
             </form>
-          ) : (
+          ) : (hasPerm(myPerms, PERM.VOICE_CONNECT) || hasPerm(myPerms, PERM.MANAGE_CHANNELS)) ? (
             <button
               type="button"
               className="link-btn"
-              style={{ fontSize: 12, marginInlineStart: 8, color: "var(--muted)" }}
+              style={{ fontSize: 12, marginInlineStart: 8, color: "var(--mut)" }}
               onClick={() => {
                 setStatusDraft(channelStatus?.status ?? "");
                 setEditingStatus(true);
@@ -416,7 +421,11 @@ export function VoiceView({
             >
               {channelStatus?.status ? `• ${channelStatus.status}` : "+ Set status"}
             </button>
-          )}
+          ) : channelStatus?.status ? (
+            <span style={{ fontSize: 12, marginInlineStart: 8, color: "var(--mut)" }}>
+              • {channelStatus.status}
+            </span>
+          ) : null}
         </div>
         <div className="head-actions">
           {v.e2eeActive && (
@@ -505,7 +514,7 @@ export function VoiceView({
           <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Cancel</Button>
         </div>}
         {!selected && focused?.screen && (
-          <div className="stage">
+          <div className="stage" data-local-share={focused.isLocal ? "true" : "false"}>
             <ScreenShareView key={focused.identity} track={focused.screen}>
               <div className="stage-label">
                 <Monitor size={14} strokeWidth={1.8} />

@@ -3,6 +3,7 @@ import { useEffect, useRef, useState, type ReactNode } from "react";
 import type { Track } from "livekit-client";
 import { TrackView } from "./TrackView";
 import { streamWatch } from "../lib/streamWatch";
+import { toast } from "../lib/toast";
 
 export function ScreenShareView({ track, children }: { track: Track | MediaStreamTrack; children?: ReactNode }) {
   const player = useRef<HTMLDivElement>(null);
@@ -68,13 +69,27 @@ export function ScreenShareView({ track, children }: { track: Track | MediaStrea
     }
   }
 
-  useEffect(() => () => {
-    void streamWatch.closeAll();
+  const prevTrackRef = useRef<Track | MediaStreamTrack>(track);
+  useEffect(() => {
+    // Only close an existing PiP/Popout if switched to a different stream track while mounted;
+    // do NOT close on unmount so users can keep PiP/Popout open while switching text channels.
+    // Call teardown and voice.watch(null) handle closing when the stream or call actually ends.
+    if (prevTrackRef.current !== track) {
+      prevTrackRef.current = track;
+      void streamWatch.closeAll();
+    }
   }, [track]);
 
   async function togglePiP() {
     const video = player.current?.querySelector("video") ?? null;
-    await streamWatch.togglePiP(video).catch(() => {});
+    try {
+      const ok = await streamWatch.togglePiP(video);
+      if (!ok && !streamWatch.isPiPActive() && (!video?.requestPictureInPicture || document.pictureInPictureEnabled === false)) {
+        toast("Picture-in-Picture is not supported in this browser", "error");
+      }
+    } catch {
+      toast("Could not enter Picture-in-Picture", "error");
+    }
   }
 
   function togglePopout() {
@@ -84,7 +99,9 @@ export function ScreenShareView({ track, children }: { track: Track | MediaStrea
     }
     const video = player.current?.querySelector("video") ?? null;
     const src = video?.srcObject instanceof MediaStream ? video.srcObject : null;
-    streamWatch.openPopout("Tiscord Stream", src);
+    if (!streamWatch.openPopout("Tiscord Stream", src)) {
+      toast("Popout window was blocked by the browser", "error");
+    }
   }
 
   const label = expanded ? "Exit fullscreen" : "Fullscreen screen share";

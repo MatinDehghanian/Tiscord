@@ -1,10 +1,11 @@
 //! V04: Windows DXGI Desktop Duplication (`IDXGIOutputDuplication`) capture backend with
-//! dirty-frame skipping, bilinear/box downscale, and WASAPI system-audio loopback probing.
+//! dirty-frame skipping, nearest-neighbor downscale, and WASAPI system-audio loopback probing.
 //! Falls back transparently to GDI (`gdi.rs`) when DXGI is unavailable (e.g. RDP, secure desktop,
-//! legacy GPU, or display-mode switch).
+//! HDR/non-BGRA surface, legacy GPU, or display-mode switch).
 use super::{Display, Format};
 use windows::{
     Win32::{
+        Foundation::{S_FALSE, S_OK},
         Graphics::{
             Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL_11_0},
             Direct3D11::{
@@ -24,10 +25,36 @@ use windows::{
             AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, IAudioClient,
             IMMDeviceEnumerator, MMDeviceEnumerator, eConsole, eRender,
         },
-        System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx},
+        System::Com::{
+            CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
+        },
     },
     core::Interface,
 };
+
+struct ComGuard(bool);
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe {
+                CoUninitialize();
+            }
+        }
+    }
+}
+
+struct StagingMapGuard<'a> {
+    context: &'a ID3D11DeviceContext,
+    staging: &'a ID3D11Texture2D,
+}
+
+impl Drop for StagingMapGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            self.context.Unmap(self.staging, 0);
+        }
+    }
+}
 
 pub(super) struct DxgiCapturer {
     device: ID3D11Device,
@@ -53,6 +80,10 @@ impl DxgiCapturer {
                 let mut out_idx = 0u32;
                 while let Ok(output) = adapter.EnumOutputs(out_idx) {
                     if let Ok(desc) = output.GetDesc() {
+                        if !desc.AttachedToDesktop.as_bool() {
+                            out_idx += 1;
+                            continue;
+                        }
                         let len = desc
                             .DeviceName
                             .iter()
@@ -164,22 +195,48 @@ impl DxgiCapturer {
         }
 
         let encode_res = (|| -> Result<Vec<u8>, String> {
+            // Mouse-only wakeups do not update desktop pixels; skip copy/encode once we have a frame.
+            if info.LastPresentTime == 0 && self.have_frame {
+                return Ok(Vec::new());
+            }
             let res = resource.ok_or("DXGI resource missing")?;
             let tex: ID3D11Texture2D = res
                 .cast()
                 .map_err(|e| format!("DXGI texture cast failed: {e}"))?;
+            let mut acquired_desc = D3D11_TEXTURE2D_DESC::default();
+            unsafe {
+                tex.GetDesc(&mut acquired_desc);
+            }
+            if acquired_desc.Format != DXGI_FORMAT_B8G8R8A8_UNORM {
+                return Err(format!(
+                    "Unsupported DXGI surface format: {:?}",
+                    acquired_desc.Format
+                ));
+            }
+            if acquired_desc.Width != self.src_w || acquired_desc.Height != self.src_h {
+                return Err("DXGI output dimensions changed".into());
+            }
             unsafe {
                 self.context.CopyResource(&self.staging, &tex);
                 let mut mapped = D3D11_MAPPED_SUBRESOURCE::default();
                 self.context
                     .Map(&self.staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                     .map_err(|e| format!("D3D11 Map failed: {e}"))?;
+                let _unmap_guard = StagingMapGuard {
+                    context: &self.context,
+                    staging: &self.staging,
+                };
                 let src_pitch = mapped.RowPitch as usize;
                 let src_ptr = mapped.pData as *const u8;
+                let sw = self.src_w as usize;
+                let sh = self.src_h as usize;
+                if src_ptr.is_null() || src_pitch < sw * 4 {
+                    return Err("Invalid DXGI mapped buffer stride".into());
+                }
                 let dst_w = self.format.width as usize;
                 let dst_h = self.format.height as usize;
 
-                if dst_w == self.src_w as usize && dst_h == self.src_h as usize {
+                if dst_w == sw && dst_h == sh {
                     let row_bytes = dst_w * 4;
                     for y in 0..dst_h {
                         let src_row =
@@ -188,8 +245,6 @@ impl DxgiCapturer {
                     }
                 } else {
                     // Fast nearest-neighbor scaling from GPU staging surface into target BGRA buffer.
-                    let sw = self.src_w as usize;
-                    let sh = self.src_h as usize;
                     for dy in 0..dst_h {
                         let sy = (dy * sh) / dst_h;
                         let src_row =
@@ -202,7 +257,6 @@ impl DxgiCapturer {
                         }
                     }
                 }
-                self.context.Unmap(&self.staging, 0);
             }
             self.have_frame = true;
             self.format.encode(&self.pixels)
@@ -216,10 +270,16 @@ impl DxgiCapturer {
 }
 
 /// Probes Windows WASAPI shared-mode system audio loopback (`AUDCLNT_STREAMFLAGS_LOOPBACK`).
+/// Runs on an isolated MTA thread with RAII `CoUninitialize` so it never leaks COM refs or
+/// conflicts with the caller's STA apartment.
 /// Returns `(available, sample_rate_hz, channels)`.
 pub fn probe_wasapi_loopback() -> Result<(bool, u32, u16), String> {
-    unsafe {
-        let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+    std::thread::spawn(|| unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let _com_guard = ComGuard(hr == S_OK || hr == S_FALSE);
+        if hr.is_err() && hr != S_FALSE {
+            return Err(format!("CoInitializeEx failed: {hr:?}"));
+        }
         let enumerator: IMMDeviceEnumerator =
             CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)
                 .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
@@ -245,7 +305,9 @@ pub fn probe_wasapi_loopback() -> Result<(bool, u32, u16), String> {
         windows::Win32::System::Com::CoTaskMemFree(Some(mix_ptr.cast()));
         init_res.map_err(|e| format!("WASAPI loopback Initialize failed: {e}"))?;
         Ok((true, sample_rate, channels))
-    }
+    })
+    .join()
+    .map_err(|_| "WASAPI probe thread panicked".to_string())?
 }
 
 #[cfg(test)]

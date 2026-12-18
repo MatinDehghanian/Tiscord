@@ -1,4 +1,5 @@
-//! P2 features: Polls (C03), Permission-Checked Bookmarks (C04), Message Edit History (C06), and DM Privacy (B06).
+//! P2 features: Polls (C03), Permission-Checked Bookmarks (C04), Message Edit History (C06),
+//! DM Privacy (B06), Guild Filtered Search (C02), Connected Accounts (B03), and Per-Guild Profiles/Timed Status (B05).
 
 use axum::{
     Json,
@@ -6,13 +7,17 @@ use axum::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sqlx::{QueryBuilder, Sqlite};
 
 use crate::{
     AppState,
     auth::AuthUser,
     error::{ApiError, ApiResult},
     new_id, now,
-    roles::{PERM_SEND_MESSAGES, PERM_VIEW_CHANNEL, require_channel_perm},
+    roles::{
+        PERM_MANAGE_MESSAGES, PERM_SEND_MESSAGES, PERM_VIEW_CHANNEL, effective_channel_permissions,
+        has_perm, require_channel_perm,
+    },
 };
 
 // ---------- C03: Polls ----------
@@ -29,11 +34,18 @@ pub async fn create_poll(
     Path(channel_id): Path<String>,
     Json(body): Json<CreatePollIn>,
 ) -> ApiResult<Json<Value>> {
-    let guild_id: String = sqlx::query_scalar("SELECT guild_id FROM channels WHERE id = ?")
-        .bind(&channel_id)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::NotFound)?;
+    s.action_limiter.check_message(&me)?;
+    let ch: Option<(String, String)> =
+        sqlx::query_as("SELECT guild_id, kind FROM channels WHERE id = ?")
+            .bind(&channel_id)
+            .fetch_optional(&s.db)
+            .await?;
+    let (guild_id, kind) = ch.ok_or(ApiError::NotFound)?;
+    if kind != "text" && kind != "voice" {
+        return Err(ApiError::BadRequest(
+            "polls require a text or voice channel",
+        ));
+    }
     require_channel_perm(
         &s,
         &guild_id,
@@ -43,6 +55,7 @@ pub async fn create_poll(
         "cannot send messages here",
     )
     .await?;
+    crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
 
     let question = body.question.trim();
     let options: Vec<String> = body
@@ -59,6 +72,11 @@ pub async fn create_poll(
     if options.len() < 2 || options.len() > 10 {
         return Err(ApiError::BadRequest(
             "poll must have between 2 and 10 options",
+        ));
+    }
+    if options.iter().any(|o| o.chars().count() > 120) {
+        return Err(ApiError::BadRequest(
+            "poll options must be at most 120 characters",
         ));
     }
     let id = new_id();
@@ -129,6 +147,18 @@ pub async fn vote_poll(
         return Err(ApiError::BadRequest("invalid poll option index"));
     }
 
+    // Atomically verify poll is still open inside a transaction before recording the vote.
+    let mut tx = s.db.begin().await?;
+    let still_open: Option<Option<i64>> =
+        sqlx::query_scalar("SELECT closed_at FROM polls WHERE id = ?")
+            .bind(&poll_id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    match still_open {
+        Some(None) => {}
+        Some(Some(_)) => return Err(ApiError::Conflict("poll is already closed")),
+        None => return Err(ApiError::NotFound),
+    }
     sqlx::query(
         "INSERT INTO poll_votes (poll_id, user_id, option_idx, created_at) VALUES (?, ?, ?, ?)
          ON CONFLICT(poll_id, user_id) DO UPDATE SET option_idx = excluded.option_idx, created_at = excluded.created_at",
@@ -137,8 +167,9 @@ pub async fn vote_poll(
     .bind(&me)
     .bind(body.option_idx as i64)
     .bind(now())
-    .execute(&s.db)
+    .execute(&mut *tx)
     .await?;
+    tx.commit().await?;
 
     poll_results(&s, &poll_id, &options, None).await
 }
@@ -148,15 +179,27 @@ pub async fn close_poll(
     AuthUser(me): AuthUser,
     Path(poll_id): Path<String>,
 ) -> ApiResult<Json<Value>> {
-    let row: Option<(String, String, Option<i64>)> =
-        sqlx::query_as("SELECT creator_id, options_json, closed_at FROM polls WHERE id = ?")
-            .bind(&poll_id)
-            .fetch_optional(&s.db)
-            .await?;
-    let (creator_id, opts_json, closed_at) = row.ok_or(ApiError::NotFound)?;
-    if creator_id != me {
+    let row: Option<(String, String, String, Option<i64>)> = sqlx::query_as(
+        "SELECT channel_id, creator_id, options_json, closed_at FROM polls WHERE id = ?",
+    )
+    .bind(&poll_id)
+    .fetch_optional(&s.db)
+    .await?;
+    let (channel_id, creator_id, opts_json, closed_at) = row.ok_or(ApiError::NotFound)?;
+    let guild_id: String = sqlx::query_scalar("SELECT guild_id FROM channels WHERE id = ?")
+        .bind(&channel_id)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    let perms = effective_channel_permissions(&s, &guild_id, &channel_id, &me)
+        .await?
+        .ok_or(ApiError::Forbidden("not a member"))?;
+    if !has_perm(perms, PERM_VIEW_CHANNEL) {
+        return Err(ApiError::Forbidden("cannot view this channel"));
+    }
+    if creator_id != me && !has_perm(perms, PERM_MANAGE_MESSAGES) {
         return Err(ApiError::Forbidden(
-            "only the poll creator can close this poll",
+            "only the poll creator or a channel moderator can close this poll",
         ));
     }
     let ts = closed_at.unwrap_or_else(now);
@@ -181,7 +224,9 @@ async fn poll_results(
         .await?;
     let mut counts = vec![0usize; options.len()];
     for (idx,) in votes {
-        if let Some(slot) = counts.get_mut(idx as usize) {
+        if idx >= 0
+            && let Some(slot) = counts.get_mut(idx as usize)
+        {
             *slot += 1;
         }
     }
@@ -251,26 +296,47 @@ pub async fn list_bookmarks(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
 ) -> ApiResult<Json<Value>> {
-    let rows: Vec<(String, String, String, String, i64, i64)> = sqlx::query_as(
-        "SELECT b.message_id, b.channel_id, c.guild_id, m.content, m.created_at, b.created_at
+    type BookmarkRow = (
+        String,
+        String,
+        String,
+        String,
+        i64,
+        i64,
+        i64,
+        Option<i64>,
+        Option<String>,
+    );
+    let rows: Vec<BookmarkRow> = sqlx::query_as(
+        "SELECT b.message_id, b.channel_id, c.guild_id, m.content, m.created_at, b.created_at,
+                m.encryption_version, m.e2ee_epoch, m.sender_device_id
          FROM user_bookmarks b
          JOIN messages m ON m.id = b.message_id
          JOIN channels c ON c.id = b.channel_id
          WHERE b.user_id = ?
-         ORDER BY b.created_at DESC",
+         ORDER BY b.created_at DESC
+         LIMIT 500",
     )
     .bind(&me)
     .fetch_all(&s.db)
     .await?;
 
+    let mut perm_cache: std::collections::HashMap<String, bool> = std::collections::HashMap::new();
     let mut out = Vec::new();
-    for (mid, cid, gid, content, msg_ts, bm_ts) in rows {
-        let perms = crate::roles::effective_channel_permissions(&s, &gid, &cid, &me)
-            .await
-            .ok()
-            .flatten()
-            .unwrap_or(0);
-        if !crate::roles::has_perm(perms, PERM_VIEW_CHANNEL) {
+    for (mid, cid, gid, content, msg_ts, bm_ts, enc_ver, e2ee_epoch, sender_dev) in rows {
+        let allowed = if let Some(&cached) = perm_cache.get(&cid) {
+            cached
+        } else {
+            let perms = effective_channel_permissions(&s, &gid, &cid, &me)
+                .await
+                .ok()
+                .flatten()
+                .unwrap_or(0);
+            let ok = has_perm(perms, PERM_VIEW_CHANNEL);
+            perm_cache.insert(cid.clone(), ok);
+            ok
+        };
+        if !allowed {
             continue;
         }
         out.push(json!({
@@ -280,6 +346,9 @@ pub async fn list_bookmarks(
             "content": content,
             "message_created_at": msg_ts,
             "bookmarked_at": bm_ts,
+            "encryption_version": enc_ver,
+            "e2ee_epoch": e2ee_epoch,
+            "sender_device_id": sender_dev,
         }));
     }
     Ok(Json(json!(out)))
@@ -287,21 +356,22 @@ pub async fn list_bookmarks(
 
 // ---------- C06: Message Edit History ----------
 
-pub async fn record_edit_version(
-    db: &sqlx::SqlitePool,
+pub async fn record_edit_version_tx(
+    tx: &mut sqlx::Transaction<'_, Sqlite>,
     message_id: &str,
     previous_content: &str,
     edited_at: i64,
-) {
-    let _ = sqlx::query(
+) -> ApiResult<()> {
+    sqlx::query(
         "INSERT INTO message_edit_history (id, message_id, previous_content, edited_at) VALUES (?, ?, ?, ?)",
     )
     .bind(new_id())
     .bind(message_id)
     .bind(previous_content)
     .bind(edited_at)
-    .execute(db)
-    .await;
+    .execute(&mut **tx)
+    .await?;
+    Ok(())
 }
 
 pub async fn list_edit_history(
@@ -380,20 +450,22 @@ pub async fn update_privacy(
     ))
 }
 
-pub async fn recipient_allows_non_friend_dm(db: &sqlx::SqlitePool, recipient_id: &str) -> bool {
-    sqlx::query_scalar::<_, i64>(
+/// Returns whether `recipient_id` allows DMs from non-friend mutual guild members.
+/// Propagates DB errors instead of failing open.
+pub async fn recipient_allows_non_friend_dm(
+    db: &sqlx::SqlitePool,
+    recipient_id: &str,
+) -> ApiResult<bool> {
+    let allow: Option<i64> = sqlx::query_scalar(
         "SELECT allow_guild_non_friend_dms FROM user_privacy_settings WHERE user_id = ?",
     )
     .bind(recipient_id)
     .fetch_optional(db)
-    .await
-    .ok()
-    .flatten()
-    .unwrap_or(1)
-        != 0
+    .await?;
+    Ok(allow.unwrap_or(1) != 0)
 }
 
-// ---------- C02: Server-Wide Filtered Search (from:, in:, has:file|image|link, before:, after:) ----------
+// ---------- C02: Server-Wide Filtered Search (SQL + FTS5 pushed down, bounded LIMIT) ----------
 
 #[derive(Deserialize)]
 pub struct GuildSearchQuery {
@@ -408,6 +480,10 @@ pub async fn search_guild_messages(
     Path(guild_id): Path<String>,
     axum::extract::Query(query): axum::extract::Query<GuildSearchQuery>,
 ) -> ApiResult<Json<Value>> {
+    s.action_limiter.check_message(&me)?;
+    if query.q.chars().count() > 200 {
+        return Err(ApiError::BadRequest("search query too long"));
+    }
     if !crate::api::is_member(&s, &guild_id, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
@@ -470,10 +546,10 @@ pub async fn search_guild_messages(
         {
             continue;
         }
-        let perms = crate::roles::effective_channel_permissions(&s, &guild_id, &cid, &me)
+        let perms = effective_channel_permissions(&s, &guild_id, &cid, &me)
             .await?
             .unwrap_or(0);
-        if crate::roles::has_perm(perms, PERM_VIEW_CHANNEL) {
+        if has_perm(perms, PERM_VIEW_CHANNEL) {
             allowed_channels.push(cid);
         }
     }
@@ -481,75 +557,91 @@ pub async fn search_guild_messages(
         return Ok(Json(json!([])));
     }
 
-    type GuildSearchRow = (
-        String,
-        String,
-        String,
-        String,
-        String,
-        Option<String>,
-        Option<String>,
-        i64,
-    );
     let term = free_terms.join(" ");
-    let limit = query.limit.unwrap_or(50).clamp(1, 100);
-    let rows: Vec<GuildSearchRow> = sqlx::query_as(
-        "SELECT m.id, m.channel_id, m.author_id, u.username, m.content, m.attachment_id, a.mime, m.created_at
-         FROM messages m
-         JOIN channels c ON c.id = m.channel_id
-         JOIN users u ON u.id = m.author_id
-         LEFT JOIN attachments a ON a.id = m.attachment_id
-         WHERE c.guild_id = ? AND m.encryption_version = 0
-         ORDER BY m.created_at DESC, m.rowid DESC",
-    )
-    .bind(&guild_id)
-    .fetch_all(&s.db)
-    .await?;
+    let fts_tokens: Vec<String> = term
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| !tok.is_empty())
+        .take(8)
+        .map(|tok| format!("\"{}\"*", tok.replace('"', "")))
+        .collect();
+    let limit = query.limit.unwrap_or(50).clamp(1, 100) as i64;
 
-    let mut out = Vec::new();
-    for (id, cid, author_id, username, content, att_id, mime, created_at) in rows {
-        if !allowed_channels.contains(&cid) {
-            continue;
-        }
-        if let Some(ref f) = from_user
-            && !username.eq_ignore_ascii_case(f)
-            && author_id != *f
-        {
-            continue;
-        }
-        if let Some(b) = before_ts
-            && created_at >= b
-        {
-            continue;
-        }
-        if let Some(a) = after_ts
-            && created_at <= a
-        {
-            continue;
-        }
-        if let Some(ref hf) = has_filter {
-            match hf.as_str() {
-                "file" if att_id.is_none() => continue,
-                "image" if !mime.as_deref().unwrap_or("").starts_with("image/") => continue,
-                "link" if !content.contains("http://") && !content.contains("https://") => continue,
-                _ => {}
-            }
-        }
-        if !term.is_empty() && !content.to_lowercase().contains(&term.to_lowercase()) {
-            continue;
-        }
-        out.push(json!({
-            "id": id,
-            "channel_id": cid,
-            "author_id": author_id,
-            "author": username,
-            "content": content,
-            "created_at": created_at,
-        }));
-        if out.len() >= limit {
-            break;
+    let mut qb: QueryBuilder<Sqlite> = QueryBuilder::new(
+        "SELECT m.id, m.channel_id, m.author_id, u.username, m.content, m.created_at
+         FROM messages m
+         JOIN users u ON u.id = m.author_id ",
+    );
+    if !fts_tokens.is_empty() {
+        qb.push("JOIN messages_fts ON messages_fts.rowid = m.rowid ");
+    }
+    qb.push("WHERE m.encryption_version = 0 AND m.channel_id IN (");
+    {
+        let mut sep = qb.separated(", ");
+        for cid in &allowed_channels {
+            sep.push_bind(cid);
         }
     }
+    qb.push(")");
+
+    if let Some(ref f) = from_user {
+        qb.push(" AND (LOWER(u.username) = LOWER(")
+            .push_bind(f)
+            .push(") OR m.author_id = ")
+            .push_bind(f)
+            .push(")");
+    }
+    if let Some(b) = before_ts {
+        qb.push(" AND m.created_at < ").push_bind(b);
+    }
+    if let Some(a) = after_ts {
+        qb.push(" AND m.created_at > ").push_bind(a);
+    }
+    if let Some(ref hf) = has_filter {
+        match hf.as_str() {
+            "file" => {
+                qb.push(
+                    " AND (m.attachment_id IS NOT NULL OR EXISTS (SELECT 1 FROM message_attachments ma WHERE ma.scope = 'channel' AND ma.message_id = m.id))",
+                );
+            }
+            "image" => {
+                qb.push(
+                    " AND (EXISTS (SELECT 1 FROM attachments a WHERE a.id = m.attachment_id AND a.mime LIKE 'image/%')
+                           OR EXISTS (SELECT 1 FROM message_attachments ma JOIN attachments a ON a.id = ma.attachment_id WHERE ma.scope = 'channel' AND ma.message_id = m.id AND a.mime LIKE 'image/%'))",
+                );
+            }
+            "link" => {
+                qb.push(" AND (m.content LIKE '%http://%' OR m.content LIKE '%https://%')");
+            }
+            _ => {}
+        }
+    }
+    if !fts_tokens.is_empty() {
+        qb.push(" AND messages_fts MATCH ")
+            .push_bind(fts_tokens.join(" "));
+    } else if !term.is_empty() {
+        qb.push(" AND m.content LIKE ")
+            .push_bind(crate::rich::escape_like(&term))
+            .push(" ESCAPE '\\'");
+    }
+    qb.push(" ORDER BY m.created_at DESC, m.rowid DESC LIMIT ")
+        .push_bind(limit);
+
+    type GuildSearchRow = (String, String, String, String, String, i64);
+    let rows: Vec<GuildSearchRow> = qb.build_query_as().fetch_all(&s.db).await?;
+
+    let out: Vec<Value> = rows
+        .into_iter()
+        .map(|(id, cid, author_id, username, content, created_at)| {
+            json!({
+                "id": id,
+                "channel_id": cid,
+                "author_id": author_id,
+                "author": username,
+                "content": content,
+                "created_at": created_at,
+            })
+        })
+        .collect();
     Ok(Json(json!(out)))
 }
 
@@ -598,9 +690,9 @@ pub async fn upsert_connection(
     }
     let eid = body.external_id.trim();
     let dn = body.display_name.trim();
-    if eid.is_empty() || dn.is_empty() {
+    if eid.is_empty() || eid.chars().count() > 128 || dn.is_empty() || dn.chars().count() > 128 {
         return Err(ApiError::BadRequest(
-            "external_id and display_name are required",
+            "external_id and display_name must be 1-128 characters",
         ));
     }
     let ts = now();
@@ -648,6 +740,25 @@ pub struct GuildProfileIn {
     pub banner_url: Option<String>,
 }
 
+fn validate_banner_url(raw: Option<&str>) -> ApiResult<Option<String>> {
+    let Some(s) = raw.map(str::trim).filter(|v| !v.is_empty()) else {
+        return Ok(None);
+    };
+    if s.len() > 512 {
+        return Err(ApiError::BadRequest("banner_url too long"));
+    }
+    if s.starts_with("/api/") {
+        return Ok(Some(s.to_string()));
+    }
+    let parsed = url::Url::parse(s).map_err(|_| ApiError::BadRequest("invalid banner_url"))?;
+    if parsed.scheme() != "https" || parsed.host_str().is_none() {
+        return Err(ApiError::BadRequest(
+            "banner_url must be an https:// URL or relative /api/ path",
+        ));
+    }
+    Ok(Some(parsed.to_string()))
+}
+
 pub async fn get_guild_profile(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
@@ -678,6 +789,21 @@ pub async fn update_guild_profile(
     if !crate::api::is_member(&s, &guild_id, &me).await? {
         return Err(ApiError::Forbidden("not a member"));
     }
+    let pronouns = body
+        .pronouns
+        .as_deref()
+        .map(str::trim)
+        .filter(|v| !v.is_empty());
+    if pronouns.is_some_and(|v| v.chars().count() > 64) {
+        return Err(ApiError::BadRequest(
+            "pronouns must be at most 64 characters",
+        ));
+    }
+    let bio = body.bio.as_deref().map(str::trim).filter(|v| !v.is_empty());
+    if bio.is_some_and(|v| v.chars().count() > 500) {
+        return Err(ApiError::BadRequest("bio must be at most 500 characters"));
+    }
+    let banner_url = validate_banner_url(body.banner_url.as_deref())?;
     sqlx::query(
         "INSERT INTO guild_member_profiles (guild_id, user_id, pronouns, bio, banner_url, updated_at)
          VALUES (?, ?, ?, ?, ?, ?)
@@ -686,17 +812,17 @@ pub async fn update_guild_profile(
     )
     .bind(&guild_id)
     .bind(&me)
-    .bind(body.pronouns.as_deref().map(str::trim))
-    .bind(body.bio.as_deref().map(str::trim))
-    .bind(body.banner_url.as_deref().map(str::trim))
+    .bind(pronouns)
+    .bind(bio)
+    .bind(&banner_url)
     .bind(now())
     .execute(&s.db)
     .await?;
     Ok(Json(json!({
         "guild_id": guild_id,
-        "pronouns": body.pronouns,
-        "bio": body.bio,
-        "banner_url": body.banner_url,
+        "pronouns": pronouns,
+        "bio": bio,
+        "banner_url": banner_url,
     })))
 }
 
@@ -711,17 +837,23 @@ pub async fn set_timed_status(
     AuthUser(me): AuthUser,
     Json(body): Json<TimedStatusIn>,
 ) -> ApiResult<Json<Value>> {
+    let text = body.status_text.trim();
+    if text.chars().count() > 128 {
+        return Err(ApiError::BadRequest(
+            "status_text must be at most 128 characters",
+        ));
+    }
     sqlx::query(
         "INSERT INTO user_timed_status (user_id, status_text, expires_at) VALUES (?, ?, ?)
          ON CONFLICT(user_id) DO UPDATE SET status_text = excluded.status_text, expires_at = excluded.expires_at",
     )
     .bind(&me)
-    .bind(body.status_text.trim())
+    .bind(text)
     .bind(body.expires_at)
     .execute(&s.db)
     .await?;
     Ok(Json(
-        json!({ "status_text": body.status_text.trim(), "expires_at": body.expires_at }),
+        json!({ "status_text": text, "expires_at": body.expires_at }),
     ))
 }
 

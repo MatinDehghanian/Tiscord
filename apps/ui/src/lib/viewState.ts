@@ -8,12 +8,14 @@ export interface PersistedUserViewState {
   scrollByView: Record<string, number>;
 }
 
-const EMPTY: PersistedUserViewState = {
-  drafts: {},
-  collapsedCategories: {},
-  lastChannelByGuild: {},
-  scrollByView: {},
-};
+function emptyViewState(): PersistedUserViewState {
+  return {
+    drafts: {},
+    collapsedCategories: {},
+    lastChannelByGuild: {},
+    scrollByView: {},
+  };
+}
 
 function keyFor(userId: string): string {
   return `tiscord.viewstate.v1:${userId}`;
@@ -21,11 +23,11 @@ function keyFor(userId: string): string {
 
 export function loadUserViewState(userId: string | null | undefined): PersistedUserViewState {
   if (!userId || typeof localStorage === "undefined") {
-    return { drafts: {}, collapsedCategories: {}, lastChannelByGuild: {}, scrollByView: {} };
+    return emptyViewState();
   }
   try {
     const raw = localStorage.getItem(keyFor(userId));
-    if (!raw) return { drafts: {}, collapsedCategories: {}, lastChannelByGuild: {}, scrollByView: {} };
+    if (!raw) return emptyViewState();
     const parsed = JSON.parse(raw) as Partial<PersistedUserViewState>;
     return {
       drafts: parsed.drafts && typeof parsed.drafts === "object" ? { ...parsed.drafts } : {},
@@ -41,7 +43,7 @@ export function loadUserViewState(userId: string | null | undefined): PersistedU
         parsed.scrollByView && typeof parsed.scrollByView === "object" ? { ...parsed.scrollByView } : {},
     };
   } catch {
-    return { ...EMPTY };
+    return emptyViewState();
   }
 }
 

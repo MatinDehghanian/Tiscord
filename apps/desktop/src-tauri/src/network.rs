@@ -77,8 +77,11 @@ pub fn normalize_config(cfg: CustomNetworkConfig) -> Result<CustomNetworkConfig,
     };
     let custom_ca_pem = clean_opt(cfg.custom_ca_pem);
     if let Some(ref pem) = custom_ca_pem {
-        reqwest::Certificate::from_pem(pem.as_bytes())
+        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
             .map_err(|e| format!("invalid custom CA PEM certificate: {e}"))?;
+        if certs.is_empty() {
+            return Err("invalid custom CA PEM certificate: no certificates found".to_string());
+        }
     }
     let bypass_hosts = cfg
         .bypass_hosts
@@ -94,11 +97,27 @@ pub fn normalize_config(cfg: CustomNetworkConfig) -> Result<CustomNetworkConfig,
     })
 }
 
+fn redact_proxy_credentials(raw: &str) -> String {
+    if let Ok(mut parsed) = url::Url::parse(raw) {
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            let _ = parsed.set_username("");
+            let _ = parsed.set_password(None);
+        }
+        parsed.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
 pub fn scope_report(cfg: &CustomNetworkConfig) -> NetworkScopeReport {
-    let active_proxy = cfg.socks5_proxy.clone().or_else(|| cfg.http_proxy.clone());
+    let active_proxy = cfg
+        .socks5_proxy
+        .as_deref()
+        .or(cfg.http_proxy.as_deref())
+        .map(redact_proxy_credentials);
     NetworkScopeReport {
-        http: "Applies to desktop HTTP/HTTPS API probes, updater requests, and configured proxy targets with strict TLS verification.",
-        websocket: "Applies to WSS/HTTPS signaling connections routed through the configured HTTP CONNECT or SOCKS5 proxy and trusted Root CA.",
+        http: "Applies to desktop diagnostic HTTP/HTTPS probes using the Rust client. Main WebView fetch/API traffic and the auto-updater currently use the OS system proxy and trust store.",
+        websocket: "Main WebView WSS signaling currently uses the OS system proxy and trust store rather than this custom config.",
         media: "WebRTC UDP media bypasses HTTP proxies; in restricted networks configure LiveKit TURN/TLS (TCP 443) or a SOCKS5 UDP-capable relay.",
         active_proxy,
         custom_ca_loaded: cfg.custom_ca_pem.is_some(),
@@ -129,9 +148,14 @@ pub fn build_http_client(cfg: &CustomNetworkConfig) -> Result<reqwest::Client, S
     }
 
     if let Some(ref pem) = normalized.custom_ca_pem {
-        let cert = reqwest::Certificate::from_pem(pem.as_bytes())
+        let certs = reqwest::Certificate::from_pem_bundle(pem.as_bytes())
             .map_err(|e| format!("invalid custom CA PEM certificate: {e}"))?;
-        builder = builder.add_root_certificate(cert);
+        if certs.is_empty() {
+            return Err("invalid custom CA PEM certificate: no certificates found".to_string());
+        }
+        for cert in certs {
+            builder = builder.add_root_certificate(cert);
+        }
     }
 
     builder

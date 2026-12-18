@@ -59,6 +59,7 @@ import {
   uploadFile,
   type User,
 } from "../lib/api";
+import { getFocusableElements, handleTrapKeyDown } from "../lib/a11y";
 import {
   type DecryptedAttachmentMeta,
   dmGroupIdFor,
@@ -918,11 +919,24 @@ function Conversation({
     }
   }, [hasMore, loadPage, loadingOlder, messages]);
 
+  const lightboxRef = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (!lightbox) return;
-    const onKey = (e: KeyboardEvent) => { if (e.key === "Escape" && !e.defaultPrevented) { e.preventDefault(); setLightbox(null); } };
+    const prev = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const container = lightboxRef.current;
+    if (container) {
+      const first = getFocusableElements(container)[0];
+      if (first && !container.contains(document.activeElement)) first.focus();
+    }
+    const onKey = (e: KeyboardEvent) => {
+      if (e.defaultPrevented || !lightboxRef.current) return;
+      handleTrapKeyDown(e, lightboxRef.current, () => setLightbox(null));
+    };
     window.addEventListener("keydown", onKey);
-    return () => window.removeEventListener("keydown", onKey);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      if (prev && document.contains(prev)) prev.focus();
+    };
   }, [lightbox]);
 
   const returnToLatest = useCallback(async () => {
@@ -1847,7 +1861,7 @@ function Conversation({
       </div>
 
       {lightbox && (
-        <div className="lightbox" role="dialog" aria-modal="true" aria-label={lightbox.filename} onClick={() => setLightbox(null)}>
+        <div ref={lightboxRef} className="lightbox" role="dialog" aria-modal="true" aria-label={lightbox.filename} onClick={() => setLightbox(null)}>
           <div className="lightbox-inner" onClick={(e) => e.stopPropagation()}>
             <div className="lightbox-bar">
               <span>{lightbox.filename}</span>
