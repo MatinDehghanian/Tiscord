@@ -43,12 +43,13 @@ function loadStreamPref(): StreamShareOptions {
         resolution: p.resolution === "720p" || p.resolution === "source" ? p.resolution : "1080p",
         fps: p.fps === 5 || p.fps === 15 || p.fps === 60 ? p.fps : 30,
         audio: p.audio !== false,
+        suppressLocalAudioPlayback: true,
       };
     }
   } catch {
     /* ignore */
   }
-  return { resolution: "1080p", fps: 30, audio: true };
+  return { resolution: "1080p", fps: 30, audio: true, suppressLocalAudioPlayback: true };
 }
 
 export function StreamPickerModal({
@@ -146,7 +147,7 @@ export function StreamPickerModal({
         {(!display || supportsAudio) && <div className="set-toggle">
           <div>
             <div className="set-title">Share System / App Audio</div>
-            <div className="set-hint">{display ? "Include sound from other apps on this Mac." : "Include game or browser tab audio alongside video."}</div>
+            <div className="set-hint">{display ? "Include sound from other apps (excludes Tiscord's own audio)." : "Include game or app audio (excludes Tiscord's own audio when supported)."}</div>
           </div>
           <Switch
             aria-label="Share system audio"

@@ -112,12 +112,64 @@ export async function captureBrowser(opts: StreamShareOptions) {
     frameRate: { max: fps },
     ...(displaySurface ? { displaySurface } : {}),
   };
-  const displayOpts: DisplayMediaStreamOptions & { suppressLocalAudioPlayback?: boolean } = {
-    video: videoConstraints,
-    audio,
-    ...(audio && suppressLocalAudioPlayback ? { suppressLocalAudioPlayback: true } : {}),
+  const suppressEcho = suppressLocalAudioPlayback !== false;
+  type ExtendedDisplayOpts = DisplayMediaStreamOptions & {
+    suppressLocalAudioPlayback?: boolean;
+    selfBrowserSurface?: "include" | "exclude";
+    systemAudio?: "include" | "exclude";
+    monitorTypeSurfaces?: "include" | "exclude";
   };
-  const stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+  type ExtendedAudioConstraints = MediaTrackConstraints & {
+    suppressLocalAudioPlayback?: boolean;
+    restrictOwnAudio?: boolean;
+  };
+  const audioConstraints: ExtendedAudioConstraints | false = audio
+    ? {
+        echoCancellation: false,
+        noiseSuppression: false,
+        autoGainControl: false,
+        ...(suppressEcho ? { suppressLocalAudioPlayback: true, restrictOwnAudio: true } : {}),
+      }
+    : false;
+  const displayOpts: ExtendedDisplayOpts = {
+    video: videoConstraints,
+    audio: audioConstraints,
+    ...(suppressEcho ? { selfBrowserSurface: "exclude" } : {}),
+    ...(audio
+      ? {
+          systemAudio: "include",
+          ...(suppressEcho ? { suppressLocalAudioPlayback: true } : {}),
+        }
+      : {}),
+  };
+
+  let stream: MediaStream;
+  try {
+    stream = await navigator.mediaDevices.getDisplayMedia(displayOpts);
+  } catch (err) {
+    // Older browsers/WebViews reject newer W3C keys (restrictOwnAudio / selfBrowserSurface)
+    // with TypeError or OverconstrainedError; retry with minimal options so sharing still works.
+    const name = err && typeof err === "object" && "name" in err ? String((err as { name?: unknown }).name) : "";
+    if (name !== "TypeError" && name !== "OverconstrainedError") {
+      throw err;
+    }
+    const fallbackOpts: ExtendedDisplayOpts = {
+      video: videoConstraints,
+      audio,
+      ...(audio && suppressEcho ? { suppressLocalAudioPlayback: true } : {}),
+    };
+    try {
+      stream = await navigator.mediaDevices.getDisplayMedia(fallbackOpts);
+    } catch (fallbackErr) {
+      const fbName = fallbackErr && typeof fallbackErr === "object" && "name" in fallbackErr
+        ? String((fallbackErr as { name?: unknown }).name)
+        : "";
+      if (fbName !== "TypeError" && fbName !== "OverconstrainedError") {
+        throw fallbackErr;
+      }
+      stream = await navigator.mediaDevices.getDisplayMedia({ video: videoConstraints, audio });
+    }
+  }
   const stop = () => stream.getTracks().forEach(track => track.stop());
   const [video] = stream.getVideoTracks();
   if (!video) { stop(); throw Error("No display selected."); }

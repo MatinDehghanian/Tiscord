@@ -11,6 +11,8 @@ mod platform;
 #[cfg(target_os = "macos")]
 #[path = "quartz/mod.rs"]
 mod platform;
+#[cfg(target_os = "windows")]
+pub(crate) mod wasapi;
 
 use std::{
     sync::{Arc, Mutex, mpsc},

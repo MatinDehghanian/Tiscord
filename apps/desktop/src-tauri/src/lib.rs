@@ -348,7 +348,7 @@ fn screen_capture_capabilities() -> ScreenCaptureCapabilities {
         ];
         if wasapi_probe_ok {
             limitations.push(
-                "WASAPI loopback endpoint is available on this device, but native Rust display audio streaming is not yet wired; use browser/WebView2 tab or window audio where available.",
+                "Native display audio uses WASAPI Process Loopback excluding Tiscord's own process tree (Windows 10 2004+ / Windows 11).",
             );
         } else {
             limitations.push(

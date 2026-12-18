@@ -4,6 +4,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Graphics::Gdi::*;
 
 pub fn displays(app: &tauri::AppHandle) -> Result<Vec<Display>, String> {
+    let audio_ok = super::wasapi::is_available();
     Ok(app
         .available_monitors()
         .map_err(|e| e.to_string())?
@@ -19,7 +20,7 @@ pub fn displays(app: &tauri::AppHandle) -> Result<Vec<Display>, String> {
                 id,
                 width: size.width,
                 height: size.height,
-                audio: false,
+                audio: audio_ok,
             })
         })
         .collect())
@@ -175,8 +176,9 @@ impl Drop for GdiCapturer {
 
 /// Windows capturer that prefers DXGI Desktop Duplication (hardware compositor, supports
 /// fullscreen DirectX/Vulkan games and zero-copy idle skip), falls back to GDI (`GdiCapturer`)
-/// during UAC/RDP/mode switches, and periodically attempts to re-acquire DXGI once available.
-pub enum Capturer {
+/// during UAC/RDP/mode switches, periodically re-acquires DXGI, and optionally attaches
+/// self-process-excluded WASAPI Process Loopback audio.
+enum VideoCapturer {
     Dxgi {
         dxgi: super::dxgi::DxgiCapturer,
         display: Display,
@@ -191,55 +193,67 @@ pub enum Capturer {
     },
 }
 
+pub struct Capturer {
+    video: VideoCapturer,
+    audio: Option<super::wasapi::ProcessLoopback>,
+}
+
 impl Capturer {
     pub fn new(display: &Display, format: Format) -> Result<Self, String> {
-        match super::dxgi::DxgiCapturer::new(display, format) {
-            Ok(dxgi) => Ok(Self::Dxgi {
+        let video = match super::dxgi::DxgiCapturer::new(display, format) {
+            Ok(dxgi) => VideoCapturer::Dxgi {
                 dxgi,
                 display: display.clone(),
                 format,
-            }),
-            Err(_) => Ok(Self::Gdi {
+            },
+            Err(_) => VideoCapturer::Gdi {
                 gdi: GdiCapturer::new(display, format)?,
                 display: display.clone(),
                 format,
                 retry_dxgi_at: std::time::Instant::now() + std::time::Duration::from_secs(3),
                 transient_failures: 0,
-            }),
-        }
+            },
+        };
+        let audio = if format.audio {
+            Some(super::wasapi::ProcessLoopback::start()?)
+        } else {
+            None
+        };
+        Ok(Self { video, audio })
     }
 
     pub fn frame(&mut self) -> Result<Vec<u8>, String> {
-        match self {
-            Self::Dxgi {
+        let jpeg = match &mut self.video {
+            VideoCapturer::Dxgi {
                 dxgi,
                 display,
                 format,
             } => match dxgi.frame() {
-                Ok(bytes) => Ok(bytes),
+                Ok(bytes) => bytes,
                 Err(_) => {
                     let disp = display.clone();
                     let fmt = *format;
                     // First attempt immediate DXGI re-creation (handles fast mode switches).
                     if let Ok(new_dxgi) = super::dxgi::DxgiCapturer::new(&disp, fmt) {
                         *dxgi = new_dxgi;
-                        return Ok(Vec::new());
+                        Vec::new()
+                    } else {
+                        // Otherwise fall back to GDI and retry DXGI after 3s.
+                        let mut gdi = GdiCapturer::new(&disp, fmt)?;
+                        let first = gdi.frame().unwrap_or_default();
+                        self.video = VideoCapturer::Gdi {
+                            gdi,
+                            display: disp,
+                            format: fmt,
+                            retry_dxgi_at: std::time::Instant::now()
+                                + std::time::Duration::from_secs(3),
+                            transient_failures: 0,
+                        };
+                        first
                     }
-                    // Otherwise fall back to GDI and retry DXGI after 3s.
-                    let mut gdi = GdiCapturer::new(&disp, fmt)?;
-                    let first = gdi.frame().or_else(|_| Ok(Vec::new()));
-                    *self = Self::Gdi {
-                        gdi,
-                        display: disp,
-                        format: fmt,
-                        retry_dxgi_at: std::time::Instant::now()
-                            + std::time::Duration::from_secs(3),
-                        transient_failures: 0,
-                    };
-                    first
                 }
             },
-            Self::Gdi {
+            VideoCapturer::Gdi {
                 gdi,
                 display,
                 format,
@@ -250,28 +264,56 @@ impl Capturer {
                     let disp = display.clone();
                     let fmt = *format;
                     if let Ok(new_dxgi) = super::dxgi::DxgiCapturer::new(&disp, fmt) {
-                        *self = Self::Dxgi {
+                        self.video = VideoCapturer::Dxgi {
                             dxgi: new_dxgi,
                             display: disp,
                             format: fmt,
                         };
-                        return Ok(Vec::new());
+                        Vec::new()
+                    } else {
+                        *retry_dxgi_at =
+                            std::time::Instant::now() + std::time::Duration::from_secs(5);
+                        match gdi.frame() {
+                            Ok(bytes) => {
+                                *transient_failures = 0;
+                                bytes
+                            }
+                            Err(e)
+                                if *transient_failures < 45
+                                    && !e.contains("configuration changed") =>
+                            {
+                                *transient_failures += 1;
+                                Vec::new()
+                            }
+                            Err(e) => return Err(e),
+                        }
                     }
-                    *retry_dxgi_at = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                }
-                match gdi.frame() {
-                    Ok(bytes) => {
-                        *transient_failures = 0;
-                        Ok(bytes)
+                } else {
+                    match gdi.frame() {
+                        Ok(bytes) => {
+                            *transient_failures = 0;
+                            bytes
+                        }
+                        Err(e)
+                            if *transient_failures < 45 && !e.contains("configuration changed") =>
+                        {
+                            // Tolerate brief secure-desktop (UAC) transitions without killing the session.
+                            *transient_failures += 1;
+                            Vec::new()
+                        }
+                        Err(e) => return Err(e),
                     }
-                    Err(e) if *transient_failures < 45 && !e.contains("configuration changed") => {
-                        // Tolerate brief secure-desktop (UAC) transitions without killing the session.
-                        *transient_failures += 1;
-                        Ok(Vec::new())
-                    }
-                    Err(e) => Err(e),
                 }
             }
+        };
+
+        if let Some(ref audio) = self.audio {
+            let pcm = audio.drain_le_bytes();
+            if pcm.is_empty() && jpeg.is_empty() {
+                return Ok(Vec::new());
+            }
+            return Ok(super::wasapi::pack_av_packet(&pcm, &jpeg));
         }
+        Ok(jpeg)
     }
 }

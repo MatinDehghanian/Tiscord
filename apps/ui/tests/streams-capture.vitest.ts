@@ -90,7 +90,34 @@ describe("V03/V05 screen capture & Wayland/portal cleanup", () => {
       ).rejects.toThrow(/No display selected/);
       expect(stoppedOnEmpty).toBe(1);
       expect(capturedConstraints?.suppressLocalAudioPlayback).toBe(true);
+      expect(capturedConstraints?.selfBrowserSurface).toBe("exclude");
+      expect((capturedConstraints?.audio as Record<string, unknown>)?.restrictOwnAudio).toBe(true);
       expect((capturedConstraints?.video as Record<string, unknown>)?.displaySurface).toBe("window");
+
+      // Also verify fallback when an older browser throws TypeError on restrictOwnAudio / selfBrowserSurface.
+      let calls = 0;
+      Object.defineProperty(globalThis, "navigator", {
+        configurable: true,
+        value: {
+          mediaDevices: {
+            async getDisplayMedia(opts: Record<string, unknown>) {
+              calls += 1;
+              if (calls === 1 && opts.selfBrowserSurface) {
+                throw Object.assign(new Error("unsupported constraint"), { name: "TypeError" });
+              }
+              return {
+                getVideoTracks: () => [{ id: "v1" }],
+                getAudioTracks: () => [{ id: "a1" }],
+                getTracks: () => [],
+              };
+            },
+          },
+        },
+      });
+      const fb = await captureBrowser({ resolution: "1080p", fps: 30, audio: true });
+      expect(calls).toBe(2);
+      expect(fb.video).toBeTruthy();
+      expect(fb.audio).toBeTruthy();
     } finally {
       Object.defineProperty(globalThis, "navigator", { configurable: true, value: prevNav });
     }
