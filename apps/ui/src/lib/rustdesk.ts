@@ -1,6 +1,6 @@
 // RustDesk hbb_common/message.proto. This endpoint accepts only a single
 // encoded video frame per Message. No input, clipboard, file or login messages.
-import { BinaryReader, BinaryWriter } from "@bufbuild/protobuf";
+import { BinaryReader, BinaryWriter } from "@bufbuild/protobuf/wire";
 import { x25519 } from "@noble/curves/ed25519.js";
 import { hkdf } from "@noble/hashes/hkdf.js";
 import { sha256 } from "@noble/hashes/sha2.js";
