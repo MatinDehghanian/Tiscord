@@ -67,7 +67,9 @@ fn sanitize_country(raw: &str) -> String {
 /// Ensure this server instance has a persistent `node_id` and apply explicit env overrides on boot.
 pub async fn init_node_info(pool: &SqlitePool, config: &Config) -> Result<(), sqlx::Error> {
     sqlx::query("UPDATE app_settings SET community_id=? WHERE id=1 AND community_id IS NULL")
-        .bind(new_id()).execute(pool).await?;
+        .bind(new_id())
+        .execute(pool)
+        .await?;
     let row: Option<(String, String, String, String)> = sqlx::query_as(
         "SELECT node_id, node_name, node_region, node_country FROM app_settings WHERE id = 1",
     )
@@ -75,7 +77,14 @@ pub async fn init_node_info(pool: &SqlitePool, config: &Config) -> Result<(), sq
     .await?;
 
     let (mut node_id, mut node_name, mut node_region, mut node_country) =
-        row.unwrap_or_else(|| (String::new(), "Tiscord Node".into(), String::new(), String::new()));
+        row.unwrap_or_else(|| {
+            (
+                String::new(),
+                "Tiscord Node".into(),
+                String::new(),
+                String::new(),
+            )
+        });
 
     let mut changed = false;
     if node_id.trim().is_empty() {
@@ -125,7 +134,10 @@ pub async fn load_node_info(s: &AppState) -> ApiResult<NodeInfo> {
     read_node_info(s, &s.db).await
 }
 
-async fn read_node_info(s: &AppState, executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>) -> ApiResult<NodeInfo> {
+async fn read_node_info(
+    s: &AppState,
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+) -> ApiResult<NodeInfo> {
     let row: NodeSettingsRow = sqlx::query_as(
         "SELECT fallback_urls, community_id, node_id, node_name, node_region, node_country, registration_mode
          FROM app_settings WHERE id = 1",
@@ -186,10 +198,16 @@ pub async fn update_node_info(
     let mut urls = Vec::new();
     for raw in b.fallback_urls.unwrap_or(current.fallback_urls) {
         let invalid = ApiError::BadRequest("expected up to 8 distinct HTTPS origins");
-        let Ok(url) = url::Url::parse(raw.trim()) else { return Err(invalid); };
+        let Ok(url) = url::Url::parse(raw.trim()) else {
+            return Err(invalid);
+        };
         let origin = url.origin().ascii_serialization();
-        if url.scheme() != "https" || raw.trim().trim_end_matches('/') != origin
-            || urls.len() >= 8 || urls.contains(&origin) || origin.len()>300 {
+        if url.scheme() != "https"
+            || raw.trim().trim_end_matches('/') != origin
+            || urls.len() >= 8
+            || urls.contains(&origin)
+            || origin.len() > 300
+        {
             return Err(invalid);
         }
         urls.push(origin);
@@ -215,7 +233,12 @@ pub async fn update_node_info(
         None => current.region,
     };
     let country_code = match b.country_code {
-        Some(ref c) if c.trim().is_empty() || (c.trim().len() == 2 && c.trim().bytes().all(|v| v.is_ascii_alphabetic())) => sanitize_country(c),
+        Some(ref c)
+            if c.trim().is_empty()
+                || (c.trim().len() == 2 && c.trim().bytes().all(|v| v.is_ascii_alphabetic())) =>
+        {
+            sanitize_country(c)
+        }
         Some(_) => return Err(ApiError::BadRequest("expected a two-letter country code")),
         None => current.country_code,
     };

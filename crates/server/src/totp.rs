@@ -116,7 +116,10 @@ fn ct_eq_6(a: &[u8], b: &[u8]) -> bool {
 
 /// Verifies a 6-digit TOTP code within ±1 time step, rejecting replayed or older steps.
 pub fn verify_code(secret: &[u8], code: &str, unix_now: i64, last_step: i64) -> Option<i64> {
-    let clean: String = code.chars().filter(|c| !c.is_whitespace() && *c != '-').collect();
+    let clean: String = code
+        .chars()
+        .filter(|c| !c.is_whitespace() && *c != '-')
+        .collect();
     if clean.len() != 6 || !clean.bytes().all(|b| b.is_ascii_digit()) || unix_now < 0 {
         return None;
     }
@@ -177,7 +180,11 @@ fn wrap_key(jwt_secret: &str) -> Result<[u8; 32], &'static str> {
     .map_err(|_| "failed to derive totp wrap key")
 }
 
-pub fn seal_secret(jwt_secret: &str, user_id: &str, raw_secret: &[u8; 20]) -> Result<(String, String), &'static str> {
+pub fn seal_secret(
+    jwt_secret: &str,
+    user_id: &str,
+    raw_secret: &[u8; 20],
+) -> Result<(String, String), &'static str> {
     let key = wrap_key(jwt_secret)?;
     let nonce = random_bytes::<12>().map_err(|_| "rng failed")?;
     let ct = aes256gcm_encrypt(&key, &nonce, user_id.as_bytes(), raw_secret)
@@ -185,13 +192,17 @@ pub fn seal_secret(jwt_secret: &str, user_id: &str, raw_secret: &[u8; 20]) -> Re
     Ok((b64u_encode(&ct), b64u_encode(&nonce)))
 }
 
-pub fn open_secret(jwt_secret: &str, user_id: &str, ct_b64: &str, nonce_b64: &str) -> Result<Vec<u8>, &'static str> {
+pub fn open_secret(
+    jwt_secret: &str,
+    user_id: &str,
+    ct_b64: &str,
+    nonce_b64: &str,
+) -> Result<Vec<u8>, &'static str> {
     let key = wrap_key(jwt_secret)?;
     let ct = b64u_decode(ct_b64).map_err(|_| "invalid totp ciphertext")?;
     let nonce_vec = b64u_decode(nonce_b64).map_err(|_| "invalid totp nonce")?;
     let nonce: [u8; 12] = nonce_vec.try_into().map_err(|_| "invalid nonce len")?;
-    aes256gcm_decrypt(&key, &nonce, user_id.as_bytes(), &ct)
-        .map_err(|_| "totp decrypt failed")
+    aes256gcm_decrypt(&key, &nonce, user_id.as_bytes(), &ct).map_err(|_| "totp decrypt failed")
 }
 
 #[cfg(test)]
@@ -221,7 +232,10 @@ mod tests {
     fn seal_and_open_bind_user_id_aad() {
         let raw = [0x42u8; 20];
         let (ct, nonce) = seal_secret("jwt-secret", "user-1", &raw).unwrap();
-        assert_eq!(open_secret("jwt-secret", "user-1", &ct, &nonce).unwrap(), raw);
+        assert_eq!(
+            open_secret("jwt-secret", "user-1", &ct, &nonce).unwrap(),
+            raw
+        );
         assert!(open_secret("jwt-secret", "user-2", &ct, &nonce).is_err());
         assert!(open_secret("other-secret", "user-1", &ct, &nonce).is_err());
     }

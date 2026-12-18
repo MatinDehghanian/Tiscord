@@ -64,7 +64,9 @@ pub fn b64u_encode(bytes: &[u8]) -> String {
 }
 
 pub fn b64u_decode(s: &str) -> CryptoResult<Vec<u8>> {
-    URL_SAFE_NO_PAD.decode(s.trim()).map_err(|_| CryptoError::InvalidBase64)
+    URL_SAFE_NO_PAD
+        .decode(s.trim())
+        .map_err(|_| CryptoError::InvalidBase64)
 }
 
 pub fn random_bytes<const N: usize>() -> CryptoResult<[u8; N]> {
@@ -167,14 +169,23 @@ pub fn ed25519_verify(public_b64: &str, message: &[u8], signature_b64: &str) -> 
 }
 
 /// Peer keys are persisted as unique credential IDs. Reject aliases and weak keys.
-pub fn ed25519_verify_strict(public_b64: &str, message: &[u8], signature_b64: &str) -> CryptoResult<()> {
+pub fn ed25519_verify_strict(
+    public_b64: &str,
+    message: &[u8],
+    signature_b64: &str,
+) -> CryptoResult<()> {
     if public_b64.trim() != public_b64 {
         return Err(CryptoError::InvalidSignature);
     }
     verify_signature(public_b64, message, signature_b64, true)
 }
 
-fn verify_signature(public_b64: &str, message: &[u8], signature_b64: &str, strict: bool) -> CryptoResult<()> {
+fn verify_signature(
+    public_b64: &str,
+    message: &[u8],
+    signature_b64: &str,
+    strict: bool,
+) -> CryptoResult<()> {
     let pk_raw = b64u_decode(public_b64)?;
     let pk_arr: [u8; 32] = pk_raw
         .as_slice()
@@ -192,7 +203,8 @@ fn verify_signature(public_b64: &str, message: &[u8], signature_b64: &str, stric
         vk.verify_strict(message, &sig)
     } else {
         vk.verify(message, &sig)
-    }.map_err(|_| CryptoError::InvalidSignature)
+    }
+    .map_err(|_| CryptoError::InvalidSignature)
 }
 
 /// Canonical domain-bound auth challenge payload (prevents cross-node signature replay).
@@ -211,7 +223,12 @@ pub fn device_binding_message(
 }
 
 /// Canonical signed PQ KeyPackage message.
-pub fn key_package_message(id: &str, device_id: &str, ciphersuite: &str, xwing_pubkey: &str) -> String {
+pub fn key_package_message(
+    id: &str,
+    device_id: &str,
+    ciphersuite: &str,
+    xwing_pubkey: &str,
+) -> String {
     format!("tiscord-kp-v1\n{id}\n{device_id}\n{ciphersuite}\n{xwing_pubkey}")
 }
 
@@ -264,7 +281,9 @@ pub fn xwing_from_seed(seed: &[u8; XWING_SEED_LEN]) -> CryptoResult<XWingKeypair
 pub fn xwing_encapsulate(public_b64: &str) -> CryptoResult<(String, Zeroizing<[u8; 32]>)> {
     let raw = b64u_decode(public_b64)?;
     if raw.len() != XWING_PK_LEN {
-        return Err(CryptoError::InvalidLength("x-wing public key must be 1216 bytes"));
+        return Err(CryptoError::InvalidLength(
+            "x-wing public key must be 1216 bytes",
+        ));
     }
     let ek = EncapsulationKey::try_from(raw.as_slice())
         .map_err(|_| CryptoError::InvalidLength("invalid x-wing public key"))?;
@@ -275,7 +294,10 @@ pub fn xwing_encapsulate(public_b64: &str) -> CryptoResult<(String, Zeroizing<[u
 }
 
 /// Decapsulate a 1120-byte X-Wing ciphertext with the device's 32-byte seed.
-pub fn xwing_decapsulate(seed_b64: &str, ciphertext_b64: &str) -> CryptoResult<Zeroizing<[u8; 32]>> {
+pub fn xwing_decapsulate(
+    seed_b64: &str,
+    ciphertext_b64: &str,
+) -> CryptoResult<Zeroizing<[u8; 32]>> {
     let seed_raw = Zeroizing::new(b64u_decode(seed_b64)?);
     let seed: [u8; XWING_SEED_LEN] = seed_raw
         .as_slice()
@@ -297,17 +319,39 @@ pub fn xwing_decapsulate(seed_b64: &str, ciphertext_b64: &str) -> CryptoResult<Z
 
 // ---------- AES-256-GCM AEAD + Epoch Wrapping + Message Envelope ----------
 
-pub fn aes256gcm_encrypt(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], plaintext: &[u8]) -> CryptoResult<Vec<u8>> {
+pub fn aes256gcm_encrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    plaintext: &[u8],
+) -> CryptoResult<Vec<u8>> {
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     cipher
-        .encrypt(&Nonce::from(*nonce), Payload { msg: plaintext, aad })
+        .encrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: plaintext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
-pub fn aes256gcm_decrypt(key: &[u8; 32], nonce: &[u8; 12], aad: &[u8], ciphertext: &[u8]) -> CryptoResult<Vec<u8>> {
+pub fn aes256gcm_decrypt(
+    key: &[u8; 32],
+    nonce: &[u8; 12],
+    aad: &[u8],
+    ciphertext: &[u8],
+) -> CryptoResult<Vec<u8>> {
     let cipher = Aes256Gcm::new(&Key::<Aes256Gcm>::from(*key));
     cipher
-        .decrypt(&Nonce::from(*nonce), Payload { msg: ciphertext, aad })
+        .decrypt(
+            &Nonce::from(*nonce),
+            Payload {
+                msg: ciphertext,
+                aad,
+            },
+        )
         .map_err(|_| CryptoError::DecryptionFailed)
 }
 
@@ -367,7 +411,11 @@ pub fn wrap_epoch_secret(
 ) -> CryptoResult<(String, String)> {
     let (xwing_ct_b64, ss) = xwing_encapsulate(target_xwing_pk_b64)?;
     let info = format!("wrap:{group_id}:{epoch}:{target_device_id}");
-    let wrap_key = Zeroizing::new(hkdf_sha256_32(&*ss, b"tiscord-pq-v1-wrap-salt", info.as_bytes())?);
+    let wrap_key = Zeroizing::new(hkdf_sha256_32(
+        &*ss,
+        b"tiscord-pq-v1-wrap-salt",
+        info.as_bytes(),
+    )?);
     let nonce = random_bytes::<NONCE_LEN>()?;
     let aad = format!("tiscord-wrap-v1:{group_id}:{epoch}:{target_device_id}");
     let ct = aes256gcm_encrypt(&wrap_key, &nonce, aad.as_bytes(), epoch_secret)?;
@@ -388,7 +436,11 @@ pub fn unwrap_epoch_secret(
 ) -> CryptoResult<Zeroizing<[u8; 32]>> {
     let ss = xwing_decapsulate(my_xwing_seed_b64, xwing_ct_b64)?;
     let info = format!("wrap:{group_id}:{epoch}:{my_device_id}");
-    let wrap_key = Zeroizing::new(hkdf_sha256_32(&*ss, b"tiscord-pq-v1-wrap-salt", info.as_bytes())?);
+    let wrap_key = Zeroizing::new(hkdf_sha256_32(
+        &*ss,
+        b"tiscord-pq-v1-wrap-salt",
+        info.as_bytes(),
+    )?);
     let raw = b64u_decode(wrapped_secret_b64)?;
     if raw.len() <= NONCE_LEN {
         return Err(CryptoError::InvalidLength("wrapped secret too short"));
@@ -397,7 +449,12 @@ pub fn unwrap_epoch_secret(
         .try_into()
         .map_err(|_| CryptoError::InvalidLength("nonce must be 12 bytes"))?;
     let aad = format!("tiscord-wrap-v1:{group_id}:{epoch}:{my_device_id}");
-    let pt = Zeroizing::new(aes256gcm_decrypt(&wrap_key, &nonce, aad.as_bytes(), &raw[NONCE_LEN..])?);
+    let pt = Zeroizing::new(aes256gcm_decrypt(
+        &wrap_key,
+        &nonce,
+        aad.as_bytes(),
+        &raw[NONCE_LEN..],
+    )?);
     let secret: [u8; 32] = pt
         .as_slice()
         .try_into()
@@ -426,7 +483,11 @@ fn derive_message_key(
     msg_salt: &[u8],
 ) -> CryptoResult<Zeroizing<[u8; 32]>> {
     let chain_info = format!("{group_id}:{epoch}:{sender_device_id}");
-    let chain_key = Zeroizing::new(hkdf_sha256_32(epoch_secret, b"tiscord-pq-v1-chain", chain_info.as_bytes())?);
+    let chain_key = Zeroizing::new(hkdf_sha256_32(
+        epoch_secret,
+        b"tiscord-pq-v1-chain",
+        chain_info.as_bytes(),
+    )?);
     let msg_info = format!("tiscord-pq-v1-msg:{group_id}:{epoch}:{sender_device_id}:{counter}");
     let key = hkdf_sha256_32(&*chain_key, msg_salt, msg_info.as_bytes())?;
     Ok(Zeroizing::new(key))
@@ -442,7 +503,14 @@ pub fn encrypt_group_message(
 ) -> CryptoResult<EncryptedEnvelope> {
     let salt = random_bytes::<16>()?;
     let nonce = random_bytes::<NONCE_LEN>()?;
-    let key = derive_message_key(epoch_secret, group_id, epoch, sender_device_id, counter, &salt)?;
+    let key = derive_message_key(
+        epoch_secret,
+        group_id,
+        epoch,
+        sender_device_id,
+        counter,
+        &salt,
+    )?;
     let padded = Zeroizing::new(pad_plaintext(plaintext_utf8));
     let aad = format!("tiscord-msg-v1:{group_id}:{epoch}:{sender_device_id}:{counter}");
     let ct = aes256gcm_encrypt(&key, &nonce, aad.as_bytes(), &padded)?;
@@ -507,12 +575,19 @@ fn format_digits_30(bytes: &[u8; 32]) -> String {
 }
 
 /// Encrypt a binary file/attachment with a fresh 256-bit AES-GCM key and return `(ciphertext, key_b64, nonce_b64, sha256_b64)`.
-pub fn encrypt_attachment_bytes(plaintext: &[u8]) -> CryptoResult<(Vec<u8>, String, String, String)> {
+pub fn encrypt_attachment_bytes(
+    plaintext: &[u8],
+) -> CryptoResult<(Vec<u8>, String, String, String)> {
     let key = Zeroizing::new(random_bytes::<KEY_LEN>()?);
     let nonce = random_bytes::<NONCE_LEN>()?;
     let hash = sha256(plaintext);
     let ct = aes256gcm_encrypt(&key, &nonce, b"tiscord-file-v1", plaintext)?;
-    Ok((ct, b64u_encode(&*key), b64u_encode(&nonce), b64u_encode(&hash)))
+    Ok((
+        ct,
+        b64u_encode(&*key),
+        b64u_encode(&nonce),
+        b64u_encode(&hash),
+    ))
 }
 
 /// Decrypt an encrypted attachment blob and verify its SHA-256 plaintext hash.
@@ -598,7 +673,10 @@ pub fn generate_recovery_key() -> CryptoResult<String> {
     Ok(out)
 }
 
-pub fn encrypt_recovery_vault(recovery_key: &str, plaintext_json: &[u8]) -> CryptoResult<EncryptedVault> {
+pub fn encrypt_recovery_vault(
+    recovery_key: &str,
+    plaintext_json: &[u8],
+) -> CryptoResult<EncryptedVault> {
     let salt = random_bytes::<16>()?;
     let m_cost_kib = 32_768; // 32 MiB (strong & fast across Desktop/Web)
     let t_cost = 3;
@@ -681,19 +759,46 @@ mod tests {
     fn epoch_wrap_message_padding_and_sframe_keys() {
         let bob_xwing = generate_xwing_keypair().unwrap();
         let entropy = random_bytes::<32>().unwrap();
-        let epoch_secret = derive_epoch_secret(None, &entropy, "chan-1", 1, "rosterhash", "").unwrap();
+        let epoch_secret =
+            derive_epoch_secret(None, &entropy, "chan-1", 1, "rosterhash", "").unwrap();
 
-        let (xct, wrapped) = wrap_epoch_secret("chan-1", 1, "dev-bob", &bob_xwing.public_b64, &epoch_secret).unwrap();
-        let unwrapped = unwrap_epoch_secret("chan-1", 1, "dev-bob", &bob_xwing.seed_b64, &xct, &wrapped).unwrap();
+        let (xct, wrapped) =
+            wrap_epoch_secret("chan-1", 1, "dev-bob", &bob_xwing.public_b64, &epoch_secret)
+                .unwrap();
+        let unwrapped =
+            unwrap_epoch_secret("chan-1", 1, "dev-bob", &bob_xwing.seed_b64, &xct, &wrapped)
+                .unwrap();
         assert_eq!(*epoch_secret, *unwrapped);
 
         // Cross-channel replay of wrapped secret must fail AAD check.
-        assert!(unwrap_epoch_secret("chan-OTHER", 1, "dev-bob", &bob_xwing.seed_b64, &xct, &wrapped).is_err());
+        assert!(
+            unwrap_epoch_secret(
+                "chan-OTHER",
+                1,
+                "dev-bob",
+                &bob_xwing.seed_b64,
+                &xct,
+                &wrapped
+            )
+            .is_err()
+        );
 
         // Short & medium messages pad to the exact same 256-byte bucket.
-        let env_short = encrypt_group_message(&epoch_secret, "chan-1", 1, "dev-alice", 0, b"ok").unwrap();
-        let env_med = encrypt_group_message(&epoch_secret, "chan-1", 1, "dev-alice", 1, b"meet at 9pm tonight in Tehran").unwrap();
-        assert_eq!(b64u_decode(&env_short.ct).unwrap().len(), b64u_decode(&env_med.ct).unwrap().len());
+        let env_short =
+            encrypt_group_message(&epoch_secret, "chan-1", 1, "dev-alice", 0, b"ok").unwrap();
+        let env_med = encrypt_group_message(
+            &epoch_secret,
+            "chan-1",
+            1,
+            "dev-alice",
+            1,
+            b"meet at 9pm tonight in Tehran",
+        )
+        .unwrap();
+        assert_eq!(
+            b64u_decode(&env_short.ct).unwrap().len(),
+            b64u_decode(&env_med.ct).unwrap().len()
+        );
 
         let pt = decrypt_group_message(&unwrapped, "chan-1", &env_med).unwrap();
         assert_eq!(pt, b"meet at 9pm tonight in Tehran");
@@ -706,7 +811,8 @@ mod tests {
         let k_bob = derive_voice_sframe_key(&epoch_secret, "vchan-1", 1, "u-bob").unwrap();
         assert_ne!(*k_alice, *k_bob);
 
-        let code1 = derive_epoch_verification_code(&epoch_secret, "chan-1", 1, "rosterhash").unwrap();
+        let code1 =
+            derive_epoch_verification_code(&epoch_secret, "chan-1", 1, "rosterhash").unwrap();
         let code2 = derive_epoch_verification_code(&unwrapped, "chan-1", 1, "rosterhash").unwrap();
         assert_eq!(code1, code2);
         assert_eq!(code1.split(' ').count(), 6);

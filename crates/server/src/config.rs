@@ -17,6 +17,8 @@ pub struct Config {
     pub bind: String,
     /// Trusted origins for challenge signing, configured independently of request headers.
     pub key_origins: Vec<String>,
+    /// Allowed CORS origins (`TISCORD_CORS_ORIGINS`), defaulting to `key_origins` + Tauri desktop origins.
+    pub cors_origins: Vec<String>,
     pub database_url: String,
     pub jwt_secret: String,
     /// Optional dedicated TOTP encryption key (`TISCORD_TOTP_KEY`). Falls back to `jwt_secret` if unset.
@@ -59,11 +61,34 @@ impl Config {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let key_origins: Vec<String> = opt("TISCORD_PUBLIC_URL")
+            .or_else(|| opt("TISCORD_DOMAIN").map(|host| format!("https://{host}")))
+            .unwrap_or_else(|| "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173".into())
+            .split(',')
+            .map(|s| s.trim().trim_end_matches('/').to_lowercase())
+            .filter(|s| !s.is_empty())
+            .collect();
+        let cors_origins: Vec<String> = if let Some(raw) = opt("TISCORD_CORS_ORIGINS") {
+            raw.split(',')
+                .map(|s| s.trim().trim_end_matches('/').to_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect()
+        } else {
+            let mut list = key_origins.clone();
+            for desktop_origin in [
+                "tauri://localhost",
+                "http://tauri.localhost",
+                "https://tauri.localhost",
+            ] {
+                if !list.iter().any(|o| o == desktop_origin) {
+                    list.push(desktop_origin.to_string());
+                }
+            }
+            list
+        };
         Self {
-            key_origins: opt("TISCORD_PUBLIC_URL")
-                .or_else(|| opt("TISCORD_DOMAIN").map(|host| format!("https://{host}")))
-                .unwrap_or_else(|| "http://localhost:8080,http://127.0.0.1:8080,http://localhost:5173,http://127.0.0.1:5173".into())
-                .split(',').map(|s| s.trim().trim_end_matches('/').to_lowercase()).collect(),
+            key_origins,
+            cors_origins,
             bind: get("TISCORD_BIND", "0.0.0.0:8080"),
             database_url: get("DATABASE_URL", "sqlite://tiscord.db?mode=rwc"),
             jwt_secret: get("TISCORD_JWT_SECRET", "dev-secret-change-me"),
@@ -81,7 +106,8 @@ impl Config {
                     ]
                 }),
             media: crate::media::Registry::new(
-                livekit_url, livekit_http_url,
+                livekit_url,
+                livekit_http_url,
                 get("LIVEKIT_API_KEY", "devkey"),
                 get("LIVEKIT_API_SECRET", "devsecretdevsecretdevsecretdevsecret"),
                 opt("TISCORD_NODE_REGION").unwrap_or_else(|| "local".into()),

@@ -47,7 +47,9 @@ pub(crate) async fn ensure_human_caller(s: &AppState, user_id: &str) -> ApiResul
         .await?
         .ok_or(ApiError::Unauthorized)?;
     if is_bot != 0 {
-        return Err(ApiError::Forbidden("this operation requires a human account"));
+        return Err(ApiError::Forbidden(
+            "this operation requires a human account",
+        ));
     }
     Ok(())
 }
@@ -199,18 +201,32 @@ pub async fn delete_bot(
             .fetch_all(&s.db)
             .await?;
 
-    if let Some(hub) = crate::governance::load_instance_settings(&s).await?.primary_guild_id
-        && guilds.iter().any(|(id,)| *id == hub) {
+    if let Some(hub) = crate::governance::load_instance_settings(&s)
+        .await?
+        .primary_guild_id
+        && guilds.iter().any(|(id,)| *id == hub)
+    {
         return Err(ApiError::Forbidden("remove bot from hub in panel first"));
     }
     // Retain a tombstone so message history and other author references stay valid.
     let mut tx = s.db.begin().await?;
-    sqlx::query("UPDATE users SET username = ?, bot_token_hash = NULL, bot_owner_id = NULL,
+    sqlx::query(
+        "UPDATE users SET username = ?, bot_token_hash = NULL, bot_owner_id = NULL,
         avatar_updated_at = NULL, banner_updated_at = NULL, bio = '', status_text = ''
-        WHERE id = ? AND is_bot = 1")
-        .bind(format!("deleted_bot_{}", new_id())).bind(&bot_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM guild_members WHERE user_id = ?").bind(&bot_id).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM user_identities WHERE user_id = ?").bind(&bot_id).execute(&mut *tx).await?;
+        WHERE id = ? AND is_bot = 1",
+    )
+    .bind(format!("deleted_bot_{}", new_id()))
+    .bind(&bot_id)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query("DELETE FROM guild_members WHERE user_id = ?")
+        .bind(&bot_id)
+        .execute(&mut *tx)
+        .await?;
+    sqlx::query("DELETE FROM user_identities WHERE user_id = ?")
+        .bind(&bot_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
     s.hub.disconnect_user(&bot_id).await;
 
@@ -242,7 +258,12 @@ pub async fn invite_bot_to_guild(
     ensure_human_caller(&s, &me).await?;
 
     let _guard = s.hub_guard.read().await;
-    if crate::governance::load_instance_settings(&s).await?.primary_guild_id.as_deref()==Some(b.guild_id.trim()) {
+    if crate::governance::load_instance_settings(&s)
+        .await?
+        .primary_guild_id
+        .as_deref()
+        == Some(b.guild_id.trim())
+    {
         return Err(ApiError::Forbidden("use superadmin panel"));
     }
     add_to_guild(&s, me, bot_id, b, true).await
@@ -263,7 +284,9 @@ pub async fn add_to_guild(
     .await?;
     let (bot_name, bot_owner_id) = bot_row.ok_or(ApiError::NotFound)?;
     if require_bot_owner && bot_owner_id.as_deref() != Some(me.as_str()) {
-        return Err(ApiError::Forbidden("only the bot owner can invite this bot"));
+        return Err(ApiError::Forbidden(
+            "only the bot owner can invite this bot",
+        ));
     }
 
     let guild_id = b.guild_id.trim();

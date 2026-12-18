@@ -35,13 +35,21 @@ mod poll {
                     "Meta" => (3, "Meta"),
                     _ => return None,
                 };
-                modifiers[index] = Some((os_keycode(&format!("{name}Left"))?, os_keycode(&format!("{name}Right"))?));
+                modifiers[index] = Some((
+                    os_keycode(&format!("{name}Left"))?,
+                    os_keycode(&format!("{name}Right"))?,
+                ));
             }
             Some(Self { key, modifiers })
         }
 
         fn held(self) -> bool {
-            is_key_down(self.key) && self.modifiers.iter().flatten().all(|&(left, right)| is_key_down(left) || is_key_down(right))
+            is_key_down(self.key)
+                && self
+                    .modifiers
+                    .iter()
+                    .flatten()
+                    .all(|&(left, right)| is_key_down(left) || is_key_down(right))
         }
     }
 
@@ -60,7 +68,13 @@ mod poll {
 
     impl Default for PttMonitor {
         fn default() -> Self {
-            let state = Arc::new((Mutex::new(Shared { key: None, app: None }), Condvar::new()));
+            let state = Arc::new((
+                Mutex::new(Shared {
+                    key: None,
+                    app: None,
+                }),
+                Condvar::new(),
+            ));
             let bg = state.clone();
             std::thread::spawn(move || run_loop(bg));
             Self { state }
@@ -70,7 +84,10 @@ mod poll {
     impl PttMonitor {
         pub fn set(&self, app: AppHandle, code: Option<String>) -> Result<(), String> {
             let mapped = match code {
-                Some(c) => Some(Binding::parse(&c).ok_or_else(|| format!("Unsupported push-to-talk key: {c}"))?),
+                Some(c) => Some(
+                    Binding::parse(&c)
+                        .ok_or_else(|| format!("Unsupported push-to-talk key: {c}"))?,
+                ),
                 None => None,
             };
             let (lock, cvar) = &*self.state;
@@ -325,7 +342,7 @@ mod fallback {
     use super::*;
 
     pub fn supported(code: &str) -> bool {
-        code.parse::<Shortcut>().is_ok()
+        crate::parse_global_shortcut(code).is_some() || code.parse::<Shortcut>().is_ok()
     }
 
     #[derive(Default)]
@@ -340,7 +357,9 @@ mod fallback {
                 let _ = app.emit("ptt", false);
             }
             let Some(code) = code else { return Ok(()) };
-            let shortcut: Shortcut = code.parse().map_err(|e| format!("Unsupported key {code}: {e}"))?;
+            let shortcut: Shortcut = crate::parse_global_shortcut(&code)
+                .or_else(|| code.parse::<Shortcut>().ok())
+                .ok_or_else(|| format!("Unsupported key {code}"))?;
             let handle = app.clone();
             gs.on_shortcut(shortcut, move |_app, _sc, ev| {
                 let _ = handle.emit("ptt", ev.state == ShortcutState::Pressed);
@@ -348,6 +367,18 @@ mod fallback {
             .map_err(|e| e.to_string())?;
             *current = Some(shortcut);
             Ok(())
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn linux_fallback_parses_dom_keybinds_and_rejects_invalid() {
+            assert!(super::supported("Ctrl+Shift+KeyV"));
+            assert!(super::supported("KeyV"));
+            assert!(super::supported("F8"));
+            assert!(super::supported("Backquote"));
+            assert!(!super::supported("NotARealKey"));
         }
     }
 }

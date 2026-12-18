@@ -8,7 +8,8 @@ pub fn list_running_processes() -> Vec<String> {
     use windows_sys::Win32::{
         Foundation::{CloseHandle, INVALID_HANDLE_VALUE},
         System::Diagnostics::ToolHelp::{
-            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
+            CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
+            TH32CS_SNAPPROCESS,
         },
     };
 
@@ -23,9 +24,14 @@ pub fn list_running_processes() -> Vec<String> {
         entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
         if Process32FirstW(snap, &mut entry) != 0 {
             loop {
-                let len = entry.szExeFile.iter().position(|&c| c == 0).unwrap_or(entry.szExeFile.len());
+                let len = entry
+                    .szExeFile
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.szExeFile.len());
                 if len > 0 {
-                    let name = String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
+                    let name =
+                        String::from_utf16_lossy(&entry.szExeFile[..len]).to_ascii_lowercase();
                     out.insert(name);
                 }
                 if Process32NextW(snap, &mut entry) == 0 {
@@ -44,12 +50,12 @@ pub fn list_running_processes() -> Vec<String> {
     if let Ok(entries) = std::fs::read_dir("/proc") {
         for entry in entries.flatten() {
             let fname = entry.file_name();
-            if fname.to_string_lossy().chars().all(|c| c.is_ascii_digit()) {
-                if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
-                    let name = comm.trim().to_ascii_lowercase();
-                    if !name.is_empty() {
-                        out.insert(name);
-                    }
+            if fname.to_string_lossy().chars().all(|c| c.is_ascii_digit())
+                && let Ok(comm) = std::fs::read_to_string(entry.path().join("comm"))
+            {
+                let name = comm.trim().to_ascii_lowercase();
+                if !name.is_empty() {
+                    out.insert(name);
                 }
             }
         }
@@ -60,7 +66,10 @@ pub fn list_running_processes() -> Vec<String> {
 #[cfg(target_os = "macos")]
 pub fn list_running_processes() -> Vec<String> {
     let mut out = HashSet::new();
-    if let Ok(output) = std::process::Command::new("ps").args(["-A", "-o", "comm="]).output() {
+    if let Ok(output) = std::process::Command::new("ps")
+        .args(["-A", "-o", "comm="])
+        .output()
+    {
         for line in String::from_utf8_lossy(&output.stdout).lines() {
             if let Some(base) = line.trim().rsplit('/').next() {
                 let name = base.to_ascii_lowercase();

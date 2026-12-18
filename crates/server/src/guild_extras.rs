@@ -15,7 +15,8 @@ use crate::{
     roles::{
         PERM_ADMINISTRATOR, PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_KICK_MEMBERS,
         PERM_MANAGE_CHANNELS, PERM_MANAGE_ROLES, PERM_MANAGE_SERVER, PERM_VIEW_AUDIT_LOG,
-        broadcast_guild_event, can_act_on, effective_permissions, has_perm, log_audit, require_perm,
+        broadcast_guild_event, can_act_on, effective_permissions, has_perm, log_audit,
+        require_perm,
     },
 };
 
@@ -60,18 +61,30 @@ pub async fn create_category(
     Json(b): Json<CategoryBody>,
 ) -> ApiResult<Json<CategoryOut>> {
     s.action_limiter.check_create(&me)?;
-    require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_CHANNELS,
+        "missing Manage Channels permission",
+    )
+    .await?;
     let inst = crate::governance::load_instance_settings(&s).await?;
-    let (cat_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM channel_categories WHERE guild_id = ?")
-        .bind(&guild)
-        .fetch_one(&s.db)
-        .await?;
+    let (cat_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM channel_categories WHERE guild_id = ?")
+            .bind(&guild)
+            .fetch_one(&s.db)
+            .await?;
     if cat_count >= inst.max_categories_per_guild {
-        return Err(ApiError::BadRequest("server has reached the maximum number of categories"));
+        return Err(ApiError::BadRequest(
+            "server has reached the maximum number of categories",
+        ));
     }
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest("category name must be 1-64 characters"));
+        return Err(ApiError::BadRequest(
+            "category name must be 1-64 characters",
+        ));
     }
     let max_pos: i64 = sqlx::query_scalar::<_, Option<i64>>(
         "SELECT MAX(position) FROM channel_categories WHERE guild_id = ?",
@@ -93,9 +106,28 @@ pub async fn create_category(
     .execute(&s.db)
     .await?;
 
-    let out = CategoryOut { id, guild_id: guild.clone(), name: name.to_string(), position };
-    log_audit(&s, &guild, &me, "category.created", Some(&out.id), &out.name).await;
-    broadcast_guild_event(&s, &guild, "guild.categories_updated", &json!({ "guild_id": guild })).await;
+    let out = CategoryOut {
+        id,
+        guild_id: guild.clone(),
+        name: name.to_string(),
+        position,
+    };
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "category.created",
+        Some(&out.id),
+        &out.name,
+    )
+    .await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.categories_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(out))
 }
 
@@ -111,7 +143,14 @@ pub async fn update_category(
     Path((guild, cat_id)): Path<(String, String)>,
     Json(b): Json<CategoryPatchBody>,
 ) -> ApiResult<Json<CategoryOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_CHANNELS,
+        "missing Manage Channels permission",
+    )
+    .await?;
     let existing: CategoryOut = sqlx::query_as(
         "SELECT id, guild_id, name, position FROM channel_categories WHERE id = ? AND guild_id = ?",
     )
@@ -125,7 +164,9 @@ pub async fn update_category(
         Some(ref n) => {
             let t = n.trim();
             if t.is_empty() || t.len() > 64 {
-                return Err(ApiError::BadRequest("category name must be 1-64 characters"));
+                return Err(ApiError::BadRequest(
+                    "category name must be 1-64 characters",
+                ));
             }
             t.to_string()
         }
@@ -139,9 +180,28 @@ pub async fn update_category(
         .execute(&s.db)
         .await?;
 
-    let out = CategoryOut { id: cat_id, guild_id: guild.clone(), name, position };
-    log_audit(&s, &guild, &me, "category.updated", Some(&out.id), &out.name).await;
-    broadcast_guild_event(&s, &guild, "guild.categories_updated", &json!({ "guild_id": guild })).await;
+    let out = CategoryOut {
+        id: cat_id,
+        guild_id: guild.clone(),
+        name,
+        position,
+    };
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "category.updated",
+        Some(&out.id),
+        &out.name,
+    )
+    .await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.categories_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(out))
 }
 
@@ -150,7 +210,14 @@ pub async fn delete_category(
     AuthUser(me): AuthUser,
     Path((guild, cat_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_CHANNELS,
+        "missing Manage Channels permission",
+    )
+    .await?;
     let existing: Option<(String,)> =
         sqlx::query_as("SELECT name FROM channel_categories WHERE id = ? AND guild_id = ?")
             .bind(&cat_id)
@@ -164,11 +231,20 @@ pub async fn delete_category(
         .bind(&cat_id)
         .execute(&mut *tx)
         .await?;
-    sqlx::query("DELETE FROM channel_categories WHERE id = ?").bind(&cat_id).execute(&mut *tx).await?;
+    sqlx::query("DELETE FROM channel_categories WHERE id = ?")
+        .bind(&cat_id)
+        .execute(&mut *tx)
+        .await?;
     tx.commit().await?;
 
     log_audit(&s, &guild, &me, "category.deleted", Some(&cat_id), &name).await;
-    broadcast_guild_event(&s, &guild, "guild.categories_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.categories_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -183,25 +259,47 @@ pub async fn reorder_categories(
     Path(guild): Path<String>,
     Json(b): Json<ReorderIdsBody>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_CHANNELS, "missing Manage Channels permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_CHANNELS,
+        "missing Manage Channels permission",
+    )
+    .await?;
     if b.ids.is_empty() || b.ids.len() > 100 {
         return Err(ApiError::BadRequest("invalid category reorder payload"));
     }
     let mut tx = s.db.begin().await?;
     for (idx, cat_id) in b.ids.iter().enumerate() {
-        let res = sqlx::query("UPDATE channel_categories SET position = ? WHERE id = ? AND guild_id = ?")
-            .bind(idx as i64)
-            .bind(cat_id)
-            .bind(&guild)
-            .execute(&mut *tx)
-            .await?;
+        let res =
+            sqlx::query("UPDATE channel_categories SET position = ? WHERE id = ? AND guild_id = ?")
+                .bind(idx as i64)
+                .bind(cat_id)
+                .bind(&guild)
+                .execute(&mut *tx)
+                .await?;
         if res.rows_affected() == 0 {
             return Err(ApiError::BadRequest("category not found in this server"));
         }
     }
     tx.commit().await?;
-    log_audit(&s, &guild, &me, "categories.reordered", None, &format!("{} categories", b.ids.len())).await;
-    broadcast_guild_event(&s, &guild, "guild.categories_updated", &json!({ "guild_id": guild })).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "categories.reordered",
+        None,
+        &format!("{} categories", b.ids.len()),
+    )
+    .await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.categories_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(json!({ "ok": true })))
 }
 
@@ -218,15 +316,33 @@ pub struct ChannelOverrideOut {
     pub deny_perms: i64,
 }
 
-async fn check_channel_editor(s: &AppState, guild: &str, channel: &str, me: &str) -> ApiResult<String> {
+async fn check_channel_editor(
+    s: &AppState,
+    guild: &str,
+    channel: &str,
+    me: &str,
+) -> ApiResult<String> {
     let perms = effective_permissions(s, guild, me).await?.unwrap_or(0);
     if !has_perm(perms, PERM_MANAGE_CHANNELS) && !has_perm(perms, PERM_MANAGE_ROLES) {
-        return Err(ApiError::Forbidden("missing Manage Channels or Manage Roles permission"));
+        return Err(ApiError::Forbidden(
+            "missing Manage Channels or Manage Roles permission",
+        ));
     }
     let name = sqlx::query_scalar("SELECT name FROM channels WHERE id = ? AND guild_id = ?")
-        .bind(channel).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
-    crate::roles::require_channel_perm(s, guild, channel, me, crate::roles::PERM_VIEW_CHANNEL,
-        "cannot manage a hidden channel").await?;
+        .bind(channel)
+        .bind(guild)
+        .fetch_optional(&s.db)
+        .await?
+        .ok_or(ApiError::NotFound)?;
+    crate::roles::require_channel_perm(
+        s,
+        guild,
+        channel,
+        me,
+        crate::roles::PERM_VIEW_CHANNEL,
+        "cannot manage a hidden channel",
+    )
+    .await?;
     Ok(name)
 }
 
@@ -263,13 +379,28 @@ enum OverrideTarget {
 }
 
 async fn write_override(
-    s: &AppState, me: &str, guild: &str, channel_id: String, target: OverrideTarget, b: OverrideBody,
+    s: &AppState,
+    me: &str,
+    guild: &str,
+    channel_id: String,
+    target: OverrideTarget,
+    b: OverrideBody,
 ) -> ApiResult<ChannelOverrideOut> {
     use crate::roles::*;
     let name = check_channel_editor(s, guild, &channel_id, me).await?;
-    let allowed = PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES | PERM_MANAGE_MESSAGES | PERM_ATTACH_FILES
-        | PERM_ADD_REACTIONS | PERM_CREATE_THREADS | PERM_MENTION_EVERYONE | PERM_MANAGE_WEBHOOKS
-        | PERM_MASQUERADE | PERM_VOICE_CONNECT | PERM_VOICE_SPEAK | PERM_USE_SOUNDBOARD | PERM_PRIORITY_SPEAKER;
+    let allowed = PERM_VIEW_CHANNEL
+        | PERM_SEND_MESSAGES
+        | PERM_MANAGE_MESSAGES
+        | PERM_ATTACH_FILES
+        | PERM_ADD_REACTIONS
+        | PERM_CREATE_THREADS
+        | PERM_MENTION_EVERYONE
+        | PERM_MANAGE_WEBHOOKS
+        | PERM_MASQUERADE
+        | PERM_VOICE_CONNECT
+        | PERM_VOICE_SPEAK
+        | PERM_USE_SOUNDBOARD
+        | PERM_PRIORITY_SPEAKER;
     let allow = b.allow_perms;
     let deny = b.deny_perms;
     if (allow | deny) & !allowed != 0 || allow & deny != 0 {
@@ -278,9 +409,13 @@ async fn write_override(
     let actor_guild_perms = effective_permissions(s, guild, me).await?.unwrap_or(0);
     let is_admin = has_perm(actor_guild_perms, PERM_ADMINISTRATOR);
     if !is_admin {
-        let actor_ch_perms = effective_channel_permissions(s, guild, &channel_id, me).await?.unwrap_or(0);
+        let actor_ch_perms = effective_channel_permissions(s, guild, &channel_id, me)
+            .await?
+            .unwrap_or(0);
         if (allow & !actor_ch_perms) != 0 {
-            return Err(ApiError::Forbidden("cannot grant channel permissions you do not hold"));
+            return Err(ApiError::Forbidden(
+                "cannot grant channel permissions you do not hold",
+            ));
         }
     }
     let actor_rank = hierarchy_rank(s, guild, me).await?.unwrap_or(0);
@@ -295,20 +430,31 @@ async fn write_override(
             }
             if !is_admin {
                 if id == me {
-                    return Err(ApiError::Forbidden("cannot modify your own channel overrides"));
+                    return Err(ApiError::Forbidden(
+                        "cannot modify your own channel overrides",
+                    ));
                 }
                 if !can_act_on(s, guild, me, &id).await? {
-                    return Err(ApiError::Forbidden("cannot modify overrides for a member with equal or higher role"));
+                    return Err(ApiError::Forbidden(
+                        "cannot modify overrides for a member with equal or higher role",
+                    ));
                 }
             }
             (None, Some(id.clone()), format!("member {id}"))
         }
         OverrideTarget::Role(id) => {
-            let (role, pos, is_def): (String, i64, i64) =
-                sqlx::query_as("SELECT name, position, is_default FROM guild_roles WHERE id = ? AND guild_id = ?")
-                    .bind(&id).bind(guild).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
+            let (role, pos, is_def): (String, i64, i64) = sqlx::query_as(
+                "SELECT name, position, is_default FROM guild_roles WHERE id = ? AND guild_id = ?",
+            )
+            .bind(&id)
+            .bind(guild)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::NotFound)?;
             if !is_admin && is_def == 0 && pos >= actor_rank {
-                return Err(ApiError::Forbidden("cannot modify overrides for a role with equal or higher position"));
+                return Err(ApiError::Forbidden(
+                    "cannot modify overrides for a role with equal or higher position",
+                ));
             }
             (Some(id), None, role)
         }
@@ -316,8 +462,13 @@ async fn write_override(
     let before = snapshot_connected_visibility(s, guild, user_id.as_deref()).await;
     if let Some(user) = &user_id {
         if clear {
-            sqlx::query("DELETE FROM channel_member_overrides WHERE channel_id = ? AND user_id = ?")
-                .bind(&channel_id).bind(user).execute(&s.db).await?;
+            sqlx::query(
+                "DELETE FROM channel_member_overrides WHERE channel_id = ? AND user_id = ?",
+            )
+            .bind(&channel_id)
+            .bind(user)
+            .execute(&s.db)
+            .await?;
         } else {
             sqlx::query(
                 "INSERT INTO channel_member_overrides (channel_id,guild_id,user_id,allow_perms,deny_perms)
@@ -327,22 +478,53 @@ async fn write_override(
         }
     } else if clear {
         sqlx::query("DELETE FROM channel_overrides WHERE channel_id = ? AND role_id = ?")
-            .bind(&channel_id).bind(&role_id).execute(&s.db).await?;
+            .bind(&channel_id)
+            .bind(&role_id)
+            .execute(&s.db)
+            .await?;
     } else {
         sqlx::query(
             "INSERT INTO channel_overrides (channel_id,role_id,allow_perms,deny_perms)
              VALUES (?1,?2,?3,?4) ON CONFLICT(channel_id,role_id)
              DO UPDATE SET allow_perms = ?3, deny_perms = ?4",
-        ).bind(&channel_id).bind(&role_id).bind(allow).bind(deny).execute(&s.db).await?;
+        )
+        .bind(&channel_id)
+        .bind(&role_id)
+        .bind(allow)
+        .bind(deny)
+        .execute(&s.db)
+        .await?;
     }
     apply_visibility_diffs(s, guild, before).await;
-    log_audit(s, guild, me, "channel.override_updated", Some(&channel_id), &format!("#{name} / {label}")).await;
+    log_audit(
+        s,
+        guild,
+        me,
+        "channel.override_updated",
+        Some(&channel_id),
+        &format!("#{name} / {label}"),
+    )
+    .await;
     if let Some(user) = &user_id {
-        s.hub.send(user, "guild.roles_updated", json!({ "guild_id": guild })).await;
+        s.hub
+            .send(user, "guild.roles_updated", json!({ "guild_id": guild }))
+            .await;
     } else {
-        broadcast_guild_event(s, guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+        broadcast_guild_event(
+            s,
+            guild,
+            "guild.roles_updated",
+            &json!({ "guild_id": guild }),
+        )
+        .await;
     }
-    Ok(ChannelOverrideOut { channel_id, role_id, user_id, allow_perms: allow, deny_perms: deny })
+    Ok(ChannelOverrideOut {
+        channel_id,
+        role_id,
+        user_id,
+        allow_perms: allow,
+        deny_perms: deny,
+    })
 }
 
 pub async fn set_override(
@@ -351,7 +533,9 @@ pub async fn set_override(
     Path((guild, channel, id)): Path<(String, String, String)>,
     Json(body): Json<OverrideBody>,
 ) -> ApiResult<Json<ChannelOverrideOut>> {
-    write_override(&s, &me, &guild, channel, OverrideTarget::Role(id), body).await.map(Json)
+    write_override(&s, &me, &guild, channel, OverrideTarget::Role(id), body)
+        .await
+        .map(Json)
 }
 
 pub async fn delete_override(
@@ -359,7 +543,15 @@ pub async fn delete_override(
     AuthUser(me): AuthUser,
     Path((guild, channel, id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<Value>> {
-    write_override(&s, &me, &guild, channel, OverrideTarget::Role(id), OverrideBody::default()).await?;
+    write_override(
+        &s,
+        &me,
+        &guild,
+        channel,
+        OverrideTarget::Role(id),
+        OverrideBody::default(),
+    )
+    .await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -369,7 +561,9 @@ pub async fn set_member_override(
     Path((guild, channel, id)): Path<(String, String, String)>,
     Json(body): Json<OverrideBody>,
 ) -> ApiResult<Json<ChannelOverrideOut>> {
-    write_override(&s, &me, &guild, channel, OverrideTarget::Member(id), body).await.map(Json)
+    write_override(&s, &me, &guild, channel, OverrideTarget::Member(id), body)
+        .await
+        .map(Json)
 }
 
 pub async fn delete_member_override(
@@ -377,7 +571,15 @@ pub async fn delete_member_override(
     AuthUser(me): AuthUser,
     Path((guild, channel, id)): Path<(String, String, String)>,
 ) -> ApiResult<Json<Value>> {
-    write_override(&s, &me, &guild, channel, OverrideTarget::Member(id), OverrideBody::default()).await?;
+    write_override(
+        &s,
+        &me,
+        &guild,
+        channel,
+        OverrideTarget::Member(id),
+        OverrideBody::default(),
+    )
+    .await?;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -399,9 +601,18 @@ pub async fn timeout_member(
     if target == me {
         return Err(ApiError::BadRequest("cannot time out yourself"));
     }
-    require_perm(&s, &guild, &me, PERM_KICK_MEMBERS, "missing Kick/Moderate Members permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_KICK_MEMBERS,
+        "missing Kick/Moderate Members permission",
+    )
+    .await?;
     if !can_act_on(&s, &guild, &me, &target).await? {
-        return Err(ApiError::Forbidden("cannot time out a member with equal or higher role"));
+        return Err(ApiError::Forbidden(
+            "cannot time out a member with equal or higher role",
+        ));
     }
     let exists: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_members WHERE guild_id = ? AND user_id = ?")
@@ -432,10 +643,19 @@ pub async fn timeout_member(
             crate::api::broadcast_voice_state(&s, &guild, &left, false).await;
         }
         crate::media::evict(&s, &vs.channel_id, &target).await;
-        s.hub.send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me })).await;
+        s.hub
+            .send(
+                &target,
+                "voice.kicked",
+                json!({ "guild_id": guild, "by": me }),
+            )
+            .await;
     }
 
-    let detail = match (until, b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty())) {
+    let detail = match (
+        until,
+        b.reason.as_deref().map(str::trim).filter(|r| !r.is_empty()),
+    ) {
         (Some(_), Some(r)) => format!("{secs}s — {r}"),
         (Some(_), None) => format!("{secs}s"),
         (None, _) => "timeout cleared".to_string(),
@@ -468,19 +688,34 @@ pub async fn list_bans(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
-) -> ApiResult<Json<Vec<BanOut>>> {
-    require_perm(&s, &guild, &me, PERM_BAN_MEMBERS, "missing Ban Members permission").await?;
+    Query(page): Query<crate::pagination::CursorQuery>,
+) -> ApiResult<Json<Value>> {
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_BAN_MEMBERS,
+        "missing Ban Members permission",
+    )
+    .await?;
     let rows: Vec<BanOut> = sqlx::query_as(
         "SELECT b.user_id, u.username, u.avatar_updated_at, b.reason, ub.username AS banned_by_name, b.created_at
          FROM guild_bans b
          JOIN users u ON u.id = b.user_id
          LEFT JOIN users ub ON ub.id = b.banned_by
-         WHERE b.guild_id = ? ORDER BY b.created_at DESC",
+         WHERE b.guild_id = ? ORDER BY b.created_at DESC, b.user_id DESC",
     )
     .bind(&guild)
     .fetch_all(&s.db)
     .await?;
-    Ok(Json(rows))
+    Ok(Json(crate::pagination::respond_maybe_paginated(
+        rows,
+        &page,
+        50,
+        200,
+        |r| r.created_at,
+        |r| r.user_id.as_str(),
+    )?))
 }
 
 pub async fn unban_member(
@@ -488,7 +723,14 @@ pub async fn unban_member(
     AuthUser(me): AuthUser,
     Path((guild, target)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_BAN_MEMBERS, "missing Ban Members permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_BAN_MEMBERS,
+        "missing Ban Members permission",
+    )
+    .await?;
     let r = sqlx::query("DELETE FROM guild_bans WHERE guild_id = ? AND user_id = ?")
         .bind(&guild)
         .bind(&target)
@@ -497,7 +739,15 @@ pub async fn unban_member(
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    log_audit(&s, &guild, &me, "member.unbanned", Some(&target), "ban revoked").await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "member.unbanned",
+        Some(&target),
+        "ban revoked",
+    )
+    .await;
     Ok(Json(json!({ "unbanned": true })))
 }
 
@@ -518,8 +768,9 @@ pub struct AuditLogOut {
 
 #[derive(Deserialize)]
 pub struct AuditQuery {
-    limit: Option<i64>,
+    limit: Option<usize>,
     action: Option<String>,
+    cursor: Option<String>,
 }
 
 pub async fn list_audit_logs(
@@ -527,7 +778,7 @@ pub async fn list_audit_logs(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
     Query(q): Query<AuditQuery>,
-) -> ApiResult<Json<Vec<AuditLogOut>>> {
+) -> ApiResult<Json<Value>> {
     let perms = effective_permissions(&s, &guild, &me)
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
@@ -537,38 +788,52 @@ pub async fn list_audit_logs(
     if !allowed {
         return Err(ApiError::Forbidden("missing View Audit Log permission"));
     }
-    let limit = q.limit.unwrap_or(80).clamp(1, 200);
-    let rows: Vec<AuditLogOut> = if let Some(act) = q.action.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
-        sqlx::query_as(
+    let rows: Vec<AuditLogOut> =
+        if let Some(act) = q.action.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
+            sqlx::query_as(
             "SELECT l.id, l.guild_id, l.actor_id, COALESCE(ua.username, 'Unknown') AS actor_name,
                     l.action, l.target_id, ut.username AS target_name, l.details, l.created_at
              FROM audit_logs l
              LEFT JOIN users ua ON ua.id = l.actor_id
              LEFT JOIN users ut ON ut.id = l.target_id
              WHERE l.guild_id = ? AND l.action = ?
-             ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?",
+             ORDER BY l.created_at DESC, l.id DESC",
         )
         .bind(&guild)
         .bind(act)
-        .bind(limit)
         .fetch_all(&s.db)
         .await?
-    } else {
-        sqlx::query_as(
+        } else {
+            sqlx::query_as(
             "SELECT l.id, l.guild_id, l.actor_id, COALESCE(ua.username, 'Unknown') AS actor_name,
                     l.action, l.target_id, ut.username AS target_name, l.details, l.created_at
              FROM audit_logs l
              LEFT JOIN users ua ON ua.id = l.actor_id
              LEFT JOIN users ut ON ut.id = l.target_id
              WHERE l.guild_id = ?
-             ORDER BY l.created_at DESC, l.rowid DESC LIMIT ?",
+             ORDER BY l.created_at DESC, l.id DESC",
         )
         .bind(&guild)
-        .bind(limit)
         .fetch_all(&s.db)
         .await?
-    };
-    Ok(Json(rows))
+        };
+    if q.cursor.is_some() || q.limit.is_some() {
+        let page_q = crate::pagination::CursorQuery {
+            cursor: q.cursor,
+            limit: q.limit,
+        };
+        let (items, next_cursor) = crate::pagination::paginate_desc(
+            rows,
+            &page_q,
+            80,
+            200,
+            |r| r.created_at,
+            |r| r.id.as_str(),
+        )?;
+        return Ok(Json(json!({ "items": items, "next_cursor": next_cursor })));
+    }
+    let trimmed: Vec<AuditLogOut> = rows.into_iter().take(80).collect();
+    Ok(Json(json!(trimmed)))
 }
 
 // ---------- Managed Invites ----------
@@ -599,7 +864,8 @@ pub async fn list_invites(
     State(s): State<AppState>,
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
-) -> ApiResult<Json<Vec<InviteOut>>> {
+    Query(page): Query<crate::pagination::CursorQuery>,
+) -> ApiResult<Json<Value>> {
     require_invite_perm(&s, &guild, &me).await?;
     let rows: Vec<InviteOut> = sqlx::query_as(
         "SELECT i.code, i.guild_id, i.created_by, u.username AS creator_name,
@@ -607,12 +873,19 @@ pub async fn list_invites(
          FROM guild_invites i
          JOIN users u ON u.id = i.created_by
          WHERE i.guild_id = ?
-         ORDER BY i.created_at DESC",
+         ORDER BY i.created_at DESC, i.code DESC",
     )
     .bind(&guild)
     .fetch_all(&s.db)
     .await?;
-    Ok(Json(rows))
+    Ok(Json(crate::pagination::respond_maybe_paginated(
+        rows,
+        &page,
+        50,
+        200,
+        |r| r.created_at,
+        |r| r.code.as_str(),
+    )?))
 }
 
 #[derive(Deserialize)]
@@ -656,7 +929,15 @@ pub async fn create_invite(
         .bind(&me)
         .fetch_one(&s.db)
         .await?;
-    log_audit(&s, &guild, &me, "invite.created", None, &format!("code={code}, max_uses={max_uses}")).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "invite.created",
+        None,
+        &format!("code={code}, max_uses={max_uses}"),
+    )
+    .await;
     Ok(Json(InviteOut {
         code,
         guild_id: guild,
@@ -683,6 +964,14 @@ pub async fn delete_invite(
     if r.rows_affected() == 0 {
         return Err(ApiError::NotFound);
     }
-    log_audit(&s, &guild, &me, "invite.deleted", None, &format!("code={code}")).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "invite.deleted",
+        None,
+        &format!("code={code}"),
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }

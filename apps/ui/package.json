@@ -7,6 +7,10 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint tests/error-boundary.test.mjs tests/links-and-desktop.test.mjs tests/p1-ui.test.mjs tests/wave2-ui.test.mjs",
+    "format:check": "prettier --check eslint.config.mjs vitest.config.ts",
+    "test:unit": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:voice": "node --test tests/voice.test.mjs",
     "test:hybrid": "node --test tests/hybrid.test.mjs",
     "test:references": "node --test tests/references.test.mjs",
@@ -30,11 +34,17 @@
     "tweetnacl": "1.0.3"
   },
   "devDependencies": {
+    "@testing-library/react": "^16.3.3",
     "@types/katex": "^0.16.8",
     "@types/react": "^19.3.3",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.3.1",
+    "@vitest/coverage-v8": "^5.1.2",
+    "eslint": "^10.17.0",
+    "jsdom": "^31.3.0",
+    "prettier": "^3.10.3",
     "typescript": "^7.0.2",
-    "vite": "^8.4.2"
+    "vite": "^8.4.2",
+    "vitest": "^5.1.2"
   }
 }

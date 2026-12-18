@@ -49,19 +49,25 @@ fn user_screen_counts() -> &'static Mutex<HashMap<String, usize>> {
 
 impl UserLegGuard {
     fn try_acquire(user: &str) -> Option<Self> {
-        let mut map = user_screen_counts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = user_screen_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         let count = map.entry(user.to_string()).or_insert(0);
         if *count >= MAX_USER_SCREEN_LEGS {
             return None;
         }
         *count += 1;
-        Some(Self { user: user.to_string() })
+        Some(Self {
+            user: user.to_string(),
+        })
     }
 }
 
 impl Drop for UserLegGuard {
     fn drop(&mut self) {
-        let mut map = user_screen_counts().lock().unwrap_or_else(|e| e.into_inner());
+        let mut map = user_screen_counts()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         if let Some(count) = map.get_mut(&self.user) {
             *count = count.saturating_sub(1);
             if *count == 0 {
@@ -153,9 +159,18 @@ fn relay_id(ticket: &Ticket, join: &Join) -> Option<String> {
 
 /// Returns `Some(can_publish_screen)` if `ticket.user` is currently admitted in `ticket.room`
 /// with the matching LiveKit SID and required role permission, or `None` otherwise.
-async fn admitted(s: &AppState, ticket: &Ticket, sid: &str, sender: bool, peer: Option<&str>) -> Option<bool> {
+async fn admitted(
+    s: &AppState,
+    ticket: &Ticket,
+    sid: &str,
+    sender: bool,
+    peer: Option<&str>,
+) -> Option<bool> {
     let client = crate::livekit::client_for(&s.config.media.default)?;
-    let p = client.get_participant(&ticket.room, &ticket.user).await.ok()?;
+    let p = client
+        .get_participant(&ticket.room, &ticket.user)
+        .await
+        .ok()?;
     if p.sid != sid {
         return None;
     }
@@ -280,13 +295,10 @@ async fn forward(s: &AppState, ws: &mut WebSocket) -> Option<()> {
         let mut cfg = WebSocketConfig::default();
         cfg.max_message_size = Some(MAX_FRAME);
         cfg.max_frame_size = Some(MAX_FRAME);
-        let (mut relay, _) = tokio_tungstenite::client_async_with_config(
-            format!("ws://{addr}/"),
-            socket,
-            Some(cfg),
-        )
-        .await
-        .ok()?;
+        let (mut relay, _) =
+            tokio_tungstenite::client_async_with_config(format!("ws://{addr}/"), socket, Some(cfg))
+                .await
+                .ok()?;
         let request = RendezvousMessage {
             request_relay: RequestRelay { uuid },
         };
@@ -301,7 +313,10 @@ async fn forward(s: &AppState, ws: &mut WebSocket) -> Option<()> {
         tracing::warn!("RustDesk hbbr unavailable or WebSocket handshake timed out");
         return None;
     };
-    timeout(DEADLINE, ws.send(Message::Text("ready".into()))).await.ok()?.ok()?;
+    timeout(DEADLINE, ws.send(Message::Text("ready".into())))
+        .await
+        .ok()?
+        .ok()?;
     let transfer = async {
         loop {
             let idle = tokio::time::sleep(IDLE_TIMEOUT);
@@ -326,7 +341,9 @@ async fn forward(s: &AppState, ws: &mut WebSocket) -> Option<()> {
         loop {
             tokio::time::sleep(Duration::from_secs(15)).await;
             if crate::now() >= ticket.exp
-                || admitted(s, &ticket, &join.sid, join.sender, None).await.is_none()
+                || admitted(s, &ticket, &join.sid, join.sender, None)
+                    .await
+                    .is_none()
             {
                 break;
             }

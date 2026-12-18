@@ -8,11 +8,7 @@
 //!   call duration / missed-call summary messages.
 //! - Enforces anti-DoS video track resolution bounds (`<= 3840x2160` 4K UHD) on `track_published`.
 
-use axum::{
-    Json,
-    extract::State,
-    http::HeaderMap,
-};
+use axum::{Json, extract::State, http::HeaderMap};
 use livekit_api::{access_token::TokenVerifier, webhooks::WebhookReceiver};
 use serde_json::{Value, json};
 
@@ -34,7 +30,10 @@ fn extract_webhook_jwt(headers: &HeaderMap) -> ApiResult<&str> {
     if raw.is_empty() {
         return Err(ApiError::Unauthorized);
     }
-    if let Some(rest) = raw.strip_prefix("Bearer ").or_else(|| raw.strip_prefix("bearer ")) {
+    if let Some(rest) = raw
+        .strip_prefix("Bearer ")
+        .or_else(|| raw.strip_prefix("bearer "))
+    {
         let t = rest.trim();
         if t.is_empty() {
             return Err(ApiError::Unauthorized);
@@ -53,9 +52,13 @@ pub async fn handle_livekit_webhook(
     let auth_jwt = extract_webhook_jwt(&headers)?;
     // The untrusted issuer selects a key only. Authenticate the JWT and body before any room lookup.
     #[derive(serde::Deserialize)]
-    struct Issuer { iss: String }
+    struct Issuer {
+        iss: String,
+    }
     let issuer = jsonwebtoken::dangerous::insecure_decode::<Issuer>(auth_jwt)
-        .map_err(|_| ApiError::Unauthorized)?.claims.iss;
+        .map_err(|_| ApiError::Unauthorized)?
+        .claims
+        .iss;
     let backend = s.config.media.for_issuer(&issuer)?;
     let verifier = TokenVerifier::with_api_key(&backend.key, &backend.secret);
     let receiver = WebhookReceiver::new(verifier);
@@ -82,19 +85,24 @@ pub async fn handle_livekit_webhook(
         Some(id)
     } else {
         if backend.id != crate::media::DEFAULT {
-            return Err(ApiError::Forbidden("this backend only serves assigned voice rooms"));
+            return Err(ApiError::Forbidden(
+                "this backend only serves assigned voice rooms",
+            ));
         }
         None
     };
 
     match event.event.as_str() {
         "participant_joined" => {
-            if let (Some(group), Some(p)) = (room_name.strip_prefix("group-"), event.participant.as_ref())
+            if let (Some(group), Some(p)) =
+                (room_name.strip_prefix("group-"), event.participant.as_ref())
                 && !crate::groups::is_group_member(&s, group, &p.identity).await?
             {
                 crate::livekit::remove_participant(backend, room_name, &p.identity).await;
             }
-            if let (Some(call_id), Some(p)) = (room_name.strip_prefix("call-"), event.participant.as_ref()) {
+            if let (Some(call_id), Some(p)) =
+                (room_name.strip_prefix("call-"), event.participant.as_ref())
+            {
                 let active: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM dm_calls WHERE id = ? AND status = 'active' AND (caller_id = ? OR callee_id = ?))",
                 )
@@ -107,7 +115,10 @@ pub async fn handle_livekit_webhook(
                     crate::livekit::remove_participant(backend, room_name, &p.identity).await;
                 }
             }
-            if let (Some(remote_id), Some(p)) = (room_name.strip_prefix("remote-"), event.participant.as_ref()) {
+            if let (Some(remote_id), Some(p)) = (
+                room_name.strip_prefix("remote-"),
+                event.participant.as_ref(),
+            ) {
                 let active: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM remote_sessions WHERE id = ? AND status = 'active' AND (host_id = ? OR controller_id = ?))",
                 )
@@ -153,7 +164,9 @@ pub async fn handle_livekit_webhook(
             // TrackType::Video == 1 in LiveKit protobuf.
             if let (Some(p), Some(track)) = (event.participant.as_ref(), event.track.as_ref())
                 && track.r#type == 1
-                && (backend.audio_only() || track.width > MAX_VIDEO_WIDTH || track.height > MAX_VIDEO_HEIGHT)
+                && (backend.audio_only()
+                    || track.width > MAX_VIDEO_WIDTH
+                    || track.height > MAX_VIDEO_HEIGHT)
             {
                 let uid = p.identity.trim();
                 let reason = if backend.audio_only() {
@@ -170,14 +183,8 @@ pub async fn handle_livekit_webhook(
                     room_name,
                     reason
                 );
-                crate::livekit::mute_published_track(
-                    backend,
-                    room_name,
-                    uid,
-                    &track.sid,
-                    true,
-                )
-                .await?;
+                crate::livekit::mute_published_track(backend, room_name, uid, &track.sid, true)
+                    .await?;
                 if !uid.is_empty() {
                     s.hub
                         .send(
@@ -228,7 +235,8 @@ async fn reconcile_voice_join(
         crate::livekit::remove_participant(backend, room_name, user_id).await;
         return Ok(());
     }
-    let perms = crate::roles::effective_channel_permissions(s, &guild_id, channel_id, user_id).await?;
+    let perms =
+        crate::roles::effective_channel_permissions(s, &guild_id, channel_id, user_id).await?;
     let Some(perms) = perms else {
         crate::livekit::remove_participant(backend, room_name, user_id).await;
         return Ok(());

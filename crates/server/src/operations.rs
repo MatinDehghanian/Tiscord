@@ -203,7 +203,9 @@ async fn queue(
 ) -> ApiResult<Json<Value>> {
     if b.source_role != b.target_role {
         if actor.role != admin::Role::Owner {
-            return Err(ApiError::Forbidden("installation owner required for node role transitions"));
+            return Err(ApiError::Forbidden(
+                "installation owner required for node role transitions",
+            ));
         }
     } else if !actor.can_operate_host(&b.host) {
         return Err(ApiError::Forbidden("operator access to this host required"));
@@ -294,7 +296,9 @@ async fn close(
     };
     if pre_status == "running" {
         if actor.role != admin::Role::Owner {
-            return Err(ApiError::Forbidden("installation owner required to revoke an interrupted host"));
+            return Err(ApiError::Forbidden(
+                "installation owner required to revoke an interrupted host",
+            ));
         }
     } else if !actor.can_operate_host(&host_id) {
         return Err(ApiError::Forbidden("operator access to this host required"));
@@ -311,7 +315,9 @@ async fn close(
     }
     if job.status == "running" {
         if actor.role != admin::Role::Owner {
-            return Err(ApiError::Forbidden("installation owner required to revoke an interrupted host"));
+            return Err(ApiError::Forbidden(
+                "installation owner required to revoke an interrupted host",
+            ));
         }
         // An interrupted agent must be stopped locally before this recovery action.
         sqlx::query("DELETE FROM managed_hosts WHERE id=?")

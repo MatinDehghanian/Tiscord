@@ -25,20 +25,27 @@ use crate::{
 /// Both directions of the friendship must be accepted and flagged close.
 pub fn mutual_close(a_marks_b: Option<(bool, bool)>, b_marks_a: Option<(bool, bool)>) -> bool {
     // tuple = (accepted, close)
-    matches!((a_marks_b, b_marks_a), (Some((true, true)), Some((true, true))))
+    matches!(
+        (a_marks_b, b_marks_a),
+        (Some((true, true)), Some((true, true)))
+    )
 }
 
 pub async fn is_mutual_close(state: &AppState, a: &str, b: &str) -> ApiResult<bool> {
     async fn dir(state: &AppState, owner: &str, friend: &str) -> ApiResult<Option<(bool, bool)>> {
-        let row: Option<(String, i64)> =
-            sqlx::query_as("SELECT status, close FROM friendships WHERE owner_id = ? AND friend_id = ?")
-                .bind(owner)
-                .bind(friend)
-                .fetch_optional(&state.db)
-                .await?;
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT status, close FROM friendships WHERE owner_id = ? AND friend_id = ?",
+        )
+        .bind(owner)
+        .bind(friend)
+        .fetch_optional(&state.db)
+        .await?;
         Ok(row.map(|(s, c)| (s == "accepted", c != 0)))
     }
-    Ok(mutual_close(dir(state, a, b).await?, dir(state, b, a).await?))
+    Ok(mutual_close(
+        dir(state, a, b).await?,
+        dir(state, b, a).await?,
+    ))
 }
 
 #[derive(Deserialize)]
@@ -73,7 +80,10 @@ async fn username(state: &AppState, id: &str) -> ApiResult<String> {
     Ok(n)
 }
 
-async fn close_sessions(state: &AppState, rows: Vec<(String, String, String, String)>) -> ApiResult<()> {
+async fn close_sessions(
+    state: &AppState,
+    rows: Vec<(String, String, String, String)>,
+) -> ApiResult<()> {
     for (id, controller_id, host_id, room) in rows {
         sqlx::query("UPDATE remote_sessions SET status = 'ended', ended_at = ? WHERE id = ?")
             .bind(now())
@@ -81,7 +91,10 @@ async fn close_sessions(state: &AppState, rows: Vec<(String, String, String, Str
             .execute(&state.db)
             .await?;
         for who in [&controller_id, &host_id] {
-            state.hub.send(who, "remote.ended", json!({ "id": id })).await;
+            state
+                .hub
+                .send(who, "remote.ended", json!({ "id": id }))
+                .await;
         }
         crate::livekit::delete_room(&state.config.media.default, &room).await;
     }
@@ -122,7 +135,9 @@ pub async fn request(
         return Err(ApiError::BadRequest("cannot remote into yourself"));
     }
     if !is_mutual_close(&state, &me, &body.host_id).await? {
-        return Err(ApiError::Forbidden("remote desktop requires mutual Close Friends"));
+        return Err(ApiError::Forbidden(
+            "remote desktop requires mutual Close Friends",
+        ));
     }
     if !state.hub.is_online(&body.host_id).await {
         return Err(ApiError::Conflict("friend is offline"));
@@ -148,7 +163,11 @@ pub async fn request(
     let from = username(&state, &me).await?;
     state
         .hub
-        .send(&body.host_id, "remote.request", json!({ "id": id, "from_id": me, "from": from }))
+        .send(
+            &body.host_id,
+            "remote.request",
+            json!({ "id": id, "from_id": me, "from": from }),
+        )
         .await;
     Ok(Json(json!({ "id": id, "status": "pending" })))
 }
@@ -179,7 +198,10 @@ pub async fn respond(
             .bind(&id)
             .execute(&state.db)
             .await?;
-        state.hub.send(&s.controller_id, "remote.denied", json!({ "id": id })).await;
+        state
+            .hub
+            .send(&s.controller_id, "remote.denied", json!({ "id": id }))
+            .await;
         return Ok(Json(json!({ "id": id, "status": "denied" })));
     }
     let mode = match body.mode.as_deref() {
@@ -189,14 +211,23 @@ pub async fn respond(
     };
     // Re-check the friendship: it may have been revoked while the prompt was open.
     if !is_mutual_close(&state, &s.controller_id, &s.host_id).await? {
-        return Err(ApiError::Forbidden("remote desktop requires mutual Close Friends"));
+        return Err(ApiError::Forbidden(
+            "remote desktop requires mutual Close Friends",
+        ));
     }
     sqlx::query("UPDATE remote_sessions SET status = 'active', mode = ? WHERE id = ?")
         .bind(mode)
         .bind(&id)
         .execute(&state.db)
         .await?;
-    state.hub.send(&s.controller_id, "remote.accepted", json!({ "id": id, "mode": mode })).await;
+    state
+        .hub
+        .send(
+            &s.controller_id,
+            "remote.accepted",
+            json!({ "id": id, "mode": mode }),
+        )
+        .await;
     Ok(Json(json!({ "id": id, "status": "active", "mode": mode })))
 }
 
@@ -218,7 +249,10 @@ pub async fn end(
     .execute(&state.db)
     .await?;
     for who in [&s.controller_id, &s.host_id] {
-        state.hub.send(who, "remote.ended", json!({ "id": id })).await;
+        state
+            .hub
+            .send(who, "remote.ended", json!({ "id": id }))
+            .await;
     }
     crate::livekit::delete_room(&state.config.media.default, &s.room).await;
     Ok(Json(json!({ "id": id, "status": "ended" })))
@@ -248,7 +282,9 @@ pub async fn token(
         return Err(ApiError::Forbidden("not your session"));
     }
     if !is_mutual_close(&state, &s.controller_id, &s.host_id).await? {
-        return Err(ApiError::Forbidden("remote desktop requires mutual Close Friends"));
+        return Err(ApiError::Forbidden(
+            "remote desktop requires mutual Close Friends",
+        ));
     }
     let mode = s.mode.clone().unwrap_or_else(|| "view".into());
     let grants = if is_host {
@@ -271,12 +307,15 @@ pub async fn token(
             ..Default::default()
         }
     };
-    let jwt = AccessToken::with_api_key(&state.config.media.default.key, &state.config.media.default.secret)
-        .with_identity(&me)
-        .with_grants(grants)
-        .with_ttl(std::time::Duration::from_secs(300))
-        .to_jwt()
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let jwt = AccessToken::with_api_key(
+        &state.config.media.default.key,
+        &state.config.media.default.secret,
+    )
+    .with_identity(&me)
+    .with_grants(grants)
+    .with_ttl(std::time::Duration::from_secs(300))
+    .to_jwt()
+    .map_err(|e| ApiError::Internal(e.to_string()))?;
     Ok(Json(TokenResponse {
         url: state.config.media.default.public_url.clone(),
         token: jwt,

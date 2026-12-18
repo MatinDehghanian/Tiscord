@@ -103,7 +103,10 @@ pub fn native_ed25519_sign(secret_b64: &str, message: &str) -> Result<String, St
 #[test]
 fn compact_credential_round_trip() {
     // Isolate the fixture from real account entries.
-    let key = format!("roundtrip-{}", b64u_encode(&tiscord_crypto::random_bytes::<16>().unwrap()));
+    let key = format!(
+        "roundtrip-{}",
+        b64u_encode(&tiscord_crypto::random_bytes::<16>().unwrap())
+    );
     let value = "x".repeat(1024);
     keychain_set(&key, &value).unwrap();
     let result = keychain_get(&key);

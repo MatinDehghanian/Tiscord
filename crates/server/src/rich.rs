@@ -36,7 +36,11 @@ pub struct ReactionOut {
     pub me: bool,
 }
 
-pub fn make_reply_ref(id: Option<String>, author: Option<String>, content: Option<String>) -> Option<ReplyRef> {
+pub fn make_reply_ref(
+    id: Option<String>,
+    author: Option<String>,
+    content: Option<String>,
+) -> Option<ReplyRef> {
     let (Some(id), Some(author)) = (id, author) else {
         return None;
     };
@@ -51,7 +55,11 @@ pub fn make_reply_ref(id: Option<String>, author: Option<String>, content: Optio
         }
         s
     };
-    Some(ReplyRef { id, author, content: snippet })
+    Some(ReplyRef {
+        id,
+        author,
+        content: snippet,
+    })
 }
 
 pub fn escape_like(q: &str) -> String {
@@ -184,12 +192,14 @@ pub async fn toggle_channel_reaction(
     .await?;
     crate::roles::check_not_timed_out(&s, &guild_id, &me).await?;
 
-    let deleted = sqlx::query("DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
-        .bind(&msg_id)
-        .bind(&me)
-        .bind(&emoji)
-        .execute(&s.db)
-        .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM message_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?",
+    )
+    .bind(&msg_id)
+    .bind(&me)
+    .bind(&emoji)
+    .execute(&s.db)
+    .await?;
     let added = if deleted.rows_affected() > 0 {
         false
     } else {
@@ -203,11 +213,12 @@ pub async fn toggle_channel_reaction(
         true
     };
 
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM message_reactions WHERE message_id = ? AND emoji = ?")
-        .bind(&msg_id)
-        .bind(&emoji)
-        .fetch_one(&s.db)
-        .await?;
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM message_reactions WHERE message_id = ? AND emoji = ?")
+            .bind(&msg_id)
+            .bind(&emoji)
+            .fetch_one(&s.db)
+            .await?;
 
     let payload = json!({
         "channel_id": channel,
@@ -217,7 +228,8 @@ pub async fn toggle_channel_reaction(
         "added": added,
         "count": count,
     });
-    crate::roles::broadcast_channel_viewers(&s, &guild_id, &channel, "message.reaction", &payload).await;
+    crate::roles::broadcast_channel_viewers(&s, &guild_id, &channel, "message.reaction", &payload)
+        .await;
     Ok(Json(payload))
 }
 
@@ -241,12 +253,13 @@ pub async fn toggle_dm_reaction(
         return Err(ApiError::NotFound);
     }
 
-    let deleted = sqlx::query("DELETE FROM dm_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
-        .bind(&msg_id)
-        .bind(&me)
-        .bind(&emoji)
-        .execute(&s.db)
-        .await?;
+    let deleted =
+        sqlx::query("DELETE FROM dm_reactions WHERE message_id = ? AND user_id = ? AND emoji = ?")
+            .bind(&msg_id)
+            .bind(&me)
+            .bind(&emoji)
+            .execute(&s.db)
+            .await?;
     let added = if deleted.rows_affected() > 0 {
         false
     } else {
@@ -260,11 +273,12 @@ pub async fn toggle_dm_reaction(
         true
     };
 
-    let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM dm_reactions WHERE message_id = ? AND emoji = ?")
-        .bind(&msg_id)
-        .bind(&emoji)
-        .fetch_one(&s.db)
-        .await?;
+    let (count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM dm_reactions WHERE message_id = ? AND emoji = ?")
+            .bind(&msg_id)
+            .bind(&emoji)
+            .fetch_one(&s.db)
+            .await?;
 
     let payload = json!({
         "peer_a": me,
@@ -298,7 +312,9 @@ fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
 }
 
 fn avatar_path(s: &AppState, user_id: &str) -> PathBuf {
-    PathBuf::from(&s.config.upload_dir).join("avatars").join(user_id)
+    PathBuf::from(&s.config.upload_dir)
+        .join("avatars")
+        .join(user_id)
 }
 
 #[derive(sqlx::FromRow)]
@@ -321,12 +337,13 @@ pub(crate) async fn broadcast_user_profile(s: &AppState, user_id: &str) {
     };
     let mut targets: HashSet<String> = HashSet::new();
     targets.insert(user_id.to_string());
-    let friends: Vec<(String,)> =
-        sqlx::query_as("SELECT friend_id FROM friendships WHERE owner_id = ? AND status = 'accepted'")
-            .bind(user_id)
-            .fetch_all(&s.db)
-            .await
-            .unwrap_or_default();
+    let friends: Vec<(String,)> = sqlx::query_as(
+        "SELECT friend_id FROM friendships WHERE owner_id = ? AND status = 'accepted'",
+    )
+    .bind(user_id)
+    .fetch_all(&s.db)
+    .await
+    .unwrap_or_default();
     targets.extend(friends.into_iter().map(|(id,)| id));
     let peers: Vec<(String,)> = sqlx::query_as(
         "SELECT DISTINCT gm2.user_id FROM guild_members gm1
@@ -352,7 +369,9 @@ pub(crate) async fn broadcast_user_profile(s: &AppState, user_id: &str) {
         if let Ok(cache) = crate::roles::GuildPermCache::load(s, &gid, None).await {
             for uid in cache.member_ids() {
                 if s.hub.is_connected(uid).await
-                    && cache.guild_perms(uid).is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_MANAGE_SERVER))
+                    && cache.guild_perms(uid).is_some_and(|p| {
+                        crate::roles::has_perm(p, crate::roles::PERM_MANAGE_SERVER)
+                    })
                 {
                     targets.insert(uid.to_string());
                 }
@@ -404,9 +423,15 @@ pub async fn update_profile(
         Some(raw) => {
             let trimmed = raw.trim();
             if trimmed.chars().count() > 100 {
-                return Err(ApiError::BadRequest("status must be at most 100 characters"));
+                return Err(ApiError::BadRequest(
+                    "status must be at most 100 characters",
+                ));
             }
-            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         }
         None => None,
     };
@@ -417,7 +442,11 @@ pub async fn update_profile(
             if trimmed.chars().count() > 300 {
                 return Err(ApiError::BadRequest("bio must be at most 300 characters"));
             }
-            if trimmed.is_empty() { None } else { Some(trimmed.to_string()) }
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
         }
         None => None,
     };
@@ -426,7 +455,9 @@ pub async fn update_profile(
         Some(raw) => {
             let st = raw.trim().to_ascii_lowercase();
             if !matches!(st.as_str(), "online" | "idle" | "dnd" | "invisible") {
-                return Err(ApiError::BadRequest("presence_status must be online, idle, dnd, or invisible"));
+                return Err(ApiError::BadRequest(
+                    "presence_status must be online, idle, dnd, or invisible",
+                ));
             }
             Some(st)
         }
@@ -477,9 +508,16 @@ pub async fn upload_avatar(
     mut multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     let mut bytes: Option<Vec<u8>> = None;
-    while let Some(field) = multipart.next_field().await.map_err(|_| ApiError::BadRequest("invalid multipart body"))? {
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart body"))?
+    {
         if field.name() == Some("file") {
-            let data = field.bytes().await.map_err(|_| ApiError::BadRequest("avatar too large or unreadable"))?;
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::BadRequest("avatar too large or unreadable"))?;
             if data.is_empty() {
                 return Err(ApiError::BadRequest("empty file"));
             }
@@ -491,7 +529,9 @@ pub async fn upload_avatar(
         }
     }
     let bytes = bytes.ok_or(ApiError::BadRequest("missing file"))?;
-    let mime = detect_image_mime(&bytes).ok_or(ApiError::BadRequest("avatar must be a PNG, JPEG, GIF, or WebP image"))?;
+    let mime = detect_image_mime(&bytes).ok_or(ApiError::BadRequest(
+        "avatar must be a PNG, JPEG, GIF, or WebP image",
+    ))?;
 
     let path = avatar_path(&s, &me);
     if let Some(parent) = path.parent() {
@@ -514,7 +554,10 @@ pub async fn upload_avatar(
     Ok(Json(json!({ "avatar_updated_at": ts })))
 }
 
-pub async fn delete_avatar(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+pub async fn delete_avatar(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+) -> ApiResult<Json<Value>> {
     let _ = tokio::fs::remove_file(avatar_path(&s, &me)).await;
     sqlx::query("UPDATE users SET avatar_mime = NULL, avatar_updated_at = NULL WHERE id = ?")
         .bind(&me)
@@ -524,54 +567,95 @@ pub async fn delete_avatar(State(s): State<AppState>, AuthUser(me): AuthUser) ->
     Ok(Json(json!({ "avatar_updated_at": null })))
 }
 
-pub async fn get_avatar(State(s): State<AppState>, Path(user_id): Path<String>) -> ApiResult<impl IntoResponse> {
-    let row: Option<(Option<String>,)> = sqlx::query_as("SELECT avatar_mime FROM users WHERE id = ?")
-        .bind(&user_id)
-        .fetch_optional(&s.db)
-        .await?;
+pub async fn get_avatar(
+    State(s): State<AppState>,
+    Path(user_id): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let row: Option<(Option<String>,)> =
+        sqlx::query_as("SELECT avatar_mime FROM users WHERE id = ?")
+            .bind(&user_id)
+            .fetch_optional(&s.db)
+            .await?;
     let mime = row.and_then(|(m,)| m).ok_or(ApiError::NotFound)?;
-    let data = tokio::fs::read(avatar_path(&s, &user_id)).await.map_err(|_| ApiError::NotFound)?;
+    let data = tokio::fs::read(avatar_path(&s, &user_id))
+        .await
+        .map_err(|_| ApiError::NotFound)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png")),
     );
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=3600"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=3600"),
+    );
     Ok((headers, data))
 }
 
 pub async fn upload_guild_avatar(
-    State(s): State<AppState>, AuthUser(me): AuthUser, Path(guild): Path<String>, multipart: Multipart,
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
+    multipart: Multipart,
 ) -> ApiResult<Json<Value>> {
     s.action_limiter.check_upload(&me)?;
     let (data, mime) = crate::server_pro::read_multipart_image(multipart, MAX_AVATAR_BYTES).await?;
     let key = crate::new_id();
     let result = sqlx::query("UPDATE guild_members SET avatar_key = ?, avatar_data = ?, avatar_mime = ? WHERE guild_id = ? AND user_id = ?")
         .bind(&key).bind(data).bind(mime).bind(&guild).bind(&me).execute(&s.db).await?;
-    if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
+    if result.rows_affected() == 0 {
+        return Err(ApiError::Forbidden("not a member"));
+    }
     let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": key });
     crate::roles::broadcast_roster_viewers(&s, &guild, Some(&me), "guild.avatar", &event).await;
     Ok(Json(event))
 }
 
 pub async fn delete_guild_avatar(
-    State(s): State<AppState>, AuthUser(me): AuthUser, Path(guild): Path<String>,
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(guild): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let result = sqlx::query("UPDATE guild_members SET avatar_key = NULL, avatar_data = NULL, avatar_mime = NULL WHERE guild_id = ? AND user_id = ?")
         .bind(&guild).bind(&me).execute(&s.db).await?;
-    if result.rows_affected() == 0 { return Err(ApiError::Forbidden("not a member")); }
+    if result.rows_affected() == 0 {
+        return Err(ApiError::Forbidden("not a member"));
+    }
     let event = json!({ "guild_id": guild, "user_id": me, "guild_avatar_key": null });
     crate::roles::broadcast_roster_viewers(&s, &guild, Some(&me), "guild.avatar", &event).await;
     Ok(Json(event))
 }
 
-pub async fn get_guild_avatar(State(s): State<AppState>, Path(key): Path<String>) -> ApiResult<impl IntoResponse> {
-    let (mime, data): (String, Vec<u8>) = sqlx::query_as("SELECT avatar_mime, avatar_data FROM guild_members WHERE avatar_key = ?")
-        .bind(key).fetch_optional(&s.db).await?.ok_or(ApiError::NotFound)?;
-    Ok(([
-        (header::CONTENT_TYPE, HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png"))),
-        (header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff")),
-        (header::CACHE_CONTROL, HeaderValue::from_static("private, no-store")),
-    ], data))
+pub async fn get_guild_avatar(
+    State(s): State<AppState>,
+    Path(key): Path<String>,
+) -> ApiResult<impl IntoResponse> {
+    let (mime, data): (String, Vec<u8>) =
+        sqlx::query_as("SELECT avatar_mime, avatar_data FROM guild_members WHERE avatar_key = ?")
+            .bind(key)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::NotFound)?;
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                HeaderValue::from_str(&mime)
+                    .unwrap_or_else(|_| HeaderValue::from_static("image/png")),
+            ),
+            (
+                header::X_CONTENT_TYPE_OPTIONS,
+                HeaderValue::from_static("nosniff"),
+            ),
+            (
+                header::CACHE_CONTROL,
+                HeaderValue::from_static("private, no-store"),
+            ),
+        ],
+        data,
+    ))
 }

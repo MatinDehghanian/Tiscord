@@ -178,6 +178,7 @@ pub fn routes(s: &AppState) -> (Router<AppState>, Router<AppState>) {
         );
     let api = Router::new()
         .nest("/api", managed.clone())
+        .nest("/api/v1", managed.clone())
         .route_layer(axum::middleware::from_fn_with_state(s.clone(), gate));
     let panel = Router::new()
         .nest(
@@ -205,19 +206,25 @@ async fn gate(
 ) -> ApiResult<Response> {
     let path = matched.as_str();
     let panel = path.strip_prefix("/api/admin/hub");
+    let resource = panel.unwrap_or_else(|| {
+        path.strip_prefix("/api/v1")
+            .or_else(|| path.strip_prefix("/api"))
+            .unwrap_or(path)
+    });
     let write = !matches!(req.method().as_str(), "GET" | "HEAD");
     if !write
+        && panel.is_none()
         && matches!(
-            path,
-            "/api/guilds/{id}/channels"
-                | "/api/guilds/{id}/members"
-                | "/api/guilds/{id}/roles"
-                | "/api/guilds/{id}/categories"
-                | "/api/guilds/{id}/icon"
-                | "/api/guilds/{id}/banner"
-                | "/api/guilds/{id}/soundboard"
-                | "/api/guilds/{id}/stickers"
-                | "/api/guilds/{id}/emojis"
+            resource,
+            "/guilds/{id}/channels"
+                | "/guilds/{id}/members"
+                | "/guilds/{id}/roles"
+                | "/guilds/{id}/categories"
+                | "/guilds/{id}/icon"
+                | "/guilds/{id}/banner"
+                | "/guilds/{id}/soundboard"
+                | "/guilds/{id}/stickers"
+                | "/guilds/{id}/emojis"
         )
     {
         return Ok(next.run(req).await);
@@ -225,7 +232,6 @@ async fn gate(
     // Serialize Hub changes with authorization and execution, including indirect targets.
     let _guard = s.hub_guard.read().await;
     let id = params.get("id").ok_or(ApiError::NotFound)?;
-    let resource = panel.unwrap_or_else(|| path.trim_start_matches("/api"));
     let query = match resource {
         "/channels/{id}/webhooks" => Some("SELECT guild_id FROM channels WHERE id=?"),
         "/webhooks/{id}" => Some("SELECT guild_id FROM channel_webhooks WHERE id=?"),

@@ -171,7 +171,9 @@ impl PanelUser {
     pub fn can_operate_host(&self, host_id: &str) -> bool {
         match self.role {
             Role::Owner => true,
-            Role::Operator => self.allowed_hosts.is_empty() || self.allowed_hosts.iter().any(|h| h == host_id),
+            Role::Operator => {
+                self.allowed_hosts.is_empty() || self.allowed_hosts.iter().any(|h| h == host_id)
+            }
             _ => false,
         }
     }
@@ -195,7 +197,10 @@ impl AsRef<str> for Owner {
     }
 }
 
-async fn resolve_panel_role(db: &SqlitePool, user_id: &str) -> ApiResult<Option<(Role, Vec<String>)>> {
+async fn resolve_panel_role(
+    db: &SqlitePool,
+    user_id: &str,
+) -> ApiResult<Option<(Role, Vec<String>)>> {
     let owner_id: Option<String> =
         sqlx::query_scalar("SELECT instance_owner_id FROM app_settings WHERE id=1")
             .fetch_one(db)
@@ -312,8 +317,10 @@ async fn login(
             password,
             totp: totp_code,
         } if password.len() <= 128 && !password.is_empty() => {
-            s.auth_limiter
-                .check(&format!("admin:user:{}", username.trim().to_ascii_lowercase()))?;
+            s.auth_limiter.check(&format!(
+                "admin:user:{}",
+                username.trim().to_ascii_lowercase()
+            ))?;
             let row: Option<(String, String, i64, String)> = sqlx::query_as(
                 "SELECT id, username, session_version, password_hash FROM users WHERE username=? AND is_bot=0",
             )
@@ -339,7 +346,11 @@ async fn login(
             .fetch_optional(&s.db)
             .await?;
             if let Some((ct, nonce, last_step)) = totp_row {
-                let Some(code_str) = totp_code.as_deref().map(str::trim).filter(|v| !v.is_empty()) else {
+                let Some(code_str) = totp_code
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                else {
                     return Err(ApiError::Forbidden("totp_required"));
                 };
                 s.auth_limiter.check(&format!("admin:totp:{id}"))?;
@@ -382,12 +393,11 @@ async fn login(
         }
         _ => return Err(ApiError::Unauthorized),
     };
-    let totp_enabled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)",
-    )
-    .bind(&user_id)
-    .fetch_one(&s.db)
-    .await?;
+    let totp_enabled: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)")
+            .bind(&user_id)
+            .fetch_one(&s.db)
+            .await?;
     let token = new_id();
     let created = now();
     let expires = created + 1800;
@@ -401,7 +411,9 @@ async fn login(
             .min_by_key(|(_, v)| v.created)
             .map(|(k, _)| k.clone());
         match oldest {
-            Some(k) => { sessions.remove(&k); }
+            Some(k) => {
+                sessions.remove(&k);
+            }
             None => break,
         }
     }
@@ -411,7 +423,9 @@ async fn login(
             .min_by_key(|(_, v)| v.created)
             .map(|(k, _)| k.clone());
         match oldest {
-            Some(k) => { sessions.remove(&k); }
+            Some(k) => {
+                sessions.remove(&k);
+            }
             None => break,
         }
     }
@@ -482,23 +496,26 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
         None => None,
     };
     let node = node_info::load_node_info(&s).await?;
-    let guilds: Vec<(String, String)> = sqlx::query_as("SELECT id,name FROM guilds ORDER BY name,id")
-        .fetch_all(&s.db)
-        .await?;
-    let roles: Vec<(String, String, i64)> =
-        sqlx::query_as("SELECT id,name,max_owned_servers FROM guild_roles WHERE guild_id=? ORDER BY position DESC")
-            .bind(&settings.primary_guild_id)
+    let guilds: Vec<(String, String)> =
+        sqlx::query_as("SELECT id,name FROM guilds ORDER BY name,id")
             .fetch_all(&s.db)
             .await?;
+    let roles: Vec<(String, String, i64)> = sqlx::query_as(
+        "SELECT id,name,max_owned_servers FROM guild_roles WHERE guild_id=? ORDER BY position DESC",
+    )
+    .bind(&settings.primary_guild_id)
+    .fetch_all(&s.db)
+    .await?;
     let voice_channels: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT c.id,g.name,c.name FROM channels c JOIN guilds g ON g.id=c.guild_id
          WHERE c.kind='voice' ORDER BY g.name,c.name",
     )
     .fetch_all(&s.db)
     .await?;
-    let enabled: Vec<(String, String)> = sqlx::query_as("SELECT channel_id,backend_id FROM voice_channel_backends")
-        .fetch_all(&s.db)
-        .await?;
+    let enabled: Vec<(String, String)> =
+        sqlx::query_as("SELECT channel_id,backend_id FROM voice_channel_backends")
+            .fetch_all(&s.db)
+            .await?;
     let mut by_channel: HashMap<String, Vec<String>> = HashMap::new();
     for (channel, backend) in enabled {
         by_channel.entry(channel).or_default().push(backend);
@@ -527,10 +544,12 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
     .fetch_all(&s.db)
     .await?;
     let owner_username: Option<String> = match &settings.instance_owner_id {
-        Some(id) => sqlx::query_scalar("SELECT username FROM users WHERE id=?")
-            .bind(id)
-            .fetch_optional(&s.db)
-            .await?,
+        Some(id) => {
+            sqlx::query_scalar("SELECT username FROM users WHERE id=?")
+                .bind(id)
+                .fetch_optional(&s.db)
+                .await?
+        }
         None => None,
     };
     let active_sessions = {
@@ -543,12 +562,11 @@ async fn overview(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Va
             sessions.values().filter(|v| v.user == me.id).count()
         }
     };
-    let totp_enabled: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)",
-    )
-    .bind(&me.id)
-    .fetch_one(&s.db)
-    .await?;
+    let totp_enabled: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)")
+            .bind(&me.id)
+            .fetch_one(&s.db)
+            .await?;
     let alerts = compute_alerts(&s.db).await?;
     let role = std::env::var("TISCORD_ROLE").unwrap_or_else(|_| "standalone".into());
     let api_max_upload_mb = (crate::uploads::MAX_UPLOAD_BYTES / (1024 * 1024)) as i64;
@@ -656,8 +674,13 @@ async fn regions(
                         .bind(backend)
                         .fetch_optional(&mut *tx)
                         .await?;
-                if !host_id.as_deref().is_some_and(|h| actor.can_operate_host(h)) {
-                    return Err(ApiError::Forbidden("operator access to each changed backend host required"));
+                if !host_id
+                    .as_deref()
+                    .is_some_and(|h| actor.can_operate_host(h))
+                {
+                    return Err(ApiError::Forbidden(
+                        "operator access to each changed backend host required",
+                    ));
                 }
             }
         }
@@ -667,14 +690,25 @@ async fn regions(
         .execute(&mut *tx)
         .await?;
     for backend in &ids {
-        s.config.media.backend(backend)?.require_trusted(&mut tx).await?;
+        s.config
+            .media
+            .backend(backend)?
+            .require_trusted(&mut tx)
+            .await?;
         sqlx::query("INSERT INTO voice_channel_backends(channel_id,backend_id) VALUES (?,?)")
             .bind(&id)
             .bind(backend)
             .execute(&mut *tx)
             .await?;
     }
-    record(&mut tx, &actor, "voice.regions", &id, json!({"before":old,"after":ids})).await?;
+    record(
+        &mut tx,
+        &actor,
+        "voice.regions",
+        &id,
+        json!({"before":old,"after":ids}),
+    )
+    .await?;
     tx.commit().await?;
     Ok(Json(json!({"ok":true})))
 }
@@ -804,7 +838,9 @@ async fn effective_quota_in_hub(
     let out_roles: Vec<(String, i64)> = role_rows.iter().map(|(n, q, _)| (n.clone(), *q)).collect();
     if legacy_role == "owner"
         || legacy_role == "admin"
-        || role_rows.iter().any(|(_, _, p)| (*p & crate::roles::PERM_ADMINISTRATOR) != 0)
+        || role_rows
+            .iter()
+            .any(|(_, _, p)| (*p & crate::roles::PERM_ADMINISTRATOR) != 0)
     {
         return Ok((-1, true, Some(legacy_role), out_roles));
     }
@@ -829,10 +865,19 @@ async fn bulk_hub_quotas(
 ) -> ApiResult<HashMap<String, i64>> {
     let mut out = HashMap::with_capacity(users.len());
     let Some(pgid) = hub_id else {
-        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds").fetch_one(db).await?;
+        let total: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM guilds")
+            .fetch_one(db)
+            .await?;
         let fallback = if total == 0 { -1 } else { 0 };
         for uid in users {
-            out.insert(uid.clone(), if instance_owner_id == Some(uid.as_str()) { -1 } else { fallback });
+            out.insert(
+                uid.clone(),
+                if instance_owner_id == Some(uid.as_str()) {
+                    -1
+                } else {
+                    fallback
+                },
+            );
         }
         return Ok(out);
     };
@@ -877,10 +922,12 @@ async fn bulk_hub_quotas(
         }
         let mut best = 0i64;
         let mut unlimited = false;
-        let roles_iter = default_role
-            .iter()
-            .copied()
-            .chain(extra_roles.get(uid).into_iter().flat_map(|v| v.iter().copied()));
+        let roles_iter = default_role.iter().copied().chain(
+            extra_roles
+                .get(uid)
+                .into_iter()
+                .flat_map(|v| v.iter().copied()),
+        );
         for (q, p) in roles_iter {
             if (p & crate::roles::PERM_ADMINISTRATOR) != 0 || q < 0 {
                 unlimited = true;
@@ -971,7 +1018,9 @@ async fn policy_preview(
             .bind(new_hub)
             .fetch_optional(&s.db)
             .await?
-            .ok_or(ApiError::BadRequest("selected primary server does not exist"))?;
+            .ok_or(ApiError::BadRequest(
+                "selected primary server does not exist",
+            ))?;
         let users: Vec<String> = sqlx::query_scalar("SELECT id FROM users WHERE is_bot=0")
             .fetch_all(&s.db)
             .await?;
@@ -1385,7 +1434,9 @@ async fn hybrid_grant(
         if msg.contains("UNIQUE") || msg.contains("limit") || msg.contains("mismatch") {
             ApiError::Conflict("device key already registered, room mismatch, or 32 device limit")
         } else {
-            ApiError::BadRequest("active peer, plaintext channel, member, and valid Ed25519 key required")
+            ApiError::BadRequest(
+                "active peer, plaintext channel, member, and valid Ed25519 key required",
+            )
         }
     })?;
     record(
@@ -1460,11 +1511,16 @@ async fn transfer_instance_owner(
     Json(b): Json<TransferInstanceOwnerBody>,
 ) -> ApiResult<Json<Value>> {
     if owner_locked() {
-        return Err(ApiError::Conflict("instance owner is managed by TISCORD_INSTANCE_OWNER"));
+        return Err(ApiError::Conflict(
+            "instance owner is managed by TISCORD_INSTANCE_OWNER",
+        ));
     }
     let target = b.target_user_id.trim();
-    if target.is_empty() || target == owner.id || b.reason.trim().is_empty() || b.reason.len() > 250 {
-        return Err(ApiError::BadRequest("choose another user and enter a reason"));
+    if target.is_empty() || target == owner.id || b.reason.trim().is_empty() || b.reason.len() > 250
+    {
+        return Err(ApiError::BadRequest(
+            "choose another user and enter a reason",
+        ));
     }
     operations::confirm(&s, &owner.id, b.password).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -1507,16 +1563,19 @@ async fn transfer_instance_owner(
     )
     .await?;
     tx.commit().await?;
-    s.admin_sessions.0.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    s.admin_sessions
+        .0
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clear();
     Ok(Json(json!({"ok": true, "instance_owner_id": target})))
 }
 
 async fn totp_status(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Value>> {
-    let row: Option<(i64,)> =
-        sqlx::query_as("SELECT enabled FROM admin_totp WHERE user_id=?")
-            .bind(&me.id)
-            .fetch_optional(&s.db)
-            .await?;
+    let row: Option<(i64,)> = sqlx::query_as("SELECT enabled FROM admin_totp WHERE user_id=?")
+        .bind(&me.id)
+        .fetch_optional(&s.db)
+        .await?;
     Ok(Json(json!({
         "enabled": matches!(row, Some((1,))),
         "pending": matches!(row, Some((0,))),
@@ -1524,14 +1583,15 @@ async fn totp_status(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json
 }
 
 async fn totp_setup(State(s): State<AppState>, me: PanelUser) -> ApiResult<Json<Value>> {
-    let already: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)",
-    )
-    .bind(&me.id)
-    .fetch_one(&s.db)
-    .await?;
+    let already: bool =
+        sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM admin_totp WHERE user_id=? AND enabled=1)")
+            .bind(&me.id)
+            .fetch_one(&s.db)
+            .await?;
     if already {
-        return Err(ApiError::Conflict("disable existing 2FA before setting up a new secret"));
+        return Err(ApiError::Conflict(
+            "disable existing 2FA before setting up a new secret",
+        ));
     }
     let raw = tiscord_crypto::random_bytes::<20>()
         .map_err(|_| ApiError::Internal("rng failed".into()))?;
@@ -1573,12 +1633,11 @@ async fn totp_enable(
 ) -> ApiResult<Json<Value>> {
     operations::confirm(&s, &me.id, b.password).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let row: Option<(String, String, i64)> = sqlx::query_as(
-        "SELECT secret_ct, secret_nonce, enabled FROM admin_totp WHERE user_id=?",
-    )
-    .bind(&me.id)
-    .fetch_optional(&mut *tx)
-    .await?;
+    let row: Option<(String, String, i64)> =
+        sqlx::query_as("SELECT secret_ct, secret_nonce, enabled FROM admin_totp WHERE user_id=?")
+            .bind(&me.id)
+            .fetch_optional(&mut *tx)
+            .await?;
     let Some((ct, nonce, enabled)) = row else {
         return Err(ApiError::BadRequest("start 2FA setup first"));
     };
@@ -1710,7 +1769,9 @@ async fn grant_member(
         || b.reason.trim().is_empty()
         || b.reason.len() > 250
     {
-        return Err(ApiError::BadRequest("choose another user, valid role, and reason"));
+        return Err(ApiError::BadRequest(
+            "choose another user, valid role, and reason",
+        ));
     }
     operations::confirm(&s, &owner.id, b.password).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -1790,7 +1851,9 @@ async fn revoke_member(
     Json(b): Json<AdminActionBody>,
 ) -> ApiResult<Json<Value>> {
     if id == owner.id || b.reason.trim().is_empty() || b.reason.len() > 250 {
-        return Err(ApiError::BadRequest("cannot revoke the installation owner; enter a reason"));
+        return Err(ApiError::BadRequest(
+            "cannot revoke the installation owner; enter a reason",
+        ));
     }
     operations::confirm(&s, &owner.id, b.password).await?;
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
@@ -1877,13 +1940,18 @@ async fn list_budgets(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json
             continue;
         }
         let region = entry["region"].as_str().unwrap_or("");
-        let (limit_gb, warn_pct, hard_pct, auto_block, acc_bytes, updated_at) = match by_id.get(id) {
+        let (limit_gb, warn_pct, hard_pct, auto_block, acc_bytes, updated_at) = match by_id.get(id)
+        {
             Some(r) => (
                 r.monthly_limit_gb,
                 r.warn_pct,
                 r.hard_pct,
                 r.auto_block != 0,
-                if r.period_month == month { r.accumulated_bytes } else { 0 },
+                if r.period_month == month {
+                    r.accumulated_bytes
+                } else {
+                    0
+                },
                 r.updated_at,
             ),
             None => (0.0, 80, 100, false, 0, 0),
@@ -2147,7 +2215,9 @@ async fn compute_alerts(db: &SqlitePool) -> ApiResult<Vec<Value>> {
             }));
         }
         for svc in &tel.services {
-            if !svc.state.to_ascii_lowercase().starts_with("running") && !svc.state.to_ascii_lowercase().starts_with("up") {
+            if !svc.state.to_ascii_lowercase().starts_with("running")
+                && !svc.state.to_ascii_lowercase().starts_with("up")
+            {
                 alerts.push(json!({
                     "severity": "error", "code": "service_unhealthy", "target": format!("{name}/{}", svc.name),
                     "detail": format!("Service {} on {name} reports state '{}'.", svc.name, svc.state)
@@ -2200,11 +2270,10 @@ async fn compute_alerts(db: &SqlitePool) -> ApiResult<Vec<Value>> {
     }
 
     // 3. Pending maintenance jobs awaiting operator review.
-    let pending: Option<(String, String)> = sqlx::query_as(
-        "SELECT host, status FROM host_jobs WHERE closed IS NULL LIMIT 1",
-    )
-    .fetch_optional(db)
-    .await?;
+    let pending: Option<(String, String)> =
+        sqlx::query_as("SELECT host, status FROM host_jobs WHERE closed IS NULL LIMIT 1")
+            .fetch_optional(db)
+            .await?;
     if let Some((host, status)) = pending {
         alerts.push(json!({
             "severity": "warn", "code": "maintenance_open", "target": host,
@@ -2236,29 +2305,91 @@ mod tests {
         let (member_chat, member_id) = register(&app, "pol_member").await;
         let (_outsider_chat, outsider_id) = register(&app, "pol_outsider").await;
 
-        let (_, hub1) = call(&app, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "Hub One"})).await;
+        let (_, hub1) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "Hub One"}),
+        )
+        .await;
         let hub1_id = hub1["id"].as_str().unwrap().to_string();
-        let (_, hub2) = call(&app, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "Hub Two"})).await;
+        let (_, hub2) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "Hub Two"}),
+        )
+        .await;
         let hub2_id = hub2["id"].as_str().unwrap().to_string();
 
-        call(&app, "POST", "/api/guilds/join", Some(&member_chat), json!({"code": hub1["invite_code"]})).await;
+        call(
+            &app,
+            "POST",
+            "/api/guilds/join",
+            Some(&member_chat),
+            json!({"code": hub1["invite_code"]}),
+        )
+        .await;
 
         let panel = admin_login(&app, "pol_owner").await;
 
         // Chat session cannot call any new admin endpoints.
-        assert_eq!(call(&app, "POST", "/api/admin/policy/preview", Some(&owner_chat), json!({})).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(&app, "GET", "/api/admin/users/quota?q=pol", Some(&owner_chat), Value::Null).await.0, StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/policy/preview",
+                Some(&owner_chat),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/users/quota?q=pol",
+                Some(&owner_chat),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
 
         // Give @everyone in Hub One quota = 1 so member can create 1 server.
-        let role_id: String = sqlx::query_scalar("SELECT id FROM guild_roles WHERE guild_id=? AND is_default=1")
-            .bind(&hub1_id).fetch_one(&s.db).await.unwrap();
+        let role_id: String =
+            sqlx::query_scalar("SELECT id FROM guild_roles WHERE guild_id=? AND is_default=1")
+                .bind(&hub1_id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
         assert_eq!(
-            call(&app, "PUT", &format!("/api/admin/roles/{role_id}/quota"), Some(&panel), json!({"max_owned_servers": 1})).await.0,
+            call(
+                &app,
+                "PUT",
+                &format!("/api/admin/roles/{role_id}/quota"),
+                Some(&panel),
+                json!({"max_owned_servers": 1})
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
         // Quota lookup explains every user's state without logging in as them.
-        let (st, lookup) = call(&app, "GET", "/api/admin/users/quota?q=pol_", Some(&panel), Value::Null).await;
+        let (st, lookup) = call(
+            &app,
+            "GET",
+            "/api/admin/users/quota?q=pol_",
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{lookup}");
         let users = lookup["users"].as_array().unwrap();
         let u_owner = users.iter().find(|u| u["id"] == owner_id).unwrap();
@@ -2272,11 +2403,18 @@ mod tests {
         assert_eq!(u_outsider["can_create_servers"], false);
 
         // Preview switching Hub to Hub Two (where member is NOT a member) & lowering limits.
-        let (st, preview) = call(&app, "POST", "/api/admin/policy/preview", Some(&panel), json!({
-            "primary_guild_id": hub2_id,
-            "max_channels_per_guild": 1,
-            "max_members_per_guild": 1
-        })).await;
+        let (st, preview) = call(
+            &app,
+            "POST",
+            "/api/admin/policy/preview",
+            Some(&panel),
+            json!({
+                "primary_guild_id": hub2_id,
+                "max_channels_per_guild": 1,
+                "max_members_per_guild": 1
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{preview}");
         assert!(preview["exceeding"]["channels"].as_i64().unwrap() >= 2);
         assert_eq!(preview["exceeding"]["members"], 1);
@@ -2286,36 +2424,91 @@ mod tests {
 
         // Combined invalid policy update must reject atomically with zero partial change.
         assert_eq!(
-            call(&app, "PUT", "/api/admin/policy", Some(&panel), json!({
-                "registration_mode": "closed",
-                "max_upload_mb": 999
-            })).await.0,
+            call(
+                &app,
+                "PUT",
+                "/api/admin/policy",
+                Some(&panel),
+                json!({
+                    "registration_mode": "closed",
+                    "max_upload_mb": 999
+                })
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
-        let (_, ov) = call(&app, "GET", "/api/admin/overview", Some(&panel), Value::Null).await;
+        let (_, ov) = call(
+            &app,
+            "GET",
+            "/api/admin/overview",
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
         assert_eq!(ov["settings"]["registration_mode"], "open");
 
         // Primary Hub cannot be mutated with chat session, even by installation owner.
         assert_eq!(
-            call(&app, "PATCH", &format!("/api/guilds/{hub1_id}"), Some(&owner_chat), json!({"name": "Hijack"})).await.0,
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/guilds/{hub1_id}"),
+                Some(&owner_chat),
+                json!({"name": "Hijack"})
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
         // Swap Primary Hub to Hub Two -> protection moves to Hub Two, Hub One becomes normal guild!
         assert_eq!(
-            call(&app, "PUT", "/api/admin/policy", Some(&panel), json!({"primary_guild_id": hub2_id})).await.0,
+            call(
+                &app,
+                "PUT",
+                "/api/admin/policy",
+                Some(&panel),
+                json!({"primary_guild_id": hub2_id})
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         assert_eq!(
-            call(&app, "PATCH", &format!("/api/guilds/{hub2_id}"), Some(&owner_chat), json!({"name": "Hijack2"})).await.0,
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/guilds/{hub2_id}"),
+                Some(&owner_chat),
+                json!({"name": "Hijack2"})
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
         assert_eq!(
-            call(&app, "PATCH", &format!("/api/guilds/{hub1_id}"), Some(&owner_chat), json!({"name": "Normal One"})).await.0,
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/guilds/{hub1_id}"),
+                Some(&owner_chat),
+                json!({"name": "Normal One"})
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         // Stale panel call targeting old Hub One must fail with 409 Conflict.
         assert_eq!(
-            call(&app, "PATCH", &format!("/api/admin/hub/guilds/{hub1_id}"), Some(&panel), json!({"name": "Stale"})).await.0,
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/admin/hub/guilds/{hub1_id}"),
+                Some(&panel),
+                json!({"name": "Stale"})
+            )
+            .await
+            .0,
             StatusCode::CONFLICT
         );
     }
@@ -2326,16 +2519,34 @@ mod tests {
         let app = router(s.clone());
         let (owner_chat, owner_id) = register(&app, "adm_owner").await;
         let (_new_chat, new_owner_id) = register(&app, "adm_successor").await;
-        let (_, hub) = call(&app, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "VoiceHub"})).await;
+        let (_, hub) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "VoiceHub"}),
+        )
+        .await;
         let hub_id = hub["id"].as_str().unwrap().to_string();
-        let voice_cid: String = sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='voice' LIMIT 1")
-            .bind(&hub_id).fetch_one(&s.db).await.unwrap();
+        let voice_cid: String =
+            sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='voice' LIMIT 1")
+                .bind(&hub_id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
 
         let panel1 = admin_login(&app, "adm_owner").await;
         let panel2 = admin_login(&app, "adm_owner").await;
 
         // Route preview shows no active room, default next destination, and no picker for single backend.
-        let (st, rp) = call(&app, "GET", &format!("/api/admin/channels/{voice_cid}/route-preview"), Some(&panel1), Value::Null).await;
+        let (st, rp) = call(
+            &app,
+            "GET",
+            &format!("/api/admin/channels/{voice_cid}/route-preview"),
+            Some(&panel1),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{rp}");
         assert!(rp["active_room"].is_null());
         assert_eq!(rp["next_default"], "default");
@@ -2344,54 +2555,156 @@ mod tests {
         assert_eq!(rp["destinations"][0]["selectable_next"], true);
 
         // Pin an active room -> active_room is reported separately from next call destinations.
-        s.config.media.assign(&s.db, &voice_cid, true, None).await.unwrap();
-        let (_, rp2) = call(&app, "GET", &format!("/api/admin/channels/{voice_cid}/route-preview"), Some(&panel1), Value::Null).await;
+        s.config
+            .media
+            .assign(&s.db, &voice_cid, true, None)
+            .await
+            .unwrap();
+        let (_, rp2) = call(
+            &app,
+            "GET",
+            &format!("/api/admin/channels/{voice_cid}/route-preview"),
+            Some(&panel1),
+            Value::Null,
+        )
+        .await;
         assert_eq!(rp2["active_room"]["backend_id"], "default");
 
         // Sessions list shows 2 sessions (never leaking raw tokens) and revokes the other one.
-        let (st, sess) = call(&app, "GET", "/api/admin/sessions", Some(&panel1), Value::Null).await;
+        let (st, sess) = call(
+            &app,
+            "GET",
+            "/api/admin/sessions",
+            Some(&panel1),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(sess["sessions"].as_array().unwrap().len(), 2);
         assert!(!sess.to_string().contains(&panel1));
         assert!(!sess.to_string().contains(&panel2));
-        let (st, rev) = call(&app, "DELETE", "/api/admin/sessions", Some(&panel1), Value::Null).await;
+        let (st, rev) = call(
+            &app,
+            "DELETE",
+            "/api/admin/sessions",
+            Some(&panel1),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(rev["revoked"], 1);
-        assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&panel2), Value::Null).await.0, StatusCode::UNAUTHORIZED);
-        assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&panel1), Value::Null).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/overview",
+                Some(&panel2),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/overview",
+                Some(&panel1),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
 
         // Audit search filters by action and query.
-        let (st, ev) = call(&app, "GET", "/api/admin/events?action=admin.sessions_revoked", Some(&panel1), Value::Null).await;
+        let (st, ev) = call(
+            &app,
+            "GET",
+            "/api/admin/events?action=admin.sessions_revoked",
+            Some(&panel1),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(ev["events"].as_array().unwrap().len(), 1);
 
         // Transfer installation ownership requires confirmation & reason, invalidates old sessions, keeps Hub owner intact.
         assert_eq!(
-            call(&app, "POST", "/api/admin/instance-owner", Some(&panel1), json!({
-                "target_user_id": new_owner_id,
-                "password": "wrong-password",
-                "reason": "handover"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/instance-owner",
+                Some(&panel1),
+                json!({
+                    "target_user_id": new_owner_id,
+                    "password": "wrong-password",
+                    "reason": "handover"
+                })
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
-        let (st, xfer) = call(&app, "POST", "/api/admin/instance-owner", Some(&panel1), json!({
-            "target_user_id": new_owner_id,
-            "password": "password123",
-            "reason": "operator handover"
-        })).await;
+        let (st, xfer) = call(
+            &app,
+            "POST",
+            "/api/admin/instance-owner",
+            Some(&panel1),
+            json!({
+                "target_user_id": new_owner_id,
+                "password": "password123",
+                "reason": "operator handover"
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{xfer}");
         // Old panel session is immediately invalidated and old owner can no longer sign in.
-        assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&panel1), Value::Null).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({"username": "adm_owner", "password": "password123"})).await.0,
+            call(
+                &app,
+                "GET",
+                "/api/admin/overview",
+                Some(&panel1),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({"username": "adm_owner", "password": "password123"})
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
         // New owner can sign in, Hub owner is still old owner, and audit event has no password!
         let new_panel = admin_login(&app, "adm_successor").await;
-        let (_, ov) = call(&app, "GET", "/api/admin/overview", Some(&new_panel), Value::Null).await;
+        let (_, ov) = call(
+            &app,
+            "GET",
+            "/api/admin/overview",
+            Some(&new_panel),
+            Value::Null,
+        )
+        .await;
         assert_eq!(ov["settings"]["instance_owner_id"], new_owner_id);
         assert_eq!(ov["hub"]["owner_id"], owner_id);
-        let (_, ev2) = call(&app, "GET", "/api/admin/events?action=instance.owner_transfer", Some(&new_panel), Value::Null).await;
+        let (_, ev2) = call(
+            &app,
+            "GET",
+            "/api/admin/events?action=instance.owner_transfer",
+            Some(&new_panel),
+            Value::Null,
+        )
+        .await;
         assert_eq!(ev2["events"].as_array().unwrap().len(), 1);
         assert!(!ev2.to_string().contains("password123"));
     }
@@ -2402,27 +2715,47 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("tiscord-hy-admin-{}", new_id()));
         std::fs::create_dir_all(&temp).unwrap();
         let cred = temp.join("edge1.env");
-        std::fs::write(&cred, "LIVEKIT_API_KEY=edge_key\nLIVEKIT_API_SECRET=0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::write(
+            &cred,
+            "LIVEKIT_API_KEY=edge_key\nLIVEKIT_API_SECRET=0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
         let reg = temp.join("media.json");
-        std::fs::write(&reg, json!([{
-            "id": "ir-edge",
-            "region": "Tehran",
-            "public_url": "wss://ir.example.com/",
-            "control_url": "https://ir.example.com/",
-            "credential_ref": "edge1",
-            "status": "active",
-            "capabilities": ["guild_voice"],
-            "max_rooms": 4,
-            "channels": []
-        }]).to_string()).unwrap();
+        std::fs::write(
+            &reg,
+            json!([{
+                "id": "ir-edge",
+                "region": "Tehran",
+                "public_url": "wss://ir.example.com/",
+                "control_url": "https://ir.example.com/",
+                "credential_ref": "edge1",
+                "status": "active",
+                "capabilities": ["guild_voice"],
+                "max_rooms": 4,
+                "channels": []
+            }])
+            .to_string(),
+        )
+        .unwrap();
         s.config.media.load(&reg).unwrap();
 
         let app = router(s.clone());
         let (owner_chat, owner_id) = register(&app, "hy_owner").await;
-        let (_, hub) = call(&app, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "HybridHub"})).await;
+        let (_, hub) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "HybridHub"}),
+        )
+        .await;
         let hub_id = hub["id"].as_str().unwrap().to_string();
-        let text_cid: String = sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='text' LIMIT 1")
-            .bind(&hub_id).fetch_one(&s.db).await.unwrap();
+        let text_cid: String =
+            sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='text' LIMIT 1")
+                .bind(&hub_id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
 
         // Register an active media peer row so hybrid::grant succeeds.
         let peer_kp = tiscord_crypto::generate_identity_keypair().unwrap();
@@ -2435,25 +2768,48 @@ mod tests {
 
         // Chat session rejected; wrong password rejected.
         assert_eq!(
-            call(&app, "POST", "/api/admin/hybrid/devices", Some(&owner_chat), json!({
-                "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
-                "public_key": dev_kp.public_b64, "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/hybrid/devices",
+                Some(&owner_chat),
+                json!({
+                    "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
+                    "public_key": dev_kp.public_b64, "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
         assert_eq!(
-            call(&app, "POST", "/api/admin/hybrid/devices", Some(&panel), json!({
-                "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
-                "public_key": dev_kp.public_b64, "password": "wrong"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/hybrid/devices",
+                Some(&panel),
+                json!({
+                    "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
+                    "public_key": dev_kp.public_b64, "password": "wrong"
+                })
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
 
         // Valid grant succeeds and appears in GET /api/admin/hybrid.
-        let (st, granted) = call(&app, "POST", "/api/admin/hybrid/devices", Some(&panel), json!({
-            "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
-            "public_key": dev_kp.public_b64, "password": "password123"
-        })).await;
+        let (st, granted) = call(
+            &app,
+            "POST",
+            "/api/admin/hybrid/devices",
+            Some(&panel),
+            json!({
+                "backend": "ir-edge", "channel_id": text_cid, "user_id": owner_id,
+                "public_key": dev_kp.public_b64, "password": "password123"
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{granted}");
         let dev_id = granted["device"].as_str().unwrap().to_string();
 
@@ -2465,15 +2821,29 @@ mod tests {
         assert_eq!(hy["devices"][0]["session_valid"], true);
 
         // Revoke removes device and records audit event.
-        let (st, rev) = call(&app, "POST", &format!("/api/admin/hybrid/devices/{dev_id}/revoke"), Some(&panel), json!({
-            "password": "password123",
-            "reason": "lost laptop"
-        })).await;
+        let (st, rev) = call(
+            &app,
+            "POST",
+            &format!("/api/admin/hybrid/devices/{dev_id}/revoke"),
+            Some(&panel),
+            json!({
+                "password": "password123",
+                "reason": "lost laptop"
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{rev}");
         assert!(rev["note"].as_str().unwrap().contains("24 hours"));
         let (_, hy2) = call(&app, "GET", "/api/admin/hybrid", Some(&panel), Value::Null).await;
         assert_eq!(hy2["devices"].as_array().unwrap().len(), 0);
-        let (_, ev) = call(&app, "GET", "/api/admin/events?action=hybrid.revoke", Some(&panel), Value::Null).await;
+        let (_, ev) = call(
+            &app,
+            "GET",
+            "/api/admin/events?action=hybrid.revoke",
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
         assert_eq!(ev["events"].as_array().unwrap().len(), 1);
         assert!(!ev.to_string().contains("password123"));
 
@@ -2488,30 +2858,60 @@ mod tests {
         let (_pol_chat, pol_id) = register(&app, "rbac_policy").await;
         let (_op_chat, op_id) = register(&app, "rbac_op").await;
         let (_aud_chat, aud_id) = register(&app, "rbac_auditor").await;
-        let (_, hub) = call(&app, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "RbacHub"})).await;
+        let (_, hub) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "RbacHub"}),
+        )
+        .await;
         let hub_id = hub["id"].as_str().unwrap().to_string();
 
         let owner_tok = admin_login(&app, "rbac_owner").await;
 
         // Enroll one standalone host for operator scoping tests.
-        let (_, enrolled) = call(&app, "POST", "/api/admin/hosts", Some(&owner_tok), json!({
-            "name": "MainHost", "role": "standalone", "password": "password123"
-        })).await;
+        let (_, enrolled) = call(
+            &app,
+            "POST",
+            "/api/admin/hosts",
+            Some(&owner_tok),
+            json!({
+                "name": "MainHost", "role": "standalone", "password": "password123"
+            }),
+        )
+        .await;
         let host_id = enrolled["id"].as_str().unwrap().to_string();
         let code = enrolled["code"].as_str().unwrap().to_string();
         let key = "e".repeat(64);
         let rev_a = "1".repeat(40);
         let rev_b = "2".repeat(40);
         assert_eq!(
-            call(&app, "POST", &format!("/api/agent/{host_id}"), Some(&code), json!({
-                "key": key, "role": "standalone", "revision": rev_a, "approved": rev_b
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &format!("/api/agent/{host_id}"),
+                Some(&code),
+                json!({
+                    "key": key, "role": "standalone", "revision": rev_a, "approved": rev_b
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
         // Non-panel users cannot log into the panel.
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({"username": "rbac_policy", "password": "password123"})).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({"username": "rbac_policy", "password": "password123"})
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
 
@@ -2521,18 +2921,33 @@ mod tests {
             (&op_id, "operator", json!([host_id])),
             (&aud_id, "auditor", json!([])),
         ] {
-            let (st, res) = call(&app, "POST", "/api/admin/members", Some(&owner_tok), json!({
-                "user_id": uid, "role": role, "allowed_hosts": hosts,
-                "reason": "initial team", "password": "password123"
-            })).await;
+            let (st, res) = call(
+                &app,
+                "POST",
+                "/api/admin/members",
+                Some(&owner_tok),
+                json!({
+                    "user_id": uid, "role": role, "allowed_hosts": hosts,
+                    "reason": "initial team", "password": "password123"
+                }),
+            )
+            .await;
             assert_eq!(st, StatusCode::OK, "{role}: {res}");
         }
 
         // Cannot revoke the installation owner.
         assert_eq!(
-            call(&app, "POST", &format!("/api/admin/members/{owner_id}/revoke"), Some(&owner_tok), json!({
-                "reason": "nope", "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/members/{owner_id}/revoke"),
+                Some(&owner_tok),
+                json!({
+                    "reason": "nope", "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
 
@@ -2541,21 +2956,120 @@ mod tests {
         let aud_tok = admin_login(&app, "rbac_auditor").await;
 
         // PolicyAdmin can update policy & Hub, but CANNOT touch node identity, host enrollment, or admin members.
-        assert_eq!(call(&app, "PUT", "/api/admin/policy", Some(&pol_tok), json!({"max_upload_mb": 12})).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "PATCH", &format!("/api/admin/hub/guilds/{hub_id}"), Some(&pol_tok), json!({"name": "RbacHub2"})).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "PATCH", "/api/admin/node", Some(&pol_tok), json!({"name": "No"})).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(call(&app, "POST", "/api/admin/hosts", Some(&pol_tok), json!({"name": "No", "role": "replica", "password": "password123"})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/admin/policy",
+                Some(&pol_tok),
+                json!({"max_upload_mb": 12})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                &format!("/api/admin/hub/guilds/{hub_id}"),
+                Some(&pol_tok),
+                json!({"name": "RbacHub2"})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                "/api/admin/node",
+                Some(&pol_tok),
+                json!({"name": "No"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/hosts",
+                Some(&pol_tok),
+                json!({"name": "No", "role": "replica", "password": "password123"})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         assert_eq!(call(&app, "POST", "/api/admin/members", Some(&pol_tok), json!({"user_id": aud_id, "role": "auditor", "reason": "no", "password": "password123"})).await.0, StatusCode::FORBIDDEN);
 
         // Auditor is strictly read-only: can read overview & events, CANNOT write anything or access Hub management.
-        assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&aud_tok), Value::Null).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "GET", "/api/admin/events", Some(&aud_tok), Value::Null).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "PUT", "/api/admin/policy", Some(&aud_tok), json!({"max_upload_mb": 5})).await.0, StatusCode::FORBIDDEN);
-        assert_eq!(call(&app, "GET", &format!("/api/admin/hub/guilds/{hub_id}/invites"), Some(&aud_tok), Value::Null).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/overview",
+                Some(&aud_tok),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/events",
+                Some(&aud_tok),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/admin/policy",
+                Some(&aud_tok),
+                json!({"max_upload_mb": 5})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                &format!("/api/admin/hub/guilds/{hub_id}/invites"),
+                Some(&aud_tok),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
 
         // Operator can schedule & cancel a same-role update on their allowed host,
         // CANNOT run a role transition (standalone->primary) or mutate policy/Hub.
-        assert_eq!(call(&app, "PUT", "/api/admin/policy", Some(&op_tok), json!({"max_upload_mb": 7})).await.0, StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                "/api/admin/policy",
+                Some(&op_tok),
+                json!({"max_upload_mb": 7})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         let role_change_id = new_id();
         assert_eq!(call(&app, "POST", "/api/admin/jobs", Some(&op_tok), json!({
             "id": role_change_id, "host": host_id, "source_role": "standalone", "target_role": "primary",
@@ -2567,17 +3081,58 @@ mod tests {
             "source_rev": rev_a, "target_rev": rev_b, "component": "web", "reason": "ui patch", "password": "password123"
         })).await;
         assert_eq!(st, StatusCode::OK, "{job}");
-        assert_eq!(call(&app, "POST", &format!("/api/admin/jobs/{job_id}/close"), Some(&op_tok), json!({
-            "status": "draining", "reason": "cancel test", "password": "password123"
-        })).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/jobs/{job_id}/close"),
+                Some(&op_tok),
+                json!({
+                    "status": "draining", "reason": "cancel test", "password": "password123"
+                })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
 
         // Revoking Operator immediately drops their active session and blocks re-login.
-        assert_eq!(call(&app, "POST", &format!("/api/admin/members/{op_id}/revoke"), Some(&owner_tok), json!({
-            "reason": "offboarded", "password": "password123"
-        })).await.0, StatusCode::OK);
-        assert_eq!(call(&app, "GET", "/api/admin/overview", Some(&op_tok), Value::Null).await.0, StatusCode::UNAUTHORIZED);
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({"username": "rbac_op", "password": "password123"})).await.0,
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/members/{op_id}/revoke"),
+                Some(&owner_tok),
+                json!({
+                    "reason": "offboarded", "password": "password123"
+                })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(
+                &app,
+                "GET",
+                "/api/admin/overview",
+                Some(&op_tok),
+                Value::Null
+            )
+            .await
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({"username": "rbac_op", "password": "password123"})
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
     }
@@ -2599,19 +3154,43 @@ mod tests {
         let aud_tok = admin_login(&app, "totp_auditor").await;
 
         // Setup 2FA for auditor and enable it with a live TOTP code.
-        let (st, setup) = call(&app, "POST", "/api/admin/2fa/setup", Some(&aud_tok), json!({})).await;
+        let (st, setup) = call(
+            &app,
+            "POST",
+            "/api/admin/2fa/setup",
+            Some(&aud_tok),
+            json!({}),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{setup}");
-        assert!(setup["otpauth_uri"].as_str().unwrap().starts_with("otpauth://totp/"));
+        assert!(
+            setup["otpauth_uri"]
+                .as_str()
+                .unwrap()
+                .starts_with("otpauth://totp/")
+        );
 
         // Decrypt the stored secret directly in test to compute valid step codes.
-        let (ct, nonce): (String, String) = sqlx::query_as("SELECT secret_ct, secret_nonce FROM admin_totp WHERE user_id=?")
-            .bind(&aud_id).fetch_one(&s.db).await.unwrap();
+        let (ct, nonce): (String, String) =
+            sqlx::query_as("SELECT secret_ct, secret_nonce FROM admin_totp WHERE user_id=?")
+                .bind(&aud_id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
         let raw_secret = totp::open_secret(&s.config.jwt_secret, &aud_id, &ct, &nonce).unwrap();
         // Wrong code fails to enable.
         assert_eq!(
-            call(&app, "POST", "/api/admin/2fa/enable", Some(&aud_tok), json!({
-                "code": "000000", "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/2fa/enable",
+                Some(&aud_tok),
+                json!({
+                    "code": "000000", "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::BAD_REQUEST
         );
 
@@ -2620,74 +3199,170 @@ mod tests {
         let current_step = (now() as u64) / totp::PERIOD;
         let enable_code = format!("{:06}", totp::hotp(&raw_secret, current_step));
         assert_eq!(
-            call(&app, "POST", "/api/admin/2fa/enable", Some(&aud_tok), json!({
-                "code": enable_code, "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/2fa/enable",
+                Some(&aud_tok),
+                json!({
+                    "code": enable_code, "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
         // Password login without TOTP returns 403 totp_required.
-        let (st, err) = call(&app, "POST", "/api/admin/session", None, json!({
-            "username": "totp_auditor", "password": "password123"
-        })).await;
+        let (st, err) = call(
+            &app,
+            "POST",
+            "/api/admin/session",
+            None,
+            json!({
+                "username": "totp_auditor", "password": "password123"
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::FORBIDDEN);
         assert_eq!(err["error"], "totp_required");
 
         // Replaying enable_code is rejected; fresh current_step + 1 succeeds; replaying it is rejected!
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({
-                "username": "totp_auditor", "password": "password123", "totp": enable_code
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({
+                    "username": "totp_auditor", "password": "password123", "totp": enable_code
+                })
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
         let login_code = format!("{:06}", totp::hotp(&raw_secret, current_step + 1));
-        let (st, ok_login) = call(&app, "POST", "/api/admin/session", None, json!({
-            "username": "totp_auditor", "password": "password123", "totp": login_code
-        })).await;
+        let (st, ok_login) = call(
+            &app,
+            "POST",
+            "/api/admin/session",
+            None,
+            json!({
+                "username": "totp_auditor", "password": "password123", "totp": login_code
+            }),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{ok_login}");
         assert_eq!(ok_login["role"], "auditor");
         assert_eq!(ok_login["totp_enabled"], true);
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({
-                "username": "totp_auditor", "password": "password123", "totp": login_code
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({
+                    "username": "totp_auditor", "password": "password123", "totp": login_code
+                })
+            )
+            .await
+            .0,
             StatusCode::UNAUTHORIZED
         );
 
         // Owner can reset a locked-out member's 2FA with reason + confirmation.
         assert_eq!(
-            call(&app, "POST", &format!("/api/admin/members/{aud_id}/reset-2fa"), Some(&owner_tok), json!({
-                "reason": "lost phone", "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/members/{aud_id}/reset-2fa"),
+                Some(&owner_tok),
+                json!({
+                    "reason": "lost phone", "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         // Auditor can sign in with password again after reset.
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({
-                "username": "totp_auditor", "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({
+                    "username": "totp_auditor", "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
         // Also verify Owner with 2FA enabled can still recover via host console code!
-        assert_eq!(call(&app, "POST", "/api/admin/2fa/setup", Some(&owner_tok), json!({})).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/2fa/setup",
+                Some(&owner_tok),
+                json!({})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
         let (oct, ononce): (String, String) = sqlx::query_as("SELECT secret_ct, secret_nonce FROM admin_totp WHERE user_id=(SELECT instance_owner_id FROM app_settings WHERE id=1)")
             .fetch_one(&s.db).await.unwrap();
-        let owner_id: String = sqlx::query_scalar("SELECT instance_owner_id FROM app_settings WHERE id=1").fetch_one(&s.db).await.unwrap();
-        let owner_secret = totp::open_secret(&s.config.jwt_secret, &owner_id, &oct, &ononce).unwrap();
-        let owner_code = format!("{:06}", totp::hotp(&owner_secret, (now() as u64) / totp::PERIOD));
+        let owner_id: String =
+            sqlx::query_scalar("SELECT instance_owner_id FROM app_settings WHERE id=1")
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
+        let owner_secret =
+            totp::open_secret(&s.config.jwt_secret, &owner_id, &oct, &ononce).unwrap();
+        let owner_code = format!(
+            "{:06}",
+            totp::hotp(&owner_secret, (now() as u64) / totp::PERIOD)
+        );
         assert_eq!(
-            call(&app, "POST", "/api/admin/2fa/enable", Some(&owner_tok), json!({
-                "code": owner_code, "password": "password123"
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/2fa/enable",
+                Some(&owner_tok),
+                json!({
+                    "code": owner_code, "password": "password123"
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         assert_eq!(
-            call(&app, "POST", "/api/admin/session", None, json!({"username": "totp_owner", "password": "password123"})).await.0,
+            call(
+                &app,
+                "POST",
+                "/api/admin/session",
+                None,
+                json!({"username": "totp_owner", "password": "password123"})
+            )
+            .await
+            .0,
             StatusCode::FORBIDDEN
         );
         let console = issue_code(&s.db).await.unwrap();
-        let (st, recovered) = call(&app, "POST", "/api/admin/session", None, json!({"code": console})).await;
+        let (st, recovered) = call(
+            &app,
+            "POST",
+            "/api/admin/session",
+            None,
+            json!({"code": console}),
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{recovered}");
         assert_eq!(recovered["recovery"], true);
     }
@@ -2698,34 +3373,62 @@ mod tests {
         let temp = std::env::temp_dir().join(format!("tiscord-budget-{}", new_id()));
         std::fs::create_dir_all(&temp).unwrap();
         let cred = temp.join("edge_b.env");
-        std::fs::write(&cred, "LIVEKIT_API_KEY=edge_b_key\nLIVEKIT_API_SECRET=0123456789abcdef0123456789abcdef\n").unwrap();
+        std::fs::write(
+            &cred,
+            "LIVEKIT_API_KEY=edge_b_key\nLIVEKIT_API_SECRET=0123456789abcdef0123456789abcdef\n",
+        )
+        .unwrap();
 
         let app_setup = router(s.clone());
         let (owner_chat, _) = register(&app_setup, "bud_owner").await;
         let (_aud_chat, aud_id) = register(&app_setup, "bud_auditor").await;
-        let (_, hub) = call(&app_setup, "POST", "/api/guilds", Some(&owner_chat), json!({"name": "BudgetHub"})).await;
+        let (_, hub) = call(
+            &app_setup,
+            "POST",
+            "/api/guilds",
+            Some(&owner_chat),
+            json!({"name": "BudgetHub"}),
+        )
+        .await;
         let hub_id = hub["id"].as_str().unwrap().to_string();
-        let voice_cid: String = sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='voice' LIMIT 1")
-            .bind(&hub_id).fetch_one(&s.db).await.unwrap();
+        let voice_cid: String =
+            sqlx::query_scalar("SELECT id FROM channels WHERE guild_id=? AND kind='voice' LIMIT 1")
+                .bind(&hub_id)
+                .fetch_one(&s.db)
+                .await
+                .unwrap();
 
         let reg = temp.join("media.json");
-        std::fs::write(&reg, json!([{
-            "id": "ir-budget",
-            "region": "Tehran",
-            "public_url": "wss://ir-b.example.com/",
-            "control_url": "https://ir-b.example.com/",
-            "credential_ref": "edge_b",
-            "status": "active",
-            "capabilities": ["guild_voice"],
-            "max_rooms": 4,
-            "channels": [voice_cid]
-        }]).to_string()).unwrap();
+        std::fs::write(
+            &reg,
+            json!([{
+                "id": "ir-budget",
+                "region": "Tehran",
+                "public_url": "wss://ir-b.example.com/",
+                "control_url": "https://ir-b.example.com/",
+                "credential_ref": "edge_b",
+                "status": "active",
+                "capabilities": ["guild_voice"],
+                "max_rooms": 4,
+                "channels": [voice_cid]
+            }])
+            .to_string(),
+        )
+        .unwrap();
         s.config.media.load(&reg).unwrap();
         let app = router(s.clone());
 
         let panel = admin_login(&app, "bud_owner").await;
         assert_eq!(
-            call(&app, "PUT", &format!("/api/admin/channels/{voice_cid}/regions"), Some(&panel), json!({"voice_backends": ["ir-budget"]})).await.0,
+            call(
+                &app,
+                "PUT",
+                &format!("/api/admin/channels/{voice_cid}/regions"),
+                Some(&panel),
+                json!({"voice_backends": ["ir-budget"]})
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
@@ -2741,42 +3444,74 @@ mod tests {
 
         // Heartbeat 1 (enrollment + baseline traffic counter 500 MB + low disk + unhealthy service).
         assert_eq!(
-            call(&app, "POST", &agent_url, Some(&code), json!({
-                "key": key, "role": "edge", "revision": rev, "approved": "",
-                "telemetry": {
-                    "disk_free_bytes": 1_000_000_000u64,
-                    "disk_total_bytes": 20_000_000_000u64,
-                    "mem_avail_bytes": 500_000_000u64,
-                    "mem_total_bytes": 2_000_000_000u64,
-                    "load_1m": 0.42,
-                    "services": [{"name": "livekit", "state": "restarting"}],
-                    "traffic_bytes": 500_000_000u64
-                }
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &agent_url,
+                Some(&code),
+                json!({
+                    "key": key, "role": "edge", "revision": rev, "approved": "",
+                    "telemetry": {
+                        "disk_free_bytes": 1_000_000_000u64,
+                        "disk_total_bytes": 20_000_000_000u64,
+                        "mem_avail_bytes": 500_000_000u64,
+                        "mem_total_bytes": 2_000_000_000u64,
+                        "load_1m": 0.42,
+                        "services": [{"name": "livekit", "state": "restarting"}],
+                        "traffic_bytes": 500_000_000u64
+                    }
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         // Heartbeat 2 (+1 GiB).
         assert_eq!(
-            call(&app, "POST", &agent_url, Some(&key), json!({
-                "role": "edge", "revision": rev, "approved": "",
-                "telemetry": { "traffic_bytes": 1_573_741_824u64 }
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &agent_url,
+                Some(&key),
+                json!({
+                    "role": "edge", "revision": rev, "approved": "",
+                    "telemetry": { "traffic_bytes": 1_573_741_824u64 }
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         // Heartbeat 3 (host restarted, counter dropped to 0.5 GiB -> restart-safe sum = 1.5 GiB).
         assert_eq!(
-            call(&app, "POST", &agent_url, Some(&key), json!({
-                "role": "edge", "revision": rev, "approved": "",
-                "telemetry": { "traffic_bytes": 536_870_912u64 }
-            })).await.0,
+            call(
+                &app,
+                "POST",
+                &agent_url,
+                Some(&key),
+                json!({
+                    "role": "edge", "revision": rev, "approved": "",
+                    "telemetry": { "traffic_bytes": 536_870_912u64 }
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
 
         // Configure 1.0 GB budget with auto_block enabled.
         assert_eq!(
-            call(&app, "PUT", "/api/admin/budgets/ir-budget", Some(&panel), json!({
-                "monthly_limit_gb": 1.0, "warn_pct": 80, "hard_pct": 100, "auto_block": true
-            })).await.0,
+            call(
+                &app,
+                "PUT",
+                "/api/admin/budgets/ir-budget",
+                Some(&panel),
+                json!({
+                    "monthly_limit_gb": 1.0, "warn_pct": 80, "hard_pct": 100, "auto_block": true
+                })
+            )
+            .await
+            .0,
             StatusCode::OK
         );
         let (st, buds) = call(&app, "GET", "/api/admin/budgets", Some(&panel), Value::Null).await;
@@ -2784,17 +3519,47 @@ mod tests {
         assert!(buds["budgets"][0]["estimated_gb"].as_f64().unwrap() >= 1.49);
 
         // Route preview marks ir-budget unavailable due to budget, and media::assign rejects new rooms on it!
-        let (_, rp) = call(&app, "GET", &format!("/api/admin/channels/{voice_cid}/route-preview"), Some(&panel), Value::Null).await;
-        let reg_dest = rp["destinations"].as_array().unwrap().iter().find(|d| d["id"] == "ir-budget").unwrap();
+        let (_, rp) = call(
+            &app,
+            "GET",
+            &format!("/api/admin/channels/{voice_cid}/route-preview"),
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
+        let reg_dest = rp["destinations"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|d| d["id"] == "ir-budget")
+            .unwrap();
         assert_eq!(reg_dest["selectable_next"], false);
         assert!(reg_dest["reason"].as_str().unwrap().contains("budget"));
-        assert!(s.config.media.assign(&s.db, &voice_cid, true, Some("ir-budget")).await.is_err());
+        assert!(
+            s.config
+                .media
+                .assign(&s.db, &voice_cid, true, Some("ir-budget"))
+                .await
+                .is_err()
+        );
         // Default primary backend still works!
-        assert!(s.config.media.assign(&s.db, &voice_cid, true, None).await.is_ok());
+        assert!(
+            s.config
+                .media
+                .assign(&s.db, &voice_cid, true, None)
+                .await
+                .is_ok()
+        );
 
         // Alerts report budget_hard.
         let (_, al) = call(&app, "GET", "/api/admin/alerts", Some(&panel), Value::Null).await;
-        assert!(al["alerts"].as_array().unwrap().iter().any(|a| a["code"] == "budget_hard"));
+        assert!(
+            al["alerts"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|a| a["code"] == "budget_hard")
+        );
 
         // Record backup and restore test drill; Auditor cannot record.
         assert_eq!(
@@ -2824,7 +3589,14 @@ mod tests {
             })).await.0,
             StatusCode::OK
         );
-        let (st, rec) = call(&app, "GET", "/api/admin/recovery", Some(&aud_tok), Value::Null).await;
+        let (st, rec) = call(
+            &app,
+            "GET",
+            "/api/admin/recovery",
+            Some(&aud_tok),
+            Value::Null,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK, "{rec}");
         assert_eq!(rec["last_backup"]["duration_secs"], 18);
         assert_eq!(rec["last_restore_test"]["target_location"], "staging-eu-1");

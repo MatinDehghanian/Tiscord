@@ -196,7 +196,12 @@ pub async fn create_channel_webhook(
     if name.is_empty() || name.chars().count() > 32 || name.chars().any(char::is_control) {
         return Err(ApiError::BadRequest("webhook name must be 1-32 characters"));
     }
-    let avatar_url = match b.avatar_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+    let avatar_url = match b
+        .avatar_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|u| !u.is_empty())
+    {
         Some(u) => {
             if u.len() > 512 || (!u.starts_with("https://") && !u.starts_with("http://")) {
                 return Err(ApiError::BadRequest(
@@ -357,7 +362,15 @@ pub async fn delete_webhook(
         .execute(&s.db)
         .await?;
 
-    crate::roles::log_audit(&s, &guild_id, &me, "webhook.deleted", Some(&webhook_id), &name).await;
+    crate::roles::log_audit(
+        &s,
+        &guild_id,
+        &me,
+        "webhook.deleted",
+        Some(&webhook_id),
+        &name,
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -400,8 +413,12 @@ struct WebhookExecPayload {
 }
 
 fn format_github_event(event_kind: &str, v: &Value) -> Option<(String, Option<String>)> {
-    let repo = v["repository"]["full_name"].as_str().unwrap_or("repository");
-    let sender = v["sender"]["login"].as_str().map(|s| format!("GitHub · {s}"));
+    let repo = v["repository"]["full_name"]
+        .as_str()
+        .unwrap_or("repository");
+    let sender = v["sender"]["login"]
+        .as_str()
+        .map(|s| format!("GitHub · {s}"));
     let text = match event_kind {
         "ping" => {
             let zen = v["zen"].as_str().unwrap_or("Webhook connected!");
@@ -417,9 +434,7 @@ fn format_github_event(event_kind: &str, v: &Value) -> Option<(String, Option<St
             if count == 0 {
                 return None;
             }
-            let mut lines = vec![format!(
-                "🔨 **[{repo}:{branch}]** {count} new commit(s):"
-            )];
+            let mut lines = vec![format!("🔨 **[{repo}:{branch}]** {count} new commit(s):")];
             if let Some(arr) = commits {
                 for c in arr.iter().take(5) {
                     let sha: String = c["id"].as_str().unwrap_or("").chars().take(7).collect();
@@ -442,7 +457,9 @@ fn format_github_event(event_kind: &str, v: &Value) -> Option<(String, Option<St
         "pull_request" => {
             let action = v["action"].as_str().unwrap_or("updated");
             let num = v["pull_request"]["number"].as_i64().unwrap_or(0);
-            let title = v["pull_request"]["title"].as_str().unwrap_or("Pull Request");
+            let title = v["pull_request"]["title"]
+                .as_str()
+                .unwrap_or("Pull Request");
             let url = v["pull_request"]["html_url"].as_str().unwrap_or("");
             format!("🔀 **[{repo}]** PR #{num} **{action}**: **{title}**\n{url}")
         }
@@ -515,9 +532,13 @@ pub async fn execute_webhook(
 
     let (mut content, override_name, override_avatar, override_color) = if let Some(ev) = gh_event {
         let Some((formatted, gh_sender)) = format_github_event(ev, &raw_json) else {
-            return Err(ApiError::BadRequest("unsupported or empty GitHub webhook event"));
+            return Err(ApiError::BadRequest(
+                "unsupported or empty GitHub webhook event",
+            ));
         };
-        let sender_av = raw_json["sender"]["avatar_url"].as_str().map(str::to_string);
+        let sender_av = raw_json["sender"]["avatar_url"]
+            .as_str()
+            .map(str::to_string);
         (formatted, gh_sender, sender_av, None)
     } else {
         let payload: WebhookExecPayload = serde_json::from_value(raw_json)
@@ -541,7 +562,12 @@ pub async fn execute_webhook(
                 }
                 _ => {}
             }
-            if let Some(desc) = emb.description.as_deref().map(str::trim).filter(|d| !d.is_empty()) {
+            if let Some(desc) = emb
+                .description
+                .as_deref()
+                .map(str::trim)
+                .filter(|d| !d.is_empty())
+            {
                 block.push(desc.to_string());
             }
             for f in emb.fields.iter().take(8) {
@@ -572,7 +598,9 @@ pub async fn execute_webhook(
 
     content = content.trim().chars().take(4000).collect();
     if content.is_empty() {
-        return Err(ApiError::BadRequest("webhook message content must not be empty"));
+        return Err(ApiError::BadRequest(
+            "webhook message content must not be empty",
+        ));
     }
 
     let masq = validate_masquerade(Some(&MasqueradeIn {
@@ -582,9 +610,10 @@ pub async fn execute_webhook(
     }))?;
 
     // Note: webhooks do not trigger `@everyone` mass-pings by default to prevent external spam abuse.
-    let resolved_mentions = crate::parser::resolve_guild_mentions(&s, &wh.guild_id, &content).await?;
-    let mentions_json =
-        serde_json::to_string(&resolved_mentions.mentioned_user_ids).unwrap_or_else(|_| "[]".to_string());
+    let resolved_mentions =
+        crate::parser::resolve_guild_mentions(&s, &wh.guild_id, &content).await?;
+    let mentions_json = serde_json::to_string(&resolved_mentions.mentioned_user_ids)
+        .unwrap_or_else(|_| "[]".to_string());
 
     let id = new_id();
     let created_at = now();
@@ -638,6 +667,12 @@ pub async fn execute_webhook(
 
     crate::unreads::mark_sent(&s, &msg.author_id, "channel", &msg.channel_id, &msg.id).await;
     crate::api::broadcast_new_message(&s, &wh.guild_id, &msg, &resolved_mentions).await;
-    s.push.channel(&wh.guild_id, &msg.channel_id, &msg.author_id, &msg.id, resolved_mentions);
+    s.push.channel(
+        &wh.guild_id,
+        &msg.channel_id,
+        &msg.author_id,
+        &msg.id,
+        resolved_mentions,
+    );
     Ok(Json(msg))
 }

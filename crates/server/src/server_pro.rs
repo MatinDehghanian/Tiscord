@@ -39,17 +39,29 @@ pub fn detect_image_mime(bytes: &[u8]) -> Option<&'static str> {
     }
 }
 
-pub(crate) async fn read_multipart_image(mut mp: Multipart, max_bytes: usize) -> ApiResult<(Vec<u8>, &'static str)> {
-    while let Some(field) = mp.next_field().await.map_err(|_| ApiError::BadRequest("invalid multipart body"))? {
+pub(crate) async fn read_multipart_image(
+    mut mp: Multipart,
+    max_bytes: usize,
+) -> ApiResult<(Vec<u8>, &'static str)> {
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart body"))?
+    {
         if field.name() == Some("file") {
-            let data = field.bytes().await.map_err(|_| ApiError::BadRequest("image too large or unreadable"))?;
+            let data = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::BadRequest("image too large or unreadable"))?;
             if data.is_empty() {
                 return Err(ApiError::BadRequest("empty image"));
             }
             if data.len() > max_bytes {
                 return Err(ApiError::BadRequest("image exceeds size limit"));
             }
-            let mime = detect_image_mime(&data).ok_or(ApiError::BadRequest("image must be PNG, JPEG, GIF, or WebP"))?;
+            let mime = detect_image_mime(&data).ok_or(ApiError::BadRequest(
+                "image must be PNG, JPEG, GIF, or WebP",
+            ))?;
             return Ok((data.to_vec(), mime));
         }
     }
@@ -61,7 +73,12 @@ fn valid_asset_id(id: &str) -> bool {
 }
 
 fn asset_path(s: &AppState, folder: &str, id: &str) -> ApiResult<PathBuf> {
-    if !valid_asset_id(id) || id.contains('/') || id.contains('\\') || id.contains("..") || id.contains('\0') {
+    if !valid_asset_id(id)
+        || id.contains('/')
+        || id.contains('\\')
+        || id.contains("..")
+        || id.contains('\0')
+    {
         return Err(ApiError::NotFound);
     }
     Ok(PathBuf::from(&s.config.upload_dir).join(folder).join(id))
@@ -69,12 +86,20 @@ fn asset_path(s: &AppState, folder: &str, id: &str) -> ApiResult<PathBuf> {
 
 async fn serve_image_file(s: &AppState, folder: &str, id: &str) -> ApiResult<(HeaderMap, Vec<u8>)> {
     let path = asset_path(s, folder, id)?;
-    let bytes = tokio::fs::read(path).await.map_err(|_| ApiError::NotFound)?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
     let mime = detect_image_mime(&bytes).ok_or(ApiError::NotFound)?;
     let mut headers = HeaderMap::new();
     headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(mime));
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=604800"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=604800"),
+    );
     Ok((headers, bytes))
 }
 
@@ -86,13 +111,24 @@ pub async fn upload_guild_icon(
     Path(guild): Path<String>,
     mp: Multipart,
 ) -> ApiResult<Json<crate::api::Guild>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let (bytes, _) = read_multipart_image(mp, MAX_ICON_BYTES).await?;
     let path = asset_path(&s, "guild_icons", &guild)?;
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
     }
-    tokio::fs::write(&path, &bytes).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let ts = now();
     sqlx::query("UPDATE guilds SET icon_updated_at = ? WHERE id = ?")
         .bind(ts)
@@ -110,7 +146,14 @@ pub async fn delete_guild_icon(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<crate::api::Guild>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     if let Ok(path) = asset_path(&s, "guild_icons", &guild) {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -124,7 +167,10 @@ pub async fn delete_guild_icon(
     Ok(Json(g))
 }
 
-pub async fn get_guild_icon(State(s): State<AppState>, Path(guild): Path<String>) -> ApiResult<impl IntoResponse> {
+pub async fn get_guild_icon(
+    State(s): State<AppState>,
+    Path(guild): Path<String>,
+) -> ApiResult<impl IntoResponse> {
     if !valid_asset_id(&guild) {
         return Err(ApiError::NotFound);
     }
@@ -145,13 +191,24 @@ pub async fn upload_guild_banner(
     Path(guild): Path<String>,
     mp: Multipart,
 ) -> ApiResult<Json<crate::api::Guild>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let (bytes, _) = read_multipart_image(mp, MAX_BANNER_BYTES).await?;
     let path = asset_path(&s, "guild_banners", &guild)?;
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
     }
-    tokio::fs::write(&path, &bytes).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let ts = now();
     sqlx::query("UPDATE guilds SET banner_updated_at = ? WHERE id = ?")
         .bind(ts)
@@ -159,7 +216,15 @@ pub async fn upload_guild_banner(
         .execute(&s.db)
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
-    log_audit(&s, &guild, &me, "guild.banner_updated", Some(&guild), &g.name).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "guild.banner_updated",
+        Some(&guild),
+        &g.name,
+    )
+    .await;
     broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_broadcast()).await;
     Ok(Json(g))
 }
@@ -169,7 +234,14 @@ pub async fn delete_guild_banner(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<crate::api::Guild>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     if let Ok(path) = asset_path(&s, "guild_banners", &guild) {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -178,12 +250,23 @@ pub async fn delete_guild_banner(
         .execute(&s.db)
         .await?;
     let g = crate::api::fetch_guild(&s, &guild).await?;
-    log_audit(&s, &guild, &me, "guild.banner_removed", Some(&guild), &g.name).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "guild.banner_removed",
+        Some(&guild),
+        &g.name,
+    )
+    .await;
     broadcast_guild_event(&s, &guild, "guild.updated", &g.clone().for_broadcast()).await;
     Ok(Json(g))
 }
 
-pub async fn get_guild_banner(State(s): State<AppState>, Path(guild): Path<String>) -> ApiResult<impl IntoResponse> {
+pub async fn get_guild_banner(
+    State(s): State<AppState>,
+    Path(guild): Path<String>,
+) -> ApiResult<impl IntoResponse> {
     if !valid_asset_id(&guild) {
         return Err(ApiError::NotFound);
     }
@@ -208,9 +291,13 @@ pub async fn upload_user_banner(
     let (bytes, _) = read_multipart_image(mp, MAX_BANNER_BYTES).await?;
     let path = asset_path(&s, "user_banners", &me)?;
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
     }
-    tokio::fs::write(&path, &bytes).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
     let ts = now();
     sqlx::query("UPDATE users SET banner_updated_at = ? WHERE id = ?")
         .bind(ts)
@@ -221,7 +308,10 @@ pub async fn upload_user_banner(
     Ok(Json(json!({ "banner_updated_at": ts })))
 }
 
-pub async fn delete_user_banner(State(s): State<AppState>, AuthUser(me): AuthUser) -> ApiResult<Json<Value>> {
+pub async fn delete_user_banner(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+) -> ApiResult<Json<Value>> {
     if let Ok(path) = asset_path(&s, "user_banners", &me) {
         let _ = tokio::fs::remove_file(path).await;
     }
@@ -233,7 +323,10 @@ pub async fn delete_user_banner(State(s): State<AppState>, AuthUser(me): AuthUse
     Ok(Json(json!({ "banner_updated_at": null })))
 }
 
-pub async fn get_user_banner(State(s): State<AppState>, Path(uid): Path<String>) -> ApiResult<impl IntoResponse> {
+pub async fn get_user_banner(
+    State(s): State<AppState>,
+    Path(uid): Path<String>,
+) -> ApiResult<impl IntoResponse> {
     if !valid_asset_id(&uid) {
         return Err(ApiError::NotFound);
     }
@@ -318,7 +411,14 @@ pub async fn get_automod(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<AutoModConfig>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     Ok(Json(load_automod(&s, &guild).await?))
 }
 
@@ -328,7 +428,14 @@ pub async fn update_automod(
     Path(guild): Path<String>,
     Json(b): Json<AutoModConfig>,
 ) -> ApiResult<Json<AutoModConfig>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let words: Vec<String> = b
         .blocked_words
         .into_iter()
@@ -336,7 +443,11 @@ pub async fn update_automod(
         .take(200)
         .collect();
     let joined = words.join("\n");
-    let action = if b.action == "timeout" { "timeout" } else { "block" };
+    let action = if b.action == "timeout" {
+        "timeout"
+    } else {
+        "block"
+    };
     let max_mentions = b.max_mentions.clamp(0, 50);
     let timeout_secs = b.timeout_secs.clamp(30, 7 * 24 * 3600);
 
@@ -372,18 +483,31 @@ pub async fn update_automod(
         &me,
         "automod.updated",
         None,
-        &format!("enabled={}, words={}, block_links={}, action={}", out.enabled, out.blocked_words.len(), out.block_links, out.action),
+        &format!(
+            "enabled={}, words={}, block_links={}, action={}",
+            out.enabled,
+            out.blocked_words.len(),
+            out.block_links,
+            out.action
+        ),
     )
     .await;
     Ok(Json(out))
 }
 
 /// Checks message text against the guild's AutoMod policy. Moderators (`MANAGE_MESSAGES` / `ADMINISTRATOR`) bypass.
-pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content: &str) -> ApiResult<()> {
+pub async fn check_automod(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    content: &str,
+) -> ApiResult<()> {
     if content.is_empty() {
         return Ok(());
     }
-    let perms = effective_permissions(s, guild_id, user_id).await?.unwrap_or(0);
+    let perms = effective_permissions(s, guild_id, user_id)
+        .await?
+        .unwrap_or(0);
     if has_perm(perms, PERM_ADMINISTRATOR) || has_perm(perms, PERM_MANAGE_MESSAGES) {
         return Ok(());
     }
@@ -426,7 +550,10 @@ pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content:
             + usize::from(parsed.everyone)
             + usize::from(parsed.here)) as i64;
         if count > cfg.max_mentions {
-            violation = Some(format!("too many mentions ({count} > {})", cfg.max_mentions));
+            violation = Some(format!(
+                "too many mentions ({count} > {})",
+                cfg.max_mentions
+            ));
         }
     }
 
@@ -436,12 +563,14 @@ pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content:
 
     if cfg.action == "timeout" {
         let until = now() + cfg.timeout_secs;
-        let _ = sqlx::query("UPDATE guild_members SET timed_out_until = ? WHERE guild_id = ? AND user_id = ?")
-            .bind(until)
-            .bind(guild_id)
-            .bind(user_id)
-            .execute(&s.db)
-            .await;
+        let _ = sqlx::query(
+            "UPDATE guild_members SET timed_out_until = ? WHERE guild_id = ? AND user_id = ?",
+        )
+        .bind(until)
+        .bind(guild_id)
+        .bind(user_id)
+        .execute(&s.db)
+        .await;
         if let Some(vs) = s.hub.voice_get(user_id).await
             && vs.guild_id == guild_id
         {
@@ -449,7 +578,9 @@ pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content:
                 crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
             }
             crate::media::evict(s, &vs.channel_id, user_id).await;
-            s.hub.send(user_id, "voice.kicked", json!({ "guild_id": guild_id })).await;
+            s.hub
+                .send(user_id, "voice.kicked", json!({ "guild_id": guild_id }))
+                .await;
         }
         crate::roles::broadcast_roster_viewers(
             s,
@@ -459,11 +590,29 @@ pub async fn check_automod(s: &AppState, guild_id: &str, user_id: &str, content:
             &json!({ "guild_id": guild_id, "user_id": user_id, "timed_out_until": until }),
         )
         .await;
-        log_audit(s, guild_id, user_id, "automod.timeout", Some(user_id), &reason).await;
-        return Err(ApiError::Forbidden("message blocked by AutoMod and you were temporarily timed out"));
+        log_audit(
+            s,
+            guild_id,
+            user_id,
+            "automod.timeout",
+            Some(user_id),
+            &reason,
+        )
+        .await;
+        return Err(ApiError::Forbidden(
+            "message blocked by AutoMod and you were temporarily timed out",
+        ));
     }
 
-    log_audit(s, guild_id, user_id, "automod.blocked", Some(user_id), &reason).await;
+    log_audit(
+        s,
+        guild_id,
+        user_id,
+        "automod.blocked",
+        Some(user_id),
+        &reason,
+    )
+    .await;
     Err(ApiError::Forbidden("message blocked by server AutoMod"))
 }
 
@@ -507,18 +656,27 @@ pub async fn upload_sticker(
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
     if !has_perm(perms, PERM_MANAGE_SERVER) && !has_perm(perms, PERM_MANAGE_EXPRESSIONS) {
-        return Err(ApiError::Forbidden("missing Manage Expressions or Manage Server permission"));
+        return Err(ApiError::Forbidden(
+            "missing Manage Expressions or Manage Server permission",
+        ));
     }
     let mut name = String::new();
     let mut description = String::new();
     let mut data: Option<Vec<u8>> = None;
 
-    while let Some(field) = mp.next_field().await.map_err(|_| ApiError::BadRequest("invalid multipart"))? {
+    while let Some(field) = mp
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart"))?
+    {
         match field.name() {
             Some("name") => name = field.text().await.unwrap_or_default(),
             Some("description") => description = field.text().await.unwrap_or_default(),
             Some("file") => {
-                let bytes = field.bytes().await.map_err(|_| ApiError::BadRequest("invalid file"))?;
+                let bytes = field
+                    .bytes()
+                    .await
+                    .map_err(|_| ApiError::BadRequest("invalid file"))?;
                 if bytes.is_empty() || bytes.len() > MAX_STICKER_BYTES {
                     return Err(ApiError::BadRequest("sticker image must be under 1 MiB"));
                 }
@@ -533,7 +691,9 @@ pub async fn upload_sticker(
     }
     let clean_desc = description.trim().chars().take(120).collect::<String>();
     let bytes = data.ok_or(ApiError::BadRequest("missing sticker image"))?;
-    let mime = detect_image_mime(&bytes).ok_or(ApiError::BadRequest("sticker must be PNG, JPEG, GIF, or WebP"))?;
+    let mime = detect_image_mime(&bytes).ok_or(ApiError::BadRequest(
+        "sticker must be PNG, JPEG, GIF, or WebP",
+    ))?;
 
     let (count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_stickers WHERE guild_id = ?")
         .bind(&guild)
@@ -547,9 +707,13 @@ pub async fn upload_sticker(
     let ts = now();
     let path = asset_path(&s, "stickers", &id)?;
     if let Some(parent) = path.parent() {
-        tokio::fs::create_dir_all(parent).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+        tokio::fs::create_dir_all(parent)
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
     }
-    tokio::fs::write(&path, &bytes).await.map_err(|e| ApiError::Internal(e.to_string()))?;
+    tokio::fs::write(&path, &bytes)
+        .await
+        .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     sqlx::query(
         "INSERT INTO guild_stickers (id, guild_id, name, description, mime, created_by, created_at)
@@ -574,7 +738,13 @@ pub async fn upload_sticker(
         created_at: ts,
     };
     log_audit(&s, &guild, &me, "sticker.created", Some(&id), clean_name).await;
-    broadcast_guild_event(&s, &guild, "guild.stickers_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.stickers_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(out))
 }
 
@@ -587,7 +757,9 @@ pub async fn delete_sticker(
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
     if !has_perm(perms, PERM_MANAGE_SERVER) && !has_perm(perms, PERM_MANAGE_EXPRESSIONS) {
-        return Err(ApiError::Forbidden("missing Manage Expressions or Manage Server permission"));
+        return Err(ApiError::Forbidden(
+            "missing Manage Expressions or Manage Server permission",
+        ));
     }
     let row: Option<(String,)> =
         sqlx::query_as("SELECT name FROM guild_stickers WHERE id = ? AND guild_id = ?")
@@ -596,29 +768,46 @@ pub async fn delete_sticker(
             .fetch_optional(&s.db)
             .await?;
     let (name,) = row.ok_or(ApiError::NotFound)?;
-    sqlx::query("DELETE FROM guild_stickers WHERE id = ?").bind(&sid).execute(&s.db).await?;
+    sqlx::query("DELETE FROM guild_stickers WHERE id = ?")
+        .bind(&sid)
+        .execute(&s.db)
+        .await?;
     if let Ok(path) = asset_path(&s, "stickers", &sid) {
         let _ = tokio::fs::remove_file(path).await;
     }
     log_audit(&s, &guild, &me, "sticker.deleted", Some(&sid), &name).await;
-    broadcast_guild_event(&s, &guild, "guild.stickers_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.stickers_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
-pub async fn get_sticker(State(s): State<AppState>, Path(sid): Path<String>) -> ApiResult<impl IntoResponse> {
+pub async fn get_sticker(
+    State(s): State<AppState>,
+    Path(sid): Path<String>,
+) -> ApiResult<impl IntoResponse> {
     let row: Option<(String,)> = sqlx::query_as("SELECT mime FROM guild_stickers WHERE id = ?")
         .bind(&sid)
         .fetch_optional(&s.db)
         .await?;
     let (mime,) = row.ok_or(ApiError::NotFound)?;
     let path = asset_path(&s, "stickers", &sid)?;
-    let bytes = tokio::fs::read(path).await.map_err(|_| ApiError::NotFound)?;
+    let bytes = tokio::fs::read(path)
+        .await
+        .map_err(|_| ApiError::NotFound)?;
     let mut headers = HeaderMap::new();
     headers.insert(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or(HeaderValue::from_static("image/png")),
     );
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("public, max-age=604800"));
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("public, max-age=604800"),
+    );
     Ok((headers, bytes))
 }
 
@@ -684,11 +873,12 @@ struct TemplateRow {
 
 impl TemplateRow {
     fn into_out(self) -> TemplateOut {
-        let snap: TemplateSnapshot = serde_json::from_str(&self.snapshot_json).unwrap_or(TemplateSnapshot {
-            categories: Vec::new(),
-            channels: Vec::new(),
-            roles: Vec::new(),
-        });
+        let snap: TemplateSnapshot =
+            serde_json::from_str(&self.snapshot_json).unwrap_or(TemplateSnapshot {
+                categories: Vec::new(),
+                channels: Vec::new(),
+                roles: Vec::new(),
+            });
         TemplateOut {
             code: self.code,
             source_guild_id: self.source_guild_id,
@@ -728,7 +918,10 @@ struct SnapRoleRow {
     icon: String,
 }
 
-pub(crate) async fn capture_guild_snapshot(s: &AppState, guild_id: &str) -> ApiResult<TemplateSnapshot> {
+pub(crate) async fn capture_guild_snapshot(
+    s: &AppState,
+    guild_id: &str,
+) -> ApiResult<TemplateSnapshot> {
     let cats: Vec<(String, String, i64)> = sqlx::query_as(
         "SELECT id, name, position FROM channel_categories WHERE guild_id = ? ORDER BY position ASC, created_at ASC",
     )
@@ -755,7 +948,11 @@ pub(crate) async fn capture_guild_snapshot(s: &AppState, guild_id: &str) -> ApiR
     Ok(TemplateSnapshot {
         categories: cats
             .into_iter()
-            .map(|(id, name, position)| TemplateCategory { key: id, name, position })
+            .map(|(id, name, position)| TemplateCategory {
+                key: id,
+                name,
+                position,
+            })
             .collect(),
         channels: chans
             .into_iter()
@@ -789,7 +986,14 @@ pub async fn list_templates(
     AuthUser(me): AuthUser,
     Path(guild): Path<String>,
 ) -> ApiResult<Json<Vec<TemplateOut>>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let rows: Vec<TemplateRow> = sqlx::query_as(
         "SELECT code, source_guild_id, name, description, snapshot_json, uses, created_at
          FROM guild_templates WHERE source_guild_id = ? ORDER BY created_at DESC",
@@ -813,15 +1017,31 @@ pub async fn create_template(
     Path(guild): Path<String>,
     Json(b): Json<CreateTemplateBody>,
 ) -> ApiResult<Json<TemplateOut>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let name = b.name.trim();
     if name.is_empty() || name.len() > 64 {
-        return Err(ApiError::BadRequest("template name must be 1-64 characters"));
+        return Err(ApiError::BadRequest(
+            "template name must be 1-64 characters",
+        ));
     }
     let desc: String = b.description.trim().chars().take(200).collect();
     let snap = capture_guild_snapshot(&s, &guild).await?;
     let snap_json = serde_json::to_string(&snap).map_err(|e| ApiError::Internal(e.to_string()))?;
-    let code: String = format!("tpl_{}", new_id().chars().filter(|c| *c != '-').take(10).collect::<String>());
+    let code: String = format!(
+        "tpl_{}",
+        new_id()
+            .chars()
+            .filter(|c| *c != '-')
+            .take(10)
+            .collect::<String>()
+    );
     let ts = now();
 
     sqlx::query(
@@ -838,7 +1058,15 @@ pub async fn create_template(
     .execute(&s.db)
     .await?;
 
-    log_audit(&s, &guild, &me, "template.created", None, &format!("{name} ({code})")).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "template.created",
+        None,
+        &format!("{name} ({code})"),
+    )
+    .await;
     Ok(Json(
         TemplateRow {
             code,
@@ -858,7 +1086,14 @@ pub async fn delete_template(
     AuthUser(me): AuthUser,
     Path((guild, code)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    require_perm(&s, &guild, &me, PERM_MANAGE_SERVER, "missing Manage Server permission").await?;
+    require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_SERVER,
+        "missing Manage Server permission",
+    )
+    .await?;
     let r = sqlx::query("DELETE FROM guild_templates WHERE source_guild_id = ? AND code = ?")
         .bind(&guild)
         .bind(&code)
@@ -922,24 +1157,32 @@ pub async fn apply_template(
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
     crate::governance::require_can_create_server_conn(&mut tx, &me).await?;
 
-    sqlx::query("INSERT INTO guilds (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)")
-        .bind(&gid)
-        .bind(name)
-        .bind(&me)
-        .bind(&invite)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
-    sqlx::query("INSERT INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)")
-        .bind(&gid)
-        .bind(&me)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO guilds (id, name, owner_id, invite_code, created_at) VALUES (?, ?, ?, ?, ?)",
+    )
+    .bind(&gid)
+    .bind(name)
+    .bind(&me)
+    .bind(&invite)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    sqlx::query(
+        "INSERT INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)",
+    )
+    .bind(&gid)
+    .bind(&me)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
 
     // Clone categories (capped by instance policy)
     let mut cat_map: HashMap<String, String> = HashMap::new();
-    for cat in snap.categories.iter().take(inst.max_categories_per_guild as usize) {
+    for cat in snap
+        .categories
+        .iter()
+        .take(inst.max_categories_per_guild as usize)
+    {
         let new_cid = new_id();
         sqlx::query(
             "INSERT INTO channel_categories (id, guild_id, name, position, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -967,8 +1210,16 @@ pub async fn apply_template(
                 .await?;
         }
     } else {
-        for ch in snap.channels.iter().take(inst.max_channels_per_guild as usize) {
-            let mapped_cat = ch.category_key.as_ref().and_then(|k| cat_map.get(k)).cloned();
+        for ch in snap
+            .channels
+            .iter()
+            .take(inst.max_channels_per_guild as usize)
+        {
+            let mapped_cat = ch
+                .category_key
+                .as_ref()
+                .and_then(|k| cat_map.get(k))
+                .cloned();
             sqlx::query(
                 "INSERT INTO channels (id, guild_id, name, kind, category_id, position, user_limit, bitrate, slowmode_secs, created_at)
                  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",

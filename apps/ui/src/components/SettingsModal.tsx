@@ -1,13 +1,15 @@
 import { Bell, Bot, Camera, Copy, Download, ExternalLink, Gamepad2, Heart, HelpCircle, Image as ImageIcon, Keyboard, KeyRound, Laptop, LogOut, Mic, Power, Monitor, Palette, Plus, RefreshCw, Server, ShieldCheck, Star, Trash2, User as UserIcon, Volume2 } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { formatElapsed, useActivity } from "../lib/activity";
-import { api, type BotAccount, gameIconUrl, type Guild, nodeApi, uploadAvatar, uploadGuildAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
+import { api, type BotAccount, gameIconUrl, type Guild, uploadAvatar, uploadUserBanner, type User, userBannerUrl } from "../lib/api";
 import { readTheme, type ThemeFont } from "../lib/appearance";
 import { nodeManager, useNodes } from "../lib/nodes";
 import { disablePush, enablePush, installWebApp, isInstalled, pushEnabled, supportsPush } from "../lib/pwa";
 import { getServer, isDesktop, tauri } from "../lib/session";
-import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { openValidatedLink } from "../lib/links";
+import { alertLabels, defaultDesktopAlerts, type AlertKind, type AudioEffectMode, type CameraBackgroundMode, type CameraQuality, type NoiseMode, type ThemeMode, updateSettings, useSettings } from "../lib/settings";
+import { CAMERA_PRESETS, CameraPipeline, cameraConfigFromSettings, classifyCameraError } from "../lib/camera";
 import { previewAlert, requestNotificationPermission, showNotification } from "../lib/sound";
 import { startMicTest } from "../lib/micTest";
 import { toast } from "../lib/toast";
@@ -31,17 +33,21 @@ function useDevices(open: boolean) {
     const list = devices.filter((d) => d.kind === kind && d.deviceId !== "default" && d.deviceId !== "communications");
     return [{ value: "default", label: "System default" }, ...list.map((d, i) => ({ value: d.deviceId, label: d.label || `${fallback} ${i + 1}` }))];
   };
-  return { inputs: items("audioinput", "Microphone"), outputs: items("audiooutput", "Speakers") };
+  return {
+    inputs: items("audioinput", "Microphone"),
+    outputs: items("audiooutput", "Speakers"),
+    cameras: items("videoinput", "Camera"),
+  };
 }
 
 function openHelpUrl(kind: "donate" | "github" | "issues", url: string) {
   const bridge = isDesktop ? tauri() : null;
   if (bridge) {
     void bridge.core.invoke("open_help_link", { kind }).catch(() => {
-      window.open(url, "_blank", "noopener,noreferrer");
+      openValidatedLink(url);
     });
   } else {
-    window.open(url, "_blank", "noopener,noreferrer");
+    openValidatedLink(url);
   }
 }
 
@@ -117,8 +123,6 @@ export function SettingsModal({
   onLogout,
   onChangeServer,
   nodeId,
-  guildAvatar,
-  onGuildAvatarChange,
 }: {
   editProfile: boolean;
   open: boolean;
@@ -128,8 +132,6 @@ export function SettingsModal({
   onLogout: () => void;
   onChangeServer: () => void;
   nodeId: string | null;
-  guildAvatar?: { id: string; name: string; key?: string | null };
-  onGuildAvatarChange: (guildId: string, key: string | null) => void;
 }) {
   const s = useSettings();
   const act = useActivity();
@@ -160,13 +162,11 @@ export function SettingsModal({
   const [bioDraft, setBioDraft] = useState(user.bio ?? "");
   const [savingBio, setSavingBio] = useState(false);
   const [cropFile, setCropFile] = useState<File | null>(null);
-  const [cropTarget, setCropTarget] = useState<"avatar" | "banner" | "guild-avatar">("avatar");
-  const [cropGuild, setCropGuild] = useState<{ id: string; nodeId: string } | null>(null);
+  const [cropTarget, setCropTarget] = useState<"avatar" | "banner">("avatar");
   const [uploadingMedia, setUploadingMedia] = useState(false);
   const avatarFileRef = useRef<HTMLInputElement>(null);
   const bannerFileRef = useRef<HTMLInputElement>(null);
-  const guildFileRef = useRef<HTMLInputElement>(null);
-  const { inputs, outputs } = useDevices(open && tab === "voice");
+  const { inputs, outputs, cameras } = useDevices(open && tab === "voice");
 
   useEffect(() => {
     if (open) setStatusDraft(user.status_text ?? "");
@@ -273,11 +273,10 @@ export function SettingsModal({
     }
   }
 
-  function handleMediaPick(target: "avatar" | "banner" | "guild-avatar", file: File | undefined | null) {
+  function handleMediaPick(target: "avatar" | "banner", file: File | undefined | null) {
     if (!file) return;
     if (avatarFileRef.current) avatarFileRef.current.value = "";
     if (bannerFileRef.current) bannerFileRef.current.value = "";
-    if (guildFileRef.current) guildFileRef.current.value = "";
     if (!file.type.startsWith("image/")) {
       toast("Please select an image file", "error");
       return;
@@ -287,19 +286,13 @@ export function SettingsModal({
       return;
     }
     setCropTarget(target);
-    setCropGuild(target === "guild-avatar" && guildAvatar && nodeId ? { id: guildAvatar.id, nodeId } : null);
     setCropFile(file);
   }
 
   async function uploadCroppedMedia(cropped: File) {
     setUploadingMedia(true);
     try {
-      if (cropTarget === "guild-avatar" && cropGuild) {
-        const res = await uploadGuildAvatar(cropGuild.id, cropped, cropGuild.nodeId);
-        onGuildAvatarChange(cropGuild.id, res.guild_avatar_key);
-        setCropFile(null);
-        toast("Server avatar updated");
-      } else if (cropTarget === "banner") {
+      if (cropTarget === "banner") {
         const res = await uploadUserBanner(cropped);
         onUserUpdate({ banner_updated_at: res.banner_updated_at });
         setCropFile(null);
@@ -323,20 +316,6 @@ export function SettingsModal({
       await api("/me/avatar", "DELETE");
       onUserUpdate({ avatar_updated_at: null });
       toast("Avatar removed");
-    } catch (e) {
-      toast((e as Error).message, "error");
-    } finally {
-      setUploadingMedia(false);
-    }
-  }
-
-  async function removeGuildAvatar() {
-    if (!guildAvatar || !nodeId) return;
-    setUploadingMedia(true);
-    try {
-      await nodeApi(nodeId, `/guilds/${encodeURIComponent(guildAvatar.id)}/me/avatar`, "DELETE");
-      onGuildAvatarChange(guildAvatar.id, null);
-      toast("Server avatar removed");
     } catch (e) {
       toast((e as Error).message, "error");
     } finally {
@@ -455,7 +434,7 @@ export function SettingsModal({
                   </div>
                 </div>
                 <div className="profile-card">
-                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} size={56} />
+                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at} guildAvatarKey={null} size={56} />
                   <div>
                     <h4>{user.username}</h4>
                     <small>{user.status_text || `Connected to ${getServer().replace(/^https?:\/\//, "")}`}</small>
@@ -492,18 +471,6 @@ export function SettingsModal({
                 </div>
               </div>
 
-              {guildAvatar && <SettingRow title="Server avatar" hint={`Only shown in ${guildAvatar.name}.`}>
-                <div className="settings-inline">
-                  <Avatar name={user.username} userId={user.id} avatarUpdatedAt={user.avatar_updated_at}
-                    nodeId={nodeId ?? undefined} guildAvatarKey={guildAvatar.key ?? null} size={44} />
-                  <input ref={guildFileRef} type="file" accept="image/png,image/jpeg,image/gif,image/webp" hidden
-                    onChange={e => handleMediaPick("guild-avatar", e.target.files?.[0])} />
-                  <Button size="sm" variant="secondary" disabled={uploadingMedia} onClick={() => guildFileRef.current?.click()}>
-                    {guildAvatar.key ? "Change avatar" : "Set server avatar"}
-                  </Button>
-                  {guildAvatar.key && <Button size="sm" variant="ghost" disabled={uploadingMedia} onClick={() => void removeGuildAvatar()}>Remove</Button>}
-                </div>
-              </SettingRow>}
               <SettingRow title="Custom status" hint="Shown to your friends and server members (up to 100 characters).">
                 <form className="status-form" onSubmit={(e) => { e.preventDefault(); void saveStatus(statusDraft); }}>
                   <Input
@@ -577,7 +544,7 @@ export function SettingsModal({
             </div>
           )}
 
-          {open && tab === "password" && <PasswordSettings key={user.id} />}
+          {open && tab === "password" && <PasswordSettings key={user.id} onLogout={onLogout} />}
           {isDesktop && tab === "server" && <div className="set-section">
             <SettingRow title="Connected server" hint="Changing servers signs you out and opens the server address screen.">
               <strong style={{overflowWrap: "anywhere"}}>{getServer()}</strong>
@@ -772,6 +739,7 @@ export function SettingsModal({
               </SettingRow>
               <KeybindSettings pttOnly />
               <div><Button size="sm" variant="secondary" icon={<Keyboard size={15}/>} onClick={() => setTab("keybinds")}>Manage all shortcuts</Button></div>
+              <CameraSettingsPanel cameras={cameras} />
             </div>
           )}
 
@@ -1050,6 +1018,38 @@ export function SettingsModal({
                   <li>Installation owners and delegated admins can manage the instance, Primary Hub, voice routing, and hosts at <code>/admin/</code>.</li>
                 </ul>
               </SettingRow>
+
+              <SettingRow
+                title="Local diagnostics report"
+                hint="Exports redacted desktop logs and runtime metadata for troubleshooting. Tokens, keys, and message text are stripped automatically."
+              >
+                <Button
+                  variant="secondary"
+                  icon={<Download size={15} />}
+                  onClick={async () => {
+                    try {
+                      const bridge = tauri();
+                      const content = bridge
+                        ? await bridge.core.invoke<string>("diagnostics_export")
+                        : `Tiscord Web Diagnostics\nTimestamp: ${new Date().toISOString()}\nUserAgent: ${navigator.userAgent}\nPlatform: ${navigator.platform}\n`;
+                      const blob = new Blob([content], { type: "text/plain;charset=utf-8" });
+                      const url = URL.createObjectURL(blob);
+                      const a = document.createElement("a");
+                      a.href = url;
+                      a.download = "tiscord-diagnostics.txt";
+                      a.click();
+                      window.setTimeout(() => URL.revokeObjectURL(url), 5000);
+                      toast("Diagnostics report exported (redacted)");
+                    } catch (e) {
+                      toast((e as Error).message || "Failed to export diagnostics", "error");
+                    }
+                  }}
+                >
+                  Export diagnostics report
+                </Button>
+              </SettingRow>
+
+              <SystemPermissionsPanel />
             </div>
           )}
         </div>
@@ -1069,7 +1069,7 @@ export function SettingsModal({
         busy={uploadingMedia}
         aspect={cropTarget === "banner" ? 16 / 9 : 1}
         shape={cropTarget === "banner" ? "rect" : "circle"}
-        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : cropTarget === "guild-avatar" ? "Adjust & Crop Server Avatar" : "Adjust & Crop Avatar"}
+        title={cropTarget === "banner" ? "Adjust & Crop Profile Banner" : "Adjust & Crop Avatar"}
         saveLabel={cropTarget === "banner" ? "Save Banner" : "Save Avatar"}
         onClose={() => setCropFile(null)}
         onApply={uploadCroppedMedia}
@@ -1199,13 +1199,294 @@ function StartupSettings() {
   </div>;
 }
 
-function PasswordSettings() {
+function CameraSettingsPanel({ cameras }: { cameras: { value: string; label: string }[] }) {
+  const s = useSettings();
+  const [previewing, setPreviewing] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const pipelineRef = useRef<CameraPipeline | null>(null);
+
+  const stopPreview = useCallback(() => {
+    pipelineRef.current?.stop();
+    pipelineRef.current = null;
+    if (videoRef.current) videoRef.current.srcObject = null;
+    setPreviewing(false);
+  }, []);
+
+  const startPreview = useCallback(async () => {
+    stopPreview();
+    setError(null);
+    const cfg = cameraConfigFromSettings(s);
+    const pipe = new CameraPipeline(cfg, (info) => {
+      pipelineRef.current = null;
+      if (videoRef.current) videoRef.current.srcObject = null;
+      setPreviewing(false);
+      setError(info.message);
+    });
+    pipelineRef.current = pipe;
+    try {
+      const track = await pipe.start();
+      if (pipelineRef.current !== pipe) {
+        pipe.stop();
+        return;
+      }
+      if (videoRef.current) {
+        videoRef.current.srcObject = new MediaStream([track]);
+        await videoRef.current.play().catch(() => {});
+      }
+      setPreviewing(true);
+    } catch (e) {
+      pipe.stop();
+      pipelineRef.current = null;
+      setError(classifyCameraError(e).message);
+    }
+  }, [s, stopPreview]);
+
+  useEffect(() => {
+    if (!previewing) return;
+    void startPreview();
+  }, [s.cameraDeviceId, s.cameraQuality, s.cameraFps, s.cameraBackground]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    if (!previewing || !pipelineRef.current) return;
+    pipelineRef.current.updateBackground(s.cameraBackground, s.cameraBackgroundColor);
+  }, [previewing, s.cameraBackground, s.cameraBackgroundColor]);
+
+  useEffect(() => stopPreview, [stopPreview]);
+
+  return (
+    <div style={{ marginTop: 12, paddingTop: 12, borderTop: "1px solid var(--border)" }}>
+      <div className="set-grid-2">
+        <SettingRow title="Camera device">
+          <Select
+            aria-label="Camera device"
+            items={cameras}
+            value={s.cameraDeviceId}
+            onValueChange={(v) => updateSettings({ cameraDeviceId: v })}
+          />
+        </SettingRow>
+        <SettingRow title="Camera quality">
+          <Select
+            aria-label="Camera quality"
+            items={Object.entries(CAMERA_PRESETS).map(([value, p]) => ({ value, label: p.label }))}
+            value={s.cameraQuality}
+            onValueChange={(v) => updateSettings({ cameraQuality: v as CameraQuality })}
+          />
+        </SettingRow>
+      </div>
+      <div className="set-grid-2" style={{ marginTop: 8 }}>
+        <SettingRow title="Background effect" hint="Applies identically in preview and live calls.">
+          <Segmented
+            aria-label="Camera background effect"
+            items={[
+              { value: "none", label: "Off" },
+              { value: "blur", label: "Blur" },
+              { value: "virtual", label: "Virtual" },
+            ]}
+            value={s.cameraBackground}
+            onValueChange={(v) => updateSettings({ cameraBackground: v as CameraBackgroundMode })}
+          />
+        </SettingRow>
+        {s.cameraBackground === "virtual" && (
+          <SettingRow title="Virtual backdrop color">
+            <div style={{ display: "flex", gap: 6 }}>
+              {["#1e293b", "#1e3a8a", "#312e81", "#064e3b", "#4c1d95"].map((color) => (
+                <button
+                  key={color}
+                  type="button"
+                  aria-label={`Backdrop ${color}`}
+                  onClick={() => updateSettings({ cameraBackgroundColor: color })}
+                  style={{
+                    width: 24,
+                    height: 24,
+                    borderRadius: 6,
+                    background: color,
+                    border: s.cameraBackgroundColor === color ? "2px solid var(--acc)" : "1px solid var(--border)",
+                    cursor: "pointer",
+                  }}
+                />
+              ))}
+            </div>
+          </SettingRow>
+        )}
+      </div>
+      <SettingRow title="Camera preview" hint="Tests your selected camera, quality, and background effect.">
+        <div style={{ display: "flex", flexDirection: "column", gap: 8 }}>
+          <div style={{ display: "flex", gap: 8 }}>
+            <Button
+              size="sm"
+              variant={previewing ? "secondary" : "primary"}
+              icon={<Camera size={14} />}
+              onClick={() => (previewing ? stopPreview() : void startPreview())}
+            >
+              {previewing ? "Stop preview" : "Test camera"}
+            </Button>
+          </div>
+          {error && (
+            <p role="alert" className="err-msg">
+              {error}{" "}
+              <button type="button" className="link-btn" onClick={() => void startPreview()}>
+                Retry
+              </button>
+            </p>
+          )}
+          <video
+            ref={videoRef}
+            muted
+            playsInline
+            style={{
+              display: previewing ? "block" : "none",
+              width: "100%",
+              maxWidth: 320,
+              aspectRatio: "16 / 9",
+              borderRadius: 8,
+              background: "#0b0f17",
+              objectFit: "cover",
+            }}
+          />
+        </div>
+      </SettingRow>
+    </div>
+  );
+}
+
+interface ActiveSession {
+  id: string;
+  user_agent: string | null;
+  created_at: number;
+  last_seen_at: number;
+  is_current: boolean;
+}
+
+function SystemPermissionsPanel() {
+  const [mic, setMic] = useState<string>("unknown");
+  const [cam, setCam] = useState<string>("unknown");
+
+  useEffect(() => {
+    const perms = navigator.permissions;
+    if (!perms?.query) return;
+    let cancelled = false;
+    const cleanups: (() => void)[] = [];
+    const watch = async (name: "microphone" | "camera", set: (v: string) => void) => {
+      try {
+        const status = await perms.query({ name: name as PermissionName });
+        if (cancelled) return;
+        set(status.state);
+        const onChange = () => {
+          if (!cancelled) set(status.state);
+        };
+        status.addEventListener("change", onChange);
+        cleanups.push(() => status.removeEventListener("change", onChange));
+      } catch {
+        if (!cancelled) set("prompt");
+      }
+    };
+    void watch("microphone", setMic);
+    void watch("camera", setCam);
+    return () => {
+      cancelled = true;
+      cleanups.forEach((fn) => fn());
+    };
+  }, []);
+
+  const openOs = (kind: "microphone" | "camera" | "screen" | "accessibility") => {
+    const bridge = tauri();
+    if (!bridge) {
+      toast("Open your browser site settings to manage permissions.");
+      return;
+    }
+    void bridge.core.invoke("open_system_permission_settings", { kind }).catch((e) => {
+      toast((e as Error).message || "Could not open system settings", "error");
+    });
+  };
+
+  const rows: { kind: "microphone" | "camera" | "screen" | "accessibility"; label: string; state: string }[] = [
+    { kind: "microphone", label: "Microphone", state: mic },
+    { kind: "camera", label: "Camera", state: cam },
+    { kind: "screen", label: "Screen Recording", state: isDesktop ? "OS managed" : "prompt on share" },
+    { kind: "accessibility", label: "Accessibility (Global PTT / Remote)", state: isDesktop ? "OS managed" : "desktop only" },
+  ];
+
+  return (
+    <SettingRow
+      title="System permissions"
+      hint="Check media and accessibility permissions. Changes made in OS settings reflect automatically."
+    >
+      <div className="pw-form" style={{ gap: "8px" }}>
+        {rows.map((r) => (
+          <div
+            key={r.kind}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: "8px",
+              padding: "8px 10px",
+              borderRadius: "8px",
+              background: "var(--bg-elev)",
+              border: "1px solid var(--border)",
+            }}
+          >
+            <div>
+              <div style={{ fontSize: "13px", fontWeight: 500 }}>{r.label}</div>
+              <small style={{ color: r.state === "denied" ? "var(--bad, #f87171)" : "var(--mut)" }}>
+                Status: {r.state}
+              </small>
+            </div>
+            <Button size="sm" variant="secondary" onClick={() => openOs(r.kind)}>
+              Open settings
+            </Button>
+          </div>
+        ))}
+      </div>
+    </SettingRow>
+  );
+}
+
+function PasswordSettings({ onLogout }: { onLogout: () => void }) {
   const [current, setCurrent] = useState("");
   const [next, setNext] = useState("");
   const [confirm, setConfirm] = useState("");
   const [verify, setVerify] = useState("");
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
+  const [sessions, setSessions] = useState<ActiveSession[]>([]);
+  const [sessionsLoading, setSessionsLoading] = useState(false);
+  const [revokingId, setRevokingId] = useState<string | null>(null);
+
+  const loadSessions = useCallback(async () => {
+    setSessionsLoading(true);
+    try {
+      const list = await api<ActiveSession[]>("/auth/sessions");
+      setSessions(Array.isArray(list) ? list : []);
+    } catch {
+      setSessions([]);
+    } finally {
+      setSessionsLoading(false);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadSessions();
+  }, [loadSessions]);
+
+  async function revokeSession(s: ActiveSession) {
+    if (revokingId) return;
+    setRevokingId(s.id);
+    try {
+      await api(`/auth/sessions/${encodeURIComponent(s.id)}`, "DELETE");
+      if (s.is_current) {
+        onLogout();
+        return;
+      }
+      setSessions((prev) => prev.filter((item) => item.id !== s.id));
+      toast("Session revoked");
+    } catch (e) {
+      toast((e as Error).message, "error");
+    } finally {
+      setRevokingId(null);
+    }
+  }
 
   async function save(generate: boolean) {
     if (busy) return;
@@ -1250,6 +1531,48 @@ function PasswordSettings() {
         <Input type="password" aria-label="Verify password for recovery" placeholder="Current password" value={verify} onValueChange={setVerify} autoComplete="current-password" />
         <Button type="submit" variant="secondary" disabled={busy || !verify}>Generate recovery code</Button>
       </form>}
+    </SettingRow>
+    <SettingRow title="Active sessions" hint="Signed-in devices on this server. Revoking a session immediately invalidates its token.">
+      <div className="pw-form" style={{ gap: "8px" }}>
+        {sessionsLoading && sessions.length === 0 ? (
+          <small style={{ color: "var(--mut)" }}>Loading sessions…</small>
+        ) : sessions.length === 0 ? (
+          <small style={{ color: "var(--mut)" }}>No tracked sessions found.</small>
+        ) : (
+          sessions.map((s) => (
+            <div
+              key={s.id}
+              style={{
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                gap: "8px",
+                padding: "8px 10px",
+                borderRadius: "8px",
+                background: "var(--bg-elev)",
+                border: "1px solid var(--border)",
+              }}
+            >
+              <div style={{ minWidth: 0 }}>
+                <div style={{ fontSize: "13px", fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {s.user_agent || "Unknown device"} {s.is_current ? "(This device)" : ""}
+                </div>
+                <small style={{ color: "var(--mut)" }}>
+                  ID: {s.id.slice(0, 8)} · Active {new Date(s.last_seen_at * 1000).toLocaleDateString()}
+                </small>
+              </div>
+              <Button
+                size="sm"
+                variant="danger"
+                disabled={revokingId === s.id}
+                onClick={() => void revokeSession(s)}
+              >
+                {s.is_current ? "Log out" : "Revoke"}
+              </Button>
+            </div>
+          ))
+        )}
+      </div>
     </SettingRow>
   </div>;
 }

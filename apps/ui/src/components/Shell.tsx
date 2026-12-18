@@ -87,9 +87,10 @@ import {
   type VoiceMember,
   type VoicePolicy,
 } from "../lib/api";
-import { callEngine } from "../lib/call";
+import { callEngine, useCall } from "../lib/call";
 import { e2eeManager } from "../lib/crypto/e2eeManager";
 import { connectionStatus, on, onAnyNode, onStatus } from "../lib/events";
+import { DEEP_LINK_EVENT, openValidatedLink, parseDeepLinkInvite } from "../lib/links";
 import { mentionsUser } from "../lib/markdown";
 import { inviteLink, nodeManager, parseInviteInput, useNodes } from "../lib/nodes";
 import { loadNotificationPreferences, notificationMode, updateNotificationPreference, type NotificationPreference } from "../lib/notificationPreferences";
@@ -98,7 +99,8 @@ import { hasPerm, PERM, PERM_ALL } from "../lib/permissions";
 import { remote } from "../lib/remote";
 import { actionIds, chord, describe, type Action } from "../lib/keybinds";
 import { getSettings, updateSettings, useHotkeys } from "../lib/settings";
-import { notifyDesktop, playMessageSound, setDndMode } from "../lib/sound";
+import { isDesktop, tauri } from "../lib/session";
+import { notifyDesktop, playMessageSound, setDndMode, syncUnreadTitleAndBadge } from "../lib/sound";
 import { toast } from "../lib/toast";
 import { useVoice, voice } from "../lib/voice";
 import { Avatar, GuildAvatars } from "./Avatar";
@@ -107,6 +109,7 @@ import { AccessPicker, type Target } from "./ChannelAccess";
 import { CategoryDialog, ChannelSettingsModal } from "./ChannelSettingsModal";
 import { ThreadPanel } from "./ChatPanels";
 import { ChatView, DmView, GroupDmView, type MessageDestination, NotificationMessage, UploadLimit } from "./ChatView";
+import { ErrorBoundary } from "./ErrorBoundary";
 import { type CtxItem, openContextMenu, setContextMenuFallback } from "./ContextMenu";
 import { E2eeSecurityModal } from "./E2eeSecurityModal";
 import { joinRegions } from "../lib/voicePolicy";
@@ -301,6 +304,46 @@ export function Shell({
     history.replaceState(history.state, "", url);
   }, []);
 
+  // D02: Handle cold-start and warm tiscord://join?code=... deep links with deduplication.
+  useEffect(() => {
+    let lastHandled = "";
+    let lastAt = 0;
+    const handleDeepLink = (raw: string) => {
+      const parsed = parseDeepLinkInvite(raw);
+      if (!parsed) return;
+      const nowMs = Date.now();
+      if (parsed.raw === lastHandled && nowMs - lastAt < 2000) return;
+      lastHandled = parsed.raw;
+      lastAt = nowMs;
+      setInviteInput(parsed.raw);
+      setDialog("guild");
+    };
+    const onDom = (ev: Event) => {
+      const detail = (ev as CustomEvent<string>).detail;
+      if (typeof detail === "string") handleDeepLink(detail);
+    };
+    window.addEventListener(DEEP_LINK_EVENT, onDom);
+    let cancelled = false;
+    let unlisten: (() => void) | null = null;
+    const bridge = tauri();
+    if (bridge) {
+      void bridge.core.invoke<string | null>("take_pending_deep_link").then((link) => {
+        if (!cancelled && link) handleDeepLink(link);
+      }).catch(() => {});
+      void bridge.event.listen("deep-link", (e) => {
+        if (!cancelled && typeof e.payload === "string") handleDeepLink(e.payload);
+      }).then((fn) => {
+        if (cancelled) fn();
+        else unlisten = fn;
+      }).catch(() => {});
+    }
+    return () => {
+      cancelled = true;
+      window.removeEventListener(DEEP_LINK_EVENT, onDom);
+      unlisten?.();
+    };
+  }, []);
+
   const [serverSettingsTab, setServerSettingsTab] = useState<ServerSettingsTab | null>(null);
   const [editingChannel, setEditingChannel] = useState<Channel | null>(null);
   const [assignRolesFor, setAssignRolesFor] = useState<Member | null>(null);
@@ -322,8 +365,32 @@ export function Shell({
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
 
   const v = useVoice();
+  const callSnap = useCall();
   const hotkeys = useHotkeys();
+  const globalSyncedActionsRef = useRef<Set<Action>>(new Set());
   const shortcutHint = (action: Action) => hotkeys[action] ? " (" + describe(hotkeys[action]) + ")" : "";
+  // D07: Register configured global shortcuts at desktop startup and whenever hotkeys change.
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    let cancelled = false;
+    void bridge.core
+      .invoke<string[]>("global_hotkeys_sync", { bindings: hotkeys })
+      .then((failed) => {
+        if (cancelled) return;
+        const failedSet = new Set((failed ?? []).map((f) => f.split(":")[0]));
+        const synced = new Set<Action>();
+        for (const id of actionIds) {
+          if (hotkeys[id] && !failedSet.has(id)) synced.add(id);
+        }
+        globalSyncedActionsRef.current = synced;
+      })
+      .catch(() => {
+        if (!cancelled) globalSyncedActionsRef.current = new Set();
+      });
+    return () => { cancelled = true; };
+  }, [hotkeys]);
+
   useEffect(() => {
     function hotkey(e: KeyboardEvent) {
       if (e.repeat || e.isComposing || e.defaultPrevented) return;
@@ -334,6 +401,8 @@ export function Shell({
       const pressed = chord(e, e.code);
       const action = actionIds.find(id => keys[id] && keys[id] === pressed);
       if (!action) return;
+      // Avoid double-firing when Tauri's OS-level global shortcut already handles this action.
+      if (tauri() && globalSyncedActionsRef.current.has(action)) return;
       const direct = callEngine.getSnapshot().active;
       if ((!direct && !voice.getSnapshot().channel) || document.querySelector('.ui-backdrop, .lightbox, .mini-profile, [role="menu"]')) return;
       switch (action) {
@@ -1474,6 +1543,161 @@ export function Shell({
   const totalUnreadDms = Object.values(unreadDms).reduce((a, b) => a + b, 0);
   const totalUnreadGroups = Object.values(unreadGroups).reduce((a, b) => a + b, 0);
   const homeBadge = totalUnreadDms + totalUnreadGroups + friends.incoming.length;
+  useEffect(() => {
+    syncUnreadTitleAndBadge(homeBadge);
+  }, [homeBadge]);
+
+  // D07 + D09: Sync global shortcuts & tray state (two-way presence, mute, deafen, unread).
+  const activeCall = callSnap.active;
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    const inCall = v.status !== "idle" || Boolean(activeCall);
+    const muted = activeCall ? activeCall.muted : v.muted;
+    const deafened = activeCall ? activeCall.deafened : v.deafened;
+    void bridge.core
+      .invoke("tray_sync_state", {
+        inCall,
+        muted,
+        deafened,
+        unread: homeBadge,
+        presence: user.presence_status ?? "online",
+      })
+      .catch(() => {});
+  }, [v.status, v.muted, v.deafened, activeCall?.id, activeCall?.muted, activeCall?.deafened, homeBadge, user.presence_status]);
+
+  const onUserUpdateRef = useRef(onUserUpdate);
+  onUserUpdateRef.current = onUserUpdate;
+  const presenceRef = useRef<PresenceStatus>(user.presence_status ?? "online");
+  presenceRef.current = user.presence_status ?? "online";
+  const autoIdledRef = useRef(false);
+
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    let cancelled = false;
+    const unsubs: (() => void)[] = [];
+    void bridge.event
+      .listen("tray-set-presence", (ev) => {
+        if (cancelled) return;
+        const next = ev.payload;
+        if (next === "online" || next === "idle" || next === "dnd" || next === "invisible") {
+          autoIdledRef.current = false;
+          void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: next })
+            .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
+            .catch(() => {});
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      })
+      .catch(() => {});
+    void bridge.event
+      .listen("global-action", (ev) => {
+        if (cancelled) return;
+        const act = ev.payload;
+        if (act === "mute") {
+          if (callEngine.getSnapshot().active) void callEngine.toggleMute();
+          else if (voice.getSnapshot().status !== "idle") void voice.toggleMute();
+        } else if (act === "deafen") {
+          if (callEngine.getSnapshot().active) void callEngine.toggleDeafen();
+          else if (voice.getSnapshot().status !== "idle") void voice.toggleDeafen();
+        } else if (act === "camera") {
+          if (callEngine.getSnapshot().active) void callEngine.toggleCamera();
+          else if (voice.getSnapshot().status !== "idle") void voice.toggleCamera();
+        } else if (act === "leave") {
+          if (callEngine.getSnapshot().active) void callEngine.end();
+          else if (voice.getSnapshot().status !== "idle") void voice.leave();
+        }
+      })
+      .then((fn) => {
+        if (cancelled) fn();
+        else unsubs.push(fn);
+      })
+      .catch(() => {});
+    return () => {
+      cancelled = true;
+      unsubs.forEach((fn) => fn());
+    };
+  }, []);
+
+  // D08: Auto-idle presence based on OS idle time; preserves manual DND and Invisible and recovers to Online on activity.
+  useEffect(() => {
+    let lastDomInput = Date.now();
+    const markActive = () => { lastDomInput = Date.now(); };
+    window.addEventListener("pointerdown", markActive, { passive: true });
+    window.addEventListener("keydown", markActive, { passive: true });
+    const timer = window.setInterval(async () => {
+      const current = presenceRef.current;
+      if (current === "dnd" || current === "invisible") {
+        autoIdledRef.current = false;
+        return;
+      }
+      const bridge = tauri();
+      const osIdle = bridge
+        ? await bridge.core.invoke<number | null>("system_idle_ms").catch(() => null)
+        : null;
+      const idleMs = osIdle ?? (Date.now() - lastDomInput);
+      if (!autoIdledRef.current && current === "online" && idleMs >= 5 * 60 * 1000) {
+        autoIdledRef.current = true;
+        void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: "idle" })
+          .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
+          .catch(() => { autoIdledRef.current = false; });
+      } else if (autoIdledRef.current && current === "idle" && idleMs < 30 * 1000) {
+        autoIdledRef.current = false;
+        void api<{ presence_status: PresenceStatus }>("/me", "PATCH", { presence_status: "online" })
+          .then((res) => onUserUpdateRef.current({ presence_status: res.presence_status }))
+          .catch(() => { autoIdledRef.current = true; });
+      }
+    }, 30_000);
+    return () => {
+      window.clearInterval(timer);
+      window.removeEventListener("pointerdown", markActive);
+      window.removeEventListener("keydown", markActive);
+    };
+  }, []);
+
+  // D11: MediaSession integration during active voice channels and direct calls.
+  useEffect(() => {
+    if (typeof navigator === "undefined" || !("mediaSession" in navigator)) return;
+    const ms = navigator.mediaSession;
+    const inVoice = v.status !== "idle" && v.channel;
+    const inDirect = Boolean(activeCall);
+    if (!inVoice && !inDirect) {
+      ms.metadata = null;
+      ms.playbackState = "none";
+      try {
+        ms.setActionHandler("play", null);
+        ms.setActionHandler("pause", null);
+        ms.setActionHandler("stop", null);
+      } catch { /* ignore */ }
+      return;
+    }
+    const title = inDirect
+      ? `Call with ${activeCall?.peerName ?? "Friend"}`
+      : `Voice · ${v.channel?.name ?? "Channel"}`;
+    try {
+      ms.metadata = new MediaMetadata({ title, artist: "Tiscord" });
+      ms.playbackState = (inDirect ? activeCall?.muted : v.muted) ? "paused" : "playing";
+      ms.setActionHandler("play", () => {
+        const cur = callEngine.getSnapshot().active;
+        if (cur && cur.muted) void callEngine.toggleMute();
+        else if (voice.getSnapshot().status !== "idle" && voice.getSnapshot().muted) void voice.toggleMute();
+      });
+      ms.setActionHandler("pause", () => {
+        const cur = callEngine.getSnapshot().active;
+        if (cur && !cur.muted) void callEngine.toggleMute();
+        else if (voice.getSnapshot().status !== "idle" && !voice.getSnapshot().muted) void voice.toggleMute();
+      });
+      ms.setActionHandler("stop", () => {
+        if (callEngine.getSnapshot().active) void callEngine.end();
+        else if (voice.getSnapshot().status !== "idle") void voice.leave();
+      });
+    } catch {
+      /* browser may restrict optional MediaSession actions */
+    }
+  }, [v.status, v.channel?.name, v.muted, activeCall?.id, activeCall?.peerName, activeCall?.muted]);
   const activeGroup = dmGroups.find((g) => g.id === activeGroupId) ?? null;
 
   const profiles = useMemo(() => {
@@ -2621,13 +2845,28 @@ export function Shell({
 
   return (
     <div className={"shell" + (mobileNav ? " mobile-nav-open" : "")} onClickCapture={e => {
-      if (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || !(e.target instanceof Element)) return;
-      const anchor = e.target.closest<HTMLAnchorElement>("a.msg-link, a.internal-card");
+      if (!(e.target instanceof Element)) return;
+      if (!isDesktop && (e.ctrlKey || e.metaKey || e.shiftKey || e.altKey)) return;
+      const anchor = e.target.closest<HTMLAnchorElement>("a.msg-link, a.internal-card, a.link-card");
       if (!anchor) return;
+      const href = anchor.getAttribute("href") ?? anchor.href;
+      if (!href) return;
+      if (parseDeepLinkInvite(href)) {
+        e.preventDefault();
+        setInviteInput(href);
+        setDialog("guild");
+        return;
+      }
       const link = parseInternalLink(anchor.href);
-      if (!link) return;
+      if (link) {
+        e.preventDefault();
+        openInternalLink(link, anchor.href, anchor.getBoundingClientRect());
+        return;
+      }
       e.preventDefault();
-      openInternalLink(link, anchor.href, anchor.getBoundingClientRect());
+      if (!openValidatedLink(href, (invite) => { setInviteInput(invite); setDialog("guild"); })) {
+        toast("Blocked unsupported link scheme", "error");
+      }
     }}>
       {/* 1. Server Rail */}
       <nav className="rail" aria-label="Navigation">
@@ -3449,7 +3688,7 @@ export function Shell({
       </aside>
 
       {/* 3. Main Workspace */}
-      <main className="main">
+      <main id="main-content" className="main">
         <NotificationMessage.Provider value={notificationMessage}>
         <UploadLimit.Provider value={instancePolicy?.settings.max_upload_mb ?? null}>
         <LinkDirectory.Provider value={linkDirectory}>
@@ -3535,16 +3774,22 @@ export function Shell({
                   />
                 </div>
               </header>
-              <GroupDmView
-                group={activeGroup}
-                selfId={user.id}
-                selfName={user.username}
-                avatarVersions={avatarVersions}
-                searchOpen={searchOpen}
-                onSetSearchOpen={setSearchOpen}
-                onOpenProfile={openProfileFor}
-                onOpenSecurity={() => setDialog("security")}
-              />
+              <ErrorBoundary
+                title="Unable to display group chat"
+                description="An unexpected error occurred while rendering this group conversation."
+                resetKey={`group:${activeGroup.id}`}
+              >
+                <GroupDmView
+                  group={activeGroup}
+                  selfId={user.id}
+                  selfName={user.username}
+                  avatarVersions={avatarVersions}
+                  searchOpen={searchOpen}
+                  onSetSearchOpen={setSearchOpen}
+                  onOpenProfile={openProfileFor}
+                  onOpenSecurity={() => setDialog("security")}
+                />
+              </ErrorBoundary>
             </>
           ) : homeTab === "dm" && dmPeer ? (
             <>
@@ -3622,16 +3867,22 @@ export function Shell({
                   )}
                 </div>
               </header>
-              <DmView
-                peer={dmPeer}
-                selfId={user.id}
-                selfName={user.username}
-                avatarVersions={avatarVersions}
-                searchOpen={searchOpen}
-                onSetSearchOpen={setSearchOpen}
-                onOpenProfile={openProfileFor}
-                onOpenSecurity={() => setDialog("security")}
-              />
+              <ErrorBoundary
+                title="Unable to display direct messages"
+                description="An unexpected error occurred while rendering this conversation."
+                resetKey={`dm:${dmPeer.id}`}
+              >
+                <DmView
+                  peer={dmPeer}
+                  selfId={user.id}
+                  selfName={user.username}
+                  avatarVersions={avatarVersions}
+                  searchOpen={searchOpen}
+                  onSetSearchOpen={setSearchOpen}
+                  onOpenProfile={openProfileFor}
+                  onOpenSecurity={() => setDialog("security")}
+                />
+              </ErrorBoundary>
             </>
           ) : (
             <>
@@ -3692,26 +3943,32 @@ export function Shell({
                   <ThreadPanel key={activeThread.id} members={members} thread={activeThread} nodeId={v.nodeId ?? undefined}
                     isEncrypted={v.e2eeActive} selfName={user.username} avatarVersions={avatarVersions}
                     guildEmojis={emojis} onClose={() => setActiveThread(null)} />
-                ) : <ChatView
-                  channel={v.channel}
-                  guildId={v.channel.guild_id}
-                  nodeId={v.nodeId ?? activeNodeId ?? undefined}
-                  isEncrypted={v.e2eeActive || Boolean(guild?.is_encrypted)}
-                  onOpenSecurity={() => setDialog("security")}
-                  selfId={user.id}
-                  selfName={user.username}
-                  canModerate={canManageMessages}
-                  mentionUsers={members}
-                  avatarVersions={avatarVersions}
-                  guildEmojis={emojis}
-                  guildStickers={stickers}
-                  pinsOpen={false}
-                  onClosePins={() => {}}
-                  onOpenThread={setActiveThread}
-                  searchOpen={searchOpen}
-                  onSetSearchOpen={setSearchOpen}
-                  onOpenProfile={openProfileFor}
-                />}
+                ) : <ErrorBoundary
+                  title="Unable to display voice chat"
+                  description="An unexpected error occurred while rendering this voice channel's chat."
+                  resetKey={`voice-chat:${v.channel.id}`}
+                >
+                  <ChatView
+                    channel={v.channel}
+                    guildId={v.channel.guild_id}
+                    nodeId={v.nodeId ?? activeNodeId ?? undefined}
+                    isEncrypted={v.e2eeActive || Boolean(guild?.is_encrypted)}
+                    onOpenSecurity={() => setDialog("security")}
+                    selfId={user.id}
+                    selfName={user.username}
+                    canModerate={canManageMessages}
+                    mentionUsers={members}
+                    avatarVersions={avatarVersions}
+                    guildEmojis={emojis}
+                    guildStickers={stickers}
+                    pinsOpen={false}
+                    onClosePins={() => {}}
+                    onOpenThread={setActiveThread}
+                    searchOpen={searchOpen}
+                    onSetSearchOpen={setSearchOpen}
+                    onOpenProfile={openProfileFor}
+                  />
+                </ErrorBoundary>}
               </aside>
             )}
           </div>
@@ -3801,26 +4058,32 @@ export function Shell({
               </div>
             </header>
             <div className="guild-split">
-              <ChatView
-                channel={textChannel}
-                guildId={guild?.id}
-                nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
-                isEncrypted={Boolean(guild?.is_encrypted)}
-                onOpenSecurity={() => setDialog("security")}
-                selfId={user.id}
-                selfName={user.username}
-                canModerate={canManageMessages}
-                mentionUsers={members}
-                avatarVersions={avatarVersions}
-                guildEmojis={emojis}
-                guildStickers={stickers}
-                pinsOpen={pinsOpen}
-                onClosePins={() => setPinsOpen(false)}
-                onOpenThread={setActiveThread}
-                searchOpen={searchOpen}
-                onSetSearchOpen={setSearchOpen}
-                onOpenProfile={openProfileFor}
-              />
+              <ErrorBoundary
+                title="Unable to display chat"
+                description="An unexpected error occurred while rendering this channel."
+                resetKey={`channel:${textChannel.id}`}
+              >
+                <ChatView
+                  channel={textChannel}
+                  guildId={guild?.id}
+                  nodeId={guild?._nodeId ?? activeNodeId ?? undefined}
+                  isEncrypted={Boolean(guild?.is_encrypted)}
+                  onOpenSecurity={() => setDialog("security")}
+                  selfId={user.id}
+                  selfName={user.username}
+                  canModerate={canManageMessages}
+                  mentionUsers={members}
+                  avatarVersions={avatarVersions}
+                  guildEmojis={emojis}
+                  guildStickers={stickers}
+                  pinsOpen={pinsOpen}
+                  onClosePins={() => setPinsOpen(false)}
+                  onOpenThread={setActiveThread}
+                  searchOpen={searchOpen}
+                  onSetSearchOpen={setSearchOpen}
+                  onOpenProfile={openProfileFor}
+                />
+              </ErrorBoundary>
               {activeThread?.channel_id === textChannel.id ? (
                 <ThreadPanel
                   members={members}
@@ -3957,10 +4220,7 @@ export function Shell({
       />
       <SettingsModal editProfile={dialog === "editProfile"} open={dialog === "settings" || dialog === "editProfile"}
         onClose={() => setDialog(null)} user={user} onUserUpdate={onUserUpdate} onLogout={onLogout}
-        onChangeServer={onChangeServer} nodeId={activeNodeId}
-        guildAvatar={section === "guild" && guild && loadedGuild === guild.id && myMember
-          ? { id: guild.id, name: guild.name, key: myMember.guild_avatar_key } : undefined}
-        onGuildAvatarChange={(id, key) => applyGuildAvatar(id, user.id, key)} />
+        onChangeServer={onChangeServer} nodeId={activeNodeId} />
       <ServerSettingsModal
         open={editableGuild && !!serverSettingsTab}
         initialTab={serverSettingsTab ?? "overview"}

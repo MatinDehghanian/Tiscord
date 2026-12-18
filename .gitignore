@@ -14,6 +14,7 @@ apps/desktop/src-tauri/gen
 apps/desktop/src-tauri/target
 apps/desktop/target
 apps/ui/dist
+apps/ui/coverage/
 uploads/
 .playwright-mcp/
 .agents/

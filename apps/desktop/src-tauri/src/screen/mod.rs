@@ -1,5 +1,7 @@
 //! View-only RustDesk capture. A single native consent grants one display to one
 //! session. No input, clipboard, network transport or unattended access.
+#[cfg(target_os = "windows")]
+pub(crate) mod dxgi;
 #[cfg(target_os = "linux")]
 #[path = "x11.rs"]
 mod platform;

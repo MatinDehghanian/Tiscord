@@ -9,6 +9,7 @@ import {
   Shield,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   UploadCloud,
   UserCheck,
   UserX,
@@ -21,6 +22,15 @@ import { nodeManager } from "../lib/nodes";
 import { isDesktop } from "../lib/session";
 import { toast } from "../lib/toast";
 import { Button, Input, Modal, Segmented } from "./ui";
+
+interface MyE2eeDevice {
+  id: string;
+  user_id: string;
+  label: string;
+  created_at: number;
+  last_seen_at: number;
+  revoked_at: number | null;
+}
 
 export function E2eeSecurityModal({
   open,
@@ -46,6 +56,9 @@ export function E2eeSecurityModal({
   const e2ee = useE2ee();
   const [tab, setTab] = useState<"overview" | "members" | "vault">("overview");
   const [devices, setDevices] = useState<GuildDeviceEntry[]>([]);
+  const [myDevices, setMyDevices] = useState<MyE2eeDevice[]>([]);
+  const [myDevicesLoading, setMyDevicesLoading] = useState(false);
+  const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyId, setBusyId] = useState<string | null>(null);
   const [rotating, setRotating] = useState(false);
@@ -74,12 +87,57 @@ export function E2eeSecurityModal({
     }
   }, [guild, nodeId]);
 
-  useEffect(() => {
-    if (open) {
-      void e2eeManager.ensureIdentity(nodeId).catch(err => toast(String(err), "error"));
-      void loadDirectory();
+  const loadMyDevices = useCallback(async () => {
+    if (!nodeId) return;
+    setMyDevicesLoading(true);
+    try {
+      const list = await nodeApi<MyE2eeDevice[]>(nodeId, "/e2ee/devices");
+      setMyDevices(Array.isArray(list) ? list : []);
+    } catch (err) {
+      setMyDevices([]);
+      toast(String(err), "error");
+    } finally {
+      setMyDevicesLoading(false);
     }
-  }, [open, loadDirectory]);
+  }, [nodeId]);
+
+  useEffect(() => {
+    if (!open) return;
+    let cancelled = false;
+    setConfirmRevokeId(null);
+    void e2eeManager
+      .ensureIdentity(nodeId)
+      .catch(err => toast(String(err), "error"))
+      .finally(() => {
+        if (cancelled) return;
+        void loadDirectory();
+        void loadMyDevices();
+      });
+    return () => { cancelled = true; };
+  }, [open, loadDirectory, loadMyDevices, nodeId]);
+
+  async function revokeMyDevice(d: MyE2eeDevice) {
+    setBusyId(d.id);
+    try {
+      const revokingCurrent = d.id === e2ee.deviceId;
+      await nodeApi(nodeId, `/e2ee/devices/${encodeURIComponent(d.id)}`, "DELETE");
+      setConfirmRevokeId(null);
+      if (revokingCurrent) {
+        e2eeManager.clearSession(nodeId);
+        toast(`Revoked this device ("${d.label}"). Sign back in or re-initialize E2EE to register a new device.`);
+      } else {
+        toast(`Revoked E2EE device "${d.label}"`);
+      }
+      await loadMyDevices();
+      if (guild?.is_encrypted) {
+        await loadDirectory();
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : "Failed to revoke device", "error");
+    } finally {
+      setBusyId(null);
+    }
+  }
 
   const pendingDevices = devices.filter((d) => d.admission_status === "pending");
   const uniqueUsers = Array.from(
@@ -395,6 +453,68 @@ export function E2eeSecurityModal({
               <div className="node-card-sub">
                 Active Node: <b>{node ? nodeManager.nodeDisplayName(node) : "Current"}</b>
               </div>
+            </div>
+
+            <div className="node-card">
+              <div className="node-card-top">
+                <strong>My Registered E2EE Devices ({myDevices.filter((d) => !d.revoked_at).length})</strong>
+                <Button size="sm" variant="ghost" loading={myDevicesLoading} icon={<RefreshCw size={13} />} onClick={() => void loadMyDevices()}>
+                  Refresh
+                </Button>
+              </div>
+              <p className="set-hint">
+                Revoking a device permanently removes it from future Post-Quantum key rotations.
+              </p>
+              {myDevices.filter((d) => !d.revoked_at).length === 0 ? (
+                <p className="set-hint">{myDevicesLoading ? "Loading devices…" : "No active E2EE devices registered on this node."}</p>
+              ) : (
+                myDevices
+                  .filter((d) => !d.revoked_at)
+                  .map((d) => {
+                    const isCurrent = d.id === e2ee.deviceId;
+                    const confirming = confirmRevokeId === d.id;
+                    return (
+                      <div key={d.id} className="node-subform">
+                        <div className="node-card-top">
+                          <div>
+                            <strong>{d.label}</strong>{" "}
+                            {isCurrent && <span className="node-tag primary">This device</span>}
+                            <div className="node-card-sub">
+                              Device <code>{d.id}</code> · Added {new Date(d.created_at * 1000).toLocaleDateString()}
+                            </div>
+                          </div>
+                          <div className="node-card-actions">
+                            {confirming ? (
+                              <>
+                                <Button
+                                  size="sm"
+                                  variant="danger"
+                                  loading={busyId === d.id}
+                                  icon={<Trash2 size={13} />}
+                                  onClick={() => void revokeMyDevice(d)}
+                                >
+                                  Confirm revoke
+                                </Button>
+                                <Button size="sm" variant="ghost" onClick={() => setConfirmRevokeId(null)}>
+                                  Cancel
+                                </Button>
+                              </>
+                            ) : (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                icon={<Trash2 size={13} />}
+                                onClick={() => setConfirmRevokeId(d.id)}
+                              >
+                                Revoke
+                              </Button>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  })
+              )}
             </div>
 
             <div className="node-card">

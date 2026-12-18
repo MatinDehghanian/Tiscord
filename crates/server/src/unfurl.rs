@@ -49,7 +49,11 @@ pub struct UnfurlCache {
 
 impl UnfurlCache {
     fn ttl_for(val: &Option<LinkPreview>) -> Duration {
-        if val.is_some() { CACHE_TTL } else { NEGATIVE_CACHE_TTL }
+        if val.is_some() {
+            CACHE_TTL
+        } else {
+            NEGATIVE_CACHE_TTL
+        }
     }
 
     fn get(&self, url: &str) -> Option<Option<LinkPreview>> {
@@ -130,7 +134,9 @@ fn validate_url(raw: &str) -> Result<Url, ApiError> {
             after.is_empty() || !after.chars().all(|c| c.is_ascii_digit())
         });
         if has_non_port_colon || !first_seg.contains('.') {
-            return Err(ApiError::BadRequest("only http and https urls are supported"));
+            return Err(ApiError::BadRequest(
+                "only http and https urls are supported",
+            ));
         }
         format!("https://{trimmed}")
     } else {
@@ -138,10 +144,14 @@ fn validate_url(raw: &str) -> Result<Url, ApiError> {
     };
     let url = Url::parse(&normalized).map_err(|_| ApiError::BadRequest("invalid url"))?;
     if !matches!(url.scheme(), "http" | "https") {
-        return Err(ApiError::BadRequest("only http and https urls are supported"));
+        return Err(ApiError::BadRequest(
+            "only http and https urls are supported",
+        ));
     }
     if !url.username().is_empty() || url.password().is_some() {
-        return Err(ApiError::BadRequest("urls with credentials are not allowed"));
+        return Err(ApiError::BadRequest(
+            "urls with credentials are not allowed",
+        ));
     }
     if url.host_str().is_none() {
         return Err(ApiError::BadRequest("missing host"));
@@ -150,8 +160,13 @@ fn validate_url(raw: &str) -> Result<Url, ApiError> {
 }
 
 async fn resolve_public(url: &Url) -> Result<(String, Vec<SocketAddr>), ApiError> {
-    let host = url.host_str().ok_or(ApiError::BadRequest("missing host"))?.to_string();
-    let port = url.port_or_known_default().ok_or(ApiError::BadRequest("invalid port"))?;
+    let host = url
+        .host_str()
+        .ok_or(ApiError::BadRequest("missing host"))?
+        .to_string();
+    let port = url
+        .port_or_known_default()
+        .ok_or(ApiError::BadRequest("invalid port"))?;
     let mut addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), port))
         .await
         .map_err(|_| ApiError::BadRequest("could not resolve host"))?
@@ -160,14 +175,20 @@ async fn resolve_public(url: &Url) -> Result<(String, Vec<SocketAddr>), ApiError
         return Err(ApiError::BadRequest("could not resolve host"));
     }
     if !addrs.iter().all(|a| is_public_ip(a.ip())) {
-        return Err(ApiError::Forbidden("private or internal addresses are blocked"));
+        return Err(ApiError::Forbidden(
+            "private or internal addresses are blocked",
+        ));
     }
     // Prefer IPv4 first so networks without IPv6 routing don't stall on AAAA records.
     addrs.sort_by_key(|a| a.is_ipv6());
     Ok((host, addrs))
 }
 
-async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, String, Vec<u8>), ApiError> {
+async fn safe_fetch(
+    raw: &str,
+    max_bytes: usize,
+    accept: &str,
+) -> Result<(Url, String, Vec<u8>), ApiError> {
     let mut current = validate_url(raw)?;
     let tls = crate::config::outbound_tls_config();
 
@@ -191,11 +212,18 @@ async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, S
             .map_err(|_| ApiError::BadRequest("could not reach url"))?;
 
         if res.status().is_redirection() {
-            let Some(loc) = res.headers().get(header::LOCATION).and_then(|v| v.to_str().ok()) else {
+            let Some(loc) = res
+                .headers()
+                .get(header::LOCATION)
+                .and_then(|v| v.to_str().ok())
+            else {
                 return Err(ApiError::BadRequest("invalid redirect"));
             };
             current = validate_url(
-                current.join(loc).map_err(|_| ApiError::BadRequest("invalid redirect url"))?.as_str(),
+                current
+                    .join(loc)
+                    .map_err(|_| ApiError::BadRequest("invalid redirect url"))?
+                    .as_str(),
             )?;
             continue;
         }
@@ -212,7 +240,11 @@ async fn safe_fetch(raw: &str, max_bytes: usize, accept: &str) -> Result<(Url, S
             .to_string();
 
         let mut buf = Vec::new();
-        while let Some(chunk) = res.chunk().await.map_err(|_| ApiError::BadRequest("read failed"))? {
+        while let Some(chunk) = res
+            .chunk()
+            .await
+            .map_err(|_| ApiError::BadRequest("read failed"))?
+        {
             let take = chunk.len().min(max_bytes.saturating_sub(buf.len()));
             buf.extend_from_slice(&chunk[..take]);
             if buf.len() >= max_bytes {
@@ -242,12 +274,15 @@ fn decode_entities(input: &str) -> String {
                 "quot" => Some("\"".to_string()),
                 "apos" | "#39" => Some("'".to_string()),
                 "nbsp" => Some(" ".to_string()),
-                s if s.starts_with("#x") || s.starts_with("#X") => {
-                    u32::from_str_radix(&s[2..], 16).ok().and_then(char::from_u32).map(|c| c.to_string())
-                }
-                s if s.starts_with('#') => {
-                    s[1..].parse::<u32>().ok().and_then(char::from_u32).map(|c| c.to_string())
-                }
+                s if s.starts_with("#x") || s.starts_with("#X") => u32::from_str_radix(&s[2..], 16)
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
+                s if s.starts_with('#') => s[1..]
+                    .parse::<u32>()
+                    .ok()
+                    .and_then(char::from_u32)
+                    .map(|c| c.to_string()),
                 _ => None,
             };
             if let Some(ch) = decoded {
@@ -286,7 +321,12 @@ fn parse_attrs(tag: &str) -> HashMap<String, String> {
             i += 1;
         }
         let name_start = i;
-        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' && bytes[i] != b'/' && bytes[i] != b'>' {
+        while i < bytes.len()
+            && !bytes[i].is_ascii_whitespace()
+            && bytes[i] != b'='
+            && bytes[i] != b'/'
+            && bytes[i] != b'>'
+        {
             i += 1;
         }
         if i == name_start {
@@ -340,16 +380,24 @@ pub fn extract_preview(base: &Url, html: &str) -> Option<LinkPreview> {
     while let Some(idx) = lower[pos..].find("<meta") {
         let start = pos + idx + 5;
         // Avoid matching tags like <metadata>
-        if !lower.as_bytes().get(start).is_some_and(|b| b.is_ascii_whitespace()) {
+        if !lower
+            .as_bytes()
+            .get(start)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
             pos = start;
             continue;
         }
-        let Some(end_rel) = lower[start..].find('>') else { break };
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
         let attrs = parse_attrs(&html[start..start + end_rel]);
         if let Some(content) = attrs.get("content")
             && let Some(k) = attrs.get("property").or_else(|| attrs.get("name"))
         {
-            metas.entry(k.to_ascii_lowercase()).or_insert_with(|| content.clone());
+            metas
+                .entry(k.to_ascii_lowercase())
+                .or_insert_with(|| content.clone());
         }
         pos = start + end_rel + 1;
     }
@@ -377,7 +425,10 @@ pub fn extract_preview(base: &Url, html: &str) -> Option<LinkPreview> {
     let site_name = metas
         .get("og:site_name")
         .and_then(|s| clean_text(s, 80))
-        .or_else(|| base.host_str().map(|h| h.strip_prefix("www.").unwrap_or(h).to_string()));
+        .or_else(|| {
+            base.host_str()
+                .map(|h| h.strip_prefix("www.").unwrap_or(h).to_string())
+        });
 
     let image = metas
         .get("og:image:secure_url")
@@ -395,22 +446,33 @@ pub fn extract_preview(base: &Url, html: &str) -> Option<LinkPreview> {
     let mut lpos = 0;
     while let Some(idx) = lower[lpos..].find("<link") {
         let start = lpos + idx + 5;
-        if !lower.as_bytes().get(start).is_some_and(|b| b.is_ascii_whitespace()) {
+        if !lower
+            .as_bytes()
+            .get(start)
+            .is_some_and(|b| b.is_ascii_whitespace())
+        {
             lpos = start;
             continue;
         }
-        let Some(end_rel) = lower[start..].find('>') else { break };
+        let Some(end_rel) = lower[start..].find('>') else {
+            break;
+        };
         let attrs = parse_attrs(&html[start..start + end_rel]);
         if let (Some(rel), Some(href)) = (attrs.get("rel"), attrs.get("href")) {
             let rel_low = rel.to_ascii_lowercase();
-            let typ_low = attrs.get("type").map(|s| s.to_ascii_lowercase()).unwrap_or_default();
+            let typ_low = attrs
+                .get("type")
+                .map(|s| s.to_ascii_lowercase())
+                .unwrap_or_default();
             let href_low = href.trim().to_ascii_lowercase();
             let is_svg = typ_low.contains("svg") || href_low.ends_with(".svg");
             let score = if is_svg {
                 0
             } else if rel_low.contains("apple-touch-icon") {
                 3
-            } else if rel_low.split_whitespace().any(|t| t == "icon") && (typ_low.contains("png") || href_low.contains(".png")) {
+            } else if rel_low.split_whitespace().any(|t| t == "icon")
+                && (typ_low.contains("png") || href_low.contains(".png"))
+            {
                 2
             } else if rel_low.split_whitespace().any(|t| t == "icon") {
                 1
@@ -434,7 +496,14 @@ pub fn extract_preview(base: &Url, html: &str) -> Option<LinkPreview> {
         return None;
     }
 
-    Some(LinkPreview { url: base.to_string(), title, description, site_name, image, icon })
+    Some(LinkPreview {
+        url: base.to_string(),
+        title,
+        description,
+        site_name,
+        image,
+        icon,
+    })
 }
 
 fn www_fallback_url(url: &Url) -> Option<Url> {
@@ -451,10 +520,16 @@ fn www_fallback_url(url: &Url) -> Option<Url> {
 }
 
 async fn fetch_html_preview(url: &str) -> Option<LinkPreview> {
-    let (final_url, ct, bytes) =
-        safe_fetch(url, MAX_HTML_BYTES, "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1").await.ok()?;
+    let (final_url, ct, bytes) = safe_fetch(
+        url,
+        MAX_HTML_BYTES,
+        "text/html,application/xhtml+xml;q=0.9,*/*;q=0.1",
+    )
+    .await
+    .ok()?;
     let ct_low = ct.to_ascii_lowercase();
-    if ct_low.contains("text/html") || ct_low.contains("application/xhtml+xml") || ct_low.is_empty() {
+    if ct_low.contains("text/html") || ct_low.contains("application/xhtml+xml") || ct_low.is_empty()
+    {
         let html = String::from_utf8_lossy(&bytes);
         extract_preview(&final_url, &html)
     } else {
@@ -495,12 +570,28 @@ pub async fn preview_image(
     AuthUser(_me): AuthUser,
     Query(q): Query<PreviewQuery>,
 ) -> ApiResult<impl IntoResponse> {
-    let (_final_url, ct, bytes) =
-        safe_fetch(q.url.trim(), MAX_IMAGE_BYTES, "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.1").await?;
-    let mime = ct.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    let (_final_url, ct, bytes) = safe_fetch(
+        q.url.trim(),
+        MAX_IMAGE_BYTES,
+        "image/avif,image/webp,image/png,image/jpeg,image/gif,*/*;q=0.1",
+    )
+    .await?;
+    let mime = ct
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
     if !matches!(
         mime.as_str(),
-        "image/png" | "image/jpeg" | "image/jpg" | "image/gif" | "image/webp" | "image/avif" | "image/x-icon" | "image/vnd.microsoft.icon"
+        "image/png"
+            | "image/jpeg"
+            | "image/jpg"
+            | "image/gif"
+            | "image/webp"
+            | "image/avif"
+            | "image/x-icon"
+            | "image/vnd.microsoft.icon"
     ) {
         return Err(ApiError::BadRequest("unsupported preview image type"));
     }
@@ -509,8 +600,14 @@ pub async fn preview_image(
         header::CONTENT_TYPE,
         HeaderValue::from_str(&mime).unwrap_or_else(|_| HeaderValue::from_static("image/png")),
     );
-    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
-    headers.insert(header::CACHE_CONTROL, HeaderValue::from_static("private, max-age=3600"));
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, max-age=3600"),
+    );
     Ok((headers, bytes))
 }
 
@@ -551,7 +648,10 @@ mod tests {
         assert_eq!(p.site_name.as_deref(), Some("Example & Co"));
         assert_eq!(p.title.as_deref(), Some("Hello \"World\""));
         assert_eq!(p.description.as_deref(), Some("A crisp & fast site."));
-        assert_eq!(p.image.as_deref(), Some("https://example.com/assets/card.png"));
+        assert_eq!(
+            p.image.as_deref(),
+            Some("https://example.com/assets/card.png")
+        );
     }
 
     #[test]
@@ -566,18 +666,26 @@ mod tests {
 
     #[test]
     fn normalizes_bare_domains_and_blocks_bad_schemes() {
-        assert_eq!(validate_url("example.ir").unwrap().as_str(), "https://example.ir/");
+        assert_eq!(
+            validate_url("example.ir").unwrap().as_str(),
+            "https://example.ir/"
+        );
         assert_eq!(
             validate_url("www.example.ir/games").unwrap().as_str(),
             "https://www.example.ir/games"
         );
-        assert_eq!(validate_url("http://example.com").unwrap().as_str(), "http://example.com/");
+        assert_eq!(
+            validate_url("http://example.com").unwrap().as_str(),
+            "http://example.com/"
+        );
         assert!(validate_url("javascript:alert(1)").is_err());
         assert!(validate_url("ftp://example.com").is_err());
         assert!(validate_url("file:///etc/passwd").is_err());
         assert!(validate_url("user:pass@example.com").is_err());
         assert_eq!(
-            www_fallback_url(&Url::parse("https://example.ir/games").unwrap()).unwrap().as_str(),
+            www_fallback_url(&Url::parse("https://example.ir/games").unwrap())
+                .unwrap()
+                .as_str(),
             "https://www.example.ir/games"
         );
         assert!(www_fallback_url(&Url::parse("https://www.example.ir/").unwrap()).is_none());
@@ -596,6 +704,9 @@ mod tests {
         "#;
         let base = Url::parse("https://www.example.ir/").unwrap();
         let p = extract_preview(&base, html).unwrap();
-        assert_eq!(p.icon.as_deref(), Some("https://www.example.ir/apple-touch-icon.png"));
+        assert_eq!(
+            p.icon.as_deref(),
+            Some("https://www.example.ir/apple-touch-icon.png")
+        );
     }
 }

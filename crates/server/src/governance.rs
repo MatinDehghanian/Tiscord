@@ -20,8 +20,8 @@ use crate::{
     error::{ApiError, ApiResult},
     now,
     roles::{
-        PERM_ADMINISTRATOR, PERM_MANAGE_MESSAGES, broadcast_guild_event, effective_permissions, has_perm,
-        log_audit,
+        PERM_ADMINISTRATOR, PERM_MANAGE_MESSAGES, broadcast_guild_event, effective_permissions,
+        has_perm, log_audit,
     },
 };
 
@@ -33,7 +33,14 @@ pub struct ActionRateLimiter {
 }
 
 impl ActionRateLimiter {
-    pub fn check(&self, scope: &str, user_id: &str, window: Duration, max_requests: u32, msg: &'static str) -> Result<(), ApiError> {
+    pub fn check(
+        &self,
+        scope: &str,
+        user_id: &str,
+        window: Duration,
+        max_requests: u32,
+        msg: &'static str,
+    ) -> Result<(), ApiError> {
         let now = Instant::now();
         let key = format!("{scope}:{user_id}");
         let mut map = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
@@ -52,15 +59,33 @@ impl ActionRateLimiter {
     }
 
     pub fn check_message(&self, user_id: &str) -> Result<(), ApiError> {
-        self.check("msg", user_id, Duration::from_secs(10), 18, "you are sending messages too fast; slow down")
+        self.check(
+            "msg",
+            user_id,
+            Duration::from_secs(10),
+            18,
+            "you are sending messages too fast; slow down",
+        )
     }
 
     pub fn check_upload(&self, user_id: &str) -> Result<(), ApiError> {
-        self.check("up", user_id, Duration::from_secs(60), 15, "too many uploads in a short time; try again soon")
+        self.check(
+            "up",
+            user_id,
+            Duration::from_secs(60),
+            15,
+            "too many uploads in a short time; try again soon",
+        )
     }
 
     pub fn check_create(&self, user_id: &str) -> Result<(), ApiError> {
-        self.check("create", user_id, Duration::from_secs(60), 25, "too many creation requests; please wait a moment")
+        self.check(
+            "create",
+            user_id,
+            Duration::from_secs(60),
+            25,
+            "too many creation requests; please wait a moment",
+        )
     }
 }
 
@@ -113,7 +138,9 @@ pub struct UserServerQuota {
 /// - `TISCORD_INSTANCE_OWNER` (username or user id)
 /// - `TISCORD_PRIMARY_GUILD` (guild id or exact guild name)
 pub async fn init_instance_settings(pool: &SqlitePool) -> Result<(), sqlx::Error> {
-    sqlx::query("INSERT OR IGNORE INTO app_settings (id) VALUES (1)").execute(pool).await?;
+    sqlx::query("INSERT OR IGNORE INTO app_settings (id) VALUES (1)")
+        .execute(pool)
+        .await?;
 
     if let Ok(owner_hint) = std::env::var("TISCORD_INSTANCE_OWNER") {
         let hint = owner_hint.trim();
@@ -162,26 +189,30 @@ pub async fn init_instance_settings(pool: &SqlitePool) -> Result<(), sqlx::Error
             .await?;
 
     if primary_gid.is_none() {
-        let first_guild: Option<(String, String)> =
-            sqlx::query_as("SELECT id, owner_id FROM guilds ORDER BY created_at ASC, rowid ASC LIMIT 1")
-                .fetch_optional(pool)
-                .await?;
+        let first_guild: Option<(String, String)> = sqlx::query_as(
+            "SELECT id, owner_id FROM guilds ORDER BY created_at ASC, rowid ASC LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
         if let Some((gid, owner_id)) = first_guild {
             let final_owner = inst_owner.clone().unwrap_or(owner_id);
-            sqlx::query("UPDATE app_settings SET primary_guild_id = ?, instance_owner_id = ? WHERE id = 1")
-                .bind(&gid)
-                .bind(&final_owner)
-                .execute(pool)
-                .await?;
+            sqlx::query(
+                "UPDATE app_settings SET primary_guild_id = ?, instance_owner_id = ? WHERE id = 1",
+            )
+            .bind(&gid)
+            .bind(&final_owner)
+            .execute(pool)
+            .await?;
             return Ok(());
         }
     }
 
     if inst_owner.is_none() {
-        let first_user: Option<(String,)> =
-            sqlx::query_as("SELECT id FROM users WHERE is_bot = 0 ORDER BY created_at ASC, rowid ASC LIMIT 1")
-                .fetch_optional(pool)
-                .await?;
+        let first_user: Option<(String,)> = sqlx::query_as(
+            "SELECT id FROM users WHERE is_bot = 0 ORDER BY created_at ASC, rowid ASC LIMIT 1",
+        )
+        .fetch_optional(pool)
+        .await?;
         if let Some((uid,)) = first_user {
             sqlx::query("UPDATE app_settings SET instance_owner_id = ? WHERE id = 1")
                 .bind(&uid)
@@ -196,7 +227,9 @@ pub async fn load_instance_settings(s: &AppState) -> ApiResult<InstanceSettings>
     read_settings(&s.db).await
 }
 
-async fn read_settings(executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>) -> ApiResult<InstanceSettings> {
+async fn read_settings(
+    executor: impl sqlx::Executor<'_, Database = sqlx::Sqlite>,
+) -> ApiResult<InstanceSettings> {
     let row: SettingsRow = sqlx::query_as(
         "SELECT a.primary_guild_id, g.name AS primary_guild_name, a.instance_owner_id,
                 a.registration_mode, a.auto_join_primary, a.max_channels_per_guild,
@@ -351,7 +384,10 @@ pub async fn require_can_create_server(s: &AppState, user_id: &str) -> ApiResult
 }
 
 /// Atomic quota re-check executed inside a `BEGIN IMMEDIATE` transaction to prevent concurrent TOCTOU races.
-pub async fn require_can_create_server_conn(conn: &mut sqlx::SqliteConnection, user_id: &str) -> ApiResult<()> {
+pub async fn require_can_create_server_conn(
+    conn: &mut sqlx::SqliteConnection,
+    user_id: &str,
+) -> ApiResult<()> {
     let cfg = read_settings(&mut *conn).await?;
     if cfg.instance_owner_id.as_deref() == Some(user_id) {
         return Ok(());
@@ -454,7 +490,9 @@ pub async fn on_user_registered(s: &AppState, user_id: &str, username: &str) {
         }
     }
 
-    let Ok(cfg) = load_instance_settings(s).await else { return };
+    let Ok(cfg) = load_instance_settings(s).await else {
+        return;
+    };
     if cfg.auto_join_primary
         && let Some(pgid) = cfg.primary_guild_id
     {
@@ -479,24 +517,31 @@ pub async fn on_user_registered(s: &AppState, user_id: &str, username: &str) {
 }
 
 /// Enforces per-server anti-raid verification level before chatting (moderators bypass).
-pub async fn check_verification_level(s: &AppState, guild_id: &str, user_id: &str, perms: i64) -> ApiResult<()> {
+pub async fn check_verification_level(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    perms: i64,
+) -> ApiResult<()> {
     if has_perm(perms, PERM_MANAGE_MESSAGES) {
         return Ok(());
     }
-    let level: i64 = sqlx::query_scalar::<_, i64>("SELECT verification_level FROM guilds WHERE id = ?")
-        .bind(guild_id)
-        .fetch_optional(&s.db)
-        .await?
-        .unwrap_or(0);
+    let level: i64 =
+        sqlx::query_scalar::<_, i64>("SELECT verification_level FROM guilds WHERE id = ?")
+            .bind(guild_id)
+            .fetch_optional(&s.db)
+            .await?
+            .unwrap_or(0);
     if level <= 0 {
         return Ok(());
     }
     let now_ts = now();
     if level >= 1 {
-        let created_at: i64 = sqlx::query_scalar::<_, i64>("SELECT created_at FROM users WHERE id = ?")
-            .bind(user_id)
-            .fetch_one(&s.db)
-            .await?;
+        let created_at: i64 =
+            sqlx::query_scalar::<_, i64>("SELECT created_at FROM users WHERE id = ?")
+                .bind(user_id)
+                .fetch_one(&s.db)
+                .await?;
         if now_ts - created_at < 300 {
             return Err(ApiError::Forbidden(
                 "this server requires accounts to be at least 5 minutes old before chatting",
@@ -562,26 +607,40 @@ pub async fn update_instance_policy(
     let existing = read_settings(&mut *tx).await?;
 
     if b.primary_guild_id.is_some() && crate::admin::hub_locked() {
-        return Err(ApiError::Conflict("primary hub is managed by TISCORD_PRIMARY_GUILD"));
+        return Err(ApiError::Conflict(
+            "primary hub is managed by TISCORD_PRIMARY_GUILD",
+        ));
     }
     if b.primary_guild_id.is_some()
         && b.primary_guild_id != existing.primary_guild_id
         && actor.role != crate::admin::Role::Owner
     {
-        return Err(ApiError::Forbidden("installation owner role required to change primary hub"));
+        return Err(ApiError::Forbidden(
+            "installation owner role required to change primary hub",
+        ));
     }
-    let primary_guild_id = b.primary_guild_id.or_else(|| existing.primary_guild_id.clone());
+    let primary_guild_id = b
+        .primary_guild_id
+        .or_else(|| existing.primary_guild_id.clone());
     if let Some(id) = &primary_guild_id
-        && sqlx::query("SELECT id FROM guilds WHERE id=?").bind(id).fetch_optional(&mut *tx).await?.is_none()
+        && sqlx::query("SELECT id FROM guilds WHERE id=?")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .is_none()
     {
-        return Err(ApiError::BadRequest("selected primary server does not exist"));
+        return Err(ApiError::BadRequest(
+            "selected primary server does not exist",
+        ));
     }
 
     let registration_mode = match b.registration_mode {
         Some(ref mode) => {
             let m = mode.trim().to_ascii_lowercase();
             if !matches!(m.as_str(), "open" | "closed") {
-                return Err(ApiError::BadRequest("registration_mode must be 'open' or 'closed'"));
+                return Err(ApiError::BadRequest(
+                    "registration_mode must be 'open' or 'closed'",
+                ));
             }
             m
         }
@@ -589,13 +648,23 @@ pub async fn update_instance_policy(
     };
 
     let auto_join_primary = b.auto_join_primary.unwrap_or(existing.auto_join_primary);
-    let max_channels = b.max_channels_per_guild.unwrap_or(existing.max_channels_per_guild);
-    let max_categories = b.max_categories_per_guild.unwrap_or(existing.max_categories_per_guild);
-    let max_roles = b.max_roles_per_guild.unwrap_or(existing.max_roles_per_guild);
-    let max_members = b.max_members_per_guild.unwrap_or(existing.max_members_per_guild);
+    let max_channels = b
+        .max_channels_per_guild
+        .unwrap_or(existing.max_channels_per_guild);
+    let max_categories = b
+        .max_categories_per_guild
+        .unwrap_or(existing.max_categories_per_guild);
+    let max_roles = b
+        .max_roles_per_guild
+        .unwrap_or(existing.max_roles_per_guild);
+    let max_members = b
+        .max_members_per_guild
+        .unwrap_or(existing.max_members_per_guild);
     let max_upload_mb = b.max_upload_mb.unwrap_or(existing.max_upload_mb);
-    if !(5..=200).contains(&max_channels) || !(2..=50).contains(&max_categories)
-        || !(5..=100).contains(&max_roles) || !(10..=10_000).contains(&max_members)
+    if !(5..=200).contains(&max_channels)
+        || !(2..=50).contains(&max_categories)
+        || !(5..=100).contains(&max_roles)
+        || !(10..=10_000).contains(&max_members)
         || !(1..=50).contains(&max_upload_mb)
     {
         return Err(ApiError::BadRequest("policy limit out of range"));
@@ -619,20 +688,30 @@ pub async fn update_instance_policy(
     .bind(now())
     .execute(&mut *tx)
     .await?;
-    crate::admin::record(&mut tx, &actor, "instance.policy", "instance", json!({
-        "before": existing,
-        "after": {"primary_guild_id":primary_guild_id,"registration_mode":registration_mode,
-            "auto_join_primary":auto_join_primary,"max_channels_per_guild":max_channels,
-            "max_categories_per_guild":max_categories,"max_roles_per_guild":max_roles,
-            "max_members_per_guild":max_members,"max_upload_mb":max_upload_mb}
-    })).await?;
+    crate::admin::record(
+        &mut tx,
+        &actor,
+        "instance.policy",
+        "instance",
+        json!({
+            "before": existing,
+            "after": {"primary_guild_id":primary_guild_id,"registration_mode":registration_mode,
+                "auto_join_primary":auto_join_primary,"max_channels_per_guild":max_channels,
+                "max_categories_per_guild":max_categories,"max_roles_per_guild":max_roles,
+                "max_members_per_guild":max_members,"max_upload_mb":max_upload_mb}
+        }),
+    )
+    .await?;
     tx.commit().await?;
     if existing.primary_guild_id != primary_guild_id {
-        for id in [existing.primary_guild_id,primary_guild_id].into_iter().flatten() {
-            if let Ok(g) = crate::api::fetch_guild(&s,&id).await {
+        for id in [existing.primary_guild_id, primary_guild_id]
+            .into_iter()
+            .flatten()
+        {
+            if let Ok(g) = crate::api::fetch_guild(&s, &id).await {
                 let mut public = g.for_chat();
                 public.invite_code.clear();
-                broadcast_guild_event(&s,&id,"guild.updated",&public).await;
+                broadcast_guild_event(&s, &id, "guild.updated", &public).await;
             }
         }
     }
@@ -661,7 +740,9 @@ pub async fn transfer_ownership(
         .await?;
     let (owner_id,) = owner.ok_or(ApiError::NotFound)?;
     if owner_id != me {
-        return Err(ApiError::Forbidden("only the server owner can transfer ownership"));
+        return Err(ApiError::Forbidden(
+            "only the server owner can transfer ownership",
+        ));
     }
 
     let operator = if let Some(actor) = delegation {
@@ -670,7 +751,9 @@ pub async fn transfer_ownership(
     } else {
         s.auth_limiter.check(&format!("transfer:{me}"))?;
         let hash = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ?")
-            .bind(&me).fetch_one(&s.db).await?;
+            .bind(&me)
+            .fetch_one(&s.db)
+            .await?;
         if b.password.len() > 128 || !verify_password(b.password, hash).await {
             return Err(ApiError::Forbidden("incorrect password"));
         }
@@ -679,12 +762,15 @@ pub async fn transfer_ownership(
 
     // A guild transfer never grants an installation or panel credential.
     let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
-    let current_owner: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM guilds WHERE id = ?")
-        .bind(&guild_id)
-        .fetch_optional(&mut *tx)
-        .await?;
+    let current_owner: Option<(String,)> =
+        sqlx::query_as("SELECT owner_id FROM guilds WHERE id = ?")
+            .bind(&guild_id)
+            .fetch_optional(&mut *tx)
+            .await?;
     if current_owner.as_ref().map(|(o,)| o.as_str()) != Some(me.as_str()) {
-        return Err(ApiError::Forbidden("only the server owner can transfer ownership"));
+        return Err(ApiError::Forbidden(
+            "only the server owner can transfer ownership",
+        ));
     }
     let target_mem: Option<(i64,)> =
         sqlx::query_as("SELECT 1 FROM guild_members JOIN users ON users.id=user_id WHERE guild_id = ? AND user_id = ? AND is_bot=0")
@@ -693,7 +779,9 @@ pub async fn transfer_ownership(
             .fetch_optional(&mut *tx)
             .await?;
     if target_mem.is_none() {
-        return Err(ApiError::BadRequest("new owner must be a member of this server"));
+        return Err(ApiError::BadRequest(
+            "new owner must be a member of this server",
+        ));
     }
     sqlx::query("UPDATE guilds SET owner_id = ? WHERE id = ?")
         .bind(&b.target_user_id)
@@ -705,19 +793,36 @@ pub async fn transfer_ownership(
         .bind(&me)
         .execute(&mut *tx)
         .await?;
-    let updated = sqlx::query("UPDATE guild_members SET role = 'owner' WHERE guild_id = ? AND user_id = ?")
-        .bind(&guild_id)
-        .bind(&b.target_user_id)
-        .execute(&mut *tx)
-        .await?;
+    let updated =
+        sqlx::query("UPDATE guild_members SET role = 'owner' WHERE guild_id = ? AND user_id = ?")
+            .bind(&guild_id)
+            .bind(&b.target_user_id)
+            .execute(&mut *tx)
+            .await?;
     if updated.rows_affected() != 1 {
-        return Err(ApiError::BadRequest("new owner must be a member of this server"));
+        return Err(ApiError::BadRequest(
+            "new owner must be a member of this server",
+        ));
     }
     tx.commit().await?;
 
     let g = crate::api::fetch_guild(&s, &guild_id).await?;
-    log_audit(&s, &guild_id, &operator, "guild.ownership_transferred", Some(&b.target_user_id), &g.name).await;
+    log_audit(
+        &s,
+        &guild_id,
+        &operator,
+        "guild.ownership_transferred",
+        Some(&b.target_user_id),
+        &g.name,
+    )
+    .await;
     broadcast_guild_event(&s, &guild_id, "guild.updated", &g.clone().for_broadcast()).await;
-    broadcast_guild_event(&s, &guild_id, "guild.roles_updated", &json!({ "guild_id": guild_id })).await;
+    broadcast_guild_event(
+        &s,
+        &guild_id,
+        "guild.roles_updated",
+        &json!({ "guild_id": guild_id }),
+    )
+    .await;
     Ok(Json(g))
 }

@@ -211,6 +211,21 @@ export function notifyDesktop(title: string, body: string, onClick?: () => void,
   }
   if (dndActive || !s.desktopNotifications || (!document.hidden && document.hasFocus())) return;
   void showNotification(title, body, onClick).catch(() => {});
+  const bridge = tauri();
+  if (bridge) {
+    void bridge.core.invoke("window_request_attention", { critical: kind === "call" || kind === "mention" }).catch(() => {});
+  }
+}
+
+export function syncUnreadTitleAndBadge(totalUnread: number) {
+  const count = Math.max(0, Math.floor(totalUnread));
+  if (typeof document !== "undefined") {
+    document.title = count > 0 ? `(${count}) Tiscord` : "Tiscord";
+  }
+  const bridge = tauri();
+  if (bridge) {
+    void bridge.core.invoke("window_set_badge_count", { count }).catch(() => {});
+  }
 }
 
 export async function showNotification(title: string, body: string, onClick?: () => void) {

@@ -12,6 +12,29 @@ export function KeybindSettings({ pttOnly = false }: { pttOnly?: boolean }) {
   const s = useSettings();
   const [target, setTarget] = useState<Target | null>(null);
   const [error, setError] = useState("");
+  const [capNote, setCapNote] = useState<string | null>(null);
+
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    void bridge.core
+      .invoke<{ note?: string | null }>("hotkey_capabilities")
+      .then((cap) => setCapNote(cap?.note ?? null))
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const bridge = tauri();
+    if (!bridge) return;
+    void bridge.core
+      .invoke<string[]>("global_hotkeys_sync", { bindings: s.hotkeys })
+      .then((failed) => {
+        if (failed && failed.length > 0) {
+          setError(`Could not register global shortcut(s): ${failed.join(", ")}`);
+        }
+      })
+      .catch(() => {});
+  }, [s.hotkeys]);
 
   useEffect(() => {
     if (!target) return;
@@ -111,6 +134,7 @@ export function KeybindSettings({ pttOnly = false }: { pttOnly?: boolean }) {
       <div className="set-hint">Available during calls and voice sessions when Tiscord has focus.</div>
       <div className="keybind-list">{actionIds.map(row)}</div>
     </div>}
+    {capNote && <div role="status" className="info-banner">{capNote}</div>}
     {target && <div role="status" className="set-hint">Release to save. Press Escape to cancel.</div>}
     {error && <div role="alert" className="err-msg">{error}</div>}
     <div><Button size="sm" variant="ghost" icon={<RotateCcw size={14}/>} disabled={!!target} onClick={() => {

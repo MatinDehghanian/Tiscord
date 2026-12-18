@@ -26,8 +26,7 @@ pub fn acquire(database: &Path, admin: bool) -> io::Result<Lease> {
             }
         }
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            if std::env::var("TISCORD_ROLE")
-                .is_ok_and(|v| v.trim().eq_ignore_ascii_case("replica"))
+            if std::env::var("TISCORD_ROLE").is_ok_and(|v| v.trim().eq_ignore_ascii_case("replica"))
             {
                 return Err(io::Error::other("missing replica state"));
             }

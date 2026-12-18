@@ -20,7 +20,9 @@ import { chord, matchesPtt, mouseCode } from "./keybinds";
 import { getSettings, subscribeSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { screenTicket } from "./rustdesk";
-import { Streams, type StreamShareOptions } from "./streams";
+import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
+import { cameraConfigFromSettings, classifyCameraError, disableCallCamera, enableCallCamera, type ActiveCallCamera } from "./camera";
+import { streamWatch } from "./streamWatch";
 export type { StreamShareOptions } from "./streams";
 import { tauri, wsUrl } from "./session";
 import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
@@ -139,12 +141,14 @@ class VoiceEngine {
   private listeners = new Set<() => void>();
   private room: Room | null = null;
   private streams?: Streams;
+  private activeCamera: ActiveCallCamera | null = null;
   private selfMuted = false;
   private testRestoreDeafen: boolean | undefined;
   private micQueue = Promise.resolve();
   private speaking = new SpeakingMonitor(() => this.refresh());
   getRoom = () => this.room;
   watch(identity: string | null, joining = false) {
+    if (!identity) void streamWatch.closeAll();
     const watching = this.streams?.watch(identity, joining);
     if (identity && !watching) this.set({ notice: "This stream has ended" });
   }
@@ -557,6 +561,10 @@ class VoiceEngine {
   }
 
   private async disconnect() {
+    this.activeCamera?.detachEnded?.();
+    this.activeCamera?.pipeline?.stop();
+    this.activeCamera = null;
+    void streamWatch.closeAll();
     this.streams?.dispose();
     window.clearInterval(this.keyCheck);
     await this.stopReceivingWhisper();
@@ -1038,19 +1046,40 @@ class VoiceEngine {
     try {
       await streams.toggleShare(opts, report);
     } catch (e) {
-      report(e instanceof Error ? e.message : "Screen share failed");
+      const info = classifyScreenShareError(e);
+      if (!info.cancelled) report(info.message);
     }
     this.refresh();
   }
 
   async toggleCamera() {
     if (this.snap.audioOnly) return;
-    const lp = this.room?.localParticipant;
-    if (!lp) return;
+    const room = this.room;
+    const lp = room?.localParticipant;
+    if (!room || !lp) return;
     try {
-      await lp.setCameraEnabled(!lp.isCameraEnabled);
+      if (lp.isCameraEnabled || this.activeCamera) {
+        const cur = this.activeCamera;
+        this.activeCamera = null;
+        await disableCallCamera(lp, cur);
+      } else {
+        const cfg = cameraConfigFromSettings(getSettings());
+        const cam = await enableCallCamera(lp, cfg, (info) => {
+          if (this.activeCamera === cam) this.activeCamera = null;
+          if (this.room === room) {
+            this.set({ error: info.message });
+            this.refresh();
+          }
+        });
+        if (this.room !== room) {
+          await disableCallCamera(lp, cam).catch(() => {});
+          return;
+        }
+        this.activeCamera = cam;
+      }
     } catch (e) {
-      this.set({ error: e instanceof Error ? e.message : "Camera failed" });
+      this.activeCamera = null;
+      if (this.room === room) this.set({ error: classifyCameraError(e).message });
     }
     this.refresh();
   }
