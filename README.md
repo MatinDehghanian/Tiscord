@@ -14,8 +14,9 @@
     <a href="https://nowpayments.io/donation/MattDev"><img src="https://img.shields.io/badge/Donate-NOWPayments-ff6b81?style=flat-square&logo=heart" alt="Donate via NOWPayments" /></a>
   </p>
   <p>
+    <a href="#download-desktop-app">Download</a> &bull;
     <a href="#screenshots">Screenshots</a> &bull;
-    <a href="#install-the-stable-release">Install</a> &bull;
+    <a href="#install-the-stable-release">Install Server</a> &bull;
     <a href="#superadmin-panel-admin">Superadmin Panel</a> &bull;
     <a href="#key-features">Key Features</a> &bull;
     <a href="#updates">Updates</a> &bull;
@@ -33,6 +34,75 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 > [!TIP]
 > Enjoying Tiscord? Giving the repo a **[star on GitHub](https://github.com/MatinDehghanian/Tiscord)** or **[donating via NOWPayments](https://nowpayments.io/donation/MattDev)** helps more self-hosters discover private voice & chat and directly supports ongoing development.
+
+---
+
+## Download Desktop App
+
+<div align="center">
+  <p>
+    <a href="https://github.com/MatinDehghanian/Tiscord/releases/latest">
+      <img src="https://img.shields.io/github/v/release/MatinDehghanian/Tiscord?style=flat-square&logo=github&label=Latest%20Release&color=5865F2" alt="Latest Release" />
+    </a>
+    <a href="https://github.com/MatinDehghanian/Tiscord/releases">
+      <img src="https://img.shields.io/github/downloads/MatinDehghanian/Tiscord/total?style=flat-square&logo=github&label=Total%20Downloads&color=23a55a" alt="Total Downloads" />
+    </a>
+  </p>
+
+  <table>
+    <tr>
+      <th width="33%" align="center">macOS</th>
+      <th width="33%" align="center">Windows</th>
+      <th width="34%" align="center">Linux</th>
+    </tr>
+    <tr>
+      <td align="center" valign="top">
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_aarch64.dmg">
+          <img src="https://img.shields.io/badge/Apple%20Silicon-M1%20%C2%B7%20M2%20%C2%B7%20M3%20%C2%B7%20M4-111111?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS Apple Silicon (M1–M4)" />
+        </a>
+        <br />
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64.dmg">
+          <img src="https://img.shields.io/badge/Intel%20Mac-x64%20.dmg-4b5563?style=for-the-badge&logo=apple&logoColor=white" alt="Download for macOS Intel (x64)" />
+        </a>
+        <br />
+        <sub>macOS 12.3+ · Native ScreenCaptureKit &amp; system audio</sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64-setup.exe">
+          <img src="https://img.shields.io/badge/Windows-Installer%20.exe-0078D4?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDUgOS44IDIuMXY5LjQ1SDB6bTEwLjktMS41TDI0IDB2MTEuNTVIMTAuOXpNMCAxMi42aDkuOHY5LjQ1TDAgMjAuN3ptMTAuOSAwSDI0VjI0bC0xMy4xLTEuOTV6Ii8+PC9zdmc+" alt="Download Windows Installer (.exe)" />
+        </a>
+        <br />
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_x64_en-US.msi">
+          <img src="https://img.shields.io/badge/Windows-MSI%20Package-3b82f6?style=for-the-badge&logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAyNCAyNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDMuNDUgOS44IDIuMXY5LjQ1SDB6bTEwLjktMS41TDI0IDB2MTEuNTVIMTAuOXpNMCAxMi42aDkuOHY5LjQ1TDAgMjAuN3ptMTAuOSAwSDI0VjI0bC0xMy4xLTEuOTV6Ii8+PC9zdmc+" alt="Download Windows MSI Package (.msi)" />
+        </a>
+        <br />
+        <sub>Windows 10/11 (64-bit) · Signed auto-updater</sub>
+      </td>
+      <td align="center" valign="top">
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_amd64.AppImage">
+          <img src="https://img.shields.io/badge/Linux-AppImage-E95420?style=for-the-badge&logo=linux&logoColor=white" alt="Download Linux AppImage" />
+        </a>
+        <br />
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord_0.4.0_amd64.deb">
+          <img src="https://img.shields.io/badge/Debian%20%2F%20Ubuntu-.deb-A81D33?style=for-the-badge&logo=debian&logoColor=white" alt="Download Debian/Ubuntu .deb" />
+        </a>
+        <br />
+        <a href="https://github.com/MatinDehghanian/Tiscord/releases/download/client-v0.4.0/Tiscord-0.4.0-1.x86_64.rpm">
+          <img src="https://img.shields.io/badge/Fedora%20%2F%20RHEL-.rpm-294172?style=for-the-badge&logo=fedora&logoColor=white" alt="Download Fedora/RHEL .rpm" />
+        </a>
+        <br />
+        <sub>x86_64 · Web, Android &amp; iOS PWA also supported</sub>
+      </td>
+    </tr>
+  </table>
+
+  <p>
+    <sub>
+      Built-in signed auto-updates via <strong>Settings &rarr; Updates</strong> &bull;
+      Need pre-releases, signatures (<code>.sig</code>), or older versions? Browse <a href="https://github.com/MatinDehghanian/Tiscord/releases"><strong>All GitHub Releases</strong></a>.
+    </sub>
+  </p>
+</div>
 
 ---
 
@@ -105,7 +175,7 @@ Built for **private self-hosted communities** on **Web**, **Windows**, **macOS**
 
 3. **Choose role & domain.** Press Enter for **Standalone Server**, then Enter for free automatic HTTPS via `sslip.io`. For your own domain, point two DNS `A` records (`chat.example.com` and `lk.chat.example.com`) to your server's IPv4 address first, then select option 2.
 4. **Create the owner account.** Enter a username and password (or leave the password blank to auto-generate a strong one). Configuration is saved to `/opt/tiscord/deploy/.env`.
-5. **Sign in.** Open your HTTPS URL in a browser or connect from the [desktop client](https://github.com/MatinDehghanian/Tiscord/releases/latest). Use `sudo tiscord status` or `sudo tiscord logs tiscord` to inspect services.
+5. **Sign in.** Open your HTTPS URL in a browser or connect from the [desktop app](#download-desktop-app). Use `sudo tiscord status` or `sudo tiscord logs tiscord` to inspect services.
 
 > [!TIP]
 > - Using **Cloudflare**? Set both DNS records to **DNS only** (grey cloud) so Caddy can issue certificates and WebRTC traffic is not proxied.
