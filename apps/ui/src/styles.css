@@ -429,6 +429,7 @@ a { color: var(--acc); }
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex: none;
   padding: 15px 18px;
   border-bottom: 1px solid var(--border);
 }
@@ -448,7 +449,8 @@ a { color: var(--acc); }
   cursor: pointer;
 }
 .ui-close:hover { background: var(--bg-hover); color: var(--txt); }
-.ui-modal-body { padding: 18px; overflow-y: auto; }
+.ui-modal-body { padding: 18px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
+.ui-modal-body:has(> .set-layout) { display: flex; flex-direction: column; overflow: hidden; }
 .ui-dialog-desc { color: var(--txt-2); font-size: 14px; line-height: 1.5; margin-bottom: 18px; }
 .ui-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .modal-stack { display: flex; flex-direction: column; gap: 14px; }
@@ -1988,10 +1990,11 @@ button.md-mention:hover, button.md-mention:focus-visible {
 /* ---------- Settings 2-column ---------- */
 .profile-layout .set-section + .set-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
 .profile-layout .status-form { flex-wrap: wrap; }
-.set-layout { display: grid; grid-template-columns: 185px minmax(0, 1fr); gap: 20px; min-height: 380px; }
-.set-nav { display: flex; flex-direction: column; gap: 3px; border-right: 1px solid var(--border); padding-right: 14px; }
+.set-layout { display: grid; grid-template-columns: 185px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 20px; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.set-nav { display: flex; flex-direction: column; gap: 3px; border-right: 1px solid var(--border); padding-right: 14px; min-height: 0; overflow-y: auto; overscroll-behavior: contain; }
 .set-nav-item {
   width: 100%;
+  flex: none;
   display: flex;
   align-items: center;
   gap: 9px;
@@ -2010,7 +2013,7 @@ button.md-mention:hover, button.md-mention:focus-visible {
 .set-nav-item.active { background: var(--bg-active); color: var(--txt); }
 .set-nav-item.danger { color: var(--bad); }
 .set-nav-item.danger:hover { background: var(--bad-soft); }
-.set-nav-sep { height: 1px; background: var(--border); margin: 8px 4px; }
+.set-nav-sep { height: 1px; flex: none; background: var(--border); margin: 8px 4px; }
 
 .alert-previews { display: flex; flex-wrap: wrap; gap: 8px; }
 .alert-list { border: 1px solid var(--border); border-radius: 12px; }
@@ -2027,7 +2030,7 @@ button.md-mention:hover, button.md-mention:focus-visible {
 .alert-row > :first-child { justify-self: start; overflow-wrap: anywhere; }
 .alert-header { font-weight: 600; font-size: 12px; color: var(--txt-2); background: var(--bg-input); border-radius: 12px 12px 0 0; }
 .alert-row .ui-switch:disabled { opacity: .4; cursor: not-allowed; }
-.set-pane { min-width: 0; }
+.set-pane { min-width: 0; min-height: 0; overflow-y: auto; overscroll-behavior: contain; padding-right: 4px; }
 .set-section { display: flex; flex-direction: column; gap: 18px; }
 .set-grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
 .set-grid-2 > * { min-width: 0; overflow-wrap: anywhere; }
@@ -2893,8 +2896,8 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
 .tri-btn.allow.active { background: var(--ok); color: #fff; }
 
 /* ---------- Server Settings Hub ---------- */
-.srv-set-layout { min-height: 450px; max-height: 70vh; }
-.srv-set-pane { overflow-y: auto; max-height: 68vh; padding-right: 4px; }
+.srv-set-layout { min-height: 0; }
+.srv-set-pane { overflow-y: auto; min-height: 0; padding-right: 4px; }
 .roles-embedded { min-height: 390px; max-height: 62vh; }
 .srv-table { display: flex; flex-direction: column; gap: 6px; }
 .srv-list-row {
@@ -3698,8 +3701,8 @@ button.profile-status:hover { border-color: var(--acc); color: var(--txt); }
   .friends-body { padding: 12px; }
   .ui-backdrop { padding: max(8px, env(safe-area-inset-top)) max(8px, env(safe-area-inset-right)) max(8px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left)); }
   .ui-modal { max-height: calc(var(--app-viewport-height, 100dvh) - max(16px, env(safe-area-inset-top) + env(safe-area-inset-bottom))); }
-  .set-layout { grid-template-columns: minmax(0, 1fr); }
-  .set-nav { flex-direction: row; overflow-x: auto; border-right: 0; border-bottom: 1px solid var(--border); padding: 0 0 10px; }
+  .set-layout { grid-template-columns: minmax(0, 1fr); grid-template-rows: auto minmax(0, 1fr); gap: 12px; }
+  .set-nav { flex-direction: row; overflow-x: auto; overflow-y: hidden; border-right: 0; border-bottom: 1px solid var(--border); padding: 0 0 10px; }
   .set-nav-item { width: auto; flex: none; white-space: nowrap; }
   .set-nav-sep { display: none; }
   .set-grid-2 { grid-template-columns: minmax(0, 1fr); }
