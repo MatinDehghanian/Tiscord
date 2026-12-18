@@ -19,8 +19,10 @@ mod hybrid;
 mod key_auth;
 mod livekit;
 mod media;
+mod media_resolver;
 #[cfg(test)]
 mod media_tests;
+mod music;
 mod node_info;
 mod notifications;
 mod observability;
@@ -87,6 +89,7 @@ pub struct AppState {
     pub obs: observability::Observability,
     pub passkey_challenges: passkey::PasskeyChallengeStore,
     pub oidc_states: oidc::OidcStateStore,
+    pub music: music::MusicEngine,
     pub shutting_down: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
@@ -432,6 +435,41 @@ pub fn router(state: AppState) -> Router {
             post(bots::regenerate_bot_token),
         )
         .route("/bots/{id}/invite", post(bots::invite_bot_to_guild))
+        .route("/guilds/{id}/apps", get(music::list_guild_apps))
+        .route("/guilds/{id}/music/state", get(music::get_music_state))
+        .route("/guilds/{id}/music/search", get(music::search_music))
+        .route("/guilds/{id}/music/artists", get(music::search_artists))
+        .route(
+            "/guilds/{id}/music/artist-radio",
+            post(music::start_artist_radio),
+        )
+        .route(
+            "/guilds/{id}/music/queue",
+            post(music::enqueue_music).delete(music::clear_queue),
+        )
+        .route(
+            "/guilds/{id}/music/queue/{tid}",
+            delete(music::remove_queue_track),
+        )
+        .route(
+            "/guilds/{id}/music/queue/{tid}/move",
+            post(music::move_queue_track),
+        )
+        .route("/guilds/{id}/music/control", post(music::control_music))
+        .route(
+            "/guilds/{id}/music/settings",
+            patch(music::update_music_settings),
+        )
+        .route("/guilds/{id}/music/stream/{tid}", get(music::stream_track))
+        .route("/guilds/{id}/music/playlists", post(music::create_playlist))
+        .route(
+            "/guilds/{id}/music/playlists/{pid}",
+            delete(music::delete_playlist),
+        )
+        .route(
+            "/guilds/{id}/music/playlists/{pid}/queue",
+            post(music::queue_playlist),
+        )
         .route(
             "/threads/{tid}/messages",
             get(community::list_thread_messages).post(community::post_thread_message),
@@ -618,6 +656,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     };
     let listener = tokio::net::TcpListener::bind(&config.bind).await?;
     tracing::info!("tiscord listening on {}", config.bind);
+    let music = music::MusicEngine::from_env(&config.upload_dir);
     let mut state = AppState {
         db,
         authority,
@@ -635,6 +674,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         obs: observability::Observability::default(),
         passkey_challenges: passkey::PasskeyChallengeStore::default(),
         oidc_states: oidc::OidcStateStore::default(),
+        music,
         shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     notifications::Push::initialize(&mut state).await?;
@@ -793,6 +833,7 @@ mod tests {
         config.seed_default_guild = false;
         let db = connect(&config.database_url).await.unwrap();
         node_info::init_node_info(&db, &config).await.unwrap();
+        let music = music::MusicEngine::from_env(&config.upload_dir);
         AppState {
             db,
             authority: None,
@@ -810,6 +851,7 @@ mod tests {
             obs: observability::Observability::default(),
             passkey_challenges: passkey::PasskeyChallengeStore::default(),
             oidc_states: oidc::OidcStateStore::default(),
+            music,
             shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
         }
     }
@@ -10952,5 +10994,247 @@ mod tests {
         state.hub.voice_leave(&owner_id, Some(42)).await;
         let after_leave = state.hub.get_voice_channel_status(&voice_cid).await;
         assert!(after_leave.thumbnails.is_empty());
+    }
+
+    #[tokio::test]
+    async fn music_bot_dj_roles_fair_queue_vote_skip_and_playlists() {
+        let state = test_state().await;
+        let app = router(state.clone());
+
+        let (t_owner, _owner_id) = register(&app, "music_owner").await;
+        reserve_primary(&state).await;
+        let (t_dj, dj_id) = register(&app, "music_dj").await;
+        let (t_user, _user_id) = register(&app, "music_listener").await;
+
+        let (st_g, g) = call(
+            &app,
+            "POST",
+            "/api/guilds",
+            Some(&t_owner),
+            json!({"name": "Music Studio"}),
+        )
+        .await;
+        assert_eq!(st_g, StatusCode::OK);
+        let gid = g["id"].as_str().unwrap().to_string();
+        let code = g["invite_code"].as_str().unwrap().to_string();
+
+        for tok in [&t_dj, &t_user] {
+            let (st, _) = call(
+                &app,
+                "POST",
+                "/api/guilds/join",
+                Some(tok),
+                json!({"code": code}),
+            )
+            .await;
+            assert_eq!(st, StatusCode::OK);
+        }
+
+        // Create a dedicated DJ role (without PERM_MANAGE_MUSIC bit) and assign it to dj_id.
+        let (st_r, role) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&t_owner),
+            json!({"name": "Head DJ", "color": "#1abc9c", "permissions": 0}),
+        )
+        .await;
+        assert_eq!(st_r, StatusCode::OK);
+        let dj_role_id = role["id"].as_str().unwrap().to_string();
+        let (st_assign, _) = call(
+            &app,
+            "PUT",
+            &format!("/api/guilds/{gid}/members/{dj_id}/roles"),
+            Some(&t_owner),
+            json!({"role_ids": [dj_role_id]}),
+        )
+        .await;
+        assert_eq!(st_assign, StatusCode::OK);
+
+        // Configure guild DJ role + FairQueue + 50% vote skip.
+        let (st_cfg, cfg_body) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}/music/settings"),
+            Some(&t_owner),
+            json!({"dj_role_id": dj_role_id, "queue_mode": "fair", "vote_skip_ratio": 50}),
+        )
+        .await;
+        assert_eq!(st_cfg, StatusCode::OK);
+        assert_eq!(cfg_body["settings"]["dj_role_id"], dj_role_id);
+
+        // Verify GET /apps exposes built-in interactive Music Player UI.
+        let (st_apps, apps) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/apps"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_apps, StatusCode::OK);
+        assert_eq!(apps["built_in_apps"][0]["id"], "music-player");
+
+        // Regular listener gets my_role == "member", DJ gets "dj".
+        let (_, st_member) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/music/state"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_member["my_role"], "member");
+        let (_, st_dj) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/music/state"),
+            Some(&t_dj),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_dj["my_role"], "dj");
+
+        // Enqueue tracks: listener adds 2, DJ adds 1 — FairQueue should interleave upcoming tracks.
+        let mk_track = |title: &str, url: &str| {
+            json!({
+                "track": {
+                    "title": title,
+                    "artist": "Test Artist",
+                    "duration_ms": 180000,
+                    "source": "youtube",
+                    "source_url": url,
+                    "resolved_query": url,
+                    "thumbnail_url": null
+                }
+            })
+        };
+        let (s1, q1) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_user),
+            mk_track("U1", "https://youtu.be/u1"),
+        )
+        .await;
+        assert_eq!(s1, StatusCode::OK);
+        let u1_id = q1["state"]["queue"][0]["id"].as_str().unwrap().to_string();
+
+        let (s2, q2) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_user),
+            mk_track("U2", "https://youtu.be/u2"),
+        )
+        .await;
+        assert_eq!(s2, StatusCode::OK);
+        let u2_id = q2["state"]["queue"][1]["id"].as_str().unwrap().to_string();
+
+        let (s3, q3) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_dj),
+            mk_track("D1", "https://youtu.be/d1"),
+        )
+        .await;
+        assert_eq!(s3, StatusCode::OK);
+        // Upcoming order after currently playing U1 must put D1 ahead of U2!
+        assert_eq!(q3["state"]["queue"][0]["title"], "U1");
+        assert_eq!(q3["state"]["queue"][1]["title"], "D1");
+        assert_eq!(q3["state"]["queue"][2]["title"], "U2");
+
+        // Listener cannot force-skip, clear, or remove DJ's track.
+        let (st_fskip, _) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/control"),
+            Some(&t_user),
+            json!({"action": "skip"}),
+        )
+        .await;
+        assert_eq!(st_fskip, StatusCode::FORBIDDEN);
+        let (st_clear, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid}/music/queue"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_clear, StatusCode::FORBIDDEN);
+        let d1_id = q3["state"]["queue"][1]["id"].as_str().unwrap().to_string();
+        let (st_rm_other, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid}/music/queue/{d1_id}"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_rm_other, StatusCode::FORBIDDEN);
+
+        // Listener CAN remove their own track (U2).
+        let (st_rm_own, _) = call(
+            &app,
+            "DELETE",
+            &format!("/api/guilds/{gid}/music/queue/{u2_id}"),
+            Some(&t_user),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st_rm_own, StatusCode::OK);
+
+        // Listener CAN vote-skip; with 1 listener it removes U1 from queue and advances to D1.
+        let (st_vs, vs_body) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/control"),
+            Some(&t_user),
+            json!({"action": "vote_skip"}),
+        )
+        .await;
+        assert_eq!(st_vs, StatusCode::OK);
+        assert_eq!(vs_body["playback"]["current_track_id"], d1_id);
+        assert_ne!(vs_body["playback"]["current_track_id"], u1_id);
+        assert_eq!(vs_body["queue"].as_array().unwrap().len(), 1);
+
+        // Save current queue as a persistent playlist & set as Auto-Playlist.
+        let (st_pl, pl) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/playlists"),
+            Some(&t_user),
+            json!({"name": "Studio Mix", "save_current_queue": true}),
+        )
+        .await;
+        assert_eq!(st_pl, StatusCode::OK);
+        assert_eq!(pl["item_count"], 1);
+        let pid = pl["id"].as_str().unwrap().to_string();
+
+        let (st_auto, _) = call(
+            &app,
+            "PATCH",
+            &format!("/api/guilds/{gid}/music/settings"),
+            Some(&t_owner),
+            json!({"auto_playlist_id": pid}),
+        )
+        .await;
+        assert_eq!(st_auto, StatusCode::OK);
+
+        // Track finishing naturally (`ended`) removes D1 and falls back to Auto-Playlist automatically!
+        let (st_end, after_end) = call(
+            &app,
+            "POST",
+            &format!("/api/guilds/{gid}/music/control"),
+            Some(&t_dj),
+            json!({"action": "ended", "track_id": d1_id}),
+        )
+        .await;
+        assert_eq!(st_end, StatusCode::OK);
+        assert_eq!(after_end["playback"]["is_playing"], true);
+        assert_eq!(after_end["playback"]["current_track"]["is_auto"], 1);
+        assert_eq!(after_end["queue"].as_array().unwrap().len(), 1);
     }
 }

@@ -3,6 +3,7 @@ import {
   Ban,
   BellRing,
   Bookmark,
+  Bot,
   Check,
   CheckCheck,
   ChevronDown,
@@ -125,6 +126,8 @@ import { NotificationMenu } from "./NotificationMenu";
 import { RemoteLayer } from "./RemoteLayer";
 import { MemberRolesModal } from "./RolesModal";
 import { ServerSettingsModal, type ServerSettingsTab } from "./ServerSettingsModal";
+import { BotAppsPanel, type BotAppsTab, MusicMiniDock } from "./BotAppsPanel";
+import { musicClient, useMusicDuckingSync } from "../lib/music";
 import { SettingsModal } from "./SettingsModal";
 import { TiscordLogo } from "./TiscordLogo";
 import {
@@ -361,8 +364,10 @@ export function Shell({
   } | null>(null);
   const [pwChannel, setPwChannel] = useState<{ channel: Channel; watch?: string } | null>(null);
   const [soundboardOpen, setSoundboardOpen] = useState(false);
+  const [botAppsTab, setBotAppsTab] = useState<BotAppsTab | null>(null);
   const [whisperOpen, setWhisperOpen] = useState(false);
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
+  useMusicDuckingSync();
 
   const v = useVoice();
   const callSnap = useCall();
@@ -421,6 +426,9 @@ export function Shell({
   const conn = useSyncExternalStore(onStatus, connectionStatus);
 
   const guild = guilds.find((g) => g.id === guildId) ?? null;
+  useEffect(() => {
+    musicClient.attachGuild(guild && !guild.is_encrypted ? guild.id : null);
+  }, [guild?.id, guild?.is_encrypted]);
   useEffect(() => {
     regionRequest.current++;
     setRegionPicker(null);
@@ -3351,6 +3359,15 @@ export function Shell({
                       {guild.description}
                     </div>
                   )}
+                  <button
+                    type="button"
+                    className="side-botapps-btn"
+                    onClick={() => setBotAppsTab(guild.is_encrypted ? "bots" : "player")}
+                  >
+                    <Bot size={15} strokeWidth={2} />
+                    <span>{guild.is_encrypted ? "Bots & Apps" : "Music & Bot Apps"}</span>
+                    <span className="m-app-pill">UI</span>
+                  </button>
                 </>
               );
             })()}
@@ -3575,6 +3592,12 @@ export function Shell({
           </div>
         )}
 
+        {guild && (
+          <MusicMiniDock
+            guildId={guild.id}
+            onOpenPlayer={() => setBotAppsTab("player")}
+          />
+        )}
         <div
           className="user-bar"
           onContextMenu={(e) =>
@@ -3917,6 +3940,7 @@ export function Shell({
               onModerate={moderateVoice}
               onOpenProfile={openProfileFor}
               onOpenSoundboard={() => setSoundboardOpen(true)}
+              onOpenMusic={() => setBotAppsTab("player")}
               onOpenWhisper={() => setWhisperOpen(true)}
               onOpenStreamPicker={() => setStreamPickerOpen(true)}
             />
@@ -4310,6 +4334,18 @@ export function Shell({
         canUse={canUseSoundboard}
         onClose={() => setSoundboardOpen(false)}
       />
+      {guild && (
+        <BotAppsPanel
+          open={botAppsTab !== null}
+          initialTab={botAppsTab ?? "player"}
+          guildId={guild.id}
+          guildName={guild.name}
+          isEncrypted={Boolean(guild.is_encrypted)}
+          roles={roles}
+          selfId={user.id}
+          onClose={() => setBotAppsTab(null)}
+        />
+      )}
       <WhisperModal
         open={whisperOpen}
         guildId={guildId}

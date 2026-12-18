@@ -32,6 +32,7 @@ export const PERM = {
   MANAGE_WEBHOOKS: bit(24),
   MASQUERADE: bit(25),
   MANAGE_NICKNAMES: bit(26),
+  MANAGE_MUSIC: bit(27),
 } as const;
 
 export const PERM_ALL = Number(0x000f_ffff_ffff_ffffn);
@@ -96,6 +97,7 @@ export const PERMISSION_LIST: PermSpec[] = [
   { bit: PERM.VOICE_DEAFEN_MEMBERS, label: "Server Deafen Members", desc: "Force-deafen other users so they cannot hear or speak.", group: "Voice & Moderation" },
   { bit: PERM.VOICE_MOVE_MEMBERS, label: "Move & Disconnect Members", desc: "Move users between voice channels, bypass limits, or disconnect them.", group: "Voice & Moderation" },
   { bit: PERM.PRIORITY_SPEAKER, label: "Priority Speaker", desc: "Automatically lowers other speakers' volume while talking (TeamSpeak/Discord style).", group: "Voice & Moderation" },
+  { bit: PERM.MANAGE_MUSIC, label: "Manage Music (DJ)", desc: "Force-skip, reorder, clear queue, seek, adjust server volume, and configure the Music Player bot.", group: "Voice & Moderation" },
 ];
 
 export const CHANNEL_OVERRIDE_PERMS: { bit: number; label: string; desc: string; kind?: "text" | "voice" }[] = [

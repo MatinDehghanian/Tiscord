@@ -262,6 +262,7 @@ export function VoiceView({
   onModerate,
   onOpenProfile,
   onOpenSoundboard,
+  onOpenMusic,
   onOpenWhisper,
   onOpenStreamPicker,
 }: {
@@ -276,6 +277,7 @@ export function VoiceView({
   onModerate: (userId: string, body: VoiceModPayload) => void;
   onOpenProfile: (userId: string, username: string, anchor: { x: number; y: number }) => void;
   onOpenSoundboard: () => void;
+  onOpenMusic?: () => void;
   onOpenWhisper: () => void;
   onOpenStreamPicker: () => void;
 }) {
@@ -470,6 +472,18 @@ export function VoiceView({
           >
             Soundboard
           </Button>
+          {onOpenMusic && (
+            <Button
+              size="sm"
+              variant="secondary"
+              icon={<Music size={14} strokeWidth={1.8} />}
+              aria-label="Music Player"
+              title="Open Interactive Music Player Bot UI"
+              onClick={onOpenMusic}
+            >
+              Music
+            </Button>
+          )}
           <Button
             size="sm"
             variant={v.sharing ? "primary" : "secondary"}
