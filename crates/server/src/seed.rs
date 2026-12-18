@@ -21,10 +21,10 @@ use crate::{
     auth::hash_password,
     new_id, now,
     roles::{
-        DEFAULT_EVERYONE_PERMS, DEFAULT_MOD_PERMS, PERM_ADD_REACTIONS, PERM_ALL,
-        PERM_ATTACH_FILES, PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_CREATE_THREADS,
-        PERM_MANAGE_EXPRESSIONS, PERM_POKE_MEMBERS, PERM_PRIORITY_SPEAKER, PERM_SEND_MESSAGES,
-        PERM_USE_SOUNDBOARD, PERM_VIEW_CHANNEL, PERM_VOICE_CONNECT, PERM_VOICE_SPEAK,
+        DEFAULT_EVERYONE_PERMS, DEFAULT_MOD_PERMS, PERM_ADD_REACTIONS, PERM_ALL, PERM_ATTACH_FILES,
+        PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_CREATE_THREADS, PERM_MANAGE_EXPRESSIONS,
+        PERM_POKE_MEMBERS, PERM_PRIORITY_SPEAKER, PERM_SEND_MESSAGES, PERM_USE_SOUNDBOARD,
+        PERM_VIEW_CHANNEL, PERM_VOICE_CONNECT, PERM_VOICE_SPEAK,
     },
 };
 
@@ -92,8 +92,12 @@ pub async fn bootstrap_default_instance(s: &AppState) {
     if !s.config.seed_default_guild {
         return;
     }
-    let Ok(admin_user) = std::env::var("TISCORD_ADMIN_USER") else { return };
-    let Ok(admin_pass) = std::env::var("TISCORD_ADMIN_PASS") else { return };
+    let Ok(admin_user) = std::env::var("TISCORD_ADMIN_USER") else {
+        return;
+    };
+    let Ok(admin_pass) = std::env::var("TISCORD_ADMIN_PASS") else {
+        return;
+    };
     let username = admin_user.trim();
     if username.len() < 2 || username.len() > 32 || admin_pass.len() < 8 || admin_pass.len() > 128 {
         tracing::warn!(
@@ -110,17 +114,21 @@ pub async fn bootstrap_default_instance(s: &AppState) {
         return;
     }
 
-    let Ok(hash) = hash_password(admin_pass).await else { return };
+    let Ok(hash) = hash_password(admin_pass).await else {
+        return;
+    };
     let uid = new_id();
     let ts = now();
-    if sqlx::query("INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)")
-        .bind(&uid)
-        .bind(username)
-        .bind(&hash)
-        .bind(ts)
-        .execute(&s.db)
-        .await
-        .is_ok()
+    if sqlx::query(
+        "INSERT INTO users (id, username, password_hash, created_at) VALUES (?, ?, ?, ?)",
+    )
+    .bind(&uid)
+    .bind(username)
+    .bind(&hash)
+    .bind(ts)
+    .execute(&s.db)
+    .await
+    .is_ok()
     {
         tracing::info!("bootstrapped initial instance owner account '{username}'");
         if let Err(e) = seed_default_squad(s, &uid).await {
@@ -131,7 +139,10 @@ pub async fn bootstrap_default_instance(s: &AppState) {
 
 /// Seed the default **Squad** Primary Hub Server for `owner_id` on a fresh instance (zero guilds).
 /// Returns `Ok(Some(guild_id))` if seeded, or `Ok(None)` if a guild already existed.
-pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<String>, sqlx::Error> {
+pub async fn seed_default_squad(
+    s: &AppState,
+    owner_id: &str,
+) -> Result<Option<String>, sqlx::Error> {
     let guild_count: i64 = sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM guilds")
         .fetch_one(&s.db)
         .await?;
@@ -144,19 +155,27 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
     let invite: String = new_id().chars().filter(|c| *c != '-').take(8).collect();
 
     // Write bundled Squad icon & banner into the server's uploads directory.
-    let icon_path = PathBuf::from(&s.config.upload_dir).join("guild_icons").join(&gid);
-    let banner_path = PathBuf::from(&s.config.upload_dir).join("guild_banners").join(&gid);
+    let icon_path = PathBuf::from(&s.config.upload_dir)
+        .join("guild_icons")
+        .join(&gid);
+    let banner_path = PathBuf::from(&s.config.upload_dir)
+        .join("guild_banners")
+        .join(&gid);
     let mut icon_ts: Option<i64> = None;
     let mut banner_ts: Option<i64> = None;
     if let Some(p) = icon_path.parent()
         && tokio::fs::create_dir_all(p).await.is_ok()
-        && tokio::fs::write(&icon_path, DEFAULT_SQUAD_ICON).await.is_ok()
+        && tokio::fs::write(&icon_path, DEFAULT_SQUAD_ICON)
+            .await
+            .is_ok()
     {
         icon_ts = Some(ts);
     }
     if let Some(p) = banner_path.parent()
         && tokio::fs::create_dir_all(p).await.is_ok()
-        && tokio::fs::write(&banner_path, DEFAULT_SQUAD_BANNER).await.is_ok()
+        && tokio::fs::write(&banner_path, DEFAULT_SQUAD_BANNER)
+            .await
+            .is_ok()
     {
         banner_ts = Some(ts);
     }
@@ -190,12 +209,14 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
     .execute(&mut *tx)
     .await?;
 
-    sqlx::query("INSERT INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)")
-        .bind(&gid)
-        .bind(owner_id)
-        .bind(ts)
-        .execute(&mut *tx)
-        .await?;
+    sqlx::query(
+        "INSERT INTO guild_members (guild_id, user_id, role, joined_at) VALUES (?, ?, 'owner', ?)",
+    )
+    .bind(&gid)
+    .bind(owner_id)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
 
     // 2. Default roles (curated permissions, hoist, icons, and server-creation quotas)
     let everyone_id = new_id();
@@ -205,10 +226,8 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
     let gamer_id = new_id();
     let muted_id = new_id();
 
-    let mod_perms = DEFAULT_EVERYONE_PERMS
-        | DEFAULT_MOD_PERMS
-        | PERM_BAN_MEMBERS
-        | PERM_MANAGE_EXPRESSIONS;
+    let mod_perms =
+        DEFAULT_EVERYONE_PERMS | DEFAULT_MOD_PERMS | PERM_BAN_MEMBERS | PERM_MANAGE_EXPRESSIONS;
     let vip_perms = DEFAULT_EVERYONE_PERMS | PERM_PRIORITY_SPEAKER | PERM_CREATE_INVITES;
     let gamer_perms = PERM_VIEW_CHANNEL
         | PERM_SEND_MESSAGES
@@ -233,12 +252,72 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
         quota: i64,
     }
     let roles_seed = [
-        RoleSeed { id: &everyone_id, name: "@everyone", color: "#99aab5", perms: DEFAULT_EVERYONE_PERMS, pos: 0, is_def: 1, hoist: 0, icon: "", quota: 0 },
-        RoleSeed { id: &founder_id, name: "Founder", color: "#f1c40f", perms: PERM_ALL, pos: 50, is_def: 0, hoist: 1, icon: "👑", quota: -1 },
-        RoleSeed { id: &mod_id, name: "Moderator", color: "#23a55a", perms: mod_perms, pos: 40, is_def: 0, hoist: 1, icon: "🛡️", quota: 1 },
-        RoleSeed { id: &vip_id, name: "VIP", color: "#f0b232", perms: vip_perms, pos: 30, is_def: 0, hoist: 1, icon: "⭐", quota: 2 },
-        RoleSeed { id: &gamer_id, name: "Gamer", color: "#5865f2", perms: gamer_perms, pos: 20, is_def: 0, hoist: 1, icon: "🎮", quota: 0 },
-        RoleSeed { id: &muted_id, name: "Muted", color: "#95a5a6", perms: muted_perms, pos: 10, is_def: 0, hoist: 0, icon: "🔇", quota: 0 },
+        RoleSeed {
+            id: &everyone_id,
+            name: "@everyone",
+            color: "#99aab5",
+            perms: DEFAULT_EVERYONE_PERMS,
+            pos: 0,
+            is_def: 1,
+            hoist: 0,
+            icon: "",
+            quota: 0,
+        },
+        RoleSeed {
+            id: &founder_id,
+            name: "Founder",
+            color: "#f1c40f",
+            perms: PERM_ALL,
+            pos: 50,
+            is_def: 0,
+            hoist: 1,
+            icon: "👑",
+            quota: -1,
+        },
+        RoleSeed {
+            id: &mod_id,
+            name: "Moderator",
+            color: "#23a55a",
+            perms: mod_perms,
+            pos: 40,
+            is_def: 0,
+            hoist: 1,
+            icon: "🛡️",
+            quota: 1,
+        },
+        RoleSeed {
+            id: &vip_id,
+            name: "VIP",
+            color: "#f0b232",
+            perms: vip_perms,
+            pos: 30,
+            is_def: 0,
+            hoist: 1,
+            icon: "⭐",
+            quota: 2,
+        },
+        RoleSeed {
+            id: &gamer_id,
+            name: "Gamer",
+            color: "#5865f2",
+            perms: gamer_perms,
+            pos: 20,
+            is_def: 0,
+            hoist: 1,
+            icon: "🎮",
+            quota: 0,
+        },
+        RoleSeed {
+            id: &muted_id,
+            name: "Muted",
+            color: "#95a5a6",
+            perms: muted_perms,
+            pos: 10,
+            is_def: 0,
+            hoist: 0,
+            icon: "🔇",
+            quota: 0,
+        },
     ];
     for r in roles_seed {
         sqlx::query(
@@ -304,13 +383,45 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
     let chans_seed: [(&str, &str, &str, &str, i64, i64, i64); 10] = [
         (&ch_welcome, "welcome", "text", &cat_info, 0, 0, 64_000),
         (&ch_guide, "tiscord-guide", "text", &cat_info, 1, 0, 64_000),
-        (&ch_announce, "announcements", "text", &cat_info, 2, 0, 64_000),
+        (
+            &ch_announce,
+            "announcements",
+            "text",
+            &cat_info,
+            2,
+            0,
+            64_000,
+        ),
         (&ch_general, "general", "text", &cat_comm, 0, 0, 64_000),
-        (&ch_media, "media-and-clips", "text", &cat_comm, 1, 0, 64_000),
+        (
+            &ch_media,
+            "media-and-clips",
+            "text",
+            &cat_comm,
+            1,
+            0,
+            64_000,
+        ),
         (&ch_offtopic, "off-topic", "text", &cat_comm, 2, 0, 64_000),
         (&ch_lobby, "Lobby", "voice", &cat_voice, 0, 0, 64_000),
-        (&ch_gaming, "Gaming Squad", "voice", &cat_voice, 1, 5, 96_000),
-        (&ch_chill, "Chill & Music", "voice", &cat_voice, 2, 0, 128_000),
+        (
+            &ch_gaming,
+            "Gaming Squad",
+            "voice",
+            &cat_voice,
+            1,
+            5,
+            96_000,
+        ),
+        (
+            &ch_chill,
+            "Chill & Music",
+            "voice",
+            &cat_voice,
+            2,
+            0,
+            128_000,
+        ),
         (&ch_afk, "AFK Lounge", "voice", &cat_voice, 3, 0, 64_000),
     ];
     for (cid, name, kind, cat, pos, user_limit, bitrate) in chans_seed {
@@ -410,7 +521,14 @@ pub async fn seed_default_squad(s: &AppState, owner_id: &str) -> Result<Option<S
     if let Ok(snap) = crate::server_pro::capture_guild_snapshot(s, &gid).await
         && let Ok(snap_json) = serde_json::to_string(&snap)
     {
-        let code = format!("tpl_{}", new_id().chars().filter(|c| *c != '-').take(10).collect::<String>());
+        let code = format!(
+            "tpl_{}",
+            new_id()
+                .chars()
+                .filter(|c| *c != '-')
+                .take(10)
+                .collect::<String>()
+        );
         let _ = sqlx::query(
             "INSERT INTO guild_templates (code, source_guild_id, name, description, snapshot_json, created_by, uses, created_at)
              VALUES (?, ?, ?, ?, ?, ?, 0, ?)",

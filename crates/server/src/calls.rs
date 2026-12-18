@@ -39,12 +39,21 @@ struct CallRow {
 
 pub const RING_SECONDS: i64 = 45;
 
-pub async fn incoming_call(State(s): State<AppState>, AuthUser(me): AuthUser, Path(id): Path<String>) -> ApiResult<Json<Value>> {
+pub async fn incoming_call(
+    State(s): State<AppState>,
+    AuthUser(me): AuthUser,
+    Path(id): Path<String>,
+) -> ApiResult<Json<Value>> {
     let call: Option<(String, String, String, Option<i64>, i64)> = sqlx::query_as(
         "SELECT c.id, c.caller_id, u.username, u.avatar_updated_at, c.video
          FROM dm_calls c JOIN users u ON u.id = c.caller_id
          WHERE c.id = ? AND c.callee_id = ? AND c.status = 'ringing' AND c.created_at > ?",
-    ).bind(&id).bind(&me).bind(now() - RING_SECONDS).fetch_optional(&s.db).await?;
+    )
+    .bind(&id)
+    .bind(&me)
+    .bind(now() - RING_SECONDS)
+    .fetch_optional(&s.db)
+    .await?;
     Ok(Json(match call {
         Some((id, from_id, from, avatar, video)) => json!({
             "id": id, "from_id": from_id, "from": from, "from_avatar_updated_at": avatar, "video": video != 0,
@@ -67,7 +76,9 @@ pub async fn start_call(
     if !crate::dm::are_friends(&s, &me, &b.peer_id).await? {
         return Err(ApiError::Forbidden("you can only call friends"));
     }
-    if !s.hub.is_online(&b.peer_id).await && !crate::notifications::accepts_call(&s, &b.peer_id, &me).await {
+    if !s.hub.is_online(&b.peer_id).await
+        && !crate::notifications::accepts_call(&s, &b.peer_id, &me).await
+    {
         return Err(ApiError::Conflict("user is offline"));
     }
 
@@ -110,7 +121,9 @@ pub async fn start_call(
         .await;
 
     s.push.call(&b.peer_id, &me, &id);
-    Ok(Json(json!({ "id": id, "peer_id": b.peer_id, "video": b.video })))
+    Ok(Json(
+        json!({ "id": id, "peer_id": b.peer_id, "video": b.video }),
+    ))
 }
 
 pub async fn respond_call(
@@ -143,13 +156,19 @@ pub async fn respond_call(
         return Err(ApiError::Conflict("call is no longer ringing"));
     }
     if !b.accept {
-        s.hub.send(&row.caller_id, "call.declined", json!({ "id": id })).await;
+        s.hub
+            .send(&row.caller_id, "call.declined", json!({ "id": id }))
+            .await;
         record_call_summary_dm(&s, &row, ended_ts, true).await;
         return Ok(Json(json!({ "status": "declined" })));
     }
 
     s.hub
-        .send(&row.caller_id, "call.accepted", json!({ "id": id, "video": row.video != 0 }))
+        .send(
+            &row.caller_id,
+            "call.accepted",
+            json!({ "id": id, "video": row.video != 0 }),
+        )
         .await;
     Ok(Json(json!({ "status": "active", "video": row.video != 0 })))
 }
@@ -178,21 +197,22 @@ pub async fn call_token(
         .fetch_one(&s.db)
         .await?;
 
-    let token = AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
-        .with_identity(&me)
-        .with_name(&username)
-        .with_grants(VideoGrants {
-            room_join: true,
-            room: row.room.clone(),
-            can_publish: Some(true),
-            can_publish_sources: crate::screen::sources(),
-            can_subscribe: Some(true),
-            can_publish_data: Some(true),
-            ..Default::default()
-        })
-        .with_ttl(std::time::Duration::from_secs(300))
-        .to_jwt()
-        .map_err(|e| ApiError::Internal(e.to_string()))?;
+    let token =
+        AccessToken::with_api_key(&s.config.media.default.key, &s.config.media.default.secret)
+            .with_identity(&me)
+            .with_name(&username)
+            .with_grants(VideoGrants {
+                room_join: true,
+                room: row.room.clone(),
+                can_publish: Some(true),
+                can_publish_sources: crate::screen::sources(),
+                can_subscribe: Some(true),
+                can_publish_data: Some(true),
+                ..Default::default()
+            })
+            .with_ttl(std::time::Duration::from_secs(300))
+            .to_jwt()
+            .map_err(|e| ApiError::Internal(e.to_string()))?;
 
     Ok(Json(json!({
         "url": s.config.media.default.public_url,
@@ -270,8 +290,12 @@ async fn record_call_summary_dm(s: &AppState, row: &CallRow, ended_ts: i64, miss
     // Zero-Knowledge invariant: never insert server-generated plaintext into a PQ-E2EE DM conversation.
     let g1 = format!("dm:{}:{}", row.caller_id, row.callee_id);
     let g2 = format!("dm:{}:{}", row.callee_id, row.caller_id);
-    let encrypted = sqlx::query_scalar::<_, i64>("SELECT 1 FROM e2ee_groups WHERE group_id IN (?, ?) LIMIT 1")
-        .bind(&g1).bind(&g2).fetch_optional(&s.db).await;
+    let encrypted =
+        sqlx::query_scalar::<_, i64>("SELECT 1 FROM e2ee_groups WHERE group_id IN (?, ?) LIMIT 1")
+            .bind(&g1)
+            .bind(&g2)
+            .fetch_optional(&s.db)
+            .await;
     if !matches!(encrypted, Ok(None)) {
         return;
     }

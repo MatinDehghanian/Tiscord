@@ -103,12 +103,50 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     assert_eq!(initial["allowed"], json!([]));
     assert_eq!(initial["options"].as_array().unwrap().len(), 1);
     let panel = crate::tests::admin_login(&app, "regional_owner").await;
-    assert_eq!(call(&app, "POST", &endpoint, Some(&owner), body.clone()).await.0, StatusCode::FORBIDDEN);
+    assert_eq!(
+        call(&app, "POST", &endpoint, Some(&owner), body.clone())
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
     for id in [cid, second] {
-        assert_eq!(call(&app,"PATCH",&format!("{path}/{id}"),Some(&owner),json!({"voice_backends":["test"]})).await.0,StatusCode::FORBIDDEN);
+        assert_eq!(
+            call(
+                &app,
+                "PATCH",
+                &format!("{path}/{id}"),
+                Some(&owner),
+                json!({"voice_backends":["test"]})
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
         let patch = format!("/api/admin/channels/{id}/regions");
-        assert_eq!(call(&app, "PUT", &patch, Some(&panel), json!({"voice_backends":["bogus"]})).await.0, StatusCode::BAD_REQUEST);
-        assert_eq!(call(&app, "PUT", &patch, Some(&panel), json!({"voice_backends":["test"]})).await.0, StatusCode::OK);
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &patch,
+                Some(&panel),
+                json!({"voice_backends":["bogus"]})
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                &app,
+                "PUT",
+                &patch,
+                Some(&panel),
+                json!({"voice_backends":["test"]})
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
     }
     assert_eq!(
         call(&app, "POST", &endpoint, Some(&outsider), body.clone())
@@ -167,7 +205,14 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
             .1,
         legacy_room
     );
-    assert!(state.config.media.assign(&state.db, cid, true, Some("default")).await.is_err());
+    assert!(
+        state
+            .config
+            .media
+            .assign(&state.db, cid, true, Some("default"))
+            .await
+            .is_err()
+    );
     let (_, active) = call(&app, "GET", &policy, Some(&owner), Value::Null).await;
     assert_eq!(active["current"]["id"], "test");
     let local = &state.config.media.default;
@@ -193,15 +238,32 @@ async fn media_registry_pins_routes_and_rejects_misdirected_callbacks() {
     let mut changed = state.config.media.clone();
     write("draining", json!([second]));
     changed.load(&registry).unwrap();
-    assert_eq!(changed.assign(&state.db, cid, true, Some("test")).await.unwrap().1, room);
+    assert_eq!(
+        changed
+            .assign(&state.db, cid, true, Some("test"))
+            .await
+            .unwrap()
+            .1,
+        room
+    );
     assert_eq!(
         send_event(&app, local, "room_finished", &legacy_room, &uid).await,
         StatusCode::OK
     );
-    assert!(changed.assign(&state.db, second, true, Some("test")).await.is_err());
+    assert!(
+        changed
+            .assign(&state.db, second, true, Some("test"))
+            .await
+            .is_err()
+    );
     write("disabled", json!([]));
     changed.load(&registry).unwrap();
-    assert!(changed.assign(&state.db, cid, true, Some("test")).await.is_err());
+    assert!(
+        changed
+            .assign(&state.db, cid, true, Some("test"))
+            .await
+            .is_err()
+    );
     assert_eq!(
         send_event(&app, edge, "room_finished", room, &uid).await,
         StatusCode::OK

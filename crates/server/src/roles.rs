@@ -184,7 +184,11 @@ pub async fn backfill_guild_roles(pool: &SqlitePool) -> Result<(), sqlx::Error> 
 }
 
 /// Returns `Ok(None)` if not a member, or `Ok(Some(effective_bitmask))`.
-pub async fn effective_permissions(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<Option<i64>> {
+pub async fn effective_permissions(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+) -> ApiResult<Option<i64>> {
     let member: Option<(String,)> =
         sqlx::query_as("SELECT role FROM guild_members WHERE guild_id = ? AND user_id = ?")
             .bind(guild_id)
@@ -220,7 +224,13 @@ pub async fn effective_permissions(s: &AppState, guild_id: &str, user_id: &str) 
     Ok(Some(mask))
 }
 
-pub async fn require_perm(s: &AppState, guild_id: &str, user_id: &str, perm: i64, msg: &'static str) -> ApiResult<i64> {
+pub async fn require_perm(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+    perm: i64,
+    msg: &'static str,
+) -> ApiResult<i64> {
     let perms = effective_permissions(s, guild_id, user_id)
         .await?
         .ok_or(ApiError::Forbidden("not a member"))?;
@@ -302,7 +312,9 @@ pub async fn check_not_timed_out(s: &AppState, guild_id: &str, user_id: &str) ->
     if let Some((Some(until),)) = row
         && until > now()
     {
-        return Err(ApiError::Forbidden("you are temporarily timed out in this server"));
+        return Err(ApiError::Forbidden(
+            "you are temporarily timed out in this server",
+        ));
     }
     Ok(())
 }
@@ -331,14 +343,20 @@ pub async fn log_audit(
     .await;
 }
 
-pub(crate) async fn hierarchy_rank(s: &AppState, guild_id: &str, user_id: &str) -> ApiResult<Option<i64>> {
+pub(crate) async fn hierarchy_rank(
+    s: &AppState,
+    guild_id: &str,
+    user_id: &str,
+) -> ApiResult<Option<i64>> {
     let legacy: Option<(String,)> =
         sqlx::query_as("SELECT role FROM guild_members WHERE guild_id = ? AND user_id = ?")
             .bind(guild_id)
             .bind(user_id)
             .fetch_optional(&s.db)
             .await?;
-    let Some((role,)) = legacy else { return Ok(None) };
+    let Some((role,)) = legacy else {
+        return Ok(None);
+    };
     if role == "owner" {
         return Ok(Some(i64::MAX));
     }
@@ -357,12 +375,21 @@ pub(crate) async fn hierarchy_rank(s: &AppState, guild_id: &str, user_id: &str) 
     Ok(Some(top.and_then(|(p,)| p).unwrap_or(0)))
 }
 
-pub async fn can_act_on(s: &AppState, guild_id: &str, actor: &str, target: &str) -> ApiResult<bool> {
+pub async fn can_act_on(
+    s: &AppState,
+    guild_id: &str,
+    actor: &str,
+    target: &str,
+) -> ApiResult<bool> {
     if actor == target {
         return Ok(true);
     }
-    let Some(actor_rank) = hierarchy_rank(s, guild_id, actor).await? else { return Ok(false) };
-    let Some(target_rank) = hierarchy_rank(s, guild_id, target).await? else { return Ok(false) };
+    let Some(actor_rank) = hierarchy_rank(s, guild_id, actor).await? else {
+        return Ok(false);
+    };
+    let Some(target_rank) = hierarchy_rank(s, guild_id, target).await? else {
+        return Ok(false);
+    };
     if actor_rank == i64::MAX {
         return Ok(true);
     }
@@ -373,7 +400,11 @@ pub async fn load_guild_member_roles(
     s: &AppState,
     guild_id: &str,
     only_user: Option<&str>,
-) -> ApiResult<(i64, HashMap<String, Vec<MemberRoleTag>>, HashMap<String, i64>)> {
+) -> ApiResult<(
+    i64,
+    HashMap<String, Vec<MemberRoleTag>>,
+    HashMap<String, i64>,
+)> {
     let default_perms: i64 = sqlx::query_scalar::<_, i64>(
         "SELECT permissions FROM guild_roles WHERE guild_id = ? AND is_default = 1 LIMIT 1",
     )
@@ -426,7 +457,11 @@ pub(crate) struct GuildPermCache {
 }
 
 impl GuildPermCache {
-    pub(crate) async fn load(s: &AppState, guild_id: &str, only_channel: Option<&str>) -> ApiResult<Self> {
+    pub(crate) async fn load(
+        s: &AppState,
+        guild_id: &str,
+        only_channel: Option<&str>,
+    ) -> ApiResult<Self> {
         let member_rows: Vec<(String, String)> =
             sqlx::query_as("SELECT user_id, role FROM guild_members WHERE guild_id = ?")
                 .bind(guild_id)
@@ -434,11 +469,12 @@ impl GuildPermCache {
                 .await?;
         let members: HashMap<String, String> = member_rows.into_iter().collect();
 
-        let role_rows: Vec<(String, i64, i64)> =
-            sqlx::query_as("SELECT id, permissions, is_default FROM guild_roles WHERE guild_id = ?")
-                .bind(guild_id)
-                .fetch_all(&s.db)
-                .await?;
+        let role_rows: Vec<(String, i64, i64)> = sqlx::query_as(
+            "SELECT id, permissions, is_default FROM guild_roles WHERE guild_id = ?",
+        )
+        .bind(guild_id)
+        .fetch_all(&s.db)
+        .await?;
         let mut default_perms = DEFAULT_EVERYONE_PERMS;
         let mut default_role_id: Option<String> = None;
         let mut role_perms = HashMap::with_capacity(role_rows.len());
@@ -566,26 +602,38 @@ impl GuildPermCache {
             let mut r_allow = 0i64;
             let mut r_deny = 0i64;
             for rid in rids {
-                if let Some(&(a, d)) = self.role_overrides.get(&(channel_id.to_string(), rid.clone())) {
+                if let Some(&(a, d)) = self
+                    .role_overrides
+                    .get(&(channel_id.to_string(), rid.clone()))
+                {
                     r_allow |= a;
                     r_deny |= d;
                 }
             }
             mask = (mask & !r_deny) | r_allow;
         }
-        if let Some(&(allow, deny)) = self.member_overrides.get(&(channel_id.to_string(), user_id.to_string())) {
+        if let Some(&(allow, deny)) = self
+            .member_overrides
+            .get(&(channel_id.to_string(), user_id.to_string()))
+        {
             mask = (mask & !deny) | allow;
         }
         Some(mask)
     }
 }
 
-pub(crate) async fn broadcast_guild_event<T: Serialize>(s: &AppState, guild_id: &str, kind: &str, data: &T) {
-    let members: Vec<(String,)> = sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
-        .bind(guild_id)
-        .fetch_all(&s.db)
-        .await
-        .unwrap_or_default();
+pub(crate) async fn broadcast_guild_event<T: Serialize>(
+    s: &AppState,
+    guild_id: &str,
+    kind: &str,
+    data: &T,
+) {
+    let members: Vec<(String,)> =
+        sqlx::query_as("SELECT user_id FROM guild_members WHERE guild_id = ?")
+            .bind(guild_id)
+            .fetch_all(&s.db)
+            .await
+            .unwrap_or_default();
     for (uid,) in members {
         s.hub.send(&uid, kind, data).await;
     }
@@ -611,20 +659,28 @@ pub(crate) async fn broadcast_roster_viewers<T: Serialize>(
         broadcast_guild_event(s, guild_id, kind, data).await;
         return;
     }
-    let Ok(cache) = GuildPermCache::load(s, guild_id, None).await else { return };
+    let Ok(cache) = GuildPermCache::load(s, guild_id, None).await else {
+        return;
+    };
     for uid in cache.member_ids() {
         if !s.hub.is_connected(uid).await {
             continue;
         }
         let is_subject = subject_uid == Some(uid);
-        let can_manage = cache.guild_perms(uid).is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
+        let can_manage = cache
+            .guild_perms(uid)
+            .is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
         if is_subject || can_manage {
             s.hub.send(uid, kind, data).await;
         }
     }
 }
 
-pub(crate) async fn connected_channel_viewers(s: &AppState, guild_id: &str, channel_id: &str) -> Vec<(String, bool)> {
+pub(crate) async fn connected_channel_viewers(
+    s: &AppState,
+    guild_id: &str,
+    channel_id: &str,
+) -> Vec<(String, bool)> {
     let Ok(cache) = GuildPermCache::load(s, guild_id, Some(channel_id)).await else {
         return Vec::new();
     };
@@ -633,8 +689,13 @@ pub(crate) async fn connected_channel_viewers(s: &AppState, guild_id: &str, chan
         if !s.hub.is_connected(uid).await {
             continue;
         }
-        if cache.channel_perms(uid, channel_id).is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL)) {
-            let can_manage = cache.guild_perms(uid).is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
+        if cache
+            .channel_perms(uid, channel_id)
+            .is_some_and(|p| has_perm(p, PERM_VIEW_CHANNEL))
+        {
+            let can_manage = cache
+                .guild_perms(uid)
+                .is_some_and(|p| has_perm(p, PERM_MANAGE_SERVER));
             viewers.push((uid.to_string(), can_manage));
         }
     }
@@ -695,7 +756,10 @@ pub(crate) async fn snapshot_connected_visibility(
     for uid in targets {
         let mut vis = HashMap::new();
         for (cid,) in &channel_ids {
-            if let Some(perms) = cache.channel_perms(&uid, cid).filter(|p| has_perm(*p, PERM_VIEW_CHANNEL)) {
+            if let Some(perms) = cache
+                .channel_perms(&uid, cid)
+                .filter(|p| has_perm(*p, PERM_VIEW_CHANNEL))
+            {
                 vis.insert(cid.clone(), perms);
             }
         }
@@ -735,7 +799,11 @@ pub(crate) async fn apply_visibility_diffs(
         for (old_cid, old) in old_set {
             if !new_set.contains_key(&old_cid) {
                 s.hub
-                    .send(&uid, "guild.channel_deleted", json!({ "guild_id": guild_id, "id": old_cid }))
+                    .send(
+                        &uid,
+                        "guild.channel_deleted",
+                        json!({ "guild_id": guild_id, "id": old_cid }),
+                    )
                     .await;
             }
             // Existing media tokens retain their grants. End a session that lost access.
@@ -750,7 +818,9 @@ pub(crate) async fn apply_visibility_diffs(
                     crate::api::broadcast_voice_state(s, guild_id, &left, false).await;
                 }
                 crate::media::evict(s, &old_cid, &uid).await;
-                s.hub.send(&uid, "voice.kicked", json!({ "guild_id": guild_id })).await;
+                s.hub
+                    .send(&uid, "voice.kicked", json!({ "guild_id": guild_id }))
+                    .await;
             }
         }
     }
@@ -805,17 +875,27 @@ pub async fn create_role(
     Json(b): Json<RoleCreateBody>,
 ) -> ApiResult<Json<RoleOut>> {
     s.action_limiter.check_create(&me)?;
-    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_ROLES,
+        "missing Manage Roles permission",
+    )
+    .await?;
     let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
     let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
 
     let inst = crate::governance::load_instance_settings(&s).await?;
-    let (role_count,): (i64,) = sqlx::query_as("SELECT COUNT(*) FROM guild_roles WHERE guild_id = ?")
-        .bind(&guild)
-        .fetch_one(&s.db)
-        .await?;
+    let (role_count,): (i64,) =
+        sqlx::query_as("SELECT COUNT(*) FROM guild_roles WHERE guild_id = ?")
+            .bind(&guild)
+            .fetch_one(&s.db)
+            .await?;
     if role_count >= inst.max_roles_per_guild {
-        return Err(ApiError::BadRequest("server has reached the maximum number of roles"));
+        return Err(ApiError::BadRequest(
+            "server has reached the maximum number of roles",
+        ));
     }
 
     let name = b.name.trim();
@@ -827,11 +907,15 @@ pub async fn create_role(
     }
     let permissions = b.permissions & PERM_ALL;
     if !is_admin && (permissions & !actor_perms) != 0 {
-        return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
+        return Err(ApiError::Forbidden(
+            "cannot grant permissions you do not possess",
+        ));
     }
 
     if b.max_owned_servers != 0 {
-        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+        return Err(ApiError::Forbidden(
+            "use the admin panel to configure quotas",
+        ));
     }
     let max_owned_servers = 0;
 
@@ -849,7 +933,9 @@ pub async fn create_role(
     };
     let position = b.position.unwrap_or(default_pos).clamp(1, 10_000);
     if !is_admin && position >= actor_rank {
-        return Err(ApiError::Forbidden("cannot create a role with equal or higher position than your own"));
+        return Err(ApiError::Forbidden(
+            "cannot create a role with equal or higher position than your own",
+        ));
     }
     let icon = clean_role_icon(&b.icon);
     let id = new_id();
@@ -883,7 +969,13 @@ pub async fn create_role(
         max_owned_servers,
     };
     log_audit(&s, &guild, &me, "role.created", Some(&role.id), &role.name).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.roles_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(role))
 }
 
@@ -904,7 +996,14 @@ pub async fn update_role(
     Path((guild, role_id)): Path<(String, String)>,
     Json(b): Json<RoleUpdateBody>,
 ) -> ApiResult<Json<RoleOut>> {
-    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_ROLES,
+        "missing Manage Roles permission",
+    )
+    .await?;
     let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
     let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
 
@@ -919,7 +1018,9 @@ pub async fn update_role(
     .ok_or(ApiError::NotFound)?;
 
     if !is_admin && existing.is_default == 0 && existing.position >= actor_rank {
-        return Err(ApiError::Forbidden("cannot modify a role with equal or higher position than your own"));
+        return Err(ApiError::Forbidden(
+            "cannot modify a role with equal or higher position than your own",
+        ));
     }
 
     let name = match b.name {
@@ -941,11 +1042,16 @@ pub async fn update_role(
         }
         None => existing.color,
     };
-    let permissions = b.permissions.map(|p| p & PERM_ALL).unwrap_or(existing.permissions);
+    let permissions = b
+        .permissions
+        .map(|p| p & PERM_ALL)
+        .unwrap_or(existing.permissions);
     if !is_admin {
         let newly_granted = permissions & !existing.permissions;
         if (newly_granted & !actor_perms) != 0 {
-            return Err(ApiError::Forbidden("cannot grant permissions you do not possess"));
+            return Err(ApiError::Forbidden(
+                "cannot grant permissions you do not possess",
+            ));
         }
     }
     let position = if existing.is_default != 0 {
@@ -953,7 +1059,9 @@ pub async fn update_role(
     } else {
         let p = b.position.unwrap_or(existing.position).clamp(1, 10_000);
         if !is_admin && p >= actor_rank {
-            return Err(ApiError::Forbidden("cannot move a role to or above your own highest role"));
+            return Err(ApiError::Forbidden(
+                "cannot move a role to or above your own highest role",
+            ));
         }
         p
     };
@@ -965,10 +1073,17 @@ pub async fn update_role(
     let icon = if existing.is_default != 0 {
         String::new()
     } else {
-        b.icon.as_deref().map(clean_role_icon).unwrap_or(existing.icon)
+        b.icon
+            .as_deref()
+            .map(clean_role_icon)
+            .unwrap_or(existing.icon)
     };
-    if b.max_owned_servers.is_some_and(|q| q != existing.max_owned_servers) {
-        return Err(ApiError::Forbidden("use the admin panel to configure quotas"));
+    if b.max_owned_servers
+        .is_some_and(|q| q != existing.max_owned_servers)
+    {
+        return Err(ApiError::Forbidden(
+            "use the admin panel to configure quotas",
+        ));
     }
     let max_owned_servers = existing.max_owned_servers;
 
@@ -1000,7 +1115,13 @@ pub async fn update_role(
         max_owned_servers,
     };
     log_audit(&s, &guild, &me, "role.updated", Some(&out.id), &out.name).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.roles_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(out))
 }
 
@@ -1016,7 +1137,14 @@ pub async fn reorder_roles(
     Path(guild): Path<String>,
     Json(b): Json<ReorderRolesBody>,
 ) -> ApiResult<Json<Vec<RoleOut>>> {
-    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_ROLES,
+        "missing Manage Roles permission",
+    )
+    .await?;
     let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
     let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
     if b.ids.is_empty() || b.ids.len() > 150 {
@@ -1031,12 +1159,17 @@ pub async fn reorder_roles(
     .fetch_all(&s.db)
     .await?;
 
-    let pos_map: HashMap<&str, i64> = existing.iter().map(|(id, pos)| (id.as_str(), *pos)).collect();
+    let pos_map: HashMap<&str, i64> = existing
+        .iter()
+        .map(|(id, pos)| (id.as_str(), *pos))
+        .collect();
     let mut seen = std::collections::HashSet::new();
     let mut ordered: Vec<String> = Vec::with_capacity(b.ids.len());
     for id in &b.ids {
         if !pos_map.contains_key(id.as_str()) {
-            return Err(ApiError::BadRequest("role not found or cannot reorder @everyone"));
+            return Err(ApiError::BadRequest(
+                "role not found or cannot reorder @everyone",
+            ));
         }
         if seen.insert(id.clone()) {
             ordered.push(id.clone());
@@ -1051,16 +1184,23 @@ pub async fn reorder_roles(
 
     if !is_admin {
         // Locked roles (position >= actor_rank) must remain untouched at the top in their original slots.
-        let locked_count = existing.iter().take_while(|(_, pos)| *pos >= actor_rank).count();
+        let locked_count = existing
+            .iter()
+            .take_while(|(_, pos)| *pos >= actor_rank)
+            .count();
         for i in 0..locked_count {
             if ordered.get(i) != existing.get(i).map(|(id, _)| id) {
-                return Err(ApiError::Forbidden("cannot reorder roles at or above your highest role"));
+                return Err(ApiError::Forbidden(
+                    "cannot reorder roles at or above your highest role",
+                ));
             }
         }
         // Also ensure no lower-ranked role was somehow listed as locked or any locked role moved below.
         for id in &ordered[locked_count..] {
             if pos_map.get(id.as_str()).copied().unwrap_or(0) >= actor_rank {
-                return Err(ApiError::Forbidden("cannot reorder roles at or above your highest role"));
+                return Err(ApiError::Forbidden(
+                    "cannot reorder roles at or above your highest role",
+                ));
             }
         }
         let movable = &ordered[locked_count..];
@@ -1091,8 +1231,22 @@ pub async fn reorder_roles(
         tx.commit().await?;
     }
 
-    log_audit(&s, &guild, &me, "roles.reordered", None, &format!("{} roles", ordered.len())).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "roles.reordered",
+        None,
+        &format!("{} roles", ordered.len()),
+    )
+    .await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.roles_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     let rows: Vec<RoleRow> = sqlx::query_as(
         "SELECT id, guild_id, name, color, permissions, position, is_default, hoist, icon, max_owned_servers
          FROM guild_roles WHERE guild_id = ?
@@ -1109,27 +1263,46 @@ pub async fn delete_role(
     AuthUser(me): AuthUser,
     Path((guild, role_id)): Path<(String, String)>,
 ) -> ApiResult<Json<Value>> {
-    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_ROLES,
+        "missing Manage Roles permission",
+    )
+    .await?;
     let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
     let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
-    let row: Option<(i64, String, i64)> =
-        sqlx::query_as("SELECT is_default, name, position FROM guild_roles WHERE id = ? AND guild_id = ?")
-            .bind(&role_id)
-            .bind(&guild)
-            .fetch_optional(&s.db)
-            .await?;
+    let row: Option<(i64, String, i64)> = sqlx::query_as(
+        "SELECT is_default, name, position FROM guild_roles WHERE id = ? AND guild_id = ?",
+    )
+    .bind(&role_id)
+    .bind(&guild)
+    .fetch_optional(&s.db)
+    .await?;
     let (is_default, rname, pos) = row.ok_or(ApiError::NotFound)?;
     if is_default != 0 {
         return Err(ApiError::BadRequest("cannot delete the @everyone role"));
     }
     if !is_admin && pos >= actor_rank {
-        return Err(ApiError::Forbidden("cannot delete a role with equal or higher position than your own"));
+        return Err(ApiError::Forbidden(
+            "cannot delete a role with equal or higher position than your own",
+        ));
     }
     let before_vis = snapshot_connected_visibility(&s, &guild, None).await;
-    sqlx::query("DELETE FROM guild_roles WHERE id = ?").bind(&role_id).execute(&s.db).await?;
+    sqlx::query("DELETE FROM guild_roles WHERE id = ?")
+        .bind(&role_id)
+        .execute(&s.db)
+        .await?;
     apply_visibility_diffs(&s, &guild, before_vis).await;
     log_audit(&s, &guild, &me, "role.deleted", Some(&role_id), &rname).await;
-    broadcast_guild_event(&s, &guild, "guild.roles_updated", &json!({ "guild_id": guild })).await;
+    broadcast_guild_event(
+        &s,
+        &guild,
+        "guild.roles_updated",
+        &json!({ "guild_id": guild }),
+    )
+    .await;
     Ok(Json(json!({ "deleted": true })))
 }
 
@@ -1144,7 +1317,14 @@ pub async fn assign_member_roles(
     Path((guild, target)): Path<(String, String)>,
     Json(b): Json<AssignRolesBody>,
 ) -> ApiResult<Json<Value>> {
-    let actor_perms = require_perm(&s, &guild, &me, PERM_MANAGE_ROLES, "missing Manage Roles permission").await?;
+    let actor_perms = require_perm(
+        &s,
+        &guild,
+        &me,
+        PERM_MANAGE_ROLES,
+        "missing Manage Roles permission",
+    )
+    .await?;
     let is_admin = has_perm(actor_perms, PERM_ADMINISTRATOR);
     let actor_rank = hierarchy_rank(&s, &guild, &me).await?.unwrap_or(0);
     let exists: Option<(i64,)> =
@@ -1157,7 +1337,9 @@ pub async fn assign_member_roles(
         return Err(ApiError::NotFound);
     }
     if !can_act_on(&s, &guild, &me, &target).await? {
-        return Err(ApiError::Forbidden("cannot modify roles for a member with equal or higher role"));
+        return Err(ApiError::Forbidden(
+            "cannot modify roles for a member with equal or higher role",
+        ));
     }
 
     // Validate all requested role IDs belong to this guild, are non-default, obey hierarchy, and do not escalate permissions.
@@ -1177,17 +1359,24 @@ pub async fn assign_member_roles(
             .bind(&target)
             .fetch_all(&s.db)
             .await?;
-    let existing_set: std::collections::HashSet<&str> = existing_target_roles.iter().map(|(r,)| r.as_str()).collect();
+    let existing_set: std::collections::HashSet<&str> = existing_target_roles
+        .iter()
+        .map(|(r,)| r.as_str())
+        .collect();
     for rid in &b.role_ids {
         let Some(&(pos, rperms)) = role_map.get(rid.as_str()) else {
             return Err(ApiError::BadRequest("unknown role id for this server"));
         };
         if !is_admin {
             if pos >= actor_rank {
-                return Err(ApiError::Forbidden("cannot assign a role with equal or higher position than your own"));
+                return Err(ApiError::Forbidden(
+                    "cannot assign a role with equal or higher position than your own",
+                ));
             }
             if !existing_set.contains(rid.as_str()) && (rperms & !actor_perms) != 0 {
-                return Err(ApiError::Forbidden("cannot assign a role granting permissions you do not hold"));
+                return Err(ApiError::Forbidden(
+                    "cannot assign a role granting permissions you do not hold",
+                ));
             }
         }
     }
@@ -1200,12 +1389,14 @@ pub async fn assign_member_roles(
         .execute(&mut *tx)
         .await?;
     for rid in &b.role_ids {
-        sqlx::query("INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)")
-            .bind(&guild)
-            .bind(&target)
-            .bind(rid)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "INSERT OR IGNORE INTO member_roles (guild_id, user_id, role_id) VALUES (?, ?, ?)",
+        )
+        .bind(&guild)
+        .bind(&target)
+        .bind(rid)
+        .execute(&mut *tx)
+        .await?;
     }
     tx.commit().await?;
     apply_visibility_diffs(&s, &guild, before_vis).await;
@@ -1213,19 +1404,37 @@ pub async fn assign_member_roles(
     // Sync live priority speaker flag if target is currently in voice in this guild.
     if let Some(perms) = effective_permissions(&s, &guild, &target).await? {
         let prio = has_perm(perms, PERM_PRIORITY_SPEAKER);
-        if let Some(updated) = s.hub.voice_update(&target, |vs| {
-            if vs.guild_id == guild {
-                vs.priority = prio;
-            }
-        }).await
+        if let Some(updated) = s
+            .hub
+            .voice_update(&target, |vs| {
+                if vs.guild_id == guild {
+                    vs.priority = prio;
+                }
+            })
+            .await
             && updated.guild_id == guild
         {
             crate::api::broadcast_voice_state(&s, &guild, &updated, true).await;
         }
     }
 
-    log_audit(&s, &guild, &me, "member.roles_updated", Some(&target), &format!("{} custom role(s)", b.role_ids.len())).await;
-    broadcast_roster_viewers(&s, &guild, Some(&target), "guild.roles_updated", &json!({ "guild_id": guild, "user_id": target })).await;
+    log_audit(
+        &s,
+        &guild,
+        &me,
+        "member.roles_updated",
+        Some(&target),
+        &format!("{} custom role(s)", b.role_ids.len()),
+    )
+    .await;
+    broadcast_roster_viewers(
+        &s,
+        &guild,
+        Some(&target),
+        "guild.roles_updated",
+        &json!({ "guild_id": guild, "user_id": target }),
+    )
+    .await;
     Ok(Json(json!({ "role_ids": b.role_ids })))
 }
 
@@ -1260,7 +1469,9 @@ pub async fn moderate_voice(
     let (mut srv_muted, mut srv_deafened) = member.ok_or(ApiError::NotFound)?;
 
     if !can_act_on(&s, &guild, &me, &target).await? {
-        return Err(ApiError::Forbidden("cannot moderate a member with equal or higher role"));
+        return Err(ApiError::Forbidden(
+            "cannot moderate a member with equal or higher role",
+        ));
     }
 
     if let Some(m) = b.server_muted {
@@ -1349,22 +1560,41 @@ pub async fn moderate_voice(
             crate::media::evict(&s, &cur.channel_id, &target).await;
         }
         s.hub
-            .send(&target, "voice.kicked", json!({ "guild_id": guild, "by": me }))
+            .send(
+                &target,
+                "voice.kicked",
+                json!({ "guild_id": guild, "by": me }),
+            )
             .await;
-        log_audit(&s, &guild, &me, "voice.disconnect", Some(&target), "disconnected from voice").await;
-    } else if let Some(ref dest_id) = b.move_channel_id {
-        let dest: Option<(String, String)> = sqlx::query_as(
-            "SELECT name, kind FROM channels WHERE id = ? AND guild_id = ?",
+        log_audit(
+            &s,
+            &guild,
+            &me,
+            "voice.disconnect",
+            Some(&target),
+            "disconnected from voice",
         )
-        .bind(dest_id)
-        .bind(&guild)
-        .fetch_optional(&s.db)
-        .await?;
+        .await;
+    } else if let Some(ref dest_id) = b.move_channel_id {
+        let dest: Option<(String, String)> =
+            sqlx::query_as("SELECT name, kind FROM channels WHERE id = ? AND guild_id = ?")
+                .bind(dest_id)
+                .bind(&guild)
+                .fetch_optional(&s.db)
+                .await?;
         let (dest_name, kind) = dest.ok_or(ApiError::NotFound)?;
         if kind != "voice" {
             return Err(ApiError::BadRequest("destination must be a voice channel"));
         }
-        require_channel_perm(&s, &guild, dest_id, &me, PERM_VIEW_CHANNEL, "cannot view destination channel").await?;
+        require_channel_perm(
+            &s,
+            &guild,
+            dest_id,
+            &me,
+            PERM_VIEW_CHANNEL,
+            "cannot view destination channel",
+        )
+        .await?;
         s.hub
             .send(
                 &target,
@@ -1372,7 +1602,15 @@ pub async fn moderate_voice(
                 json!({ "guild_id": guild, "channel_id": dest_id, "channel_name": dest_name, "by": me }),
             )
             .await;
-        log_audit(&s, &guild, &me, "voice.move", Some(&target), &format!("moved to {dest_name}")).await;
+        log_audit(
+            &s,
+            &guild,
+            &me,
+            "voice.move",
+            Some(&target),
+            &format!("moved to {dest_name}"),
+        )
+        .await;
     }
 
     Ok(Json(json!({

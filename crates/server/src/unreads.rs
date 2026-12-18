@@ -46,32 +46,56 @@ pub struct AckerBuffer {
 
 impl AckerBuffer {
     async fn record(
-        &self, db: &sqlx::SqlitePool, user: &str, scope: &str, target: &str, message: Option<&str>,
+        &self,
+        db: &sqlx::SqlitePool,
+        user: &str,
+        scope: &str,
+        target: &str,
+        message: Option<&str>,
     ) -> ApiResult<Option<PendingAck>> {
         let (table, filter) = match scope {
             "channel" => ("messages", "channel_id = ?2"),
-            "dm" => ("dm_messages", "((sender_id = ?1 AND recipient_id = ?2) OR (sender_id = ?2 AND recipient_id = ?1))"),
+            "dm" => (
+                "dm_messages",
+                "((sender_id = ?1 AND recipient_id = ?2) OR (sender_id = ?2 AND recipient_id = ?1))",
+            ),
             "group" => ("dm_group_messages", "group_id = ?2"),
             _ => return Err(ApiError::BadRequest("invalid cursor scope")),
         };
         let row: Option<(String, i64, i64)> = sqlx::query_as(sqlx::AssertSqlSafe(format!(
             "SELECT id, created_at, rowid FROM {table} WHERE {filter} AND (?3 IS NULL OR id = ?3)
              ORDER BY created_at DESC, rowid DESC LIMIT 1"
-        ))).bind(user).bind(target).bind(message).fetch_optional(db).await?;
+        )))
+        .bind(user)
+        .bind(target)
+        .bind(message)
+        .fetch_optional(db)
+        .await?;
         let Some((id, ts, seq)) = row else {
-            if message.is_some() { return Err(ApiError::NotFound); }
+            if message.is_some() {
+                return Err(ApiError::NotFound);
+            }
             return Ok(None);
         };
         let key = (user.to_string(), scope.to_string(), target.to_string());
         let mut guard = self.dirty.write().await;
-        if guard.get(&key).is_some_and(|prev| (prev.last_read_at, prev.row) > (ts, seq)) {
+        if guard
+            .get(&key)
+            .is_some_and(|prev| (prev.last_read_at, prev.row) > (ts, seq))
+        {
             return Ok(None);
         }
         let stored: Option<(i64, i64)> = sqlx::query_as(
             "SELECT last_read_at, last_read_row FROM read_states WHERE user_id = ? AND scope = ? AND target_id = ?"
         ).bind(user).bind(scope).bind(target).fetch_optional(db).await?;
-        if stored.is_some_and(|prev| prev > (ts, seq)) { return Ok(None); }
-        let ack = PendingAck { last_read_message_id: Some(id), last_read_at: ts, row: seq };
+        if stored.is_some_and(|prev| prev > (ts, seq)) {
+            return Ok(None);
+        }
+        let ack = PendingAck {
+            last_read_message_id: Some(id),
+            last_read_at: ts,
+            row: seq,
+        };
         guard.insert(key, ack.clone());
         Ok(Some(ack))
     }
@@ -80,7 +104,9 @@ impl AckerBuffer {
         // Keep ownership until commit succeeds, even if the task is cancelled.
         let mut batch = self.dirty.write().await;
         let count = batch.len();
-        if count == 0 { return Ok(0); }
+        if count == 0 {
+            return Ok(0);
+        }
         let mut tx = db.begin().await?;
         for ((user_id, scope, target_id), ack) in batch.iter() {
             sqlx::query(
@@ -244,11 +270,24 @@ pub async fn mark_sent(s: &AppState, user: &str, scope: &str, target: &str, id: 
     }
 }
 
-pub async fn acknowledge(s: &AppState, user: &str, scope: &str, target: &str, guild: Option<&str>, body: &str) -> ApiResult<Json<Value>> {
-    let parsed = if body.trim().is_empty() || body.trim() == "null" { AckBody::default() } else {
+pub async fn acknowledge(
+    s: &AppState,
+    user: &str,
+    scope: &str,
+    target: &str,
+    guild: Option<&str>,
+    body: &str,
+) -> ApiResult<Json<Value>> {
+    let parsed = if body.trim().is_empty() || body.trim() == "null" {
+        AckBody::default()
+    } else {
         serde_json::from_str(body).map_err(|_| ApiError::BadRequest("invalid acknowledgement"))?
     };
-    let Some(ack) = s.acker.record(&s.db, user, scope, target, parsed.message_id.as_deref()).await? else {
+    let Some(ack) = s
+        .acker
+        .record(&s.db, user, scope, target, parsed.message_id.as_deref())
+        .await?
+    else {
         return Ok(Json(json!({"advanced": false})));
     };
     let payload = json!({"scope": scope, "target_id": target, "guild_id": guild,
@@ -340,9 +379,10 @@ pub async fn compute_unreads_snapshot(s: &AppState, me: &str) -> ApiResult<Unrea
         if r.unread_count == 0 && r.mention_count == 0 {
             continue;
         }
-        let can_view = crate::roles::effective_channel_permissions(s, &r.guild_id, &r.channel_id, me)
-            .await?
-            .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL));
+        let can_view =
+            crate::roles::effective_channel_permissions(s, &r.guild_id, &r.channel_id, me)
+                .await?
+                .is_some_and(|p| crate::roles::has_perm(p, crate::roles::PERM_VIEW_CHANNEL));
         if can_view {
             channels.insert(
                 r.channel_id,

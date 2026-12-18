@@ -52,16 +52,27 @@ pub async fn discover(
          CROSS JOIN app_settings a
          WHERE a.id=1 AND d.user_id=? AND d.public_key=? AND p.revoked IS NULL
            AND g.is_encrypted=0 AND c.kind='text'",
-    ).bind(&user).bind(&query.key).fetch_optional(&s.db).await?;
+    )
+    .bind(&user)
+    .bind(&query.key)
+    .fetch_optional(&s.db)
+    .await?;
     let Some(r) = row else { return Ok(absent) };
-    let Ok(backend) = s.config.media.backend(&r.backend) else { return Ok(absent) };
+    let Ok(backend) = s.config.media.backend(&r.backend) else {
+        return Ok(absent);
+    };
     if backend.public_url != r.endpoint || backend.summary()["available"] != true {
         return Ok(absent);
     }
-    let permissions = effective_channel_permissions(&s,&r.guild_id,&r.channel,&user).await?.unwrap_or(0);
-    if !has_perm(permissions,PERM_VIEW_CHANNEL|PERM_SEND_MESSAGES) ||
-       check_not_timed_out(&s,&r.guild_id,&user).await.is_err() ||
-       crate::governance::check_verification_level(&s,&r.guild_id,&user,permissions).await.is_err() {
+    let permissions = effective_channel_permissions(&s, &r.guild_id, &r.channel, &user)
+        .await?
+        .unwrap_or(0);
+    if !has_perm(permissions, PERM_VIEW_CHANNEL | PERM_SEND_MESSAGES)
+        || check_not_timed_out(&s, &r.guild_id, &user).await.is_err()
+        || crate::governance::check_verification_level(&s, &r.guild_id, &user, permissions)
+            .await
+            .is_err()
+    {
         return Ok(absent);
     }
     Ok(axum::Json(json!({
@@ -189,10 +200,11 @@ impl Commit {
             }
         }
         if self.target.is_none() {
-            let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
-                .bind(&self.op)
-                .fetch_one(&mut *db)
-                .await?;
+            let exists: bool =
+                sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM messages WHERE id=?)")
+                    .bind(&self.op)
+                    .fetch_one(&mut *db)
+                    .await?;
             if exists {
                 return Err(ApiError::Conflict("id reused"));
             }
@@ -490,17 +502,33 @@ async fn apply(s: &AppState, r: &Room, backend: &str, key: &str, f: Forward) -> 
         .map_err(|_| ApiError::BadRequest("message"))?;
     let ch = r.channel.clone();
     let res = match (e.kind.as_str(), e.target) {
-        ("create", None) => api::post_message_inner(s, &d.user_id, ch, msg, Some(&commit)).await.map(|_| ()),
-        ("edit", Some(id)) => api::edit_inner(s.clone(), d.user_id, ch, id, msg, Some(&commit)).await.map(|_| ()),
-        ("delete", Some(id)) => api::delete_inner(s.clone(), d.user_id, ch, id, Some(&commit)).await.map(|_| ()),
+        ("create", None) => api::post_message_inner(s, &d.user_id, ch, msg, Some(&commit))
+            .await
+            .map(|_| ()),
+        ("edit", Some(id)) => api::edit_inner(s.clone(), d.user_id, ch, id, msg, Some(&commit))
+            .await
+            .map(|_| ()),
+        ("delete", Some(id)) => api::delete_inner(s.clone(), d.user_id, ch, id, Some(&commit))
+            .await
+            .map(|_| ()),
         _ => Err(ApiError::BadRequest("operation")),
     };
     if let Err(err) = res {
         if let Some(ref att_id) = attachment {
-            let _ = sqlx::query("DELETE FROM attachments WHERE id=?").bind(att_id).execute(&s.db).await;
-            let _ = tokio::fs::remove_file(std::path::Path::new(&s.config.upload_dir).join(att_id)).await;
+            let _ = sqlx::query("DELETE FROM attachments WHERE id=?")
+                .bind(att_id)
+                .execute(&s.db)
+                .await;
+            let _ = tokio::fs::remove_file(std::path::Path::new(&s.config.upload_dir).join(att_id))
+                .await;
         }
-        if matches!(err, ApiError::Conflict(_) | ApiError::Forbidden(_) | ApiError::BadRequest(_) | ApiError::NotFound) {
+        if matches!(
+            err,
+            ApiError::Conflict(_)
+                | ApiError::Forbidden(_)
+                | ApiError::BadRequest(_)
+                | ApiError::NotFound
+        ) {
             let _ = sqlx::query("DELETE FROM hybrid_parts WHERE device=? AND digest=?")
                 .bind(&commit.device)
                 .bind(&commit.digest)

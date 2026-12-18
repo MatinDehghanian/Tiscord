@@ -3,9 +3,10 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::{
-    AppState, now,
+    AppState,
     auth::{AuthUser, ClientIp, hash_password, sha256_hex, verify_password},
     error::{ApiError, ApiResult},
+    now,
 };
 
 #[derive(Deserialize)]
@@ -19,12 +20,15 @@ pub async fn generate(
     Json(body): Json<Generate>,
 ) -> ApiResult<Json<Value>> {
     s.auth_limiter.check(&format!("recovery:{me}"))?;
-    let hash: String = sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? AND is_bot = 0")
-        .bind(&me)
-        .fetch_optional(&s.db)
-        .await?
-        .ok_or(ApiError::Unauthorized)?;
-    if body.current_password.len() > 128 || !verify_password(body.current_password, hash.clone()).await {
+    let hash: String =
+        sqlx::query_scalar("SELECT password_hash FROM users WHERE id = ? AND is_bot = 0")
+            .bind(&me)
+            .fetch_optional(&s.db)
+            .await?
+            .ok_or(ApiError::Unauthorized)?;
+    if body.current_password.len() > 128
+        || !verify_password(body.current_password, hash.clone()).await
+    {
         return Err(ApiError::Forbidden("current password is incorrect"));
     }
     let code = crate::new_id();

@@ -113,9 +113,11 @@ pub async fn read(
     Ok(data)
 }
 
-fn blob_hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, i64), String>> {
-    static CACHE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, i64), String>>> =
-        std::sync::OnceLock::new();
+fn blob_hash_cache() -> &'static std::sync::Mutex<std::collections::HashMap<(String, i64), String>>
+{
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<(String, i64), String>>,
+    > = std::sync::OnceLock::new();
     CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
 

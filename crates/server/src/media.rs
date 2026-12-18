@@ -101,7 +101,9 @@ impl Backend {
             "SELECT EXISTS(SELECT 1 FROM media_peers WHERE backend=? AND (revoked IS NOT NULL OR endpoint<>?))"
         ).bind(&self.id).bind(&self.public_url).fetch_one(conn).await?;
         if blocked {
-            return Err(ApiError::Forbidden("media peer revoked or endpoint changed"));
+            return Err(ApiError::Forbidden(
+                "media peer revoked or endpoint changed",
+            ));
         }
         Ok(())
     }
@@ -195,7 +197,9 @@ impl Registry {
                 return Err("media backends require unique credentials and endpoints");
             }
             for channel in e.channels {
-                if !valid_name(&channel) || routes.get(&channel).is_some_and(|ids| ids.contains(&e.id)) {
+                if !valid_name(&channel)
+                    || routes.get(&channel).is_some_and(|ids| ids.contains(&e.id))
+                {
                     return Err("invalid or duplicate voice channel route");
                 }
                 routes.entry(channel).or_default().push(e.id.clone());
@@ -240,14 +244,20 @@ impl Registry {
     pub fn inventory(&self) -> Vec<serde_json::Value> {
         let mut backends: Vec<_> = self.extras.values().collect();
         backends.sort_by_key(|b| &b.id);
-        std::iter::once(&self.default).chain(backends).map(|b| {
-            serde_json::json!({"id":b.id, "region":b.region, "status":b.status_label(),
+        std::iter::once(&self.default)
+            .chain(backends)
+            .map(|b| {
+                serde_json::json!({"id":b.id, "region":b.region, "status":b.status_label(),
                 "capacity":(b.id != DEFAULT).then_some(b.max_rooms)})
-        }).collect()
+            })
+            .collect()
     }
 
     pub fn candidates(&self, channel: &str) -> &[String] {
-        self.routes.get(channel).map(Vec::as_slice).unwrap_or_default()
+        self.routes
+            .get(channel)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
     }
 
     pub async fn assign(
@@ -288,12 +298,15 @@ impl Registry {
             let requested = choice.unwrap_or(DEFAULT);
             let draining:bool=sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM host_jobs j JOIN managed_hosts h ON j.host=h.id WHERE h.backend=? AND j.closed IS NULL AND j.component!='web')")
                 .bind(requested).fetch_one(&mut *tx).await?;
-            if draining { return Err(ApiError::Conflict("backend draining for maintenance")); }
+            if draining {
+                return Err(ApiError::Conflict("backend draining for maintenance"));
+            }
             if requested != DEFAULT {
                 let allowed: bool = sqlx::query_scalar(
                     "SELECT EXISTS(SELECT 1 FROM voice_channel_backends WHERE channel_id=? AND backend_id=?)"
                 ).bind(channel).bind(requested).fetch_one(&mut *tx).await?;
-                if !aware || !allowed || !self.candidates(channel).iter().any(|id| id == requested) {
+                if !aware || !allowed || !self.candidates(channel).iter().any(|id| id == requested)
+                {
                     return Err(ApiError::Forbidden("voice region not allowed"));
                 }
                 let budget_row: Option<(f64, i64, i64, String, i64)> = sqlx::query_as(
@@ -357,7 +370,12 @@ pub async fn current<'a>(s: &'a AppState, channel: &str) -> ApiResult<(&'a Backe
     }
 }
 
-pub async fn release(db: &SqlitePool, backend: &str, room: &str, created_at: i64) -> ApiResult<bool> {
+pub async fn release(
+    db: &SqlitePool,
+    backend: &str,
+    room: &str,
+    created_at: i64,
+) -> ApiResult<bool> {
     let rows = if created_at > 0 {
         sqlx::query(
             "DELETE FROM voice_room_backends WHERE backend_id = ? AND room_name = ? AND last_token_at <= ?",

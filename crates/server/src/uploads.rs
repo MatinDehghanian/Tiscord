@@ -23,8 +23,7 @@ use axum::{
 };
 use base64::{Engine as _, engine::general_purpose::STANDARD as B64_STD};
 use image::{
-    DynamicImage, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder,
-    imageops::FilterType,
+    DynamicImage, ImageFormat, ImageReader, Limits, codecs::jpeg::JpegEncoder, imageops::FilterType,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -119,9 +118,11 @@ fn has_active_web_prefix(bytes: &[u8]) -> bool {
 
 fn has_dangerous_extension(filename: &str) -> bool {
     let lower = filename.to_ascii_lowercase();
-    [".svg", ".svgz", ".html", ".htm", ".xhtml", ".js", ".mjs", ".cjs"]
-        .iter()
-        .any(|ext| lower.ends_with(ext))
+    [
+        ".svg", ".svgz", ".html", ".htm", ".xhtml", ".js", ".mjs", ".cjs",
+    ]
+    .iter()
+    .any(|ext| lower.ends_with(ext))
 }
 
 /// Inspect file magic bytes first (`infer`) and downgrade any active/scriptable content
@@ -136,16 +137,8 @@ pub fn detect_safe_mime(bytes: &[u8], client_mime: Option<&str>, filename: &str)
             other => other,
         };
         return match detected {
-            "image/png"
-            | "image/jpeg"
-            | "image/gif"
-            | "image/webp"
-            | "application/pdf"
-            | "audio/mpeg"
-            | "audio/ogg"
-            | "audio/wav"
-            | "video/mp4"
-            | "video/webm"
+            "image/png" | "image/jpeg" | "image/gif" | "image/webp" | "application/pdf"
+            | "audio/mpeg" | "audio/ogg" | "audio/wav" | "video/mp4" | "video/webm"
             | "application/zip" => detected.to_string(),
             _ => "application/octet-stream".to_string(),
         };
@@ -165,7 +158,10 @@ pub fn detect_safe_mime(bytes: &[u8], client_mime: Option<&str>, filename: &str)
 }
 
 fn is_image_mime(mime: &str) -> bool {
-    matches!(mime, "image/png" | "image/jpeg" | "image/gif" | "image/webp")
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
 }
 
 fn legacy_file_path(s: &AppState, id: &str) -> PathBuf {
@@ -416,17 +412,19 @@ pub async fn load_message_attachments_map(
     separated.push_unseparated(") ORDER BY ma.position ASC");
     let rows: Vec<JoinedRow> = qb.build_query_as().fetch_all(&s.db).await?;
     for r in rows {
-        map.entry(r.message_id.clone()).or_default().push(AttachmentOut {
-            id: r.id,
-            filename: r.filename,
-            mime: r.mime,
-            size: r.size,
-            width: r.width,
-            height: r.height,
-            thumbhash_b64: r.thumbhash_b64,
-            spoiler: r.spoiler != 0,
-            has_preview: r.has_preview != 0,
-        });
+        map.entry(r.message_id.clone())
+            .or_default()
+            .push(AttachmentOut {
+                id: r.id,
+                filename: r.filename,
+                mime: r.mime,
+                size: r.size,
+                width: r.width,
+                height: r.height,
+                thumbhash_b64: r.thumbhash_b64,
+                spoiler: r.spoiler != 0,
+                has_preview: r.has_preview != 0,
+            });
     }
     Ok(map)
 }
@@ -434,7 +432,10 @@ pub async fn load_message_attachments_map(
 /// Normalize external scope `(scope, scope_id)` into `(db_scope, db_subscope, db_scope_id)`.
 /// Note: SQLite table `attachments` has `CHECK (scope IN ('channel', 'dm'))`, so `'group'` and `'saved'`
 /// map to `db_scope = "dm"` with `db_subscope = "group" | "saved"`.
-pub fn normalize_attachment_scope(scope: &str, scope_id: &str) -> ApiResult<(&'static str, &'static str, String)> {
+pub fn normalize_attachment_scope(
+    scope: &str,
+    scope_id: &str,
+) -> ApiResult<(&'static str, &'static str, String)> {
     match scope {
         "channel" => Ok(("channel", "", scope_id.to_string())),
         "dm" => Ok(("dm", "", scope_id.to_string())),
@@ -487,7 +488,11 @@ pub async fn verify_owned_attachment(
     .await?;
 
     let r = row.ok_or(ApiError::NotFound)?;
-    if r.uploader_id != me || r.scope != db_scope || r.subscope != db_subscope || r.scope_id != db_scope_id {
+    if r.uploader_id != me
+        || r.scope != db_scope
+        || r.subscope != db_subscope
+        || r.scope_id != db_scope_id
+    {
         return Err(ApiError::Forbidden(
             "attachment does not belong to this conversation",
         ));
@@ -556,13 +561,17 @@ pub async fn link_message_attachments(
     }
     let ts = now();
     for (idx, att) in attachments.iter().enumerate() {
-        let claim = sqlx::query("UPDATE attachments SET attached_at = ? WHERE id = ? AND attached_at IS NULL")
-            .bind(ts)
-            .bind(&att.id)
-            .execute(&mut *conn)
-            .await?;
+        let claim = sqlx::query(
+            "UPDATE attachments SET attached_at = ? WHERE id = ? AND attached_at IS NULL",
+        )
+        .bind(ts)
+        .bind(&att.id)
+        .execute(&mut *conn)
+        .await?;
         if claim.rows_affected() != 1 {
-            return Err(ApiError::BadRequest("attachment is missing or already attached"));
+            return Err(ApiError::BadRequest(
+                "attachment is missing or already attached",
+            ));
         }
         sqlx::query(
             "INSERT INTO message_attachments (message_kind, message_id, attachment_id, position)
@@ -572,7 +581,8 @@ pub async fn link_message_attachments(
         .bind(message_id)
         .bind(&att.id)
         .bind(idx as i64)
-        .execute(&mut *conn).await?;
+        .execute(&mut *conn)
+        .await?;
     }
     Ok(())
 }
@@ -583,10 +593,16 @@ static CAS_WRITE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 async fn cleanup_attachment(s: &AppState, id: &str, orphan_only: bool) -> bool {
     let removed = sqlx::query_scalar::<_, Option<String>>(
         "DELETE FROM attachments WHERE id = ? AND (? = 0 OR attached_at IS NULL) RETURNING sha256",
-    ).bind(id).bind(orphan_only).fetch_optional(&s.db).await;
+    )
+    .bind(id)
+    .bind(orphan_only)
+    .fetch_optional(&s.db)
+    .await;
     match removed {
         Ok(Some(Some(sha))) => cleanup_unreferenced_hash(s, &sha).await,
-        Ok(Some(None)) => { let _ = tokio::fs::remove_file(legacy_file_path(s, id)).await; }
+        Ok(Some(None)) => {
+            let _ = tokio::fs::remove_file(legacy_file_path(s, id)).await;
+        }
         _ => return false,
     }
     true
@@ -597,7 +613,12 @@ async fn cleanup_unreferenced_hash(s: &AppState, sha: &str) {
     let paths: Option<(String, Option<String>)> = sqlx::query_as(
         "DELETE FROM file_hashes WHERE sha256 = ?1 AND NOT EXISTS
          (SELECT 1 FROM attachments WHERE sha256 = ?1) RETURNING disk_path, preview_path",
-    ).bind(sha).fetch_optional(&s.db).await.ok().flatten();
+    )
+    .bind(sha)
+    .fetch_optional(&s.db)
+    .await
+    .ok()
+    .flatten();
     if let Some((disk_rel, prev_rel)) = paths {
         let _ = tokio::fs::remove_file(resolve_upload_rel(s, &disk_rel)).await;
         if let Some(p) = prev_rel {
@@ -626,11 +647,12 @@ pub async fn cleanup_message_attachments(
     {
         ids.push(aid.to_string());
     }
-    let _ = sqlx::query("DELETE FROM message_attachments WHERE message_kind = ? AND message_id = ?")
-        .bind(message_kind)
-        .bind(message_id)
-        .execute(&s.db)
-        .await;
+    let _ =
+        sqlx::query("DELETE FROM message_attachments WHERE message_kind = ? AND message_id = ?")
+            .bind(message_kind)
+            .bind(message_id)
+            .execute(&s.db)
+            .await;
     for aid in ids {
         cleanup_attachment(s, &aid, false).await;
     }
@@ -688,7 +710,8 @@ pub async fn upload(
 ) -> ApiResult<Json<AttachmentOut>> {
     s.action_limiter.check_upload(&me)?;
     let inst = crate::governance::load_instance_settings(&s).await?;
-    let max_bytes = ((inst.max_upload_mb.clamp(1, 50) as usize) * 1024 * 1024).min(MAX_UPLOAD_BYTES);
+    let max_bytes =
+        ((inst.max_upload_mb.clamp(1, 50) as usize) * 1024 * 1024).min(MAX_UPLOAD_BYTES);
 
     let mut scope: Option<String> = None;
     let mut scope_id: Option<String> = None;
@@ -721,7 +744,10 @@ pub async fn upload(
             }
             Some("spoiler") => {
                 let val = field.text().await.unwrap_or_default();
-                spoiler = matches!(val.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes");
+                spoiler = matches!(
+                    val.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes"
+                );
             }
             Some("file") => {
                 raw_filename = field.file_name().map(sanitize_filename);
@@ -734,7 +760,9 @@ pub async fn upload(
                     return Err(ApiError::BadRequest("empty file"));
                 }
                 if data.len() > max_bytes {
-                    return Err(ApiError::BadRequest("file exceeds server upload size limit"));
+                    return Err(ApiError::BadRequest(
+                        "file exceeds server upload size limit",
+                    ));
                 }
                 bytes = Some(data.to_vec());
             }
@@ -802,14 +830,13 @@ pub async fn upload(
             }
         }
         "group" => {
-            let member_exists: Option<(i64,)> = sqlx::query_as(
-                "SELECT 1 FROM dm_group_members WHERE group_id = ? AND user_id = ?",
-            )
-            .bind(&scope_id)
-            .bind(&me)
-            .fetch_optional(&s.db)
-            .await
-            .map_err(|_| ApiError::NotFound)?;
+            let member_exists: Option<(i64,)> =
+                sqlx::query_as("SELECT 1 FROM dm_group_members WHERE group_id = ? AND user_id = ?")
+                    .bind(&scope_id)
+                    .bind(&me)
+                    .fetch_optional(&s.db)
+                    .await
+                    .map_err(|_| ApiError::NotFound)?;
             if member_exists.is_none() {
                 return Err(ApiError::Forbidden("not a member of this group"));
             }
@@ -868,9 +895,10 @@ pub async fn upload(
 
     // Unencrypted Autumn media pipeline: magic-byte MIME, anti-bomb guard, EXIF strip, ThumbHash, WebP preview & CAS dedup.
     let safe_mime = detect_safe_mime(&bytes, client_mime.as_deref(), &filename);
-    let processed = tokio::task::spawn_blocking(move || process_unencrypted_media_sync(bytes, safe_mime))
-        .await
-        .map_err(|e| ApiError::Internal(e.to_string()))??;
+    let processed =
+        tokio::task::spawn_blocking(move || process_unencrypted_media_sync(bytes, safe_mime))
+            .await
+            .map_err(|e| ApiError::Internal(e.to_string()))??;
 
     let sha256 = sha256_hex(&processed.bytes);
     let size = processed.bytes.len() as i64;
@@ -893,7 +921,9 @@ pub async fn upload(
     .fetch_optional(&s.db)
     .await?;
 
-    let (final_mime, final_size, width, height, thumbhash_b64, has_preview) = if let Some(ex) = existing {
+    let (final_mime, final_size, width, height, thumbhash_b64, has_preview) = if let Some(ex) =
+        existing
+    {
         (
             ex.mime,
             ex.size,
@@ -915,7 +945,10 @@ pub async fn upload(
 
         let preview_rel = if let Some(ref webp) = processed.preview_webp {
             let rel = cas_preview_rel_path(&sha256);
-            if tokio::fs::write(resolve_upload_rel(&s, &rel), webp).await.is_ok() {
+            if tokio::fs::write(resolve_upload_rel(&s, &rel), webp)
+                .await
+                .is_ok()
+            {
                 Some(rel)
             } else {
                 None
@@ -1102,11 +1135,7 @@ async fn stream_file_response(
     let mut file = tokio::fs::File::open(&disk_path)
         .await
         .map_err(|_| ApiError::NotFound)?;
-    let total_size = file
-        .metadata()
-        .await
-        .map_err(|_| ApiError::NotFound)?
-        .len();
+    let total_size = file.metadata().await.map_err(|_| ApiError::NotFound)?.len();
 
     let mut headers = HeaderMap::new();
     headers.insert(
@@ -1144,7 +1173,11 @@ async fn stream_file_response(
                     headers.insert(header::CONTENT_LENGTH, cl);
                 }
                 let stream = ReaderStream::with_capacity(file.take(length), STREAM_CHUNK_BYTES);
-                return Ok((StatusCode::PARTIAL_CONTENT, headers, Body::from_stream(stream))
+                return Ok((
+                    StatusCode::PARTIAL_CONTENT,
+                    headers,
+                    Body::from_stream(stream),
+                )
                     .into_response());
             }
             Ok(None) => {}
@@ -1152,8 +1185,9 @@ async fn stream_file_response(
                 if let Ok(cr) = HeaderValue::from_str(&format!("bytes */{total_size}")) {
                     headers.insert(header::CONTENT_RANGE, cr);
                 }
-                return Ok((StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty())
-                    .into_response());
+                return Ok(
+                    (StatusCode::RANGE_NOT_SATISFIABLE, headers, Body::empty()).into_response()
+                );
             }
         }
     }
@@ -1176,7 +1210,10 @@ pub async fn download(
         Some(ref rel) => resolve_upload_rel(&s, rel),
         None => legacy_file_path(&s, &id),
     };
-    let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&r.filename));
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        sanitize_filename(&r.filename)
+    );
     stream_file_response(path, &r.mime, Some(disp), &req_headers).await
 }
 
@@ -1197,6 +1234,9 @@ pub async fn download_preview(
         Some(ref rel) => resolve_upload_rel(&s, rel),
         None => legacy_file_path(&s, &id),
     };
-    let disp = format!("attachment; filename=\"{}\"", sanitize_filename(&r.filename));
+    let disp = format!(
+        "attachment; filename=\"{}\"",
+        sanitize_filename(&r.filename)
+    );
     stream_file_response(path, &r.mime, Some(disp), &req_headers).await
 }

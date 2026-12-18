@@ -1,6 +1,8 @@
 use std::collections::HashSet;
 
-use enigo::{Axis, Button as EButton, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
+use enigo::{
+    Axis, Button as EButton, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings,
+};
 
 use crate::{Button, DisplayRect, InputEvent, RemoteError};
 
@@ -21,8 +23,14 @@ pub struct EnigoBackend {
 
 impl EnigoBackend {
     pub fn new() -> Result<Self, RemoteError> {
-        let enigo = Enigo::new(&Settings::default()).map_err(|e| RemoteError::Backend(e.to_string()))?;
-        Ok(Self { enigo, keys_down: HashSet::new(), buttons_down: HashSet::new(), display: None })
+        let enigo =
+            Enigo::new(&Settings::default()).map_err(|e| RemoteError::Backend(e.to_string()))?;
+        Ok(Self {
+            enigo,
+            keys_down: HashSet::new(),
+            buttons_down: HashSet::new(),
+            display: None,
+        })
     }
 }
 
@@ -134,7 +142,16 @@ impl InputBackend for EnigoBackend {
                 } else {
                     self.buttons_down.remove(&id);
                 }
-                self.enigo.button(b, if *down { Direction::Press } else { Direction::Release }).map_err(be)
+                self.enigo
+                    .button(
+                        b,
+                        if *down {
+                            Direction::Press
+                        } else {
+                            Direction::Release
+                        },
+                    )
+                    .map_err(be)
             }
             InputEvent::Scroll { dx, dy } => {
                 if *dy != 0 {
@@ -146,8 +163,9 @@ impl InputBackend for EnigoBackend {
                 Ok(())
             }
             InputEvent::Key { key, code, down } => {
-                let has_shortcut_mod =
-                    self.keys_down.contains("Control") || self.keys_down.contains("Alt") || self.keys_down.contains("Meta");
+                let has_shortcut_mod = self.keys_down.contains("Control")
+                    || self.keys_down.contains("Alt")
+                    || self.keys_down.contains("Meta");
                 let resolved = if has_shortcut_mod {
                     code.as_deref()
                         .and_then(shortcut_char_from_code)
@@ -163,7 +181,11 @@ impl InputBackend for EnigoBackend {
                     // falls back to typing it as text for *both* Press and Release, which typed
                     // every character twice on Windows. Modifiers (Ctrl/Alt/Shift) are separate
                     // press/release events, so shortcuts like Ctrl+C still work.
-                    return if *down { self.enigo.key(k, Direction::Click).map_err(be) } else { Ok(()) };
+                    return if *down {
+                        self.enigo.key(k, Direction::Click).map_err(be)
+                    } else {
+                        Ok(())
+                    };
                 }
                 if *down {
                     // Avoid redundant Press events when a modifier key auto-repeats.
@@ -174,7 +196,16 @@ impl InputBackend for EnigoBackend {
                 } else {
                     self.keys_down.remove(key);
                 }
-                self.enigo.key(k, if *down { Direction::Press } else { Direction::Release }).map_err(be)
+                self.enigo
+                    .key(
+                        k,
+                        if *down {
+                            Direction::Press
+                        } else {
+                            Direction::Release
+                        },
+                    )
+                    .map_err(be)
             }
         }
     }

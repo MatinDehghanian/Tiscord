@@ -8,7 +8,8 @@ use tauri_plugin_updater::{Update, UpdaterExt};
 use tokio::sync::Mutex;
 use url::Url;
 
-const RELEASES_API: &str = "https://api.github.com/repos/MatinDehghanian/Tiscord/releases?per_page=15";
+const RELEASES_API: &str =
+    "https://api.github.com/repos/MatinDehghanian/Tiscord/releases?per_page=15";
 const STABLE_LATEST_JSON: &str =
     "https://github.com/MatinDehghanian/Tiscord/releases/latest/download/latest.json";
 
@@ -100,7 +101,10 @@ pub async fn updater_check(
 }
 
 #[tauri::command]
-pub async fn updater_install(app: AppHandle, pending: State<'_, PendingUpdate>) -> Result<(), String> {
+pub async fn updater_install(
+    app: AppHandle,
+    pending: State<'_, PendingUpdate>,
+) -> Result<(), String> {
     let update = pending
         .0
         .lock()
@@ -116,7 +120,10 @@ pub async fn updater_install(app: AppHandle, pending: State<'_, PendingUpdate>) 
                 downloaded = downloaded.saturating_add(chunk_len as u64);
                 let _ = app_progress.emit(
                     "updater-progress",
-                    UpdateProgress { downloaded, total: content_length },
+                    UpdateProgress {
+                        downloaded,
+                        total: content_length,
+                    },
                 );
             },
             || {},

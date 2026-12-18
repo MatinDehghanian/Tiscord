@@ -182,9 +182,8 @@ pub async fn resolve_guild_mentions(
     let mut user_set: HashSet<String> = HashSet::new();
 
     if !parsed.user_ids.is_empty() {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
-            "SELECT user_id FROM guild_members WHERE guild_id = ",
-        );
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+            sqlx::QueryBuilder::new("SELECT user_id FROM guild_members WHERE guild_id = ");
         qb.push_bind(guild_id);
         qb.push(" AND user_id IN (");
         let mut sep = qb.separated(", ");
@@ -216,9 +215,8 @@ pub async fn resolve_guild_mentions(
     }
 
     if !parsed.role_ids.is_empty() {
-        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> = sqlx::QueryBuilder::new(
-            "SELECT DISTINCT user_id FROM member_roles WHERE guild_id = ",
-        );
+        let mut qb: sqlx::QueryBuilder<sqlx::Sqlite> =
+            sqlx::QueryBuilder::new("SELECT DISTINCT user_id FROM member_roles WHERE guild_id = ");
         qb.push_bind(guild_id);
         qb.push(" AND role_id IN (");
         let mut sep = qb.separated(", ");
@@ -250,7 +248,10 @@ mod tests {
                    plus ```rust\nlet x = \"@everyone @bob\";\n``` and \\@everyone and support@tiscord.org \
                    in <#chan-1> for <@&role-9>!";
         let p = parse_mentions(msg);
-        assert!(!p.everyone, "escaped and codeblock @everyone must be ignored");
+        assert!(
+            !p.everyone,
+            "escaped and codeblock @everyone must be ignored"
+        );
         assert!(!p.here, "double-backtick @here must be ignored");
         assert_eq!(p.usernames, vec!["alice"]);
         assert_eq!(p.user_ids, vec!["user-42"]);
