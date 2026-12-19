@@ -793,6 +793,78 @@ async function music(seq) {
     proxyCard.append(pxTestBar, pxTestOut);
   }
 
+  // --- Optional YouTube Sidecar (yt-dlp + bgutil PO-Token provider) ---
+  const sidecarCard = card(
+    "Optional YouTube Sidecar (yt-dlp + bgutil PO-Token)",
+    "Enables full native YouTube / YT Music downloads with PO Tokens & JS n-sig deciphering while reusing your outbound proxy and cookie pool. Start it with: docker compose --profile youtube up -d --build",
+  );
+  const scMeta = m.ytdlp_sidecar || {};
+  const scStatus = el("div", null, "controls-strip");
+  scStatus.append(
+    pill(scMeta.configured ? "Configured" : "Disabled (Native Mode)", scMeta.configured ? "ok" : ""),
+    ...(scMeta.url ? [pill(scMeta.url, "mono")] : []),
+    pill(scMeta.token_set ? "Bearer Token Set" : "No Token (Loopback)", scMeta.token_set ? "info" : ""),
+    pill("Source: " + (m.ytdlp_sidecar_source || "none"), ""),
+  );
+  sidecarCard.append(scStatus);
+  if (canEdit) {
+    const scForm = el("form", null, "toolbar");
+    const scUrlIn = el("input");
+    scUrlIn.placeholder = "http://127.0.0.1:4420";
+    scUrlIn.value = scMeta.url || "";
+    const scTokIn = el("input");
+    scTokIn.type = "password";
+    scTokIn.placeholder = scMeta.token_set ? "Token set (leave blank to keep)" : "Optional Bearer token";
+    const scSave = el("button", "Save Sidecar");
+    scForm.append(scUrlIn, scTokIn, scSave);
+    if (scMeta.configured) {
+      const scClear = el("button", "Disable", "danger");
+      scClear.type = "button";
+      scClear.onclick = () => {
+        run(async () => {
+          await api("music/sidecar", "DELETE");
+          notice("YouTube sidecar disabled — using native Rust resolver");
+          await render();
+        });
+      };
+      scForm.append(scClear);
+    }
+    scForm.onsubmit = e => {
+      e.preventDefault();
+      if (!scUrlIn.value.trim()) { notice("Enter a sidecar URL (e.g. http://127.0.0.1:4420).", true); return; }
+      run(async () => {
+        const body = { ytdlp_sidecar_url: scUrlIn.value.trim() };
+        if (scTokIn.value.trim()) body.ytdlp_sidecar_token = scTokIn.value.trim();
+        await api("music/config", "PUT", body);
+        scTokIn.value = "";
+        notice("YouTube sidecar configuration saved and applied live!");
+        await render();
+      });
+    };
+    sidecarCard.append(scForm);
+  }
+  if (canOperate) {
+    const scTestBar = el("div", null, "controls-strip");
+    const scTestOut = el("div");
+    action(scTestBar, "Test Sidecar Health", async () => {
+      const res = await api("music/sidecar/test", "POST", {});
+      scTestOut.replaceChildren();
+      const box = el("div", null, "preview");
+      const top = el("div", null, "controls-strip");
+      top.append(
+        pill(res.ok ? "Sidecar Healthy" : "Unavailable", res.ok ? "ok" : "bad"),
+        ...(res.latency_ms !== undefined ? [pill(res.latency_ms + " ms", "info")] : []),
+        ...(res.health?.yt_dlp ? [pill("yt-dlp " + res.health.yt_dlp, "indigo")] : []),
+        ...(res.health?.node !== undefined ? [pill(res.health.node ? "Node JS OK" : "No Node JS", res.health.node ? "ok" : "warn")] : []),
+        ...(res.health?.pot_ok !== undefined ? [pill(res.health.pot_ok ? "bgutil PO-Token OK" : ("bgutil: " + (res.health.pot_detail || "down")), res.health.pot_ok ? "ok" : "warn")] : []),
+      );
+      box.append(top);
+      if (res.error) box.append(el("pre", res.error));
+      scTestOut.append(box);
+    });
+    sidecarCard.append(scTestBar, scTestOut);
+  }
+
   // Two-column Studio: Cookies on left, Providers & Cache on right
   const grid = el("div", null, "grid-2");
 
@@ -1103,7 +1175,7 @@ async function music(seq) {
     const verdictPill = v => {
       switch (v) {
         case "playable": return pill("Playable", "ok");
-        case "gated_256k": return pill("403 @ 300KB (PO-Token)", "bad");
+        case "gated_256k": return pill("403 @ Tail (PO-Token)", "bad");
         case "stream_403": return pill("403 @ Byte 0", "bad");
         case "bot_check": return pill("Bot Check / Login", "warn");
         case "ciphered_only": return pill("Ciphered Only", "warn");
@@ -1146,7 +1218,7 @@ async function music(seq) {
           if (res.matrix?.length) {
             makeTable(
               box,
-              ["Cookie", "Client", "API", "Playability", "Formats", "0–1B", "300KB", "Flags", "Latency", "Verdict"],
+              ["Cookie", "Client", "API", "Playability", "Formats", "0–1B", "Tail", "Flags", "Latency", "Verdict"],
               res.matrix.map(r => {
                 const flags = r.url_flags
                   ? [

@@ -206,6 +206,18 @@ impl MusicEngine {
         self.resolver.debug_youtube(input).await
     }
 
+    pub fn sidecar_info(&self) -> Value {
+        self.resolver.sidecar_info()
+    }
+
+    pub async fn test_sidecar(&self) -> Value {
+        self.resolver.test_sidecar().await
+    }
+
+    pub fn apply_sidecar_config(&self, url: Option<String>, token: Option<String>) {
+        self.resolver.apply_sidecar_config(url, token);
+    }
+
     pub async fn test_proxy(&self) -> Value {
         let info = self.proxy_info();
         let client = self.client();
@@ -582,6 +594,29 @@ impl MusicEngine {
             key: key.clone(),
         };
 
+        // When the optional yt-dlp + bgutil sidecar is configured, prefer it for YouTube URLs
+        // (it handles n-sig deciphering and PO Tokens natively while reusing our proxy & cookie pool).
+        if let Some(vid) = crate::media_resolver::extract_youtube_video_id(target)
+            && let Some(sidecar_res) = self
+                .resolver
+                .download_youtube_via_sidecar(&vid, &self.cache_dir, &key)
+                .await
+        {
+            match sidecar_res {
+                Ok((p, r)) => {
+                    self.evict_lru_cache().await;
+                    return Ok((p, Some(r)));
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        video_id = %vid,
+                        err = ?e,
+                        "yt-dlp sidecar failed, falling back to native resolver"
+                    );
+                }
+            }
+        }
+
         let resolved = self
             .resolver
             .resolve_target(
@@ -591,13 +626,39 @@ impl MusicEngine {
                 expected_duration_ms,
             )
             .await?;
+        let save_key_for = |stream: &ResolvedStream| -> String {
+            // Never save a SoundCloud fallback under a YouTube/YT Music target's cache key,
+            // otherwise future plays silently serve the old fallback audio even after YouTube recovers.
+            if stream.matched_source.as_deref() == Some("soundcloud")
+                && !target.contains("soundcloud.com/")
+            {
+                let fallback_id = stream
+                    .matched_title
+                    .as_deref()
+                    .unwrap_or(&stream.webpage_url);
+                NativeResolver::cache_key(&format!(
+                    "fallback:sc:{}:{}",
+                    stream.webpage_url, fallback_id
+                ))
+            } else {
+                key.clone()
+            }
+        };
+        let primary_key = save_key_for(&resolved);
         let (path, final_resolved) = match self
             .resolver
-            .download_to_cache(&resolved, &self.cache_dir, &key)
+            .download_to_cache(&resolved, &self.cache_dir, &primary_key)
             .await
         {
             Ok(p) => (p, resolved),
             Err(dl_err) => {
+                tracing::warn!(
+                    target = %target,
+                    title = %expected_title,
+                    matched_source = ?resolved.matched_source,
+                    err = ?dl_err,
+                    "primary audio download failed"
+                );
                 // Second-line fallback: if a resolved YouTube CDN URL expired or returned 403/401
                 // after probing (e.g. IP/PO-token enforcement), seamlessly try SoundCloud.
                 let is_403 = matches!(
@@ -622,7 +683,7 @@ impl MusicEngine {
                         .await
                     && let Ok(p) = self
                         .resolver
-                        .download_to_cache(&sc_stream, &self.cache_dir, &key)
+                        .download_to_cache(&sc_stream, &self.cache_dir, &save_key_for(&sc_stream))
                         .await
                 {
                     (p, sc_stream)

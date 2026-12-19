@@ -66,6 +66,8 @@ services:
       SOUNDCLOUD_CLIENT_ID: ${SOUNDCLOUD_CLIENT_ID:-}
       TISCORD_INVIDIOUS_INSTANCES: ${TISCORD_INVIDIOUS_INSTANCES:-}
       TISCORD_PIPED_INSTANCES: ${TISCORD_PIPED_INSTANCES:-}
+      TISCORD_YTDLP_SIDECAR_URL: ${TISCORD_YTDLP_SIDECAR_URL:-}
+      TISCORD_YTDLP_SIDECAR_TOKEN: ${TISCORD_YTDLP_SIDECAR_TOKEN:-}
       TISCORD_MUSIC_CACHE_LIMIT_MB: ${TISCORD_MUSIC_CACHE_LIMIT_MB:-1024}
       TISCORD_MUSIC_CACHE_DIR: ${TISCORD_MUSIC_CACHE_DIR:-}
       TISCORD_METRICS_TOKEN: ${TISCORD_METRICS_TOKEN:-}
@@ -105,6 +107,40 @@ services:
       - caddy-data:/data
       - caddy-config:/config
     depends_on: [tiscord, livekit]
+    restart: unless-stopped
+
+  # Optional YouTube PO-Token provider & yt-dlp sidecar.
+  # Enable with: docker compose --profile youtube up -d --build
+  # Then set TISCORD_YTDLP_SIDECAR_URL=http://127.0.0.1:4420 in /admin/ -> Music & Bots.
+  bgutil:
+    image: brainicism/bgutil-ytdlp-pot-provider:latest
+    profiles: ["youtube"]
+    init: true
+    ports:
+      - "127.0.0.1:4416:4416"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment:
+      TOKEN_TTL: ${TISCORD_BGUTIL_TOKEN_TTL:-6}
+      HTTP_PROXY: ${TISCORD_BGUTIL_PROXY:-}
+      HTTPS_PROXY: ${TISCORD_BGUTIL_PROXY:-}
+    restart: unless-stopped
+
+  ytdlp-sidecar:
+    build:
+      context: ./ytdlp-sidecar
+    profiles: ["youtube"]
+    network_mode: host
+    environment:
+      BIND_HOST: 127.0.0.1
+      PORT: "4420"
+      POT_PROVIDER_URL: ${TISCORD_POT_PROVIDER_URL:-http://127.0.0.1:4416}
+      YTDLP_SIDECAR_TOKEN: ${TISCORD_YTDLP_SIDECAR_TOKEN:-}
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    depends_on:
+      bgutil:
+        condition: service_started
     restart: unless-stopped
 
 volumes:

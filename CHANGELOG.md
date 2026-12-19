@@ -4,6 +4,15 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.16] - 2026-12-19 (Server)
+
+### Added
+- **Optional `yt-dlp` + `bgutil` PO-Token Sidecar (`youtube` Compose Profile)**: Added an opt-in loopback-only sidecar (`deploy/ytdlp-sidecar/`) and `bgutil-ytdlp-pot-provider` service under `profiles: ["youtube"]` in `deploy/docker-compose.yml`, keeping the main Rust server image dependency-free. Added hot-reloadable `TISCORD_YTDLP_SIDECAR_URL` and encrypted `TISCORD_YTDLP_SIDECAR_TOKEN` settings (plus `node_agent.py` allowlist support), Cookie Pool failover rotation, dedicated no-proxy loopback client, `POST /api/admin/music/sidecar/test`, `DELETE /api/admin/music/sidecar`, and the **Optional YouTube Sidecar** card in `/admin/` (`Music & Bots`).
+
+### Fixed
+- **End-of-Stream Tail Probing & Accurate Debug Matrix**: `probe_stream_url_raw` and the YouTube Debug Matrix now probe the tail of streams larger than 320 KiB (`bytes={cl-2}-{cl-1}`) to immediately catch YouTube PO-Token/range cutoffs occurring past 256 KiB or 1 MiB. Lowered chunked range downloads to `256 KiB` with `WARN` logging on chunk/download failures.
+- **Fallback Cache Isolation & Distinctive Title Matching**: Saved SoundCloud fallback downloads under a separate `fallback:sc:...` cache key so they never poison a YouTube target's cache key, and added `has_distinctive_title_match` (with minimum score raised to `70`) so SoundCloud fallback never substitutes a different song sharing only generic words with the requested track.
+
 ## [0.4.15] - 2026-12-19 (Server)
 
 ### Fixed

@@ -90,6 +90,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/music/cookies/{id}/reset-health", post(music_reset_cookie_health))
         .route("/api/admin/music/proxy", axum::routing::delete(music_clear_proxy))
         .route("/api/admin/music/proxy/test", post(music_test_proxy))
+        .route("/api/admin/music/sidecar", axum::routing::delete(music_clear_sidecar))
+        .route("/api/admin/music/sidecar/test", post(music_test_sidecar))
         .route("/api/admin/music/youtube/debug", post(music_debug_youtube))
         .route("/api/admin/music/cache/clear", post(music_clear_cache))
         .route("/api/admin/music/soundcloud/refresh", post(music_refresh_sc))
@@ -2485,6 +2487,8 @@ async fn music_overview(State(s): State<AppState>, _: PanelUser) -> ApiResult<Js
         "cookie_source": if overrides.contains_key("TISCORD_YOUTUBE_COOKIE") { "panel" } else if std::env::var("TISCORD_YOUTUBE_COOKIE").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
         "proxy": s.music.proxy_info(),
         "proxy_source": if overrides.contains_key("TISCORD_MUSIC_PROXY") { "panel" } else if std::env::var("TISCORD_MUSIC_PROXY").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
+        "ytdlp_sidecar": s.music.sidecar_info(),
+        "ytdlp_sidecar_source": if overrides.contains_key("TISCORD_YTDLP_SIDECAR_URL") { "panel" } else if std::env::var("TISCORD_YTDLP_SIDECAR_URL").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
         "spotify_client_id": spotify_client_id,
         "spotify_secret_set": status.spotify_api_configured,
         "spotify_secret_source": if overrides.contains_key("SPOTIFY_CLIENT_SECRET") { "panel" } else if std::env::var("SPOTIFY_CLIENT_SECRET").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
@@ -2507,6 +2511,8 @@ struct MusicConfigUpdate {
     soundcloud_client_id: Option<String>,
     invidious_instances: Option<String>,
     piped_instances: Option<String>,
+    ytdlp_sidecar_url: Option<String>,
+    ytdlp_sidecar_token: Option<String>,
     cache_limit_mb: Option<u64>,
 }
 
@@ -2549,6 +2555,16 @@ async fn music_update_config(
     }
     if let Some(v) = body.piped_instances {
         updates.insert("TISCORD_PIPED_INSTANCES".to_string(), v);
+    }
+    if let Some(v) = body.ytdlp_sidecar_url
+        && !v.trim().is_empty()
+    {
+        updates.insert("TISCORD_YTDLP_SIDECAR_URL".to_string(), v);
+    }
+    if let Some(v) = body.ytdlp_sidecar_token
+        && !v.trim().is_empty()
+    {
+        updates.insert("TISCORD_YTDLP_SIDECAR_TOKEN".to_string(), v);
     }
     if let Some(mb) = body.cache_limit_mb {
         updates.insert("TISCORD_MUSIC_CACHE_LIMIT_MB".to_string(), mb.to_string());
@@ -2786,6 +2802,25 @@ async fn music_test_proxy(State(s): State<AppState>, actor: PanelUser) -> ApiRes
         return Err(ApiError::Forbidden("owner or operator role required"));
     }
     Ok(Json(s.music.test_proxy().await))
+}
+
+async fn music_clear_sidecar(
+    State(s): State<AppState>,
+    actor: PanelUser,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    crate::runtime_config::reset_key(&s, &actor, "TISCORD_YTDLP_SIDECAR_URL").await?;
+    crate::runtime_config::reset_key(&s, &actor, "TISCORD_YTDLP_SIDECAR_TOKEN").await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_test_sidecar(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    Ok(Json(s.music.test_sidecar().await))
 }
 
 #[derive(Deserialize)]

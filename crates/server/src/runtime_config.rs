@@ -107,6 +107,26 @@ pub const SPECS: &[SettingSpec] = &[
         default_val: "",
     },
     SettingSpec {
+        key: "TISCORD_YTDLP_SIDECAR_URL",
+        category: "music",
+        label: "YouTube Sidecar URL (yt-dlp + bgutil)",
+        description: "Optional loopback URL for the yt-dlp + bgutil PO-Token sidecar (e.g. http://127.0.0.1:4420). Enables full native YouTube Music downloads with PO Tokens & JS deciphering.",
+        kind: "url",
+        is_secret: false,
+        live: true,
+        default_val: "",
+    },
+    SettingSpec {
+        key: "TISCORD_YTDLP_SIDECAR_TOKEN",
+        category: "music",
+        label: "YouTube Sidecar Bearer Token",
+        description: "Optional shared secret token matching YTDLP_SIDECAR_TOKEN in the sidecar container. Stored encrypted.",
+        kind: "text",
+        is_secret: true,
+        live: true,
+        default_val: "",
+    },
+    SettingSpec {
         key: "TISCORD_MUSIC_CACHE_LIMIT_MB",
         category: "music",
         label: "Music Disk Cache Limit (MB)",
@@ -521,6 +541,9 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
             Ok(crate::media_resolver::serialize_cookie_pool(&entries))
         }
         "TISCORD_MUSIC_PROXY" => crate::media_resolver::validate_proxy_url(raw),
+        "TISCORD_YTDLP_SIDECAR_URL" => {
+            crate::media_resolver::normalize_sidecar_url(raw).map_err(ApiError::BadRequest)
+        }
         "TISCORD_INVIDIOUS_INSTANCES"
         | "TISCORD_PIPED_INSTANCES"
         | "TISCORD_PUBLIC_URL"
@@ -632,11 +655,14 @@ pub async fn apply_all(s: &AppState) -> ApiResult<()> {
         .unwrap_or(1024)
         .clamp(64, 51_200);
 
+    let sidecar_url = effective_value("TISCORD_YTDLP_SIDECAR_URL", &overrides);
+    let sidecar_tok = effective_value("TISCORD_YTDLP_SIDECAR_TOKEN", &overrides);
     s.music
         .apply_runtime_config(
             yt_cookie, proxy_url, sc_id, inv, piped, sp_id, sp_sec, cache_mb,
         )
         .await;
+    s.music.apply_sidecar_config(sidecar_url, sidecar_tok);
 
     let otel = effective_value("OTEL_EXPORTER_OTLP_ENDPOINT", &overrides);
     let metrics_tok = effective_value("TISCORD_METRICS_TOKEN", &overrides);

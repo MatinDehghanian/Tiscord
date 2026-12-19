@@ -554,6 +554,8 @@ struct ResolverConfig {
     proxy_url: Option<String>,
     invidious_instances: Vec<String>,
     piped_instances: Vec<String>,
+    ytdlp_sidecar_url: Option<String>,
+    ytdlp_sidecar_token: Option<String>,
 }
 
 const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
@@ -561,9 +563,33 @@ const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit
 #[derive(Clone)]
 pub struct NativeResolver {
     http: Arc<std::sync::RwLock<Client>>,
+    sidecar_http: Client,
     sc_client_id: Arc<Mutex<Option<(String, i64)>>>,
     cfg: Arc<std::sync::RwLock<ResolverConfig>>,
     cookie_health: Arc<std::sync::RwLock<std::collections::HashMap<String, CookieHealth>>>,
+}
+
+fn build_sidecar_client() -> Client {
+    Client::builder()
+        .use_preconfigured_tls(crate::config::outbound_tls_config())
+        .no_proxy()
+        .timeout(Duration::from_secs(95))
+        .connect_timeout(Duration::from_secs(8))
+        .user_agent("TiscordServer/sidecar-client")
+        .build()
+        .expect("sidecar reqwest client")
+}
+
+pub fn normalize_sidecar_url(raw: &str) -> Result<String, &'static str> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| "invalid sidecar URL")?;
+    if !matches!(parsed.scheme(), "http" | "https") || parsed.host_str().is_none() {
+        return Err("sidecar URL must use http:// or https:// with a valid host");
+    }
+    Ok(trimmed.to_string())
 }
 
 impl NativeResolver {
@@ -589,6 +615,14 @@ impl NativeResolver {
             .ok()
             .and_then(|s| validate_proxy_url(&s).ok())
             .filter(|s| !s.is_empty());
+        let ytdlp_sidecar_url = std::env::var("TISCORD_YTDLP_SIDECAR_URL")
+            .ok()
+            .and_then(|s| normalize_sidecar_url(&s).ok())
+            .filter(|s| !s.is_empty());
+        let ytdlp_sidecar_token = std::env::var("TISCORD_YTDLP_SIDECAR_TOKEN")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
         let http =
             build_outbound_client(20, RESOLVER_UA, proxy_url.as_deref()).unwrap_or_else(|_| {
                 build_outbound_client(20, RESOLVER_UA, None)
@@ -596,6 +630,7 @@ impl NativeResolver {
             });
         Self {
             http: Arc::new(std::sync::RwLock::new(http)),
+            sidecar_http: build_sidecar_client(),
             sc_client_id: Arc::new(Mutex::new(None)),
             cfg: Arc::new(std::sync::RwLock::new(ResolverConfig {
                 sc_client_id_override: sc_override,
@@ -603,9 +638,221 @@ impl NativeResolver {
                 proxy_url,
                 invidious_instances: split_env("TISCORD_INVIDIOUS_INSTANCES"),
                 piped_instances: split_env("TISCORD_PIPED_INSTANCES"),
+                ytdlp_sidecar_url,
+                ytdlp_sidecar_token,
             })),
             cookie_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         }
+    }
+
+    pub fn apply_sidecar_config(&self, url: Option<String>, token: Option<String>) {
+        let norm_url = url
+            .and_then(|s| normalize_sidecar_url(&s).ok())
+            .filter(|s| !s.is_empty());
+        let norm_token = token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        guard.ytdlp_sidecar_url = norm_url;
+        guard.ytdlp_sidecar_token = norm_token;
+    }
+
+    pub fn sidecar_info(&self) -> Value {
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        json!({
+            "configured": guard.ytdlp_sidecar_url.is_some(),
+            "url": guard.ytdlp_sidecar_url,
+            "token_set": guard.ytdlp_sidecar_token.is_some(),
+        })
+    }
+
+    pub async fn test_sidecar(&self) -> Value {
+        let (url, token) = {
+            let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.ytdlp_sidecar_url.clone(),
+                guard.ytdlp_sidecar_token.clone(),
+            )
+        };
+        let Some(base) = url else {
+            return json!({
+                "ok": false,
+                "configured": false,
+                "error": "TISCORD_YTDLP_SIDECAR_URL is not configured",
+            });
+        };
+        let t0 = std::time::Instant::now();
+        let mut req = self.sidecar_http.get(format!("{base}/healthz"));
+        if let Some(tok) = token {
+            req = req.bearer_auth(tok);
+        }
+        match req.timeout(Duration::from_secs(8)).send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                let body = resp.json::<Value>().await.unwrap_or(Value::Null);
+                json!({
+                    "ok": (200..300).contains(&code) && body["ok"].as_bool().unwrap_or(false),
+                    "configured": true,
+                    "url": base,
+                    "http_status": code,
+                    "latency_ms": t0.elapsed().as_millis() as u64,
+                    "health": body,
+                })
+            }
+            Err(e) => json!({
+                "ok": false,
+                "configured": true,
+                "url": base,
+                "latency_ms": t0.elapsed().as_millis() as u64,
+                "error": format!("Sidecar unreachable: {e}"),
+            }),
+        }
+    }
+
+    /// Downloads a YouTube video's audio via the optional `yt-dlp` + `bgutil` sidecar,
+    /// rotating through Tiscord's Cookie Pool (and anonymous fallback) on cookie errors.
+    /// Returns `None` when the sidecar is not configured.
+    pub async fn download_youtube_via_sidecar(
+        &self,
+        video_id: &str,
+        cache_dir: &Path,
+        key: &str,
+    ) -> Option<ApiResult<(PathBuf, ResolvedStream)>> {
+        let (base_url, token, proxy_url) = {
+            let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.ytdlp_sidecar_url.clone()?,
+                guard.ytdlp_sidecar_token.clone(),
+                guard.proxy_url.clone(),
+            )
+        };
+        let webpage = format!("https://www.youtube.com/watch?v={video_id}");
+        let mut attempts: Vec<Option<CookieEntry>> = self
+            .ordered_cookie_candidates()
+            .into_iter()
+            .map(Some)
+            .collect();
+        attempts.push(None);
+
+        let mut last_err = String::from("sidecar download failed");
+        for candidate in attempts {
+            let cookie_header = candidate.as_ref().map(|c| c.value.as_str());
+            let mut req = self
+                .sidecar_http
+                .post(format!("{base_url}/download"))
+                .json(&json!({
+                    "video_id": video_id,
+                    "proxy_url": proxy_url,
+                    "cookie_header": cookie_header,
+                }));
+            if let Some(ref tok) = token {
+                req = req.bearer_auth(tok);
+            }
+            let resp = match req.send().await {
+                Ok(r) => r,
+                Err(e) => {
+                    tracing::warn!(err = %e, "yt-dlp sidecar request failed");
+                    return Some(Err(ApiError::BadRequestMsg(format!(
+                        "yt-dlp sidecar unreachable: {e}"
+                    ))));
+                }
+            };
+            let status = resp.status();
+            if !status.is_success() {
+                let code = status.as_u16();
+                let j = resp.json::<Value>().await.unwrap_or(Value::Null);
+                let msg = j
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("sidecar error")
+                    .to_string();
+                let ck_err = j
+                    .get("cookie_error")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                last_err = format!("sidecar HTTP {code}: {msg}");
+                tracing::warn!(video_id, status = code, err = %msg, "yt-dlp sidecar returned error");
+                if let Some(ref c) = candidate
+                    && (ck_err || matches!(code, 401 | 403 | 429))
+                {
+                    let cd = classify_cookie_failure(Some(code), Some(&msg)).unwrap_or(180);
+                    self.mark_cookie_fail(&c.id, last_err.clone(), cd);
+                    continue;
+                }
+                if candidate.is_some() && ck_err {
+                    continue;
+                }
+                return Some(Err(ApiError::BadRequestMsg(last_err)));
+            }
+
+            let ext = resp
+                .headers()
+                .get("x-audio-ext")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| matches!(s.as_str(), "webm" | "m4a" | "opus" | "ogg" | "mp3" | "mp4"))
+                .unwrap_or_else(|| "webm".to_string());
+            let final_path = cache_dir.join(format!("{key}.{ext}"));
+            let part_path = cache_dir.join(format!("{key}.{ext}.part"));
+
+            let mut file = match tokio::fs::File::create(&part_path).await {
+                Ok(f) => f,
+                Err(e) => {
+                    return Some(Err(ApiError::Internal(format!(
+                        "create cache file failed: {e}"
+                    ))));
+                }
+            };
+            let mut total = 0u64;
+            let mut body = resp.bytes_stream();
+            while let Some(chunk) = body.next().await {
+                let bytes = match chunk {
+                    Ok(b) => b,
+                    Err(e) => {
+                        let _ = tokio::fs::remove_file(&part_path).await;
+                        return Some(Err(ApiError::Internal(format!(
+                            "sidecar stream read error: {e}"
+                        ))));
+                    }
+                };
+                total += bytes.len() as u64;
+                if total > MAX_AUDIO_DOWNLOAD_BYTES {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Some(Err(ApiError::BadRequest(
+                        "audio stream exceeded 60 MB limit",
+                    )));
+                }
+                if let Err(e) = file.write_all(&bytes).await {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(&part_path).await;
+                    return Some(Err(ApiError::Internal(format!("cache write error: {e}"))));
+                }
+            }
+            if let Err(e) = file.flush().await {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                return Some(Err(ApiError::Internal(format!("cache flush error: {e}"))));
+            }
+            drop(file);
+            if total == 0 {
+                let _ = tokio::fs::remove_file(&part_path).await;
+                last_err = "sidecar returned empty audio stream".to_string();
+                continue;
+            }
+            if let Err(e) = tokio::fs::rename(&part_path, &final_path).await {
+                return Some(Err(ApiError::Internal(format!(
+                    "cache finalize failed: {e}"
+                ))));
+            }
+            if let Some(ref c) = candidate {
+                self.mark_cookie_ok(&c.id);
+            }
+            return Some(Ok((
+                final_path,
+                ResolvedStream::direct(webpage.clone(), ext, webpage),
+            )));
+        }
+        Some(Err(ApiError::BadRequestMsg(last_err)))
     }
 
     pub fn client(&self) -> Client {
@@ -1357,21 +1604,21 @@ impl NativeResolver {
     }
 
     async fn probe_stream_url_raw(&self, stream: &ResolvedStream) -> Result<(), u16> {
-        // YouTube's PO-Token gate allows fetching the first ~256 KiB (e.g. `bytes=0-262143` -> 206)
-        // while rejecting everything past byte 262143 with HTTP 403. Probing 2 bytes at offset
-        // 300_000 catches gated streams immediately without downloading extra data.
-        let probe_past_yt_gate = stream.content_length.is_some_and(|cl| cl > 320 * 1024)
-            || (stream.content_length.is_none() && stream.url.contains("googlevideo.com"));
-        let range = if probe_past_yt_gate {
-            "bytes=300000-300001"
+        // YouTube's PO-Token/range gate can allow the first 256 KiB (or first 1 MiB) while
+        // returning HTTP 403 later in the stream. Probing 2 bytes near the end of the file
+        // catches any cutoff across the entire track without downloading extra data.
+        let range = if let Some(cl) = stream.content_length.filter(|&l| l > 320 * 1024) {
+            format!("bytes={}-{}", cl - 2, cl - 1)
+        } else if stream.url.contains("googlevideo.com") {
+            "bytes=300000-300001".to_string()
         } else {
-            "bytes=0-1"
+            "bytes=0-1".to_string()
         };
         let req = apply_stream_headers(
             self.client()
                 .get(&stream.url)
                 .header(header::ACCEPT, "*/*")
-                .header(header::RANGE, range),
+                .header(header::RANGE, &range),
             stream,
         )
         .timeout(Duration::from_secs(8));
@@ -1384,7 +1631,7 @@ impl NativeResolver {
                     Ok(())
                 } else {
                     tracing::info!(
-                        range,
+                        range = %range,
                         status = code,
                         "stream probe rejected upstream audio URL"
                     );
@@ -1815,10 +2062,16 @@ impl NativeResolver {
                     row["url_flags"] = safe_googlevideo_flags(&stream.url);
 
                     let p0 = self.probe_range_status(&stream, "bytes=0-1").await;
-                    let p300 = if stream.content_length.is_some_and(|cl| cl > 320 * 1024)
-                        || (stream.content_length.is_none()
-                            && stream.url.contains("googlevideo.com"))
+                    let p_tail = if let Some(cl) = stream.content_length.filter(|&l| l > 320 * 1024)
                     {
+                        Some(
+                            self.probe_range_status(
+                                &stream,
+                                &format!("bytes={}-{}", cl - 2, cl - 1),
+                            )
+                            .await,
+                        )
+                    } else if stream.url.contains("googlevideo.com") {
                         Some(
                             self.probe_range_status(&stream, "bytes=300000-300001")
                                 .await,
@@ -1827,14 +2080,14 @@ impl NativeResolver {
                         None
                     };
                     row["probe_0_1"] = json!(p0);
-                    row["probe_300k"] = json!(p300);
+                    row["probe_300k"] = json!(p_tail);
 
                     let p0_ok = matches!(p0, Ok(200 | 206));
-                    let p300_ok = p300.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
+                    let p300_ok = p_tail.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
                     let verdict = if p0_ok && p300_ok {
                         playable_count += 1;
                         "playable"
-                    } else if p0_ok && matches!(p300, Some(Ok(403 | 401 | 429))) {
+                    } else if p0_ok && matches!(p_tail, Some(Ok(403 | 401 | 429))) {
                         gated_256k_count += 1;
                         "gated_256k"
                     } else if matches!(p0, Ok(403 | 401 | 429)) {
@@ -1910,18 +2163,29 @@ impl NativeResolver {
                         wrow["picked_mime"] = json!(stream.ext);
                         wrow["url_flags"] = safe_googlevideo_flags(&stream.url);
                         let p0 = self.probe_range_status(&stream, "bytes=0-1").await;
-                        let p300 = Some(
-                            self.probe_range_status(&stream, "bytes=300000-300001")
-                                .await,
-                        );
+                        let p_tail =
+                            if let Some(cl) = stream.content_length.filter(|&l| l > 320 * 1024) {
+                                Some(
+                                    self.probe_range_status(
+                                        &stream,
+                                        &format!("bytes={}-{}", cl - 2, cl - 1),
+                                    )
+                                    .await,
+                                )
+                            } else {
+                                Some(
+                                    self.probe_range_status(&stream, "bytes=300000-300001")
+                                        .await,
+                                )
+                            };
                         wrow["probe_0_1"] = json!(p0);
-                        wrow["probe_300k"] = json!(p300);
+                        wrow["probe_300k"] = json!(p_tail);
                         let p0_ok = matches!(p0, Ok(200 | 206));
-                        let p300_ok = p300.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
+                        let p300_ok = p_tail.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
                         let verdict = if p0_ok && p300_ok {
                             playable_count += 1;
                             "playable"
-                        } else if p0_ok && matches!(p300, Some(Ok(403 | 401 | 429))) {
+                        } else if p0_ok && matches!(p_tail, Some(Ok(403 | 401 | 429))) {
                             gated_256k_count += 1;
                             "gated_256k"
                         } else if matches!(p0, Ok(403 | 401 | 429)) {
@@ -2075,7 +2339,7 @@ impl NativeResolver {
         }
         if gated_256k_count > 0 {
             diagnosis.push(format!(
-                "{gated_256k_count} attempt(s) returned 206 for bytes 0–1 but HTTP 403 at 300 KB — YouTube is enforcing a PO Token / IP gate on those clients."
+                "{gated_256k_count} attempt(s) returned 206 for bytes 0–1 but HTTP 403 near the end of the file — YouTube is enforcing a PO Token / IP gate on those clients."
             ));
         }
         if stream_403_count > 0 {
@@ -2417,8 +2681,12 @@ impl NativeResolver {
             for cand in sc_cands.into_iter().take(4) {
                 let score =
                     score_track_match(&clean_title, expected_artist, expected_duration_ms, &cand);
-                // Require strong match & reject remixes/covers when original track was requested.
-                if score < 55 || is_unwanted_variant(&clean_title, &cand.title) {
+                // Require strong score, distinctive title overlap (prevent substituting a
+                // different song by the same artist), and reject remixes/covers when original.
+                if score < 70
+                    || is_unwanted_variant(&clean_title, &cand.title)
+                    || !has_distinctive_title_match(&clean_title, expected_artist, &cand.title)
+                {
                     continue;
                 }
                 if let Ok(stream) = self.resolve_soundcloud_stream(&cand.source_url).await {
@@ -2544,11 +2812,19 @@ impl NativeResolver {
             if total_len > MAX_AUDIO_DOWNLOAD_BYTES {
                 return Err(ApiError::BadRequest("audio file exceeds 60 MB cache limit"));
             }
-            if let Ok(path) = self
+            match self
                 .download_range_chunks(stream, total_len, &part_path, &final_path)
                 .await
             {
-                return Ok(path);
+                Ok(path) => return Ok(path),
+                Err(e) => {
+                    tracing::warn!(
+                        ext = %stream.ext,
+                        total_len,
+                        err = %format_api_err(&e),
+                        "chunked download failed, falling back to single GET"
+                    );
+                }
             }
             let _ = tokio::fs::remove_file(&part_path).await;
         }
@@ -2562,9 +2838,14 @@ impl NativeResolver {
             .await
             .map_err(|e| ApiError::Internal(format!("audio stream download failed: {e}")))?;
         if !resp.status().is_success() {
+            let code = resp.status().as_u16();
+            tracing::warn!(
+                ext = %stream.ext,
+                status = code,
+                "single GET audio stream download failed"
+            );
             return Err(ApiError::BadRequestMsg(format!(
-                "upstream audio host returned HTTP {}",
-                resp.status().as_u16()
+                "upstream audio host returned HTTP {code}"
             )));
         }
         if let Some(cl) = resp.content_length()
@@ -2612,7 +2893,7 @@ impl NativeResolver {
         part_path: &Path,
         final_path: &Path,
     ) -> ApiResult<PathBuf> {
-        const CHUNK: u64 = 512 * 1024; // 512 KiB chunks avoid YouTube HTTP/2 throttling/resets.
+        const CHUNK: u64 = 256 * 1024; // 256 KiB chunks avoid YouTube HTTP/2 & proxy resets.
         let mut file = tokio::fs::File::create(part_path)
             .await
             .map_err(|e| ApiError::Internal(format!("create cache file failed: {e}")))?;
@@ -2633,9 +2914,16 @@ impl NativeResolver {
             if !(resp.status().is_success()
                 || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT)
             {
+                let code = resp.status().as_u16();
+                tracing::warn!(
+                    offset,
+                    end,
+                    total_len,
+                    status = code,
+                    "audio chunk HTTP error"
+                );
                 return Err(ApiError::BadRequestMsg(format!(
-                    "chunk returned HTTP {}",
-                    resp.status().as_u16()
+                    "chunk returned HTTP {code}"
                 )));
             }
             let bytes = resp
@@ -3888,6 +4176,78 @@ fn normalize_query_spacing(raw: &str) -> String {
         .join(" ")
 }
 
+/// Prevents SoundCloud fallback from substituting a completely different song by the same
+/// artist when only generic words (e.g. `"the"`, `"me"`, `"man"`, `"من"`) overlap.
+fn has_distinctive_title_match(
+    expected_title: &str,
+    expected_artist: &str,
+    cand_title: &str,
+) -> bool {
+    let stopwords: HashSet<&str> = [
+        "the", "and", "for", "with", "feat", "ft", "from", "you", "your", "are", "was", "not",
+        "but", "his", "her", "its", "our", "all", "new", "one", "out", "now", "let", "get", "man",
+        "من", "تو", "ما", "با", "به", "از", "در", "که", "را", "این", "آن", "هم", "شد", "بود",
+        "ولی", "یا", "تا", "بر", "بی", "ای",
+    ]
+    .into_iter()
+    .collect();
+
+    let norm_tokens = |s: &str| -> HashSet<String> {
+        s.to_lowercase()
+            .chars()
+            .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+            .collect::<String>()
+            .split_whitespace()
+            .filter(|w| w.chars().count() >= 2)
+            .map(String::from)
+            .collect()
+    };
+
+    let artist_toks = norm_tokens(expected_artist);
+    let cand_toks = norm_tokens(cand_title);
+
+    // Split mixed-script titles so matching ALL distinctive tokens of EITHER script suffices.
+    let latin_part: String = expected_title
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { ' ' })
+        .collect();
+    let non_latin_part: String = expected_title
+        .chars()
+        .map(|c| if !c.is_ascii() { c } else { ' ' })
+        .collect();
+
+    let check_part = |part: &str| -> Option<bool> {
+        let mut distinctive: Vec<String> = norm_tokens(part)
+            .into_iter()
+            .filter(|t| !artist_toks.contains(t) && !stopwords.contains(t.as_str()))
+            .collect();
+        if distinctive.is_empty() {
+            // Fall back to all non-artist tokens in this script if every word is a stopword.
+            distinctive = norm_tokens(part)
+                .into_iter()
+                .filter(|t| !artist_toks.contains(t))
+                .collect();
+        }
+        if distinctive.is_empty() {
+            return None;
+        }
+        let hits = distinctive
+            .iter()
+            .filter(|t| cand_toks.contains(*t))
+            .count();
+        let required = if distinctive.len() <= 2 {
+            distinctive.len()
+        } else {
+            (distinctive.len() * 6).div_ceil(10)
+        };
+        Some(hits >= required)
+    };
+
+    let l = check_part(&latin_part);
+    let nl = check_part(&non_latin_part);
+    matches!((l, nl), (Some(true), _) | (_, Some(true)) | (None, None))
+}
+
 /// Builds clean, deduplicated fallback search queries for SoundCloud so noisy mixed-script
 /// YouTube titles like `"Artist - Track (Music Video) هنرمند - آهنگ"` still match cleanly.
 fn build_soundcloud_fallback_queries(expected_title: &str, expected_artist: &str) -> Vec<String> {
@@ -4366,8 +4726,8 @@ mod tests {
             let n = sock.read(&mut buf).await.unwrap();
             let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
             assert!(
-                req.contains("range: bytes=300000-300001"),
-                "expected probe past 256 KiB gate, got: {req}"
+                req.contains("range: bytes=882923-882924"),
+                "expected tail probe past YouTube cutoff, got: {req}"
             );
             let _ = sock
                 .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
@@ -4405,5 +4765,100 @@ mod tests {
             qs.iter().all(|q| !q.to_lowercase().contains("music video")),
             "must strip (Music Video): {qs:?}"
         );
+    }
+
+    #[test]
+    fn distinctive_title_match_rejects_wrong_song_sharing_generic_word() {
+        assert!(has_distinctive_title_match(
+            "SampleArtist - Alpha Man خواننده - آلفا من",
+            "SampleArtist",
+            "Alpha Man",
+        ));
+        assert!(has_distinctive_title_match(
+            "SampleArtist - Alpha Man آلفا من",
+            "SampleArtist",
+            "آلفا من",
+        ));
+        assert!(!has_distinctive_title_match(
+            "SampleArtist - Alpha Man خواننده - آلفا من",
+            "SampleArtist",
+            "Beta Bara Man",
+        ));
+    }
+
+    #[tokio::test]
+    async fn ytdlp_sidecar_downloads_audio_with_auth_and_fails_over_cookie() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        assert_eq!(
+            normalize_sidecar_url("http://127.0.0.1:4420/").unwrap(),
+            "http://127.0.0.1:4420"
+        );
+        assert!(normalize_sidecar_url("ftp://127.0.0.1:4420").is_err());
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 4096];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(
+                    req.contains("Authorization: Bearer tok123")
+                        || req.contains("authorization: Bearer tok123"),
+                    "missing bearer auth: {req}"
+                );
+                if attempt == 0 {
+                    assert!(
+                        req.contains("CK_ONE"),
+                        "expected first cookie on attempt 0: {req}"
+                    );
+                    let body = r#"{"error":"Sign in to confirm not a bot","cookie_error":true}"#;
+                    let resp = format!(
+                        "HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                } else {
+                    assert!(
+                        req.contains("CK_TWO"),
+                        "expected second cookie on attempt 1: {req}"
+                    );
+                    let audio = b"FAKE_WEBM_AUDIO";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: audio/webm\r\nX-Audio-Ext: webm\r\nContent-Length: {}\r\n\r\n",
+                        audio.len()
+                    );
+                    let _ = sock.write_all(resp.as_bytes()).await;
+                    let _ = sock.write_all(audio).await;
+                }
+            }
+        });
+
+        let pool = serde_json::json!([
+            { "id": "ck_1", "label": "One", "value": "SAPISID=CK_ONE" },
+            { "id": "ck_2", "label": "Two", "value": "SAPISID=CK_TWO" }
+        ])
+        .to_string();
+        let resolver = NativeResolver::from_env();
+        resolver.apply_config(None, Some(pool), None, Vec::new(), Vec::new());
+        resolver.apply_sidecar_config(Some(format!("http://{addr}")), Some("tok123".into()));
+
+        let temp = std::env::temp_dir().join(format!("tiscord-sc-test-{}", crate::new_id()));
+        std::fs::create_dir_all(&temp).unwrap();
+        let (path, _stream) = resolver
+            .download_youtube_via_sidecar("testvideo11", &temp, "abc123")
+            .await
+            .expect("sidecar configured")
+            .expect("second cookie succeeds");
+        assert_eq!(path.extension().and_then(|s| s.to_str()), Some("webm"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"FAKE_WEBM_AUDIO");
+        let views = resolver.cookie_pool_views();
+        assert_eq!(views[0].health.state, "cooldown");
+        assert_eq!(views[1].health.state, "healthy");
+
+        let _ = std::fs::remove_dir_all(temp);
+        server.await.unwrap();
     }
 }
