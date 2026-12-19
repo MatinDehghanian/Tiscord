@@ -450,7 +450,8 @@ a { color: var(--acc); }
 }
 .ui-close:hover { background: var(--bg-hover); color: var(--txt); }
 .ui-modal-body { padding: 18px; overflow-y: auto; flex: 1 1 auto; min-height: 0; }
-.ui-modal-body:has(> .set-layout) { display: flex; flex-direction: column; overflow: hidden; }
+.ui-modal-body:has(> .set-layout),
+.ui-modal-body:has(> .profile-layout) { display: flex; flex-direction: column; overflow: hidden; }
 .ui-dialog-desc { color: var(--txt-2); font-size: 14px; line-height: 1.5; margin-bottom: 18px; }
 .ui-dialog-actions { display: flex; justify-content: flex-end; gap: 8px; }
 .modal-stack { display: flex; flex-direction: column; gap: 14px; }
@@ -2035,6 +2036,8 @@ button.md-mention:hover, button.md-mention:focus-visible {
 .v-mute-btn.on { color: var(--bad); }
 
 /* ---------- Settings 2-column ---------- */
+.profile-layout { display: flex; flex-direction: column; flex: 1 1 auto; min-height: 0; overflow: hidden; }
+.profile-layout > .set-pane { flex: 1 1 auto; }
 .profile-layout .set-section + .set-section { margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--border); }
 .profile-layout .status-form { flex-wrap: wrap; }
 .set-layout { display: grid; grid-template-columns: 185px minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); gap: 20px; flex: 1 1 auto; min-height: 0; overflow: hidden; }
