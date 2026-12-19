@@ -4,6 +4,17 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.14] - 2026-12-19
+
+### Added
+- **Superadmin YouTube Debug Matrix (`POST /api/admin/music/youtube/debug`)**: Added a secret-safe diagnostic matrix in `/admin/` (`Music & Bots`) that tests every cookie (plus anonymous), every InnerTube player profile, Watch HTML, Invidious/Piped fallbacks, and SoundCloud fallback query scoring—probing both `bytes=0-1` and `bytes=300000-300001` to pinpoint PO-Token/bot-check/HTTP 403 causes without returning cookie secrets, proxy credentials, or signed URLs/IPs.
+- **Music Search Source Selector**: Added a persistent `Auto | SoundCloud | YT Music | YouTube` selector above the music player search bar (`BotAppsPanel.tsx`), wired directly to both `/music/search` and `/music/queue`.
+- **Smart Music Auto-Ducking Threshold**: Added a `280 ms` attack debounce, `4 dB` hysteresis, and a user-configurable threshold slider (`-60 dB` to `-15 dB`, default `-38 dB`) with a live remote microphone level meter popover next to `Duck` (`speaking.ts`, `voice.ts`, `music.ts`, `BotAppsPanel.tsx`).
+- **Discord-Style Inline Roles in MiniProfile**: Admins and members with `MANAGE_ROLES` can now remove roles on hover (`×`) and add/toggle roles directly from the `+` searchable picker inside `MiniProfile.tsx`, respecting 52-bit permission checks and role hierarchy.
+
+### Fixed
+- **Resolver Logging Filter**: Removed the custom `target: "tiscord::music"` override in `media_resolver.rs` so music resolver diagnostics appear under the default `tiscord_server=info` filter in container logs.
+
 ## [0.4.13] - 2026-12-19 (Server)
 
 ### Fixed
