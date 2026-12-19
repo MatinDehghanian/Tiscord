@@ -50,15 +50,6 @@ struct InnertubeProfile {
 
 const PLAYER_PROFILES: &[InnertubeProfile] = &[
     InnertubeProfile {
-        name: "ANDROID_VR",
-        client_name: "ANDROID_VR",
-        client_version: "1.61.48",
-        client_id_header: "28",
-        user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
-        extra_client_json: r#","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US""#,
-        origin: None,
-    },
-    InnertubeProfile {
         name: "ANDROID",
         client_name: "ANDROID",
         client_version: "20.10.38",
@@ -74,6 +65,15 @@ const PLAYER_PROFILES: &[InnertubeProfile] = &[
         client_id_header: "5",
         user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         extra_client_json: r#","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US""#,
+        origin: None,
+    },
+    InnertubeProfile {
+        name: "ANDROID_VR",
+        client_name: "ANDROID_VR",
+        client_version: "1.61.48",
+        client_id_header: "28",
+        user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
+        extra_client_json: r#","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US""#,
         origin: None,
     },
     InnertubeProfile {
@@ -1459,10 +1459,12 @@ impl NativeResolver {
                         last_err = msg.clone();
                     }
                     if candidate.is_some()
+                        && cookie_failed_reason.is_none()
                         && let Some(cd) = classify_cookie_failure(Some(status_code), None)
                     {
+                        // Do not break early: another player profile (e.g. ANDROID/IOS) can still
+                        // succeed with this same cookie even if TVHTML5/ANDROID_VR returned 403.
                         cookie_failed_reason = Some((msg, cd));
-                        break;
                     }
                     continue;
                 }
@@ -1511,16 +1513,18 @@ impl NativeResolver {
                     let msg = format!("{}: {reason}", p.name);
                     last_err = msg.clone();
                     if candidate.is_some()
+                        && cookie_failed_reason.is_none()
                         && let Some(cd) = classify_cookie_failure(None, Some(reason))
                     {
+                        // Do not break early: ANDROID_VR can report LOGIN_REQUIRED while ANDROID/IOS
+                        // play the exact same video cleanly using the same cookie.
                         cookie_failed_reason = Some((msg, cd));
-                        break;
                     }
                 }
             }
 
             // Watch HTML fallback (`ytInitialPlayerResponse`) for this cookie attempt.
-            if cookie_failed_reason.is_none() {
+            {
                 let mut watch_req = self.client().get(&webpage);
                 if let Some(cookie) = cookie_header {
                     watch_req = watch_req.header(header::COOKIE, cookie);

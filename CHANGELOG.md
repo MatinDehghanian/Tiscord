@@ -4,6 +4,11 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.15] - 2026-12-19 (Server)
+
+### Fixed
+- **YouTube Player Profile Priority & Premature Cookie Break**: Reordered `PLAYER_PROFILES` to try `ANDROID` and `IOS` before `ANDROID_VR` and `TVHTML5_SIMPLY_EMBEDDED_PLAYER`, and removed the early `break` on `LOGIN_REQUIRED` / HTTP `403` from a single profile so healthy clients (`ANDROID`/`IOS`) are still attempted with the same cookie (and the cookie is only placed on cooldown if every profile and Watch HTML fail).
+
 ## [0.4.14] - 2026-12-19
 
 ### Added
