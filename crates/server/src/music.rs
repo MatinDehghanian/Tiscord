@@ -587,12 +587,48 @@ impl MusicEngine {
                 expected_duration_ms,
             )
             .await?;
-        let path = self
+        let (path, final_resolved) = match self
             .resolver
             .download_to_cache(&resolved, &self.cache_dir, &key)
-            .await?;
+            .await
+        {
+            Ok(p) => (p, resolved),
+            Err(dl_err) => {
+                // Second-line fallback: if a resolved YouTube CDN URL expired or returned 403/401
+                // after probing (e.g. IP/PO-token enforcement), seamlessly try SoundCloud.
+                let is_403 = matches!(
+                    &dl_err,
+                    ApiError::BadRequestMsg(m)
+                        if m.contains("HTTP 403")
+                            || m.contains("HTTP 401")
+                            || m.contains("HTTP 410")
+                );
+                let already_sc = target.contains("soundcloud.com/")
+                    || resolved.matched_source.as_deref() == Some("soundcloud");
+                if is_403
+                    && !already_sc
+                    && !expected_title.trim().is_empty()
+                    && let Some(sc_stream) = self
+                        .resolver
+                        .fallback_soundcloud_match(
+                            expected_title,
+                            expected_artist,
+                            expected_duration_ms,
+                        )
+                        .await
+                    && let Ok(p) = self
+                        .resolver
+                        .download_to_cache(&sc_stream, &self.cache_dir, &key)
+                        .await
+                {
+                    (p, sc_stream)
+                } else {
+                    return Err(dl_err);
+                }
+            }
+        };
         self.evict_lru_cache().await;
-        Ok((path, Some(resolved)))
+        Ok((path, Some(final_resolved)))
     }
 
     async fn spotify_api_token(&self) -> Option<String> {

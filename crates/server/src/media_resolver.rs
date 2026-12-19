@@ -45,6 +45,7 @@ struct InnertubeProfile {
     client_id_header: &'static str,
     user_agent: &'static str,
     extra_client_json: &'static str,
+    origin: Option<&'static str>,
 }
 
 const PLAYER_PROFILES: &[InnertubeProfile] = &[
@@ -55,6 +56,7 @@ const PLAYER_PROFILES: &[InnertubeProfile] = &[
         client_id_header: "28",
         user_agent: "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip",
         extra_client_json: r#","androidSdkVersion":32,"osName":"Android","osVersion":"12L","hl":"en","gl":"US""#,
+        origin: None,
     },
     InnertubeProfile {
         name: "ANDROID",
@@ -63,6 +65,7 @@ const PLAYER_PROFILES: &[InnertubeProfile] = &[
         client_id_header: "3",
         user_agent: "com.google.android.youtube/20.10.38 (Linux; U; Android 15) gzip",
         extra_client_json: r#","androidSdkVersion":35,"osName":"Android","osVersion":"15","hl":"en","gl":"US""#,
+        origin: None,
     },
     InnertubeProfile {
         name: "IOS",
@@ -71,6 +74,7 @@ const PLAYER_PROFILES: &[InnertubeProfile] = &[
         client_id_header: "5",
         user_agent: "com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)",
         extra_client_json: r#","deviceMake":"Apple","deviceModel":"iPhone16,2","osName":"iPhone","osVersion":"18.3.2.22D82","hl":"en","gl":"US""#,
+        origin: None,
     },
     InnertubeProfile {
         name: "TVHTML5_SIMPLY_EMBEDDED_PLAYER",
@@ -79,6 +83,7 @@ const PLAYER_PROFILES: &[InnertubeProfile] = &[
         client_id_header: "85",
         user_agent: "Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version",
         extra_client_json: r#","hl":"en","gl":"US""#,
+        origin: Some("https://www.youtube.com"),
     },
 ];
 
@@ -99,6 +104,8 @@ pub struct ResolvedStream {
     pub ext: String,
     pub webpage_url: String,
     pub user_agent: Option<String>,
+    pub origin: Option<String>,
+    pub referer: Option<String>,
     pub content_length: Option<u64>,
     pub is_hls: bool,
     /// Actual metadata of the matched track (populated when fallback/search matched a track).
@@ -116,6 +123,8 @@ impl ResolvedStream {
             ext,
             webpage_url,
             user_agent: None,
+            origin: None,
+            referer: None,
             content_length: None,
             is_hls: false,
             matched_source: None,
@@ -136,6 +145,22 @@ impl ResolvedStream {
         self.matched_thumbnail = draft.thumbnail_url.clone();
         self
     }
+}
+
+fn apply_stream_headers(
+    mut req: reqwest::RequestBuilder,
+    stream: &ResolvedStream,
+) -> reqwest::RequestBuilder {
+    if let Some(ref ua) = stream.user_agent {
+        req = req.header(header::USER_AGENT, ua);
+    }
+    if let Some(ref origin) = stream.origin {
+        req = req.header(header::ORIGIN, origin);
+    }
+    if let Some(ref referer) = stream.referer {
+        req = req.header(header::REFERER, referer);
+    }
+    req
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -1331,6 +1356,40 @@ impl NativeResolver {
         })
     }
 
+    async fn probe_stream_url_raw(&self, stream: &ResolvedStream) -> Result<(), u16> {
+        let req = apply_stream_headers(
+            self.client()
+                .get(&stream.url)
+                .header(header::ACCEPT, "*/*")
+                .header(header::RANGE, "bytes=0-1"),
+            stream,
+        )
+        .timeout(Duration::from_secs(8));
+        match req.send().await {
+            Ok(resp) => {
+                let code = resp.status().as_u16();
+                if resp.status().is_success()
+                    || resp.status() == reqwest::StatusCode::PARTIAL_CONTENT
+                {
+                    Ok(())
+                } else {
+                    Err(code)
+                }
+            }
+            Err(_) => Err(0),
+        }
+    }
+
+    async fn probe_stream_url(&self, stream: &ResolvedStream) -> Result<(), u16> {
+        if validate_public_http_url_with_proxy(&stream.url, self.has_proxy())
+            .await
+            .is_err()
+        {
+            return Err(403);
+        }
+        self.probe_stream_url_raw(stream).await
+    }
+
     pub async fn resolve_youtube_stream(&self, video_id: &str) -> ApiResult<ResolvedStream> {
         let webpage = format!("https://www.youtube.com/watch?v={video_id}");
         let mut last_err = String::from("no direct audio stream found");
@@ -1354,6 +1413,7 @@ impl NativeResolver {
         for candidate in attempts {
             let cookie_header = candidate.as_ref().map(|c| c.value.as_str());
             let mut cookie_failed_reason: Option<(String, i64)> = None;
+            let mut cookie_stream_err: Option<(String, i64)> = None;
 
             for p in PLAYER_PROFILES {
                 let payload_str = format!(
@@ -1367,6 +1427,11 @@ impl NativeResolver {
                     .header(header::USER_AGENT, p.user_agent)
                     .header("X-YouTube-Client-Name", p.client_id_header)
                     .header("X-YouTube-Client-Version", p.client_version);
+                if let Some(origin) = p.origin {
+                    req = req
+                        .header(header::ORIGIN, origin)
+                        .header(header::REFERER, &webpage);
+                }
                 if let Some(cookie) = cookie_header {
                     req = req.header(header::COOKIE, cookie);
                 }
@@ -1391,11 +1456,37 @@ impl NativeResolver {
                     continue;
                 };
                 if let Some(mut stream) = pick_best_audio_format(&val, &webpage) {
-                    if let Some(ref c) = candidate {
-                        self.mark_cookie_ok(&c.id);
-                    }
                     stream.user_agent = Some(p.user_agent.to_string());
-                    return Ok(stream);
+                    if let Some(origin) = p.origin {
+                        stream.origin = Some(origin.to_string());
+                        stream.referer = Some(webpage.clone());
+                    }
+                    match self.probe_stream_url(&stream).await {
+                        Ok(()) => {
+                            if let Some(ref c) = candidate {
+                                self.mark_cookie_ok(&c.id);
+                            }
+                            return Ok(stream);
+                        }
+                        Err(code) => {
+                            let msg = if code > 0 {
+                                format!("{} stream HTTP {code}", p.name)
+                            } else {
+                                format!("{} stream unreachable", p.name)
+                            };
+                            last_err = msg.clone();
+                            if candidate.is_some()
+                                && cookie_stream_err.is_none()
+                                && code > 0
+                                && let Some(cd) = classify_cookie_failure(Some(code), None)
+                            {
+                                cookie_stream_err = Some((msg, cd));
+                            }
+                            // Continue to next client profile — e.g. ANDROID_VR may 403 while
+                            // TVHTML5_SIMPLY_EMBEDDED_PLAYER or anonymous succeeds.
+                            continue;
+                        }
+                    }
                 }
                 if let Some(reason) = val
                     .get("playabilityStatus")
@@ -1424,16 +1515,40 @@ impl NativeResolver {
                     && let Ok(html) = resp.text().await
                     && let Some(val) =
                         extract_json_after_marker(&html, "ytInitialPlayerResponse = ")
-                    && let Some(stream) = pick_best_audio_format(&val, &webpage)
+                    && let Some(mut stream) = pick_best_audio_format(&val, &webpage)
                 {
-                    if let Some(ref c) = candidate {
-                        self.mark_cookie_ok(&c.id);
+                    stream.origin = Some("https://www.youtube.com".to_string());
+                    stream.referer = Some(webpage.clone());
+                    match self.probe_stream_url(&stream).await {
+                        Ok(()) => {
+                            if let Some(ref c) = candidate {
+                                self.mark_cookie_ok(&c.id);
+                            }
+                            return Ok(stream);
+                        }
+                        Err(code) => {
+                            let msg = if code > 0 {
+                                format!("WATCH stream HTTP {code}")
+                            } else {
+                                "WATCH stream unreachable".to_string()
+                            };
+                            last_err = msg.clone();
+                            if candidate.is_some()
+                                && cookie_stream_err.is_none()
+                                && code > 0
+                                && let Some(cd) = classify_cookie_failure(Some(code), None)
+                            {
+                                cookie_stream_err = Some((msg, cd));
+                            }
+                        }
                     }
-                    return Ok(stream);
                 }
             }
 
-            if let (Some(c), Some((err_msg, cd))) = (candidate.as_ref(), cookie_failed_reason) {
+            if let (Some(c), Some((err_msg, cd))) = (
+                candidate.as_ref(),
+                cookie_failed_reason.or(cookie_stream_err),
+            ) {
                 self.mark_cookie_fail(&c.id, err_msg, cd);
             }
         }
@@ -1446,6 +1561,7 @@ impl NativeResolver {
                 && let Ok(txt) = resp.text().await
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
                 && let Some(stream) = pick_invidious_audio(&val, &webpage)
+                && self.probe_stream_url(&stream).await.is_ok()
             {
                 return Ok(stream);
             }
@@ -1459,6 +1575,7 @@ impl NativeResolver {
                 && let Ok(txt) = resp.text().await
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
                 && let Some(stream) = pick_piped_audio(&val, &webpage)
+                && self.probe_stream_url(&stream).await.is_ok()
             {
                 return Ok(stream);
             }
@@ -1718,7 +1835,7 @@ impl NativeResolver {
         })
     }
 
-    async fn fallback_soundcloud_match(
+    pub async fn fallback_soundcloud_match(
         &self,
         expected_title: &str,
         expected_artist: &str,
@@ -1873,10 +1990,10 @@ impl NativeResolver {
             let _ = tokio::fs::remove_file(&part_path).await;
         }
 
-        let mut req = self.client().get(&stream.url).header(header::ACCEPT, "*/*");
-        if let Some(ref ua) = stream.user_agent {
-            req = req.header(header::USER_AGENT, ua);
-        }
+        let req = apply_stream_headers(
+            self.client().get(&stream.url).header(header::ACCEPT, "*/*"),
+            stream,
+        );
         let resp = req
             .send()
             .await
@@ -1939,14 +2056,13 @@ impl NativeResolver {
         let mut offset = 0u64;
         while offset < total_len {
             let end = (offset + CHUNK - 1).min(total_len - 1);
-            let mut req = self
-                .client()
-                .get(&stream.url)
-                .header(header::ACCEPT, "*/*")
-                .header(header::RANGE, format!("bytes={offset}-{end}"));
-            if let Some(ref ua) = stream.user_agent {
-                req = req.header(header::USER_AGENT, ua);
-            }
+            let req = apply_stream_headers(
+                self.client()
+                    .get(&stream.url)
+                    .header(header::ACCEPT, "*/*")
+                    .header(header::RANGE, format!("bytes={offset}-{end}")),
+                stream,
+            );
             let resp = req
                 .send()
                 .await
@@ -3434,5 +3550,66 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["ck_a", "ck_b"]
         );
+    }
+
+    #[tokio::test]
+    async fn probe_stream_url_rejects_403_accepts_206_and_sends_headers() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut buf = vec![0u8; 2048];
+                let n = sock.read(&mut buf).await.unwrap();
+                let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+                assert!(
+                    req.contains("range: bytes=0-1"),
+                    "missing range header: {req}"
+                );
+                assert!(
+                    req.contains("user-agent: test-agent/1.0"),
+                    "missing ua: {req}"
+                );
+                assert!(
+                    req.contains("origin: https://www.youtube.com"),
+                    "missing origin: {req}"
+                );
+                assert!(
+                    req.contains("referer: https://www.youtube.com/watch?v=abc"),
+                    "missing referer: {req}"
+                );
+                if req.starts_with("get /blocked ") {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                        .await;
+                } else {
+                    let _ = sock
+                        .write_all(b"HTTP/1.1 206 Partial Content\r\nContent-Length: 2\r\n\r\nok")
+                        .await;
+                }
+            }
+        });
+
+        let resolver = NativeResolver::from_env();
+        resolver.apply_config(None, None, None, Vec::new(), Vec::new());
+        let mk = |path: &str| ResolvedStream {
+            user_agent: Some("Test-Agent/1.0".into()),
+            origin: Some("https://www.youtube.com".into()),
+            referer: Some("https://www.youtube.com/watch?v=abc".into()),
+            ..ResolvedStream::direct(
+                format!("http://{addr}{path}"),
+                "webm".into(),
+                "https://www.youtube.com/watch?v=abc".into(),
+            )
+        };
+
+        assert_eq!(
+            resolver.probe_stream_url_raw(&mk("/blocked")).await,
+            Err(403)
+        );
+        assert_eq!(resolver.probe_stream_url_raw(&mk("/ok")).await, Ok(()));
+        server.await.unwrap();
     }
 }

@@ -4,6 +4,11 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.11] - 2026-12-19 (Server)
+
+### Fixed
+- **YouTube Upstream Audio `HTTP 403` Failover & Probing**: `resolve_youtube_stream` now probes candidate audio stream URLs with a lightweight `Range: bytes=0-1` request (matching `User-Agent`, `Origin`, and `Referer` headers) before accepting them, rejecting `403`/`401`/`429` CDN URLs and failing over across remaining InnerTube client profiles, cookies in the pool (marking a cookie cooling down only when all profiles fail), anonymous mode, and Invidious/Piped instances. Added a second-line automatic SoundCloud fallback in `music.rs` when a resolved YouTube CDN URL fails with HTTP `403`, `401`, or `410` during download.
+
 ## [0.4.10] - 2026-12-19 (Server)
 
 ### Added
