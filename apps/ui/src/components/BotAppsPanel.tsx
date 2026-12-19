@@ -754,7 +754,7 @@ export function BotAppsPanel({
                     <button
                       type="button"
                       className={"m-duck-chip" + (m.autoDuck ? " on" : "")}
-                      title="Auto-lower music volume while someone speaks in voice (Muse ducking)"
+                      title="Auto-lower music volume while someone speaks in voice (0.5s fade, 3s hold)"
                       onClick={() => musicClient.toggleAutoDuck()}
                     >
                       Duck

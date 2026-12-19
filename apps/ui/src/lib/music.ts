@@ -252,12 +252,18 @@ export function isLikelyUrl(q: string): boolean {
   return s.startsWith("http://") || s.startsWith("https://") || s.startsWith("spotify:");
 }
 
+const DUCK_RELEASE_DELAY_MS = 3000;
+const DUCK_FADE_MS = 500;
+const DUCK_FADE_STEP_MS = 20;
+
 class MusicClient {
   private snap: MusicClientSnapshot;
   private listeners = new Set<() => void>();
   private audio: HTMLAudioElement | null = null;
   private unsubWs: (() => void) | null = null;
   private tickTimer: number | null = null;
+  private duckReleaseTimer: number | null = null;
+  private volumeFadeTimer: number | null = null;
   private activeTrackId: string | null = null;
   private serverOffsetMs = 0;
 
@@ -340,16 +346,68 @@ class MusicClient {
     return Math.max(0, Math.min(1, serverVol * localVol * duckFactor));
   }
 
-  private applyVolume() {
+  private clearDuckReleaseTimer() {
+    if (this.duckReleaseTimer !== null) {
+      window.clearTimeout(this.duckReleaseTimer);
+      this.duckReleaseTimer = null;
+    }
+  }
+
+  private clearVolumeFadeTimer() {
+    if (this.volumeFadeTimer !== null) {
+      window.clearInterval(this.volumeFadeTimer);
+      this.volumeFadeTimer = null;
+    }
+  }
+
+  private applyVolume(fadeMs = 0) {
     if (!this.audio) return;
-    this.audio.volume = this.computeTargetVolume();
+    const target = this.computeTargetVolume();
+    this.clearVolumeFadeTimer();
+    const start = this.audio.volume;
+    if (fadeMs <= 0 || Math.abs(target - start) < 0.002) {
+      this.audio.volume = target;
+      return;
+    }
+    const startedAt = typeof performance !== "undefined" ? performance.now() : Date.now();
+    this.volumeFadeTimer = window.setInterval(() => {
+      if (!this.audio) {
+        this.clearVolumeFadeTimer();
+        return;
+      }
+      const nowMs = typeof performance !== "undefined" ? performance.now() : Date.now();
+      const progress = Math.min(1, (nowMs - startedAt) / fadeMs);
+      // Smoothstep easing avoids abrupt gain jumps at the start/end of the fade.
+      const eased = progress * progress * (3 - 2 * progress);
+      this.audio.volume = Math.max(0, Math.min(1, start + (target - start) * eased));
+      if (progress >= 1) {
+        this.audio.volume = target;
+        this.clearVolumeFadeTimer();
+      }
+    }, DUCK_FADE_STEP_MS);
   }
 
   setSpeakingDuck(someoneSpeaking: boolean) {
-    if (this.snap.ducking === someoneSpeaking) return;
-    this.snap = { ...this.snap, ducking: someoneSpeaking };
-    this.applyVolume();
-    this.emit();
+    if (someoneSpeaking) {
+      this.clearDuckReleaseTimer();
+      if (this.snap.ducking) return;
+      this.snap = { ...this.snap, ducking: true };
+      this.applyVolume(DUCK_FADE_MS);
+      this.emit();
+      return;
+    }
+    if (!this.snap.ducking) {
+      this.clearDuckReleaseTimer();
+      return;
+    }
+    if (this.duckReleaseTimer !== null) return;
+    this.duckReleaseTimer = window.setTimeout(() => {
+      this.duckReleaseTimer = null;
+      if (!this.snap.ducking) return;
+      this.snap = { ...this.snap, ducking: false };
+      this.applyVolume(DUCK_FADE_MS);
+      this.emit();
+    }, DUCK_RELEASE_DELAY_MS);
   }
 
   setLocalVolume(vol: number) {
@@ -370,7 +428,7 @@ class MusicClient {
   toggleAutoDuck() {
     this.snap = { ...this.snap, autoDuck: !this.snap.autoDuck };
     saveLocalPrefs(this.snap);
-    this.applyVolume();
+    this.applyVolume(DUCK_FADE_MS);
     this.emit();
   }
 
@@ -403,6 +461,7 @@ class MusicClient {
       window.clearInterval(this.tickTimer);
       this.tickTimer = null;
     }
+    this.clearVolumeFadeTimer();
     this.activeTrackId = null;
     if (this.audio) {
       this.audio.pause();
