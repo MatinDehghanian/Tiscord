@@ -75,6 +75,20 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/recovery", get(list_recovery).post(record_recovery))
         .route("/api/admin/alerts", get(get_alerts))
         .route("/api/admin/events", get(search_events))
+        .route("/api/admin/system", get(get_system_info))
+        .route("/api/admin/config", get(list_runtime_config).put(update_runtime_config))
+        .route("/api/admin/config/env-export", post(export_runtime_env))
+        .route("/api/admin/config/{key}", axum::routing::delete(reset_runtime_config))
+        .route("/api/admin/music", get(music_overview))
+        .route("/api/admin/music/config", put(music_update_config))
+        .route("/api/admin/music/cookie", axum::routing::delete(music_clear_cookie))
+        .route("/api/admin/music/cookie/upload", post(music_upload_cookie))
+        .route("/api/admin/music/cache/clear", post(music_clear_cache))
+        .route("/api/admin/music/soundcloud/refresh", post(music_refresh_sc))
+        .route("/api/admin/music/test", post(music_test_resolve))
+        .route("/api/admin/music/guilds/{id}", get(music_get_guild).patch(music_patch_guild))
+        .route("/api/admin/music/guilds/{id}/control", post(music_control_guild))
+        .route("/api/admin/music/guilds/{id}/app", axum::routing::patch(music_toggle_app))
         .layer(axum::middleware::map_response(async |mut res: axum::response::Response| {
             res.headers_mut().insert(header::CACHE_CONTROL, header::HeaderValue::from_static("no-store"));
             res
@@ -2286,6 +2300,439 @@ async fn compute_alerts(db: &SqlitePool) -> ApiResult<Vec<Value>> {
 
 async fn get_alerts(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
     Ok(Json(json!({"alerts": compute_alerts(&s.db).await?})))
+}
+
+// ---------- Linux Server Diagnostics & Encrypted Runtime .env Config ----------
+
+async fn get_system_info(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::runtime_config::system_diagnostics(&s).await?))
+}
+
+async fn list_runtime_config(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::runtime_config::list_view(&s).await?))
+}
+
+#[derive(Deserialize)]
+struct ConfigUpdateBody {
+    values: HashMap<String, String>,
+}
+
+async fn update_runtime_config(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<ConfigUpdateBody>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    let updated = crate::runtime_config::upsert_values(&s, &actor, &body.values).await?;
+    let view = crate::runtime_config::list_view(&s).await?;
+    Ok(Json(
+        json!({ "ok": true, "updated": updated, "config": view }),
+    ))
+}
+
+async fn reset_runtime_config(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(key): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    crate::runtime_config::reset_key(&s, &actor, &key).await?;
+    let view = crate::runtime_config::list_view(&s).await?;
+    Ok(Json(json!({ "ok": true, "config": view })))
+}
+
+#[derive(Deserialize)]
+struct EnvExportBody {
+    password: String,
+}
+
+async fn export_runtime_env(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<EnvExportBody>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    operations::confirm(&s, &actor.id, body.password).await?;
+    let content = crate::runtime_config::export_env(&s).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    record(
+        &mut tx,
+        &actor,
+        "config.export_env",
+        "runtime_settings",
+        json!({"exported": true}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "env": content })))
+}
+
+// ---------- Music Engine, Cookies & Bot Management ----------
+
+async fn music_overview(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
+    let status = s.music.status().await;
+    let cache = s.music.cache_stats().await;
+    let cookie = s.music.cookie_stats();
+    let (invidious, piped) = s.music.fallback_lists();
+    let overrides = crate::runtime_config::load_overrides(&s.db, &s.config).await?;
+    let spotify_client_id = overrides
+        .get("SPOTIFY_CLIENT_ID")
+        .map(|(v, _, _)| v.clone())
+        .or_else(|| {
+            std::env::var("SPOTIFY_CLIENT_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        })
+        .unwrap_or_default();
+
+    type GuildMusicRow = (
+        String,
+        String,
+        i64,
+        Option<i64>,
+        i64,
+        i64,
+        String,
+        String,
+        i64,
+        Option<String>,
+    );
+    let rows: Vec<GuildMusicRow> = sqlx::query_as(
+        "SELECT g.id, g.name, g.is_encrypted,
+                (SELECT enabled FROM guild_bot_apps a WHERE a.guild_id = g.id AND a.app_id = 'music-player'),
+                (SELECT COUNT(*) FROM music_queue q WHERE q.guild_id = g.id),
+                (SELECT COUNT(*) FROM music_playlists p WHERE p.guild_id = g.id),
+                COALESCE(ms.queue_mode, 'fair'),
+                COALESCE(ms.repeat_mode, 'off'),
+                COALESCE(ms.is_playing, 0),
+                (SELECT title FROM music_queue q2 WHERE q2.id = ms.current_track_id)
+         FROM guilds g
+         LEFT JOIN music_settings ms ON ms.guild_id = g.id
+         ORDER BY g.name ASC",
+    )
+    .fetch_all(&s.db)
+    .await?;
+
+    let guilds: Vec<Value> = rows
+        .into_iter()
+        .map(
+            |(
+                id,
+                name,
+                enc,
+                enabled,
+                queue_count,
+                playlist_count,
+                queue_mode,
+                repeat_mode,
+                playing,
+                now_title,
+            )| {
+                json!({
+                    "id": id,
+                    "name": name,
+                    "is_encrypted": enc != 0,
+                    "app_enabled": enabled.unwrap_or(1) != 0,
+                    "queue_count": queue_count,
+                    "playlist_count": playlist_count,
+                    "queue_mode": queue_mode,
+                    "repeat_mode": repeat_mode,
+                    "is_playing": playing != 0,
+                    "current_title": now_title,
+                })
+            },
+        )
+        .collect();
+
+    type BotRow = (String, String, Option<String>, i64);
+    let bots: Vec<BotRow> = sqlx::query_as(
+        "SELECT u.id, u.username, u.bio,
+                (SELECT COUNT(*) FROM guild_members gm WHERE gm.user_id = u.id)
+         FROM users u
+         WHERE u.is_bot = 1
+         ORDER BY u.username ASC",
+    )
+    .fetch_all(&s.db)
+    .await?;
+
+    Ok(Json(json!({
+        "engine": status,
+        "cache": cache,
+        "cookie": cookie,
+        "cookie_source": if overrides.contains_key("TISCORD_YOUTUBE_COOKIE") { "panel" } else if std::env::var("TISCORD_YOUTUBE_COOKIE").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
+        "spotify_client_id": spotify_client_id,
+        "spotify_secret_set": status.spotify_api_configured,
+        "spotify_secret_source": if overrides.contains_key("SPOTIFY_CLIENT_SECRET") { "panel" } else if std::env::var("SPOTIFY_CLIENT_SECRET").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
+        "soundcloud_override_set": s.music.has_sc_override(),
+        "invidious_instances": invidious,
+        "piped_instances": piped,
+        "guilds": guilds,
+        "bots": bots.into_iter().map(|(id, username, bio, count)| json!({
+            "id": id, "username": username, "bio": bio, "guild_count": count
+        })).collect::<Vec<_>>(),
+    })))
+}
+
+#[derive(Deserialize, Default)]
+struct MusicConfigUpdate {
+    youtube_cookie: Option<String>,
+    spotify_client_id: Option<String>,
+    spotify_client_secret: Option<String>,
+    soundcloud_client_id: Option<String>,
+    invidious_instances: Option<String>,
+    piped_instances: Option<String>,
+    cache_limit_mb: Option<u64>,
+}
+
+async fn music_update_config(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<MusicConfigUpdate>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    let mut updates = HashMap::new();
+    if let Some(v) = body.youtube_cookie
+        && !v.trim().is_empty()
+    {
+        updates.insert("TISCORD_YOUTUBE_COOKIE".to_string(), v);
+    }
+    if let Some(v) = body.spotify_client_id {
+        updates.insert("SPOTIFY_CLIENT_ID".to_string(), v);
+    }
+    if let Some(v) = body.spotify_client_secret
+        && !v.trim().is_empty()
+    {
+        updates.insert("SPOTIFY_CLIENT_SECRET".to_string(), v);
+    }
+    if let Some(v) = body.soundcloud_client_id {
+        if !v.trim().is_empty() {
+            updates.insert("SOUNDCLOUD_CLIENT_ID".to_string(), v);
+        } else {
+            updates.insert("SOUNDCLOUD_CLIENT_ID".to_string(), String::new());
+        }
+    }
+    if let Some(v) = body.invidious_instances {
+        updates.insert("TISCORD_INVIDIOUS_INSTANCES".to_string(), v);
+    }
+    if let Some(v) = body.piped_instances {
+        updates.insert("TISCORD_PIPED_INSTANCES".to_string(), v);
+    }
+    if let Some(mb) = body.cache_limit_mb {
+        updates.insert("TISCORD_MUSIC_CACHE_LIMIT_MB".to_string(), mb.to_string());
+    }
+    if updates.is_empty() {
+        return Err(ApiError::BadRequest("no music settings provided"));
+    }
+    crate::runtime_config::upsert_values(&s, &actor, &updates).await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_upload_cookie(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    mut multipart: axum::extract::Multipart,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    while let Some(field) = multipart
+        .next_field()
+        .await
+        .map_err(|_| ApiError::BadRequest("invalid multipart upload"))?
+    {
+        if field.name() == Some("file") || field.file_name().is_some() {
+            let bytes = field
+                .bytes()
+                .await
+                .map_err(|_| ApiError::BadRequest("failed to read uploaded file"))?;
+            if bytes.is_empty() || bytes.len() > 128 * 1024 {
+                return Err(ApiError::BadRequest(
+                    "cookie file must be between 1 byte and 128 KB",
+                ));
+            }
+            let text = String::from_utf8(bytes.to_vec())
+                .map_err(|_| ApiError::BadRequest("cookie file must be UTF-8 text"))?;
+            let normalized = crate::media_resolver::normalize_cookie_input(&text);
+            if normalized.is_empty() {
+                return Err(ApiError::BadRequest(
+                    "no valid YouTube/Google cookies found in the uploaded file",
+                ));
+            }
+            let mut updates = HashMap::new();
+            updates.insert("TISCORD_YOUTUBE_COOKIE".to_string(), text);
+            crate::runtime_config::upsert_values(&s, &actor, &updates).await?;
+            return music_overview(State(s), actor).await;
+        }
+    }
+    Err(ApiError::BadRequest("missing cookie file field"))
+}
+
+async fn music_clear_cookie(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    crate::runtime_config::reset_key(&s, &actor, "TISCORD_YOUTUBE_COOKIE").await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_clear_cache(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    let (removed_files, freed_bytes) = s.music.clear_cache().await;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    record(
+        &mut tx,
+        &actor,
+        "music.cache_clear",
+        "music-cache",
+        json!({ "removed_files": removed_files, "freed_bytes": freed_bytes }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({
+        "ok": true,
+        "removed_files": removed_files,
+        "freed_bytes": freed_bytes,
+        "cache": s.music.cache_stats().await,
+    })))
+}
+
+async fn music_refresh_sc(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    s.music.refresh_soundcloud_client_id().await?;
+    Ok(Json(json!({ "ok": true })))
+}
+
+#[derive(Deserialize)]
+struct MusicTestBody {
+    input: String,
+    #[serde(default)]
+    source: String,
+}
+
+async fn music_test_resolve(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<MusicTestBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    let query = body.input.trim();
+    if query.is_empty() || query.len() > 512 {
+        return Err(ApiError::BadRequest(
+            "enter a search query or URL (1-512 chars)",
+        ));
+    }
+    let result = s.music.test_resolve(query, body.source.trim()).await;
+    Ok(Json(result))
+}
+
+async fn music_get_guild(
+    State(s): State<AppState>,
+    _: PanelUser,
+    Path(guild_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    Ok(Json(crate::music::admin_guild_state(&s, &guild_id).await?))
+}
+
+async fn music_patch_guild(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(guild_id): Path<String>,
+    Json(body): Json<crate::music::UpdateSettingsBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::PolicyAdmin | Role::Operator) {
+        return Err(ApiError::Forbidden("insufficient role"));
+    }
+    let state = crate::music::admin_update_settings(&s, &guild_id, body).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    record(
+        &mut tx,
+        &actor,
+        "music.guild_settings",
+        &guild_id,
+        json!({"updated": true}),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(state))
+}
+
+#[derive(Deserialize)]
+struct AdminMusicControlBody {
+    action: String,
+}
+
+async fn music_control_guild(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(guild_id): Path<String>,
+    Json(body): Json<AdminMusicControlBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    let state = crate::music::admin_control_guild(&s, &guild_id, body.action.trim()).await?;
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    record(
+        &mut tx,
+        &actor,
+        "music.guild_control",
+        &guild_id,
+        json!({ "action": body.action }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(state))
+}
+
+#[derive(Deserialize)]
+struct ToggleMusicAppBody {
+    enabled: bool,
+}
+
+async fn music_toggle_app(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(guild_id): Path<String>,
+    Json(body): Json<ToggleMusicAppBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::PolicyAdmin) {
+        return Err(ApiError::Forbidden("owner or policy admin role required"));
+    }
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO guild_bot_apps (guild_id, app_id, enabled, config_json, updated_at)
+         VALUES (?, 'music-player', ?, '{}', ?)
+         ON CONFLICT(guild_id, app_id) DO UPDATE SET enabled = excluded.enabled, updated_at = excluded.updated_at",
+    )
+    .bind(&guild_id)
+    .bind(if body.enabled { 1i64 } else { 0i64 })
+    .bind(now())
+    .execute(&mut *tx)
+    .await?;
+    record(
+        &mut tx,
+        &actor,
+        "music.app_toggle",
+        &guild_id,
+        json!({ "enabled": body.enabled }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true, "enabled": body.enabled })))
 }
 
 #[cfg(test)]

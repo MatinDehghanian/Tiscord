@@ -4,6 +4,15 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.8] - 2026-12-19 (Server)
+
+### Added
+- **Superadmin Console Redesign (`/admin/`)**: Complete dark-mode Linux infrastructure console redesign with grouped sidebar navigation (`Server`, `Music & Bots`, `Governance`, `Infrastructure`, `Security`), tabbed **Primary Hub** navigation, live progress bars (memory, disk, audio cache, traffic budgets), clean tables, and strict CSP-safe DOM rendering (zero `innerHTML`).
+- **Encrypted Runtime `.env` Configuration (`0041_runtime_config.sql`, `runtime_config.rs`)**: Manage and override `.env` variables directly from `/admin/` with `AES-256-GCM` encryption bound per key (secrets are never returned to the browser). Hot-reloadable settings apply immediately without restart (`TISCORD_YOUTUBE_COOKIE`, `SPOTIFY_CLIENT_ID`/`SECRET`, `SOUNDCLOUD_CLIENT_ID`, `TISCORD_INVIDIOUS_INSTANCES`, `TISCORD_PIPED_INSTANCES`, `TISCORD_MUSIC_CACHE_LIMIT_MB`, node identity, `TISCORD_METRICS_TOKEN`, `OTEL_EXPORTER_OTLP_ENDPOINT`); startup-bound settings support password-confirmed `.env` export.
+- **Music & Bot Studio (`#music`)**: Dedicated YouTube/YT Music cookie manager accepting both raw `Cookie:` headers and Netscape `cookies.txt` file paste/upload with safe auth-token health diagnostics, provider key overrides, Invidious/Piped fallback lists, SoundCloud `client_id` refresh, LRU disk cache stats & purge, live resolver/search tester with latency reporting, per-guild music bot enable/disable toggle, DJ/queue settings editor, queue inspector, and playback controls (`pause`, `resume`, `skip`, `stop`, `clear_queue`).
+- **Linux Host Diagnostics (`GET /api/admin/system`)**: Exposes host memory (`/proc/meminfo`), load average, uptime, SQLite DB/WAL size, uploads size, music cache usage, entity counts, and configuration security advisories.
+- **Allowlisted Remote Host Actions (`0042_host_actions.sql`, `scripts/node_agent.py`)**: Encrypted outbound-agent dispatch for `sync_env` (writes only allowlisted keys to `deploy/.env` with timestamped `0600` backup, preserves comments/unrelated keys, escapes `$` as `$$`, optional `docker compose up -d tiscord`), `restart_service` (`tiscord`, `livekit`, `caddy`, `hbbr`, `regional`), and `compose_status`. Passed all music and observability env vars through `deploy/docker-compose.yml`.
+
 ## [0.4.7] - 2026-12-19
 
 ### Added

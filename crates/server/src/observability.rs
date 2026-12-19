@@ -35,8 +35,8 @@ pub struct Observability {
     duration_ms_count: Arc<AtomicU64>,
     in_flight: Arc<AtomicI64>,
     otel_failures: Arc<AtomicU64>,
-    otel_endpoint: Option<String>,
-    metrics_token: Option<String>,
+    otel_endpoint: Arc<std::sync::RwLock<Option<String>>>,
+    metrics_token: Arc<std::sync::RwLock<Option<String>>>,
     http: reqwest::Client,
     otel_tx: Arc<OnceLock<mpsc::Sender<OtelSpanTask>>>,
 }
@@ -62,8 +62,8 @@ impl Default for Observability {
             duration_ms_count: Arc::new(AtomicU64::new(0)),
             in_flight: Arc::new(AtomicI64::new(0)),
             otel_failures: Arc::new(AtomicU64::new(0)),
-            otel_endpoint,
-            metrics_token,
+            otel_endpoint: Arc::new(std::sync::RwLock::new(otel_endpoint)),
+            metrics_token: Arc::new(std::sync::RwLock::new(metrics_token)),
             http,
             otel_tx: Arc::new(OnceLock::new()),
         }
@@ -94,9 +94,31 @@ impl Drop for InFlightGuard {
 
 impl Observability {
     #[cfg(test)]
-    pub fn with_otel_endpoint(mut self, endpoint: Option<String>) -> Self {
-        self.otel_endpoint = endpoint;
+    pub fn with_otel_endpoint(self, endpoint: Option<String>) -> Self {
+        *self
+            .otel_endpoint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = endpoint;
         self
+    }
+
+    pub fn apply_runtime_config(
+        &self,
+        otel_endpoint: Option<String>,
+        metrics_token: Option<String>,
+    ) {
+        *self
+            .otel_endpoint
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = otel_endpoint
+            .map(|s| s.trim().trim_end_matches('/').to_string())
+            .filter(|s| !s.is_empty());
+        *self
+            .metrics_token
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = metrics_token
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
     }
 
     pub async fn record(&self, method: &str, path_group: &str, status: u16, elapsed_ms: u64) {
@@ -143,7 +165,12 @@ impl Observability {
         start_nanos: u128,
         end_nanos: u128,
     ) {
-        let Some(base) = self.otel_endpoint.clone() else {
+        let Some(base) = self
+            .otel_endpoint
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        else {
             return;
         };
         let url = if base.ends_with("/v1/traces") {
@@ -371,7 +398,13 @@ pub async fn metrics_handler(
     ClientIp(ip): ClientIp,
     headers: HeaderMap,
 ) -> impl IntoResponse {
-    let authorized = if let Some(ref expected) = state.obs.metrics_token {
+    let metrics_token = state
+        .obs
+        .metrics_token
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let authorized = if let Some(ref expected) = metrics_token {
         headers
             .get("authorization")
             .and_then(|v| v.to_str().ok())

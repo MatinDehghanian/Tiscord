@@ -78,3 +78,38 @@ class AgentTest(unittest.TestCase):
         (self.root / "release").write_text("c" * 40)
         with patch.object(agent, "git", side_effect=subprocess.CalledProcessError(128, "git")):
             self.assertEqual(agent.approved(), "")
+
+    def test_sync_env_allowlist_backup_and_quoting(self):
+        env_file = self.root / ".env"
+        env_file.write_text("# Keep comment\nTISCORD_ROLE=standalone\nSPOTIFY_CLIENT_ID=old\n")
+
+        with patch.object(agent, "run") as mock_run:
+            note = agent.sync_env_file({
+                "SPOTIFY_CLIENT_ID": "new_id",
+                "TISCORD_YOUTUBE_COOKIE": "SAPISID=a$b; SID=c",
+            }, recreate_tiscord=True)
+            self.assertIn("recreated tiscord", note)
+            mock_run.assert_called_once_with("docker", "compose", "up", "-d", "tiscord", timeout=180)
+
+        text = env_file.read_text()
+        self.assertIn("# Keep comment", text)
+        self.assertIn("TISCORD_ROLE=standalone", text)
+        self.assertIn("SPOTIFY_CLIENT_ID=new_id", text)
+        self.assertIn('TISCORD_YOUTUBE_COOKIE="SAPISID=a$$b; SID=c"', text)
+        self.assertTrue(any(p.name.startswith(".env.bak.") for p in self.root.iterdir()))
+
+        # Disallowed key and newline injection are rejected.
+        with self.assertRaises(ValueError):
+            agent.sync_env_file({"TISCORD_JWT_SECRET": "evil"})
+        with self.assertRaises(ValueError):
+            agent.sync_env_file({"SPOTIFY_CLIENT_ID": "ok\nEVIL=1"})
+
+    def test_execute_action_rejects_disallowed_service(self):
+        st, note = agent.execute_action({"kind": "restart_service", "payload": {"service": "sh -c id"}})
+        self.assertEqual(st, "failed")
+        self.assertIn("disallowed", note)
+
+        with patch.object(agent, "run") as mock_run:
+            st, _ = agent.execute_action({"kind": "restart_service", "payload": {"service": "livekit"}})
+            self.assertEqual(st, "done")
+            mock_run.assert_called_once_with("docker", "compose", "restart", "livekit", timeout=120)

@@ -20,9 +20,282 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/admin/hosts", get(list).post(enroll))
         .route("/api/admin/hosts/{id}/remove", post(remove))
+        .route("/api/admin/host-actions", get(list_actions))
+        .route(
+            "/api/admin/hosts/{id}/actions/sync-env",
+            post(queue_sync_env),
+        )
+        .route(
+            "/api/admin/hosts/{id}/actions/restart-service",
+            post(queue_restart_service),
+        )
+        .route(
+            "/api/admin/hosts/{id}/actions/status",
+            post(queue_compose_status),
+        )
         .route("/api/admin/jobs", post(queue))
         .route("/api/admin/jobs/{id}/close", post(close))
         .route("/api/agent/{id}", post(poll))
+}
+
+const ALLOWED_RESTART_SERVICES: &[&str] = &["tiscord", "livekit", "caddy", "hbbr", "regional"];
+
+fn action_wrap_key(config: &crate::config::Config) -> ApiResult<[u8; 32]> {
+    let secret = config.totp_key.as_deref().unwrap_or(&config.jwt_secret);
+    tiscord_crypto::hkdf_sha256_32(
+        secret.as_bytes(),
+        b"tiscord-host-action-salt-v1",
+        b"tiscord-host-action-aes256gcm-v1",
+    )
+    .map_err(|_| ApiError::Internal("failed to derive host action key".into()))
+}
+
+fn seal_action_payload(
+    config: &crate::config::Config,
+    action_id: &str,
+    payload: &Value,
+) -> ApiResult<(String, String)> {
+    let key = action_wrap_key(config)?;
+    let nonce = tiscord_crypto::random_bytes::<12>()
+        .map_err(|_| ApiError::Internal("rng failed".into()))?;
+    let bytes = payload.to_string().into_bytes();
+    let ct = tiscord_crypto::aes256gcm_encrypt(&key, &nonce, action_id.as_bytes(), &bytes)
+        .map_err(|_| ApiError::Internal("host action encrypt failed".into()))?;
+    Ok((
+        tiscord_crypto::b64u_encode(&ct),
+        tiscord_crypto::b64u_encode(&nonce),
+    ))
+}
+
+fn open_action_payload(
+    config: &crate::config::Config,
+    action_id: &str,
+    ct_b64: &str,
+    nonce_b64: &str,
+) -> Option<Value> {
+    let key = action_wrap_key(config).ok()?;
+    let ct = tiscord_crypto::b64u_decode(ct_b64).ok()?;
+    let nonce_vec = tiscord_crypto::b64u_decode(nonce_b64).ok()?;
+    let nonce: [u8; 12] = nonce_vec.try_into().ok()?;
+    let plain = tiscord_crypto::aes256gcm_decrypt(&key, &nonce, action_id.as_bytes(), &ct).ok()?;
+    serde_json::from_slice(&plain).ok()
+}
+
+#[derive(Serialize, sqlx::FromRow)]
+struct HostActionRow {
+    id: String,
+    host: String,
+    actor: String,
+    kind: String,
+    summary: String,
+    status: String,
+    result_note: String,
+    created: i64,
+    changed: i64,
+    finished: Option<i64>,
+}
+
+async fn list_actions(State(s): State<AppState>, _: PanelUser) -> ApiResult<Json<Value>> {
+    let rows: Vec<HostActionRow> = sqlx::query_as(
+        "SELECT id, host, actor, kind, summary, status, result_note, created, changed, finished
+         FROM host_actions ORDER BY created DESC, rowid DESC LIMIT 40",
+    )
+    .fetch_all(&s.db)
+    .await?;
+    Ok(Json(json!({ "actions": rows, "now": now() })))
+}
+
+#[derive(Deserialize)]
+struct SyncEnvReq {
+    #[serde(default)]
+    recreate_tiscord: bool,
+    password: String,
+}
+
+async fn queue_sync_env(
+    State(s): State<AppState>,
+    owner: Owner,
+    Path(host_id): Path<String>,
+    Json(body): Json<SyncEnvReq>,
+) -> ApiResult<Json<Value>> {
+    confirm(&s, &owner.id, body.password).await?;
+    let exists: Option<(String, String)> =
+        sqlx::query_as("SELECT name, role FROM managed_hosts WHERE id=?")
+            .bind(&host_id)
+            .fetch_optional(&s.db)
+            .await?;
+    let Some((host_name, _)) = exists else {
+        return Err(ApiError::NotFound);
+    };
+    let overrides = crate::runtime_config::load_overrides(&s.db, &s.config).await?;
+    let mut env_map = serde_json::Map::new();
+    let mut key_names = Vec::new();
+    for spec in crate::runtime_config::SPECS {
+        if spec.kind == "readonly" {
+            continue;
+        }
+        if let Some((val, _, _)) = overrides.get(spec.key)
+            && !val.is_empty()
+            && !val.contains('\n')
+            && !val.contains('\r')
+            && !val.contains('\0')
+        {
+            env_map.insert(spec.key.to_string(), json!(val));
+            key_names.push(spec.key);
+        }
+    }
+    if env_map.is_empty() {
+        return Err(ApiError::BadRequest(
+            "no panel .env overrides saved yet; save settings in Environment or Music Studio first",
+        ));
+    }
+    let id = new_id();
+    let payload = json!({
+        "env": env_map,
+        "recreate_tiscord": body.recreate_tiscord,
+    });
+    let (ct, nonce) = seal_action_payload(&s.config, &id, &payload)?;
+    let summary = format!(
+        "Sync {} key(s) to deploy/.env on {}{}",
+        key_names.len(),
+        host_name,
+        if body.recreate_tiscord {
+            " + recreate tiscord"
+        } else {
+            ""
+        }
+    );
+    let ts = now();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO host_actions(id, host, actor, kind, payload_ct, payload_nonce, summary, status, created, changed)
+         VALUES (?,?,?,'sync_env',?,?,?,'queued',?,?)",
+    )
+    .bind(&id)
+    .bind(&host_id)
+    .bind(&owner.id)
+    .bind(&ct)
+    .bind(&nonce)
+    .bind(&summary)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    admin::record(
+        &mut tx,
+        &owner,
+        "host.sync_env",
+        &host_id,
+        json!({ "action_id": id, "keys": key_names, "recreate_tiscord": body.recreate_tiscord }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true, "id": id, "summary": summary })))
+}
+
+#[derive(Deserialize)]
+struct RestartServiceReq {
+    service: String,
+    #[serde(default)]
+    recreate: bool,
+    password: String,
+}
+
+async fn queue_restart_service(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(host_id): Path<String>,
+    Json(body): Json<RestartServiceReq>,
+) -> ApiResult<Json<Value>> {
+    if !actor.can_operate_host(&host_id) {
+        return Err(ApiError::Forbidden("operator access to this host required"));
+    }
+    let service = body.service.trim();
+    if !ALLOWED_RESTART_SERVICES.contains(&service) {
+        return Err(ApiError::BadRequest("service is not in the allowlist"));
+    }
+    confirm(&s, &actor.id, body.password).await?;
+    let host_name: Option<String> = sqlx::query_scalar("SELECT name FROM managed_hosts WHERE id=?")
+        .bind(&host_id)
+        .fetch_optional(&s.db)
+        .await?;
+    let Some(host_name) = host_name else {
+        return Err(ApiError::NotFound);
+    };
+    let id = new_id();
+    let payload = json!({ "service": service, "recreate": body.recreate });
+    let (ct, nonce) = seal_action_payload(&s.config, &id, &payload)?;
+    let summary = format!(
+        "{} service '{}' on {}",
+        if body.recreate { "Recreate" } else { "Restart" },
+        service,
+        host_name
+    );
+    let ts = now();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO host_actions(id, host, actor, kind, payload_ct, payload_nonce, summary, status, created, changed)
+         VALUES (?,?,?,'restart_service',?,?,?,'queued',?,?)",
+    )
+    .bind(&id)
+    .bind(&host_id)
+    .bind(&actor.id)
+    .bind(&ct)
+    .bind(&nonce)
+    .bind(&summary)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    admin::record(
+        &mut tx,
+        &actor,
+        "host.restart_service",
+        &host_id,
+        json!({ "action_id": id, "service": service, "recreate": body.recreate }),
+    )
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true, "id": id, "summary": summary })))
+}
+
+async fn queue_compose_status(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(host_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !actor.can_operate_host(&host_id) {
+        return Err(ApiError::Forbidden("operator access to this host required"));
+    }
+    let host_name: Option<String> = sqlx::query_scalar("SELECT name FROM managed_hosts WHERE id=?")
+        .bind(&host_id)
+        .fetch_optional(&s.db)
+        .await?;
+    let Some(host_name) = host_name else {
+        return Err(ApiError::NotFound);
+    };
+    let id = new_id();
+    let payload = json!({});
+    let (ct, nonce) = seal_action_payload(&s.config, &id, &payload)?;
+    let summary = format!("Refresh docker compose status on {host_name}");
+    let ts = now();
+    let mut tx = s.db.begin_with("BEGIN IMMEDIATE").await?;
+    sqlx::query(
+        "INSERT INTO host_actions(id, host, actor, kind, payload_ct, payload_nonce, summary, status, created, changed)
+         VALUES (?,?,?,'compose_status',?,?,?,'queued',?,?)",
+    )
+    .bind(&id)
+    .bind(&host_id)
+    .bind(&actor.id)
+    .bind(&ct)
+    .bind(&nonce)
+    .bind(&summary)
+    .bind(ts)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "ok": true, "id": id, "summary": summary })))
 }
 
 #[derive(Deserialize)]
@@ -425,12 +698,21 @@ struct Heartbeat {
     key: Option<String>,
     report: Option<Report>,
     #[serde(default)]
+    action_report: Option<ActionReport>,
+    #[serde(default)]
     telemetry: Option<Telemetry>,
 }
 #[derive(Deserialize)]
 struct Report {
     id: String,
     status: String,
+}
+#[derive(Deserialize)]
+struct ActionReport {
+    id: String,
+    status: String,
+    #[serde(default)]
+    note: String,
 }
 
 async fn poll(
@@ -619,8 +901,82 @@ async fn poll(
             dispatch = Some(dispatched);
         }
     }
+    if let Some(ar) = &b.action_report {
+        let next_status = if ar.status == "done" {
+            "done"
+        } else {
+            "failed"
+        };
+        let clean_note: String = ar
+            .note
+            .chars()
+            .filter(|c| !c.is_control() || *c == ' ')
+            .take(240)
+            .collect();
+        sqlx::query(
+            "UPDATE host_actions SET status=?, result_note=?, changed=?, finished=?
+             WHERE id=? AND host=? AND status='running'",
+        )
+        .bind(next_status)
+        .bind(&clean_note)
+        .bind(now())
+        .bind(now())
+        .bind(&ar.id)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await?;
+    }
+
+    let mut action_dispatch: Option<Value> = None;
+    if dispatch.is_none() && b.action_report.is_none() {
+        let running_count: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM host_actions WHERE host=? AND status='running'",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        let has_active_job: i64 = sqlx::query_scalar(
+            "SELECT COUNT(*) FROM host_jobs WHERE host=? AND closed IS NULL AND status='running'",
+        )
+        .bind(&id)
+        .fetch_one(&mut *tx)
+        .await?;
+        if running_count == 0 && has_active_job == 0 {
+            let next: Option<(String, String, String, String)> = sqlx::query_as(
+                "SELECT id, kind, payload_ct, payload_nonce FROM host_actions
+                 WHERE host=? AND status='queued'
+                 ORDER BY created ASC, rowid ASC LIMIT 1",
+            )
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await?;
+            if let Some((aid, kind, ct, nonce)) = next {
+                sqlx::query("UPDATE host_actions SET status='running', changed=? WHERE id=?")
+                    .bind(now())
+                    .bind(&aid)
+                    .execute(&mut *tx)
+                    .await?;
+                if let Some(payload) = open_action_payload(&s.config, &aid, &ct, &nonce) {
+                    action_dispatch = Some(json!({
+                        "id": aid,
+                        "kind": kind,
+                        "payload": payload,
+                    }));
+                } else {
+                    sqlx::query(
+                        "UPDATE host_actions SET status='failed', result_note='failed to decrypt action payload', changed=?, finished=? WHERE id=?",
+                    )
+                    .bind(now())
+                    .bind(now())
+                    .bind(&aid)
+                    .execute(&mut *tx)
+                    .await?;
+                }
+            }
+        }
+    }
     tx.commit().await?;
-    Ok(Json(json!({"job":dispatch})))
+    Ok(Json(json!({"job": dispatch, "action": action_dispatch})))
 }
 
 #[cfg(test)]
@@ -719,7 +1075,7 @@ mod tests {
         assert!(s.config.media.assign(&s.db, &cid, true, None).await.is_ok());
         assert_eq!(
             call(&app, "POST", &agent, Some(&key), beat.clone()).await.1,
-            json!({"job":null})
+            json!({"job":null,"action":null})
         );
         sqlx::query("DELETE FROM voice_room_backends")
             .execute(&s.db)
@@ -738,7 +1094,7 @@ mod tests {
         );
         assert_eq!(
             call(&app, "POST", &agent, Some(&key), beat.clone()).await.1,
-            json!({"job":null})
+            json!({"job":null,"action":null})
         );
         beat["report"] = json!({"id":jid,"status":"verified"});
         beat["role"] = json!("primary");
@@ -771,5 +1127,123 @@ mod tests {
             StatusCode::OK
         );
         assert!(s.config.media.assign(&s.db, &cid, true, None).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn host_actions_encrypt_dispatch_and_enforce_allowlists() {
+        let s = test_state().await;
+        let app = router(s.clone());
+        let (_, owner) = register(&app, "owner").await;
+        let panel = admin_login(&app, "owner").await;
+        let (_, enroll) = call(
+            &app,
+            "POST",
+            "/api/admin/hosts",
+            Some(&panel),
+            json!({"name":"Host1","role":"standalone","password":"password123"}),
+        )
+        .await;
+        let hid = enroll["id"].as_str().unwrap().to_string();
+        let code = enroll["code"].as_str().unwrap().to_string();
+        let key = "9".repeat(64);
+        let rev = "a".repeat(40);
+        let agent = format!("/api/agent/{hid}");
+        let (st, _) = call(
+            &app,
+            "POST",
+            &agent,
+            Some(&code),
+            json!({"role":"standalone","revision":rev,"approved":"","key":key}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Save one panel override (YouTube cookie).
+        let (st, _) = call(
+            &app,
+            "PUT",
+            "/api/admin/config",
+            Some(&panel),
+            json!({"values": {"TISCORD_YOUTUBE_COOKIE": "SAPISID=secret123; SID=abc"}}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        // Reject disallowed service name.
+        let (st, _) = call(
+            &app,
+            "POST",
+            &format!("/api/admin/hosts/{hid}/actions/restart-service"),
+            Some(&panel),
+            json!({"service":"bash; rm -rf /","password":"password123"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST);
+
+        // Queue encrypted sync_env action.
+        let (st, qres) = call(
+            &app,
+            "POST",
+            &format!("/api/admin/hosts/{hid}/actions/sync-env"),
+            Some(&panel),
+            json!({"recreate_tiscord":true,"password":"password123"}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        let aid = qres["id"].as_str().unwrap().to_string();
+
+        // Admin list never leaks plaintext cookie secret!
+        let (_, list_res) = call(
+            &app,
+            "GET",
+            "/api/admin/host-actions",
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
+        assert!(!list_res.to_string().contains("secret123"));
+
+        // Agent receives decrypted payload over authenticated heartbeat.
+        let (st, poll_res) = call(
+            &app,
+            "POST",
+            &agent,
+            Some(&key),
+            json!({"role":"standalone","revision":rev,"approved":""}),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(poll_res["action"]["id"], aid);
+        assert_eq!(poll_res["action"]["kind"], "sync_env");
+        assert_eq!(poll_res["action"]["payload"]["recreate_tiscord"], true);
+        assert_eq!(
+            poll_res["action"]["payload"]["env"]["TISCORD_YOUTUBE_COOKIE"],
+            "SAPISID=secret123; SID=abc"
+        );
+
+        // Agent reports completion.
+        let (st, _) = call(
+            &app,
+            "POST",
+            &agent,
+            Some(&key),
+            json!({
+                "role":"standalone","revision":rev,"approved":"",
+                "action_report": {"id": aid, "status": "done", "note": "Synced 1 key(s) and recreated tiscord"}
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+
+        let (_, list_after) = call(
+            &app,
+            "GET",
+            "/api/admin/host-actions",
+            Some(&panel),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(list_after["actions"][0]["status"], "done");
+        let _ = owner;
     }
 }

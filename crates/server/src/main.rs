@@ -38,6 +38,7 @@ mod recovery;
 mod remote;
 mod rich;
 mod roles;
+mod runtime_config;
 mod screen;
 mod seed;
 mod server_pro;
@@ -678,6 +679,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         shutting_down: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
     };
     notifications::Push::initialize(&mut state).await?;
+    if let Err(err) = runtime_config::apply_all(&state).await {
+        tracing::warn!("failed to apply runtime config overrides: {err:?}");
+    }
     seed::bootstrap_default_instance(&state).await;
     media::spawn_reaper(state.clone());
     uploads::spawn_orphan_reaper(state.clone());

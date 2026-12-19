@@ -138,14 +138,150 @@ impl ResolvedStream {
     }
 }
 
-#[derive(Clone)]
-pub struct NativeResolver {
-    http: Client,
-    sc_client_id: Arc<Mutex<Option<(String, i64)>>>,
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CookieStats {
+    pub configured: bool,
+    pub cookie_count: usize,
+    pub byte_len: usize,
+    pub auth_keys: Vec<String>,
+    pub looks_authenticated: bool,
+}
+
+/// Converts either a raw `Cookie:` header value or a Netscape `cookies.txt` export
+/// into a safe single-line HTTP `Cookie` header string (filtering to YouTube/Google
+/// domains when parsing Netscape format).
+pub fn normalize_cookie_input(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    // Strip leading "Cookie:" header prefix if pasted directly from DevTools.
+    let without_prefix = trimmed
+        .strip_prefix("Cookie:")
+        .or_else(|| trimmed.strip_prefix("cookie:"))
+        .map(str::trim)
+        .unwrap_or(trimmed);
+
+    // Detect Netscape cookies.txt (tab-separated 7-column lines or header comment).
+    let looks_netscape = without_prefix.contains("# Netscape HTTP Cookie File")
+        || without_prefix.contains("# HTTP Cookie File")
+        || without_prefix
+            .lines()
+            .any(|l| !l.trim_start().starts_with('#') && l.split('\t').count() >= 7);
+
+    if looks_netscape {
+        let mut seen = HashSet::new();
+        let mut pairs = Vec::new();
+        for line in without_prefix.lines() {
+            let line = line.trim();
+            let line = if let Some(rest) = line.strip_prefix("#HttpOnly_") {
+                rest
+            } else if line.is_empty() || line.starts_with('#') {
+                continue;
+            } else {
+                line
+            };
+            let cols: Vec<&str> = line.split('\t').collect();
+            if cols.len() < 7 {
+                continue;
+            }
+            let domain = cols[0].trim().to_ascii_lowercase();
+            if !domain.is_empty()
+                && !domain.contains("youtube.com")
+                && !domain.contains("google.com")
+                && !domain.contains("youtu.be")
+                && !domain.contains("ytimg.com")
+            {
+                continue;
+            }
+            let name = cols[5].trim();
+            let value = cols[6].trim();
+            if name.is_empty()
+                || name.chars().any(|c| c.is_control() || c == '=' || c == ';')
+                || value.chars().any(|c| c.is_control() || c == ';')
+            {
+                continue;
+            }
+            if seen.insert(name.to_string()) {
+                pairs.push(format!("{name}={value}"));
+            }
+        }
+        return pairs.join("; ");
+    }
+
+    // Raw header format: collapse stray line breaks safely.
+    without_prefix
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with('#'))
+        .collect::<Vec<_>>()
+        .join("; ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+pub fn inspect_cookie_stats(cookie: Option<&str>) -> CookieStats {
+    let Some(raw) = cookie.map(str::trim).filter(|s| !s.is_empty()) else {
+        return CookieStats::default();
+    };
+    const KNOWN_AUTH: &[&str] = &[
+        "SID",
+        "HSID",
+        "SSID",
+        "APISID",
+        "SAPISID",
+        "__Secure-1PSID",
+        "__Secure-3PSID",
+        "__Secure-1PAPISID",
+        "__Secure-3PAPISID",
+        "__Secure-1PSIDTS",
+        "__Secure-3PSIDTS",
+        "LOGIN_INFO",
+    ];
+    let mut count = 0usize;
+    let mut auth_keys = Vec::new();
+    for part in raw.split(';') {
+        if let Some((name, val)) = part.trim().split_once('=') {
+            let n = name.trim();
+            if !n.is_empty() && !val.trim().is_empty() {
+                count += 1;
+                if KNOWN_AUTH.contains(&n) && !auth_keys.iter().any(|k| k == n) {
+                    auth_keys.push(n.to_string());
+                }
+            }
+        }
+    }
+    let looks_authenticated = auth_keys.iter().any(|k| {
+        matches!(
+            k.as_str(),
+            "SAPISID" | "__Secure-3PAPISID" | "__Secure-1PSID" | "__Secure-3PSID" | "LOGIN_INFO"
+        )
+    });
+    CookieStats {
+        configured: true,
+        cookie_count: count,
+        byte_len: raw.len(),
+        auth_keys,
+        looks_authenticated,
+    }
+}
+
+#[derive(Clone, Default)]
+struct ResolverConfig {
     sc_client_id_override: Option<String>,
     yt_cookie: Option<String>,
     invidious_instances: Vec<String>,
     piped_instances: Vec<String>,
+}
+
+#[derive(Clone)]
+pub struct NativeResolver {
+    http: Client,
+    sc_client_id: Arc<Mutex<Option<(String, i64)>>>,
+    cfg: Arc<std::sync::RwLock<ResolverConfig>>,
 }
 
 impl NativeResolver {
@@ -160,7 +296,7 @@ impl NativeResolver {
             std::env::var(key)
                 .ok()
                 .unwrap_or_default()
-                .split(',')
+                .split([',', '\n'])
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
                 .collect()
@@ -171,24 +307,87 @@ impl NativeResolver {
             .filter(|s| !s.is_empty());
         let yt_cookie = std::env::var("TISCORD_YOUTUBE_COOKIE")
             .ok()
-            .map(|s| s.trim().to_string())
+            .map(|s| normalize_cookie_input(&s))
             .filter(|s| !s.is_empty());
         Self {
             http,
             sc_client_id: Arc::new(Mutex::new(None)),
-            sc_client_id_override: sc_override,
-            yt_cookie,
-            invidious_instances: split_env("TISCORD_INVIDIOUS_INSTANCES"),
-            piped_instances: split_env("TISCORD_PIPED_INSTANCES"),
+            cfg: Arc::new(std::sync::RwLock::new(ResolverConfig {
+                sc_client_id_override: sc_override,
+                yt_cookie,
+                invidious_instances: split_env("TISCORD_INVIDIOUS_INSTANCES"),
+                piped_instances: split_env("TISCORD_PIPED_INSTANCES"),
+            })),
         }
     }
 
+    pub fn apply_config(
+        &self,
+        sc_client_id_override: Option<String>,
+        yt_cookie: Option<String>,
+        invidious_instances: Vec<String>,
+        piped_instances: Vec<String>,
+    ) {
+        let norm_cookie = yt_cookie
+            .map(|s| normalize_cookie_input(&s))
+            .filter(|s| !s.is_empty());
+        let norm_sc = sc_client_id_override
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let norm_urls = |urls: Vec<String>| -> Vec<String> {
+            urls.into_iter()
+                .map(|s| s.trim().trim_end_matches('/').to_string())
+                .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
+                .collect()
+        };
+        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+        guard.sc_client_id_override = norm_sc;
+        guard.yt_cookie = norm_cookie;
+        guard.invidious_instances = norm_urls(invidious_instances);
+        guard.piped_instances = norm_urls(piped_instances);
+    }
+
     pub fn has_yt_cookie(&self) -> bool {
-        self.yt_cookie.is_some()
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .yt_cookie
+            .is_some()
+    }
+
+    pub fn cookie_stats(&self) -> CookieStats {
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        inspect_cookie_stats(guard.yt_cookie.as_deref())
+    }
+
+    pub fn has_sc_override(&self) -> bool {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sc_client_id_override
+            .is_some()
     }
 
     pub fn fallback_counts(&self) -> (usize, usize) {
-        (self.invidious_instances.len(), self.piped_instances.len())
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        (guard.invidious_instances.len(), guard.piped_instances.len())
+    }
+
+    pub fn fallback_lists(&self) -> (Vec<String>, Vec<String>) {
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        (
+            guard.invidious_instances.clone(),
+            guard.piped_instances.clone(),
+        )
+    }
+
+    pub async fn refresh_soundcloud_client_id(&self) -> ApiResult<bool> {
+        *self.sc_client_id.lock().await = None;
+        if self.has_sc_override() {
+            return Ok(true);
+        }
+        self.get_soundcloud_client_id(true).await?;
+        Ok(true)
     }
 
     // ---------- Verified Artist Search & Multi-Artist Radio ----------
@@ -271,7 +470,7 @@ impl NativeResolver {
             if (res.status() == reqwest::StatusCode::UNAUTHORIZED
                 || res.status() == reqwest::StatusCode::FORBIDDEN)
                 && attempt == 0
-                && self.sc_client_id_override.is_none()
+                && !self.has_sc_override()
             {
                 continue;
             }
@@ -479,14 +678,13 @@ impl NativeResolver {
             return Ok(vec![]);
         }
         let max = limit.clamp(1, 15);
-        if ytmusic {
-            if let Ok(list) = self.search_ytmusic_inner(q, max).await
-                && !list.is_empty()
-            {
-                return Ok(list);
-            }
-            // Fallback to standard YouTube InnerTube search if WEB_REMIX fails.
+        if ytmusic
+            && let Ok(list) = self.search_ytmusic_inner(q, max).await
+            && !list.is_empty()
+        {
+            return Ok(list);
         }
+        // Fallback to standard YouTube InnerTube search if WEB_REMIX fails.
         self.search_youtube_web(q, max, if ytmusic { "ytmusic" } else { "youtube" })
             .await
     }
@@ -713,6 +911,14 @@ impl NativeResolver {
     pub async fn resolve_youtube_stream(&self, video_id: &str) -> ApiResult<ResolvedStream> {
         let webpage = format!("https://www.youtube.com/watch?v={video_id}");
         let mut last_err = String::from("no direct audio stream found");
+        let (yt_cookie, invidious_instances, piped_instances) = {
+            let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.yt_cookie.clone(),
+                guard.invidious_instances.clone(),
+                guard.piped_instances.clone(),
+            )
+        };
 
         for p in PLAYER_PROFILES {
             let payload_str = format!(
@@ -726,7 +932,7 @@ impl NativeResolver {
                 .header(header::USER_AGENT, p.user_agent)
                 .header("X-YouTube-Client-Name", p.client_id_header)
                 .header("X-YouTube-Client-Version", p.client_version);
-            if let Some(ref cookie) = self.yt_cookie {
+            if let Some(ref cookie) = yt_cookie {
                 req = req.header(header::COOKIE, cookie);
             }
             let res = req.body(payload_str).send().await;
@@ -755,7 +961,11 @@ impl NativeResolver {
         }
 
         // Watch HTML fallback (`ytInitialPlayerResponse`).
-        if let Ok(resp) = self.http.get(&webpage).send().await
+        let mut watch_req = self.http.get(&webpage);
+        if let Some(ref cookie) = yt_cookie {
+            watch_req = watch_req.header(header::COOKIE, cookie);
+        }
+        if let Ok(resp) = watch_req.send().await
             && resp.status().is_success()
             && let Ok(html) = resp.text().await
             && let Some(val) = extract_json_after_marker(&html, "ytInitialPlayerResponse = ")
@@ -765,7 +975,7 @@ impl NativeResolver {
         }
 
         // Optional Invidious fallback instances.
-        for base in &self.invidious_instances {
+        for base in &invidious_instances {
             let api_url = format!("{base}/api/v1/videos/{video_id}");
             if let Ok(resp) = self.http.get(&api_url).send().await
                 && resp.status().is_success()
@@ -778,7 +988,7 @@ impl NativeResolver {
         }
 
         // Optional Piped fallback instances.
-        for base in &self.piped_instances {
+        for base in &piped_instances {
             let api_url = format!("{base}/streams/{video_id}");
             if let Ok(resp) = self.http.get(&api_url).send().await
                 && resp.status().is_success()
@@ -798,8 +1008,14 @@ impl NativeResolver {
     // ---------- SoundCloud API v2 (pure Rust + auto client_id discovery) ----------
 
     async fn get_soundcloud_client_id(&self, force_refresh: bool) -> ApiResult<String> {
-        if let Some(ref ov) = self.sc_client_id_override {
-            return Ok(ov.clone());
+        if let Some(ov) = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .sc_client_id_override
+            .clone()
+        {
+            return Ok(ov);
         }
         if !force_refresh {
             let guard = self.sc_client_id.lock().await;
@@ -869,7 +1085,7 @@ impl NativeResolver {
             if (res.status() == reqwest::StatusCode::UNAUTHORIZED
                 || res.status() == reqwest::StatusCode::FORBIDDEN)
                 && attempt == 0
-                && self.sc_client_id_override.is_none()
+                && !self.has_sc_override()
             {
                 continue;
             }
@@ -947,7 +1163,7 @@ impl NativeResolver {
             if (res.status() == reqwest::StatusCode::UNAUTHORIZED
                 || res.status() == reqwest::StatusCode::FORBIDDEN)
                 && attempt == 0
-                && self.sc_client_id_override.is_none()
+                && !self.has_sc_override()
             {
                 continue;
             }
@@ -2578,5 +2794,31 @@ mod tests {
         assert_eq!(mixed[1].artist, "B");
         assert_eq!(mixed[2].artist, "A");
         assert_eq!(mixed[3].artist, "B");
+    }
+
+    #[test]
+    fn cookie_normalizer_handles_raw_and_netscape_formats() {
+        let raw = "Cookie: SID=abc; SAPISID=xyz123; __Secure-3PAPISID=p3xyz";
+        let norm = normalize_cookie_input(raw);
+        assert_eq!(norm, "SID=abc; SAPISID=xyz123; __Secure-3PAPISID=p3xyz");
+        let stats = inspect_cookie_stats(Some(&norm));
+        assert!(stats.configured);
+        assert_eq!(stats.cookie_count, 3);
+        assert!(stats.looks_authenticated);
+        assert!(stats.auth_keys.contains(&"SAPISID".to_string()));
+
+        let netscape = "\
+# Netscape HTTP Cookie File
+.youtube.com\tTRUE\t/\tTRUE\t1999999999\tSAPISID\tabcdef
+#HttpOnly_.youtube.com\tTRUE\t/\tTRUE\t1999999999\t__Secure-3PSID\tsecval
+.unrelated.example\tTRUE\t/\tFALSE\t1999999999\tTRACK\tnope
+";
+        let parsed = normalize_cookie_input(netscape);
+        assert!(parsed.contains("SAPISID=abcdef"));
+        assert!(parsed.contains("__Secure-3PSID=secval"));
+        assert!(!parsed.contains("TRACK=nope"));
+        let ns_stats = inspect_cookie_stats(Some(&parsed));
+        assert_eq!(ns_stats.cookie_count, 2);
+        assert!(ns_stats.looks_authenticated);
     }
 }

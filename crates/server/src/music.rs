@@ -70,14 +70,27 @@ pub struct EngineStatus {
     pub cache_limit_mb: u64,
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct CacheStats {
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub limit_bytes: u64,
+    pub cache_dir: String,
+}
+
+#[derive(Clone)]
+struct MusicRuntimeConfig {
+    cache_limit_bytes: u64,
+    spotify_client_id: Option<String>,
+    spotify_client_secret: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct MusicEngine {
     resolver: NativeResolver,
     cache_dir: PathBuf,
-    cache_limit_bytes: u64,
+    runtime: Arc<std::sync::RwLock<MusicRuntimeConfig>>,
     http: Client,
-    spotify_client_id: Option<String>,
-    spotify_client_secret: Option<String>,
     spotify_token: Arc<Mutex<Option<(String, i64)>>>,
     inflight_downloads: Arc<Mutex<HashSet<String>>>,
     prefetch_workers: Arc<Mutex<HashSet<String>>>,
@@ -112,30 +125,202 @@ impl MusicEngine {
         Self {
             resolver: NativeResolver::from_env(),
             cache_dir,
-            cache_limit_bytes: cache_limit_mb * 1024 * 1024,
+            runtime: Arc::new(std::sync::RwLock::new(MusicRuntimeConfig {
+                cache_limit_bytes: cache_limit_mb * 1024 * 1024,
+                spotify_client_id,
+                spotify_client_secret,
+            })),
             http,
-            spotify_client_id,
-            spotify_client_secret,
             spotify_token: Arc::new(Mutex::new(None)),
             inflight_downloads: Arc::new(Mutex::new(HashSet::new())),
             prefetch_workers: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    pub async fn apply_runtime_config(
+        &self,
+        yt_cookie: Option<String>,
+        sc_client_id_override: Option<String>,
+        invidious_instances: Vec<String>,
+        piped_instances: Vec<String>,
+        spotify_client_id: Option<String>,
+        spotify_client_secret: Option<String>,
+        cache_limit_mb: u64,
+    ) {
+        self.resolver.apply_config(
+            sc_client_id_override,
+            yt_cookie,
+            invidious_instances,
+            piped_instances,
+        );
+        let creds_changed = {
+            let mut rt = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+            let new_cid = spotify_client_id
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let new_sec = spotify_client_secret
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            let changed = rt.spotify_client_id != new_cid || rt.spotify_client_secret != new_sec;
+            rt.spotify_client_id = new_cid;
+            rt.spotify_client_secret = new_sec;
+            rt.cache_limit_bytes = cache_limit_mb.clamp(64, 51_200) * 1024 * 1024;
+            changed
+        };
+        if creds_changed {
+            *self.spotify_token.lock().await = None;
+        }
+    }
+
+    pub fn cookie_stats(&self) -> crate::media_resolver::CookieStats {
+        self.resolver.cookie_stats()
+    }
+
+    pub fn has_sc_override(&self) -> bool {
+        self.resolver.has_sc_override()
+    }
+
+    pub fn fallback_lists(&self) -> (Vec<String>, Vec<String>) {
+        self.resolver.fallback_lists()
+    }
+
+    pub async fn refresh_soundcloud_client_id(&self) -> ApiResult<bool> {
+        self.resolver.refresh_soundcloud_client_id().await
+    }
+
+    pub async fn cache_stats(&self) -> CacheStats {
+        let limit_bytes = self
+            .runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cache_limit_bytes;
+        let mut file_count = 0usize;
+        let mut total_bytes = 0u64;
+        if let Ok(mut rd) = tokio::fs::read_dir(&self.cache_dir).await {
+            while let Ok(Some(e)) = rd.next_entry().await {
+                if let Ok(meta) = e.metadata().await
+                    && meta.is_file()
+                {
+                    file_count += 1;
+                    total_bytes = total_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+        CacheStats {
+            file_count,
+            total_bytes,
+            limit_bytes,
+            cache_dir: self.cache_dir.display().to_string(),
+        }
+    }
+
+    pub async fn clear_cache(&self) -> (usize, u64) {
+        let mut removed_files = 0usize;
+        let mut freed_bytes = 0u64;
+        let Ok(mut rd) = tokio::fs::read_dir(&self.cache_dir).await else {
+            return (0, 0);
+        };
+        while let Ok(Some(e)) = rd.next_entry().await {
+            if let Ok(meta) = e.metadata().await
+                && meta.is_file()
+            {
+                let len = meta.len();
+                if tokio::fs::remove_file(e.path()).await.is_ok() {
+                    removed_files += 1;
+                    freed_bytes = freed_bytes.saturating_add(len);
+                }
+            }
+        }
+        (removed_files, freed_bytes)
+    }
+
+    pub async fn test_resolve(&self, input: &str, source: &str) -> Value {
+        let started = std::time::Instant::now();
+        let classified = classify_input(input, source);
+        let outcome: Result<(String, Vec<TrackDraft>), ApiError> = match classified {
+            ClassifiedInput::Spotify { kind, id } => self
+                .fetch_spotify_tracks(&kind, &id)
+                .await
+                .map(|(name, tracks)| {
+                    (
+                        name.unwrap_or_else(|| format!("spotify:{kind}:{id}")),
+                        tracks,
+                    )
+                }),
+            ClassifiedInput::YouTubeMusicUrl(u) => self
+                .extract_url_tracks(&u, "ytmusic")
+                .await
+                .map(|tracks| ("ytmusic_url".to_string(), tracks)),
+            ClassifiedInput::YouTubeUrl(u) => self
+                .extract_url_tracks(&u, "youtube")
+                .await
+                .map(|tracks| ("youtube_url".to_string(), tracks)),
+            ClassifiedInput::SoundCloudUrl(u) => self
+                .extract_url_tracks(&u, "soundcloud")
+                .await
+                .map(|tracks| ("soundcloud_url".to_string(), tracks)),
+            ClassifiedInput::DirectUrl(u) => self
+                .extract_url_tracks(&u, "url")
+                .await
+                .map(|tracks| ("direct_url".to_string(), tracks)),
+            ClassifiedInput::Search { query, source } => self
+                .search(&query, &source, 3)
+                .await
+                .map(|tracks| (format!("search:{source}"), tracks)),
+        };
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        match outcome {
+            Ok((kind, tracks)) => {
+                let sample: Vec<Value> = tracks
+                    .iter()
+                    .take(5)
+                    .map(|t| {
+                        json!({
+                            "title": t.title,
+                            "artist": t.artist,
+                            "duration_ms": t.duration_ms,
+                            "source": t.source,
+                            "source_url": t.source_url,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "ok": true,
+                    "kind": kind,
+                    "elapsed_ms": elapsed_ms,
+                    "count": tracks.len(),
+                    "sample": sample,
+                })
+            }
+            Err(err) => json!({
+                "ok": false,
+                "elapsed_ms": elapsed_ms,
+                "error": format!("{err:?}"),
+            }),
+        }
+    }
+
     pub async fn status(&self) -> EngineStatus {
         let (inv_count, piped_count) = self.resolver.fallback_counts();
+        let (spotify_configured, cache_limit_bytes) = {
+            let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+            (
+                rt.spotify_client_id.is_some() && rt.spotify_client_secret.is_some(),
+                rt.cache_limit_bytes,
+            )
+        };
         EngineStatus {
             engine: "Tiscord Native Rust Resolver".into(),
             native_rust: true,
             youtube_innertube: true,
             youtube_cookie_configured: self.resolver.has_yt_cookie(),
             soundcloud_v2: true,
-            spotify_api_configured: self.spotify_client_id.is_some()
-                && self.spotify_client_secret.is_some(),
+            spotify_api_configured: spotify_configured,
             invidious_fallbacks: inv_count,
             piped_fallbacks: piped_count,
             cache_dir: self.cache_dir.display().to_string(),
-            cache_limit_mb: self.cache_limit_bytes / (1024 * 1024),
+            cache_limit_mb: cache_limit_bytes / (1024 * 1024),
         }
     }
 
@@ -171,12 +356,17 @@ impl MusicEngine {
                 entries.push((e.path(), len, ts));
             }
         }
-        if total <= self.cache_limit_bytes {
+        let limit = self
+            .runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .cache_limit_bytes;
+        if total <= limit {
             return;
         }
         entries.sort_by_key(|(_, _, ts)| *ts);
         for (path, len, _) in entries {
-            if total <= self.cache_limit_bytes {
+            if total <= limit {
                 break;
             }
             if tokio::fs::remove_file(&path).await.is_ok() {
@@ -221,7 +411,10 @@ impl MusicEngine {
                 crate::media_resolver::validate_public_http_url(url).await?;
                 let title = Url::parse(url)
                     .ok()
-                    .and_then(|u| u.path_segments().and_then(|s| s.last().map(String::from)))
+                    .and_then(|u| {
+                        u.path_segments()
+                            .and_then(|mut s| s.next_back().map(String::from))
+                    })
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| "Audio Stream".into());
                 Ok(vec![TrackDraft {
@@ -311,10 +504,13 @@ impl MusicEngine {
     }
 
     async fn spotify_api_token(&self) -> Option<String> {
-        let (cid, secret) = (
-            self.spotify_client_id.as_deref()?,
-            self.spotify_client_secret.as_deref()?,
-        );
+        let (cid, secret) = {
+            let rt = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+            (
+                rt.spotify_client_id.clone()?,
+                rt.spotify_client_secret.clone()?,
+            )
+        };
         {
             let guard = self.spotify_token.lock().await;
             if let Some((tok, exp)) = guard.as_ref()
@@ -326,7 +522,7 @@ impl MusicEngine {
         let res = self
             .http
             .post("https://accounts.spotify.com/api/token")
-            .basic_auth(cid, Some(secret))
+            .basic_auth(&cid, Some(&secret))
             .header("content-type", "application/x-www-form-urlencoded")
             .body("grant_type=client_credentials")
             .send()
@@ -738,34 +934,34 @@ pub fn parse_spotify_embed_html(
                 thumbnail_url: cover.map(String::from),
             });
         }
-    } else if kind == "track" {
-        if let Some(title) = name.as_deref() {
-            let artist = entity
-                .get("artists")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(|a| a.get("name").and_then(Value::as_str))
-                        .collect::<Vec<_>>()
-                        .join(", ")
-                })
-                .unwrap_or_default();
-            let duration_ms = entity.get("duration").and_then(Value::as_i64).unwrap_or(0);
-            let q = if artist.is_empty() {
-                format!("ytsearch1:{title} audio")
-            } else {
-                format!("ytsearch1:{artist} - {title} audio")
-            };
-            tracks.push(TrackDraft {
-                title: title.chars().take(200).collect(),
-                artist: artist.chars().take(120).collect(),
-                duration_ms,
-                source: "spotify".into(),
-                source_url: format!("https://open.spotify.com/track/{id}"),
-                resolved_query: q,
-                thumbnail_url: cover.map(String::from),
-            });
-        }
+    } else if kind == "track"
+        && let Some(title) = name.as_deref()
+    {
+        let artist = entity
+            .get("artists")
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|a| a.get("name").and_then(Value::as_str))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            })
+            .unwrap_or_default();
+        let duration_ms = entity.get("duration").and_then(Value::as_i64).unwrap_or(0);
+        let q = if artist.is_empty() {
+            format!("ytsearch1:{title} audio")
+        } else {
+            format!("ytsearch1:{artist} - {title} audio")
+        };
+        tracks.push(TrackDraft {
+            title: title.chars().take(200).collect(),
+            artist: artist.chars().take(120).collect(),
+            duration_ms,
+            source: "spotify".into(),
+            source_url: format!("https://open.spotify.com/track/{id}"),
+            resolved_query: q,
+            thumbnail_url: cover.map(String::from),
+        });
     }
     Some((name, tracks))
 }
@@ -3065,6 +3261,226 @@ pub async fn list_guild_apps(
         "built_in_apps": built_in,
         "guild_bots": installed_bots,
     })))
+}
+
+// ---------- Superadmin Helpers (panel-authenticated, no chat JWT required) ----------
+
+pub async fn admin_guild_state(s: &AppState, guild_id: &str) -> ApiResult<Value> {
+    ensure_non_encrypted_guild(s, guild_id).await?;
+    let _ = ensure_settings(s, guild_id).await?;
+    let mut payload = build_state_payload(s, guild_id, Some(MusicRole::Admin)).await?;
+    let roles: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM guild_roles WHERE guild_id = ? ORDER BY position DESC",
+    )
+    .bind(guild_id)
+    .fetch_all(&s.db)
+    .await?;
+    let voice_channels: Vec<(String, String)> = sqlx::query_as(
+        "SELECT id, name FROM channels WHERE guild_id = ? AND kind = 'voice' ORDER BY position ASC",
+    )
+    .bind(guild_id)
+    .fetch_all(&s.db)
+    .await?;
+    let app_enabled: Option<i64> = sqlx::query_scalar(
+        "SELECT enabled FROM guild_bot_apps WHERE guild_id = ? AND app_id = 'music-player'",
+    )
+    .bind(guild_id)
+    .fetch_optional(&s.db)
+    .await?;
+    if let Some(obj) = payload.as_object_mut() {
+        obj.insert(
+            "roles".into(),
+            json!(
+                roles
+                    .into_iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        obj.insert(
+            "voice_channels".into(),
+            json!(
+                voice_channels
+                    .into_iter()
+                    .map(|(id, name)| json!({"id": id, "name": name}))
+                    .collect::<Vec<_>>()
+            ),
+        );
+        obj.insert("app_enabled".into(), json!(app_enabled.unwrap_or(1) != 0));
+    }
+    Ok(payload)
+}
+
+pub async fn admin_update_settings(
+    s: &AppState,
+    guild_id: &str,
+    b: UpdateSettingsBody,
+) -> ApiResult<Value> {
+    ensure_non_encrypted_guild(s, guild_id).await?;
+    let st = ensure_settings(s, guild_id).await?;
+
+    let dj_role_id = match b.dj_role_id {
+        Some(Some(ref rid)) => {
+            let rid = rid.trim();
+            if rid.is_empty() {
+                None
+            } else {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM guild_roles WHERE id = ? AND guild_id = ?",
+                )
+                .bind(rid)
+                .bind(guild_id)
+                .fetch_one(&s.db)
+                .await?;
+                if exists == 0 {
+                    return Err(ApiError::BadRequest("DJ role not found in this server"));
+                }
+                Some(rid.to_string())
+            }
+        }
+        Some(None) => None,
+        None => st.dj_role_id,
+    };
+
+    let auto_playlist_id = match b.auto_playlist_id {
+        Some(Some(ref pid)) => {
+            let pid = pid.trim();
+            if pid.is_empty() {
+                None
+            } else {
+                let exists: i64 = sqlx::query_scalar(
+                    "SELECT COUNT(*) FROM music_playlists WHERE id = ? AND guild_id = ?",
+                )
+                .bind(pid)
+                .bind(guild_id)
+                .fetch_one(&s.db)
+                .await?;
+                if exists == 0 {
+                    return Err(ApiError::BadRequest(
+                        "auto-playlist not found in this server",
+                    ));
+                }
+                Some(pid.to_string())
+            }
+        }
+        Some(None) => None,
+        None => st.auto_playlist_id,
+    };
+
+    let queue_mode = match b.queue_mode.as_deref() {
+        Some("linear") => "linear",
+        Some("fair") => "fair",
+        _ => st.queue_mode.as_str(),
+    };
+    let repeat_mode = match b.repeat_mode.as_deref() {
+        Some("track") => "track",
+        Some("queue") => "queue",
+        Some("off") => "off",
+        _ => st.repeat_mode.as_str(),
+    };
+    let volume = b.volume.unwrap_or(st.volume).clamp(0, 200);
+    let max_queue = b
+        .max_queue_size
+        .unwrap_or(st.max_queue_size)
+        .clamp(10, 1000);
+    let max_secs = b
+        .max_track_secs
+        .unwrap_or(st.max_track_secs)
+        .clamp(60, 14400);
+    let vote_ratio = b
+        .vote_skip_ratio
+        .unwrap_or(st.vote_skip_ratio)
+        .clamp(1, 100);
+    let auto_shuffle = b
+        .auto_playlist_shuffle
+        .map(|v| if v { 1i64 } else { 0i64 })
+        .unwrap_or(st.auto_playlist_shuffle);
+    let auto_skip = b
+        .auto_playlist_auto_skip
+        .map(|v| if v { 1i64 } else { 0i64 })
+        .unwrap_or(st.auto_playlist_auto_skip);
+
+    sqlx::query(
+        "UPDATE music_settings SET dj_role_id = ?, queue_mode = ?, repeat_mode = ?, volume = ?, max_queue_size = ?, max_track_secs = ?, vote_skip_ratio = ?, auto_playlist_id = ?, auto_playlist_shuffle = ?, auto_playlist_auto_skip = ?, updated_at = ? WHERE guild_id = ?",
+    )
+    .bind(dj_role_id)
+    .bind(queue_mode)
+    .bind(repeat_mode)
+    .bind(volume)
+    .bind(max_queue)
+    .bind(max_secs)
+    .bind(vote_ratio)
+    .bind(auto_playlist_id)
+    .bind(auto_shuffle)
+    .bind(auto_skip)
+    .bind(now())
+    .bind(guild_id)
+    .execute(&s.db)
+    .await?;
+
+    broadcast_music_state(s, guild_id).await;
+    admin_guild_state(s, guild_id).await
+}
+
+pub async fn admin_control_guild(s: &AppState, guild_id: &str, action: &str) -> ApiResult<Value> {
+    ensure_non_encrypted_guild(s, guild_id).await?;
+    let st = ensure_settings(s, guild_id).await?;
+    let now_m = now_ms();
+    match action {
+        "pause" => {
+            if st.is_playing != 0 {
+                let elapsed = st.started_at_ms.map(|t| (now_m - t).max(0)).unwrap_or(0);
+                sqlx::query(
+                    "UPDATE music_settings SET is_playing = 0, position_ms = ?, started_at_ms = NULL, updated_at = ? WHERE guild_id = ?",
+                )
+                .bind(st.position_ms.saturating_add(elapsed))
+                .bind(now())
+                .bind(guild_id)
+                .execute(&s.db)
+                .await?;
+            }
+        }
+        "resume" => {
+            if st.current_track_id.is_some() && st.is_playing == 0 {
+                sqlx::query(
+                    "UPDATE music_settings SET is_playing = 1, started_at_ms = ?, updated_at = ? WHERE guild_id = ?",
+                )
+                .bind(now_m)
+                .bind(now())
+                .bind(guild_id)
+                .execute(&s.db)
+                .await?;
+            }
+        }
+        "stop" => {
+            sqlx::query(
+                "UPDATE music_settings SET is_playing = 0, position_ms = 0, started_at_ms = NULL, current_track_id = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+            )
+            .bind(now())
+            .bind(guild_id)
+            .execute(&s.db)
+            .await?;
+        }
+        "skip" => {
+            advance_track(s, guild_id, false).await?;
+        }
+        "clear_queue" => {
+            sqlx::query("DELETE FROM music_queue WHERE guild_id = ?")
+                .bind(guild_id)
+                .execute(&s.db)
+                .await?;
+            sqlx::query(
+                "UPDATE music_settings SET current_track_id = NULL, is_playing = 0, position_ms = 0, started_at_ms = NULL, vote_skips_json = '[]', updated_at = ? WHERE guild_id = ?",
+            )
+            .bind(now())
+            .bind(guild_id)
+            .execute(&s.db)
+            .await?;
+        }
+        _ => return Err(ApiError::BadRequest("unknown admin music action")),
+    }
+    broadcast_music_state(s, guild_id).await;
+    admin_guild_state(s, guild_id).await
 }
 
 #[cfg(test)]
