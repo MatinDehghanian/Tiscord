@@ -4,6 +4,11 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.13] - 2026-12-19 (Server)
+
+### Fixed
+- **YouTube 256 KiB PO-Token `403` Detection & Generic SoundCloud Fallback**: `probe_stream_url_raw` now probes 2 bytes at offset `300_000` (`bytes=300000-300001`) for streams larger than 320 KiB (or `googlevideo.com` URLs with unknown length) to immediately reject YouTube streams that return `206` for `bytes=0-262143` and `403` past 256 KiB, logging rejections at `INFO` level for live diagnostics. Upgraded `clean_youtube_title` and added `build_soundcloud_fallback_queries` to strip common YouTube video tags, avoid duplicating artist names, and split mixed-script (e.g. Latin + Persian/Arabic) titles across ordered fallback queries.
+
 ## [0.4.12] - 2026-12-19
 
 ### Added

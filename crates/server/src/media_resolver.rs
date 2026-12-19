@@ -1357,11 +1357,21 @@ impl NativeResolver {
     }
 
     async fn probe_stream_url_raw(&self, stream: &ResolvedStream) -> Result<(), u16> {
+        // YouTube's PO-Token gate allows fetching the first ~256 KiB (e.g. `bytes=0-262143` -> 206)
+        // while rejecting everything past byte 262143 with HTTP 403. Probing 2 bytes at offset
+        // 300_000 catches gated streams immediately without downloading extra data.
+        let probe_past_yt_gate = stream.content_length.is_some_and(|cl| cl > 320 * 1024)
+            || (stream.content_length.is_none() && stream.url.contains("googlevideo.com"));
+        let range = if probe_past_yt_gate {
+            "bytes=300000-300001"
+        } else {
+            "bytes=0-1"
+        };
         let req = apply_stream_headers(
             self.client()
                 .get(&stream.url)
                 .header(header::ACCEPT, "*/*")
-                .header(header::RANGE, "bytes=0-1"),
+                .header(header::RANGE, range),
             stream,
         )
         .timeout(Duration::from_secs(8));
@@ -1373,6 +1383,12 @@ impl NativeResolver {
                 {
                     Ok(())
                 } else {
+                    tracing::info!(
+                        target: "tiscord::music",
+                        range,
+                        status = code,
+                        "stream probe rejected upstream audio URL"
+                    );
                     Err(code)
                 }
             }
@@ -1841,33 +1857,38 @@ impl NativeResolver {
         expected_artist: &str,
         expected_duration_ms: i64,
     ) -> Option<ResolvedStream> {
-        // Build a clean search query without noisy YouTube suffixes like "(Official Video)".
         let clean_title = clean_youtube_title(expected_title);
-        let q = if !expected_artist.trim().is_empty() && !clean_title.is_empty() {
-            format!("{} {}", expected_artist.trim(), clean_title)
-        } else if !clean_title.is_empty() {
-            clean_title.clone()
-        } else {
-            expected_title.trim().to_string()
-        };
-        let mut sc_cands = self.search_soundcloud(&q, 8).await.ok()?;
-        sc_cands.sort_by_key(|c| {
-            std::cmp::Reverse(score_track_match(
-                &clean_title,
-                expected_artist,
-                expected_duration_ms,
-                c,
-            ))
-        });
-        for cand in sc_cands.into_iter().take(4) {
-            let score =
-                score_track_match(&clean_title, expected_artist, expected_duration_ms, &cand);
-            // Require strong match & reject remixes/covers when original track was requested.
-            if score < 55 || is_unwanted_variant(&clean_title, &cand.title) {
+        let queries = build_soundcloud_fallback_queries(expected_title, expected_artist);
+        for q in queries {
+            let Ok(mut sc_cands) = self.search_soundcloud(&q, 8).await else {
                 continue;
-            }
-            if let Ok(stream) = self.resolve_soundcloud_stream(&cand.source_url).await {
-                return Some(stream.with_match(&cand));
+            };
+            sc_cands.sort_by_key(|c| {
+                std::cmp::Reverse(score_track_match(
+                    &clean_title,
+                    expected_artist,
+                    expected_duration_ms,
+                    c,
+                ))
+            });
+            for cand in sc_cands.into_iter().take(4) {
+                let score =
+                    score_track_match(&clean_title, expected_artist, expected_duration_ms, &cand);
+                // Require strong match & reject remixes/covers when original track was requested.
+                if score < 55 || is_unwanted_variant(&clean_title, &cand.title) {
+                    continue;
+                }
+                if let Ok(stream) = self.resolve_soundcloud_stream(&cand.source_url).await {
+                    tracing::info!(
+                        target: "tiscord::music",
+                        query = %q,
+                        matched_title = %cand.title,
+                        matched_artist = %cand.artist,
+                        score,
+                        "fell back from YouTube to SoundCloud"
+                    );
+                    return Some(stream.with_match(&cand));
+                }
             }
         }
         None
@@ -3199,26 +3220,141 @@ impl EmptyFallback for String {
 fn clean_youtube_title(raw: &str) -> String {
     let mut s = raw.trim().to_string();
     for noise in [
-        "(Official Video)",
         "(Official Music Video)",
-        "(Official Audio)",
-        "(Official Lyric Video)",
-        "(Lyrics)",
-        "(Lyric Video)",
-        "(4K Remaster)",
-        "(HD)",
-        "(HQ)",
-        "[Official Video]",
-        "[Official Audio]",
         "[Official Music Video]",
-        "Official video",
+        "(Official Lyric Video)",
+        "[Official Lyric Video]",
+        "(Official Visualizer)",
+        "[Official Visualizer]",
+        "(Official Video)",
+        "[Official Video]",
+        "(Official Audio)",
+        "[Official Audio]",
+        "(Music Video)",
+        "[Music Video]",
+        "(Lyric Video)",
+        "[Lyric Video]",
+        "(Lyrics)",
+        "[Lyrics]",
+        "(Visualizer)",
+        "[Visualizer]",
+        "(Full Audio)",
+        "[Full Audio]",
+        "(Full Video)",
+        "[Full Video]",
+        "(4K Remaster)",
+        "(Official)",
+        "[Official]",
+        "(Audio)",
+        "[Audio]",
+        "(Video)",
+        "[Video]",
+        "(4K)",
+        "[4K]",
+        "(HD)",
+        "[HD]",
+        "(HQ)",
+        "[HQ]",
+        "(MV)",
+        "[MV]",
         "Official Music Video",
+        "Official Video",
+        "Official Audio",
+        "Music Video",
     ] {
-        if let Some(pos) = s.to_ascii_lowercase().find(&noise.to_ascii_lowercase()) {
-            s.replace_range(pos..pos + noise.len(), "");
+        let lower_noise = noise.to_ascii_lowercase();
+        while let Some(pos) = s.to_ascii_lowercase().find(&lower_noise) {
+            // `to_ascii_lowercase` preserves byte offsets for UTF-8 strings with ASCII needles.
+            if !s.is_char_boundary(pos) || !s.is_char_boundary(pos + noise.len()) {
+                break;
+            }
+            s.replace_range(pos..pos + noise.len(), " ");
         }
     }
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn normalize_query_spacing(raw: &str) -> String {
+    raw.chars()
+        .map(|c| if c.is_alphanumeric() { c } else { ' ' })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// Builds clean, deduplicated fallback search queries for SoundCloud so noisy mixed-script
+/// YouTube titles like `"Artist - Track (Music Video) هنرمند - آهنگ"` still match cleanly.
+fn build_soundcloud_fallback_queries(expected_title: &str, expected_artist: &str) -> Vec<String> {
+    let clean = clean_youtube_title(expected_title);
+    let artist = expected_artist.trim();
+    let artist_lower = artist.to_lowercase();
+
+    let push_unique = |out: &mut Vec<String>, candidate: String| {
+        let norm = normalize_query_spacing(&candidate);
+        if norm.chars().count() < 2 {
+            return;
+        }
+        let key = norm.to_lowercase();
+        if !out.iter().any(|x| x.to_lowercase() == key) {
+            out.push(norm);
+        }
+    };
+
+    let mut out = Vec::new();
+    let title_has_artist = !artist_lower.is_empty() && clean.to_lowercase().contains(&artist_lower);
+    let primary_combined = if !artist.is_empty() && !title_has_artist && !clean.is_empty() {
+        format!("{artist} {clean}")
+    } else if !clean.is_empty() {
+        clean.clone()
+    } else {
+        artist.to_string()
+    };
+
+    // Split mixed-script titles (e.g. Latin + Persian/Arabic) so SoundCloud's index can match
+    // either script cleanly instead of returning 0 hits for the concatenated string.
+    let latin_only: String = clean
+        .chars()
+        .map(|c| if c.is_ascii() { c } else { ' ' })
+        .collect();
+    let non_latin_only: String = clean
+        .chars()
+        .map(|c| if !c.is_ascii() { c } else { ' ' })
+        .collect();
+    let has_latin = latin_only.chars().any(|c| c.is_ascii_alphanumeric());
+    let has_non_latin = non_latin_only.chars().any(|c| c.is_alphanumeric());
+
+    if has_latin && has_non_latin {
+        let latin_clean = normalize_query_spacing(&latin_only);
+        if !artist.is_empty() && !latin_clean.to_lowercase().contains(&artist_lower) {
+            push_unique(&mut out, format!("{artist} {latin_clean}"));
+        } else {
+            push_unique(&mut out, latin_clean);
+        }
+        push_unique(&mut out, non_latin_only);
+    }
+
+    push_unique(&mut out, primary_combined);
+
+    // If the title follows `"Artist - Song"`, also try just `"Artist Song"` (after splitting on `-`).
+    if let Some((left, right)) = clean.split_once(" - ") {
+        let right_latin = normalize_query_spacing(
+            &right
+                .chars()
+                .map(|c| if c.is_ascii() { c } else { ' ' })
+                .collect::<String>(),
+        );
+        if !right_latin.is_empty() {
+            if !artist.is_empty() {
+                push_unique(&mut out, format!("{artist} {right_latin}"));
+            } else {
+                push_unique(&mut out, format!("{left} {right_latin}"));
+            }
+        }
+    }
+
+    out.truncate(4);
+    out
 }
 
 fn guess_audio_ext_from_url(url: &str) -> &'static str {
@@ -3611,5 +3747,58 @@ mod tests {
         );
         assert_eq!(resolver.probe_stream_url_raw(&mk("/ok")).await, Ok(()));
         server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn probe_stream_url_checks_past_youtube_256k_gate() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut buf = vec![0u8; 2048];
+            let n = sock.read(&mut buf).await.unwrap();
+            let req = String::from_utf8_lossy(&buf[..n]).to_ascii_lowercase();
+            assert!(
+                req.contains("range: bytes=300000-300001"),
+                "expected probe past 256 KiB gate, got: {req}"
+            );
+            let _ = sock
+                .write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        });
+
+        let resolver = NativeResolver::from_env();
+        resolver.apply_config(None, None, None, Vec::new(), Vec::new());
+        let gated = ResolvedStream {
+            content_length: Some(882_925),
+            ..ResolvedStream::direct(
+                format!("http://{addr}/gated"),
+                "m4a".into(),
+                "https://www.youtube.com/watch?v=testvideo11".into(),
+            )
+        };
+        assert_eq!(resolver.probe_stream_url_raw(&gated).await, Err(403));
+        server.await.unwrap();
+    }
+
+    #[test]
+    fn soundcloud_fallback_queries_clean_mixed_script_youtube_titles() {
+        let qs = build_soundcloud_fallback_queries(
+            "SampleArtist - Song Title (Music Video) خواننده - نام آهنگ",
+            "SampleArtist",
+        );
+        assert_eq!(qs[0], "SampleArtist Song Title");
+        assert!(qs.iter().any(|q| q == "خواننده نام آهنگ"));
+        assert!(
+            qs.iter()
+                .all(|q| !q.to_lowercase().contains("sampleartist sampleartist")),
+            "must not duplicate artist: {qs:?}"
+        );
+        assert!(
+            qs.iter().all(|q| !q.to_lowercase().contains("music video")),
+            "must strip (Music Video): {qs:?}"
+        );
     }
 }
