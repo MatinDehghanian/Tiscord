@@ -4,7 +4,7 @@
 //! `TISCORD_ADMIN_USER` + `TISCORD_ADMIN_PASS` bootstrap account) automatically becomes
 //! the Instance Owner and receives a pre-configured **Squad** Main Hub Server complete with:
 //! - Bundled Squad icon & banner (embedded directly into the server binary)
-//! - Default hoisted roles (`Founder`, `Moderator`, `VIP`, `Gamer`, `Muted`, `@everyone`)
+//! - Default hoisted roles (`Founder`, `Moderator`, `VIP`, `DJ`, `Gamer`, `Muted`, `@everyone`)
 //!   with curated permissions and server-creation quotas (`@everyone = 0`, `Moderator = 1`,
 //!   `VIP = 2`, `Founder = unlimited`)
 //! - Organized categories (`Start Here`, `Community`, `Voice & Gaming`)
@@ -23,8 +23,8 @@ use crate::{
     roles::{
         DEFAULT_EVERYONE_PERMS, DEFAULT_MOD_PERMS, PERM_ADD_REACTIONS, PERM_ALL, PERM_ATTACH_FILES,
         PERM_BAN_MEMBERS, PERM_CREATE_INVITES, PERM_CREATE_THREADS, PERM_MANAGE_EXPRESSIONS,
-        PERM_POKE_MEMBERS, PERM_PRIORITY_SPEAKER, PERM_SEND_MESSAGES, PERM_USE_SOUNDBOARD,
-        PERM_VIEW_CHANNEL, PERM_VOICE_CONNECT, PERM_VOICE_SPEAK,
+        PERM_MANAGE_MUSIC, PERM_POKE_MEMBERS, PERM_PRIORITY_SPEAKER, PERM_SEND_MESSAGES,
+        PERM_USE_SOUNDBOARD, PERM_VIEW_CHANNEL, PERM_VOICE_CONNECT, PERM_VOICE_SPEAK,
     },
 };
 
@@ -50,6 +50,7 @@ This is the default primary hub server of your private Tiscord instance. Every n
 • 🛡️ **Moderator** — Chat & voice moderation, timeouts, kicks/bans, audit logs (up to 1 extra server)
 • ⭐ **VIP** — Priority Speaker, custom invites & soundboard perks (up to 2 extra servers)
 • 🎮 **Gamer** — Community member badge with voice, streaming & threads
+• 🎧 **DJ** — Controls the music bot queue, playback & playlists
 • **@everyone** — Standard member access (cannot create extra servers unless granted a role above)
 
 Check out `#tiscord-guide` next to explore every built-in feature!";
@@ -223,12 +224,14 @@ pub async fn seed_default_squad(
     let founder_id = new_id();
     let mod_id = new_id();
     let vip_id = new_id();
+    let dj_id = new_id();
     let gamer_id = new_id();
     let muted_id = new_id();
 
     let mod_perms =
         DEFAULT_EVERYONE_PERMS | DEFAULT_MOD_PERMS | PERM_BAN_MEMBERS | PERM_MANAGE_EXPRESSIONS;
     let vip_perms = DEFAULT_EVERYONE_PERMS | PERM_PRIORITY_SPEAKER | PERM_CREATE_INVITES;
+    let dj_perms = DEFAULT_EVERYONE_PERMS | PERM_MANAGE_MUSIC;
     let gamer_perms = PERM_VIEW_CHANNEL
         | PERM_SEND_MESSAGES
         | PERM_VOICE_CONNECT
@@ -295,6 +298,17 @@ pub async fn seed_default_squad(
             hoist: 1,
             icon: "⭐",
             quota: 2,
+        },
+        RoleSeed {
+            id: &dj_id,
+            name: "DJ",
+            color: "#9b59b6",
+            perms: dj_perms,
+            pos: 25,
+            is_def: 0,
+            hoist: 1,
+            icon: "🎧",
+            quota: 0,
         },
         RoleSeed {
             id: &gamer_id,
@@ -497,7 +511,17 @@ pub async fn seed_default_squad(
     .execute(&mut *tx)
     .await?;
 
-    // 7. Mark Squad as Primary Hub Server + enable auto_join_primary for self-hosted private workflow
+    // 7. Wire default DJ role into music_settings for the Hub
+    sqlx::query(
+        "INSERT OR IGNORE INTO music_settings (guild_id, dj_role_id, updated_at) VALUES (?, ?, ?)",
+    )
+    .bind(&gid)
+    .bind(&dj_id)
+    .bind(ts)
+    .execute(&mut *tx)
+    .await?;
+
+    // 8. Mark Squad as Primary Hub Server + enable auto_join_primary for self-hosted private workflow
     sqlx::query("INSERT OR IGNORE INTO app_settings (id) VALUES (1)")
         .execute(&mut *tx)
         .await?;

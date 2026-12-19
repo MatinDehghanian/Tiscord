@@ -731,9 +731,6 @@ pub async fn transfer_ownership(
     delegation: Option<axum::Extension<crate::hub_admin::Delegation>>,
     Json(b): Json<TransferOwnershipBody>,
 ) -> ApiResult<Json<crate::api::Guild>> {
-    if b.target_user_id == me {
-        return Err(ApiError::BadRequest("you already own this server"));
-    }
     let owner: Option<(String,)> = sqlx::query_as("SELECT owner_id FROM guilds WHERE id = ?")
         .bind(&guild_id)
         .fetch_optional(&s.db)
@@ -743,6 +740,9 @@ pub async fn transfer_ownership(
         return Err(ApiError::Forbidden(
             "only the server owner can transfer ownership",
         ));
+    }
+    if b.target_user_id == me {
+        return Err(ApiError::BadRequest("you already own this server"));
     }
 
     let operator = if let Some(actor) = delegation {

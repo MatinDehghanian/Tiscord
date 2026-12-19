@@ -1216,10 +1216,13 @@ mod tests {
         assert_eq!(poll_res["action"]["id"], aid);
         assert_eq!(poll_res["action"]["kind"], "sync_env");
         assert_eq!(poll_res["action"]["payload"]["recreate_tiscord"], true);
-        assert_eq!(
-            poll_res["action"]["payload"]["env"]["TISCORD_YOUTUBE_COOKIE"],
-            "SAPISID=secret123; SID=abc"
+        let pool = crate::media_resolver::parse_cookie_pool(
+            poll_res["action"]["payload"]["env"]["TISCORD_YOUTUBE_COOKIE"]
+                .as_str()
+                .unwrap(),
         );
+        assert_eq!(pool.len(), 1);
+        assert_eq!(pool[0].value, "SAPISID=secret123; SID=abc");
 
         // Agent reports completion.
         let (st, _) = call(

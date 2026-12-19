@@ -955,18 +955,20 @@ mod tests {
         )
         .await;
         let panel = admin_login(&app, "operator").await;
+        // Non-owner cannot transfer guild ownership via chat API (standard guild RBAC).
         assert_eq!(
             call(
                 &app,
                 "POST",
                 &format!("/api/guilds/{gid}/transfer"),
-                Some(&chat),
+                Some(&other_token),
                 json!({"target_user_id":other,"password":"password123"})
             )
             .await
             .0,
             StatusCode::FORBIDDEN
         );
+        // Guild owner can manage the Primary Hub via panel delegation as well.
         assert_eq!(
             call(
                 &app,
@@ -2299,6 +2301,7 @@ mod tests {
             .0,
             StatusCode::OK
         );
+        // Active Primary Hub cannot be deleted until another hub is selected (409 Conflict).
         assert_eq!(
             call(
                 &app,
@@ -2309,7 +2312,7 @@ mod tests {
             )
             .await
             .0,
-            StatusCode::FORBIDDEN
+            StatusCode::CONFLICT
         );
         assert_eq!(
             call(
@@ -5231,6 +5234,34 @@ mod tests {
         );
         assert!(guide_msgs[0]["pinned_at"].is_i64());
 
+        // Verify default DJ role exists with PERM_MANAGE_MUSIC and is wired into music_settings.
+        let (_, hub_roles) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/roles"),
+            Some(&t_owner),
+            Value::Null,
+        )
+        .await;
+        let dj_role = hub_roles
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["name"] == "DJ")
+            .expect("default DJ role seeded on Hub");
+        let dj_perms = dj_role["permissions"].as_i64().unwrap();
+        assert_ne!(dj_perms & roles::PERM_MANAGE_MUSIC, 0);
+        let dj_rid = dj_role["id"].as_str().unwrap().to_string();
+        let (_, mstate) = call(
+            &app,
+            "GET",
+            &format!("/api/guilds/{gid}/music/state"),
+            Some(&t_owner),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(mstate["settings"]["dj_role_id"], dj_rid);
+
         // 2. Second user registers -> automatically joined into Squad, read-only in #tiscord-guide, cannot create servers!
         let (t_mem, _) = register(&app, "newcomer").await;
         let (_, mem_gs) = call(&app, "GET", "/api/guilds", Some(&t_mem), Value::Null).await;
@@ -5356,7 +5387,7 @@ mod tests {
             .filter(|r| !r["is_default"].as_bool().unwrap())
             .map(|r| r["id"].as_str().unwrap().to_string())
             .collect();
-        assert_eq!(custom_ids.len(), 5);
+        assert_eq!(custom_ids.len(), 6);
         let mut flipped = custom_ids.clone();
         flipped.swap(1, 2); // swap Moderator & VIP
         let (st, roles_after) = call(

@@ -201,13 +201,6 @@ pub async fn delete_bot(
             .fetch_all(&s.db)
             .await?;
 
-    if let Some(hub) = crate::governance::load_instance_settings(&s)
-        .await?
-        .primary_guild_id
-        && guilds.iter().any(|(id,)| *id == hub)
-    {
-        return Err(ApiError::Forbidden("remove bot from hub in panel first"));
-    }
     // Retain a tombstone so message history and other author references stay valid.
     let mut tx = s.db.begin().await?;
     sqlx::query(
@@ -258,14 +251,6 @@ pub async fn invite_bot_to_guild(
     ensure_human_caller(&s, &me).await?;
 
     let _guard = s.hub_guard.read().await;
-    if crate::governance::load_instance_settings(&s)
-        .await?
-        .primary_guild_id
-        .as_deref()
-        == Some(b.guild_id.trim())
-    {
-        return Err(ApiError::Forbidden("use superadmin panel"));
-    }
     add_to_guild(&s, me, bot_id, b, true).await
 }
 

@@ -440,7 +440,7 @@ export function Shell({
   const myMember = roster.find((m) => m.id === user.id);
   const myRole = myMember?.role ?? (guild?.owner_id === user.id ? "owner" : "member");
   const myPerms = myMember?.permissions ?? (guild?.owner_id === user.id ? PERM_ALL : 0);
-  const editableGuild = !!guild && !guild.is_primary;
+  const editableGuild = !!guild;
   const canManageServer = editableGuild && hasPerm(myPerms, PERM.MANAGE_SERVER);
   const canListMembers = !guild?.hide_members || hasPerm(myPerms, PERM.MANAGE_SERVER);
   // Drop cached names from mentions and search immediately, even during a slow refresh.
@@ -2908,7 +2908,7 @@ export function Shell({
             const gHint = dropHint?.targetType === "guild" && dropHint.targetId === g.id ? dropHint.position : null;
             const showNodeTag = nodes.length > 1 || Boolean(gNode?.countryCode);
             const nodeTag = gNode?.countryCode || (gNode ? nodeManager.nodeDisplayName(gNode).slice(0, 2).toUpperCase() : "");
-            const copyableInvite = !g.is_primary && g.invite_code && !g.invites_paused;
+            const copyableInvite = !!g.invite_code && !g.invites_paused;
             return (
               <div
                 key={`${g._nodeId ?? "default"}:${g.id}`}
@@ -2959,7 +2959,7 @@ export function Shell({
                             },
                           ]
                         : []),
-                      ...(isOwner && !g.is_primary && !gOffline
+                      ...(isOwner && !gOffline
                         ? [
                             {
                               label: "Server Settings",

@@ -252,11 +252,10 @@ async fn gate(
         .as_ref()
         == Some(&guild);
     if panel.is_none() {
-        if primary {
-            return Err(ApiError::Forbidden(
-                "manage the primary hub in the superadmin panel",
-            ));
-        }
+        // Normal guild management (settings, roles, channels, invites, moderation,
+        // webhooks, etc.) works directly in-app for every guild, including the Primary Hub,
+        // governed by standard guild RBAC. Instance-level rules (e.g. refusing deletion of
+        // the active Primary Hub or role quota overrides) remain enforced in their handlers.
         return Ok(next.run(req).await);
     }
     let (mut parts, body) = req.into_parts();

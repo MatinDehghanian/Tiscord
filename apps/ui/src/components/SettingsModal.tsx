@@ -179,7 +179,7 @@ export function SettingsModal({
     if (!open || tab !== "bots") return;
     api<BotAccount[]>("/bots").then(setBots).catch(() => setBots([]));
     api<Guild[]>("/guilds")
-      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_primary && !g.is_encrypted)))
+      .then((gs) => setMyGuilds(gs.filter((g) => !g.is_encrypted)))
       .catch(() => setMyGuilds([]));
   }, [open, tab]);
 

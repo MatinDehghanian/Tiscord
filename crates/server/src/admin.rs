@@ -3099,20 +3099,21 @@ mod tests {
         .await;
         assert_eq!(ov["settings"]["registration_mode"], "open");
 
-        // Primary Hub cannot be mutated with chat session, even by installation owner.
+        // Guild owner can manage their Primary Hub directly via normal chat API (standard guild RBAC),
+        // while instance-level deletion protection & stale panel checks still apply.
         assert_eq!(
             call(
                 &app,
                 "PATCH",
                 &format!("/api/guilds/{hub1_id}"),
                 Some(&owner_chat),
-                json!({"name": "Hijack"})
+                json!({"name": "Hub One Renamed"})
             )
             .await
             .0,
-            StatusCode::FORBIDDEN
+            StatusCode::OK
         );
-        // Swap Primary Hub to Hub Two -> protection moves to Hub Two, Hub One becomes normal guild!
+        // Swap Primary Hub to Hub Two -> Hub Two is now the active Primary Hub and Hub One is normal.
         assert_eq!(
             call(
                 &app,
@@ -3131,11 +3132,11 @@ mod tests {
                 "PATCH",
                 &format!("/api/guilds/{hub2_id}"),
                 Some(&owner_chat),
-                json!({"name": "Hijack2"})
+                json!({"name": "Hub Two Renamed"})
             )
             .await
             .0,
-            StatusCode::FORBIDDEN
+            StatusCode::OK
         );
         assert_eq!(
             call(
