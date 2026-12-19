@@ -1020,6 +1020,11 @@ class VoiceEngine {
     }
   }
 
+  /** Loudest active remote microphone level in dB (-100..0), or null when no Web Audio meter is active. */
+  getRemoteSpeechDb(): number | null {
+    return this.room ? this.speaking.maxRemoteDb(this.room) : null;
+  }
+
   private isPrioritySpeaking(): boolean {
     // Keep priority ducking tied to LiveKit, independent of the visual indicator.
     for (const id of this.priorityIds) {

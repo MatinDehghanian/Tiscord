@@ -1952,6 +1952,24 @@ export function Shell({
     const mem = members.find((m) => m.id === miniProfile.id);
     const fr = friends.friends.find((f) => f.id === miniProfile.id);
     const canTarget = Boolean(mem && !isSelf && canActOn(mem));
+    const isAdminActor = myRole === "owner" || hasPerm(myPerms, PERM.ADMINISTRATOR);
+    const canEditRolesHere = Boolean(
+      section === "guild" &&
+      guild &&
+      mem &&
+      canManageRoles &&
+      (isSelf || canActOn(mem)),
+    );
+    const myPermsBig = BigInt(myPerms);
+    const assignableRoles = canEditRolesHere
+      ? roles
+          .filter((r) => {
+            if (r.is_default) return false;
+            if (isAdminActor) return true;
+            return r.position < myRank && (BigInt(r.permissions) & ~myPermsBig) === 0n;
+          })
+          .sort((a, b) => b.position - a.position)
+      : [];
     return {
       ...miniProfile,
       online: isSelf ? conn === "open" : (mem?.online ?? fr?.online ?? miniProfile.online),
@@ -1960,6 +1978,8 @@ export function Shell({
         : (mem?.presence_status ?? fr?.presence_status ?? miniProfile.presenceStatus),
       role: mem?.role ?? miniProfile.role,
       roles: mem?.roles ?? miniProfile.roles,
+      assignableRoles,
+      canManageRoles: canEditRolesHere,
       serverMuted: mem?.server_muted ?? false,
       serverDeafened: mem?.server_deafened ?? false,
       timedOutUntil: mem?.timed_out_until ?? null,
@@ -4474,6 +4494,15 @@ export function Shell({
         onToggleServerDeafen={() => {
           if (!resolvedMiniProfile) return;
           moderateVoice(resolvedMiniProfile.id, { server_deafened: !resolvedMiniProfile.serverDeafened });
+        }}
+        onSetRoles={async (roleIds) => {
+          if (!resolvedMiniProfile || !guild) return;
+          try {
+            await api(`/guilds/${guild.id}/members/${resolvedMiniProfile.id}/roles`, "PUT", { role_ids: roleIds });
+            await loadChannels(guild.id);
+          } catch (e) {
+            toast((e as Error).message, "error");
+          }
         }}
         onPoke={() => {
           if (!resolvedMiniProfile) return;

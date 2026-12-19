@@ -11,17 +11,26 @@ import {
   MonitorUp,
   Pencil,
   Phone,
+  Plus,
   Settings,
   Star,
   UserPlus,
   Video,
   Volume2,
   VolumeX,
+  X,
 } from "lucide-react";
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { formatElapsed } from "../lib/activity";
-import { type GameActivity, gameIconUrl, type MemberRoleTag, type PresenceStatus, userBannerUrl } from "../lib/api";
+import {
+  type GameActivity,
+  gameIconUrl,
+  type GuildRole,
+  type MemberRoleTag,
+  type PresenceStatus,
+  userBannerUrl,
+} from "../lib/api";
 import { copyInternalLink, profileLink } from "../lib/internalLinks";
 import { hueFor } from "../lib/util";
 import { useUserVolume, useVoice, voice } from "../lib/voice";
@@ -36,6 +45,8 @@ export interface MiniProfileData {
   presenceStatus?: PresenceStatus;
   role?: "owner" | "admin" | "member";
   roles?: MemberRoleTag[];
+  assignableRoles?: GuildRole[];
+  canManageRoles?: boolean;
   serverMuted?: boolean;
   serverDeafened?: boolean;
   timedOutUntil?: number | null;
@@ -106,6 +117,7 @@ export function MiniProfile({
   onToggleClose,
   onToggleServerMute,
   onToggleServerDeafen,
+  onSetRoles,
   onPoke,
   onChangePresence,
   onUpdateStatus,
@@ -121,6 +133,7 @@ export function MiniProfile({
   onToggleClose: () => void;
   onToggleServerMute?: () => void;
   onToggleServerDeafen?: () => void;
+  onSetRoles?: (roleIds: string[]) => Promise<void>;
   onPoke?: () => void;
   onChangePresence?: (status: PresenceStatus) => void;
   onUpdateStatus?: (statusText: string) => Promise<boolean>;
@@ -131,9 +144,13 @@ export function MiniProfile({
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
   const ref = useRef<HTMLDivElement>(null);
+  const rolePickerRef = useRef<HTMLDivElement>(null);
   const [pos, setPos] = useState({ left: 0, top: 0 });
   const [tick, setTick] = useState(0);
   const [presMenuOpen, setPresMenuOpen] = useState(false);
+  const [rolePickerOpen, setRolePickerOpen] = useState(false);
+  const [roleQuery, setRoleQuery] = useState("");
+  const [savingRoleId, setSavingRoleId] = useState<string | null>(null);
   const [editingStatus, setEditingStatus] = useState(false);
   const [statusDraft, setStatusDraft] = useState("");
   const [saving, setSaving] = useState(false);
@@ -147,9 +164,23 @@ export function MiniProfile({
 
   useEffect(() => {
     setPresMenuOpen(false);
+    setRolePickerOpen(false);
+    setRoleQuery("");
+    setSavingRoleId(null);
     setEditingStatus(false);
     setStatusDraft(profile?.statusText ?? "");
   }, [profile?.id, profile?.statusText]);
+
+  useEffect(() => {
+    if (!rolePickerOpen) return;
+    const onDown = (e: MouseEvent) => {
+      if (rolePickerRef.current && !rolePickerRef.current.contains(e.target as Node)) {
+        setRolePickerOpen(false);
+      }
+    };
+    document.addEventListener("mousedown", onDown);
+    return () => document.removeEventListener("mousedown", onDown);
+  }, [rolePickerOpen]);
 
   useEffect(() => {
     if (!profile) return;
@@ -159,7 +190,9 @@ export function MiniProfile({
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !e.defaultPrevented && !document.querySelector(".ctx-menu")) {
         e.preventDefault();
-        if (editingStatus) {
+        if (rolePickerOpen) {
+          setRolePickerOpen(false);
+        } else if (editingStatus) {
           setEditingStatus(false);
         } else if (presMenuOpen) {
           setPresMenuOpen(false);
@@ -174,7 +207,7 @@ export function MiniProfile({
       document.removeEventListener("mousedown", onDown);
       document.removeEventListener("keydown", onKey);
     };
-  }, [editingStatus, onClose, presMenuOpen, profile]);
+  }, [editingStatus, onClose, presMenuOpen, profile, rolePickerOpen]);
 
   useEffect(() => {
     if (!profile?.activity) return;
@@ -381,16 +414,125 @@ export function MiniProfile({
           </div>
         )}
 
-        {profile.roles && profile.roles.length > 0 && (
-          <div className="mp-roles">
-            {profile.roles.map((r) => (
-              <span key={r.id} className="mp-role-tag" style={{ borderColor: r.color, color: r.color }}>
-                {r.icon ? <span className="role-ico-tag">{r.icon}</span> : <i className="role-dot" style={{ background: r.color }} />}
-                {r.name}
-              </span>
-            ))}
-          </div>
-        )}
+        {((profile.roles && profile.roles.length > 0) || (profile.canManageRoles && onSetRoles)) && (() => {
+          const currentRoles = profile.roles ?? [];
+          const currentIds = new Set(currentRoles.map((r) => r.id));
+          const assignable = profile.assignableRoles ?? [];
+          const assignableIds = new Set(assignable.map((r) => r.id));
+          const canEdit = Boolean(profile.canManageRoles && onSetRoles);
+          const q = roleQuery.trim().toLowerCase();
+          const filteredRoles = q ? assignable.filter((r) => r.name.toLowerCase().includes(q)) : assignable;
+
+          async function toggleRole(roleId: string) {
+            if (!onSetRoles || savingRoleId) return;
+            const next = new Set(currentIds);
+            if (next.has(roleId)) next.delete(roleId);
+            else next.add(roleId);
+            setSavingRoleId(roleId);
+            try {
+              await onSetRoles([...next]);
+            } finally {
+              setSavingRoleId(null);
+            }
+          }
+
+          return (
+            <div className="mp-roles-wrap" ref={rolePickerRef}>
+              <div className="mp-roles">
+                {currentRoles.map((r) => {
+                  const removable = canEdit && assignableIds.has(r.id);
+                  return (
+                    <span
+                      key={r.id}
+                      className={"mp-role-tag" + (removable ? " editable" : "")}
+                      style={{ borderColor: r.color, color: r.color }}
+                    >
+                      {removable ? (
+                        <button
+                          type="button"
+                          className="mp-role-remove"
+                          title={`Remove ${r.name}`}
+                          aria-label={`Remove ${r.name}`}
+                          disabled={savingRoleId === r.id}
+                          onClick={() => void toggleRole(r.id)}
+                        >
+                          <span className="mp-role-glyph">
+                            {r.icon ? <span className="role-ico-tag">{r.icon}</span> : <i className="role-dot" style={{ background: r.color }} />}
+                          </span>
+                          <X className="mp-role-x" size={11} strokeWidth={2.5} />
+                        </button>
+                      ) : r.icon ? (
+                        <span className="role-ico-tag">{r.icon}</span>
+                      ) : (
+                        <i className="role-dot" style={{ background: r.color }} />
+                      )}
+                      {r.name}
+                    </span>
+                  );
+                })}
+                {canEdit && assignable.length > 0 && (
+                  <button
+                    type="button"
+                    className={"mp-role-add" + (rolePickerOpen ? " open" : "")}
+                    title="Add or remove roles"
+                    aria-label="Add or remove roles"
+                    aria-expanded={rolePickerOpen}
+                    onClick={() => {
+                      setRolePickerOpen((v) => !v);
+                      setRoleQuery("");
+                    }}
+                  >
+                    <Plus size={12} strokeWidth={2.4} />
+                  </button>
+                )}
+              </div>
+              {canEdit && rolePickerOpen && (
+                <div className="mp-role-picker" role="listbox" aria-label="Manage member roles">
+                  {assignable.length > 5 && (
+                    <input
+                      type="text"
+                      className="mp-role-search"
+                      placeholder="Filter roles…"
+                      value={roleQuery}
+                      autoFocus
+                      onChange={(e) => setRoleQuery(e.target.value)}
+                    />
+                  )}
+                  <div className="mp-role-list">
+                    {filteredRoles.length === 0 ? (
+                      <div className="mp-role-empty">No matching roles</div>
+                    ) : (
+                      filteredRoles.map((r) => {
+                        const assigned = currentIds.has(r.id);
+                        return (
+                          <button
+                            key={r.id}
+                            type="button"
+                            role="option"
+                            aria-selected={assigned}
+                            className={"mp-role-opt" + (assigned ? " active" : "")}
+                            disabled={savingRoleId !== null}
+                            onClick={() => void toggleRole(r.id)}
+                          >
+                            {r.icon ? (
+                              <span className="role-ico-tag">{r.icon}</span>
+                            ) : (
+                              <i className="role-dot" style={{ background: r.color }} />
+                            )}
+                            <span className="mp-role-opt-name" style={{ color: assigned ? r.color : undefined }}>
+                              {r.name}
+                            </span>
+                            {assigned && <Check size={13} strokeWidth={2.4} className="mp-role-check" />}
+                          </button>
+                        );
+                      })
+                    )}
+                  </div>
+                </div>
+              )}
+            </div>
+          );
+        })()}
 
         {profile.activity && (
           <div className="mp-activity">

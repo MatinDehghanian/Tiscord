@@ -41,6 +41,7 @@ class MicMeter {
   private analyser: AnalyserNode;
   private samples = new Float32Array(1024);
   private activity?: SpeechActivity;
+  lastDb = -100;
   get speaking() { return this.activity?.speaking ?? false; }
 
   constructor(readonly ctx: AudioContext, readonly track: MediaStreamTrack) {
@@ -59,12 +60,15 @@ class MicMeter {
     const previous = this.speaking;
     if (!this.track.enabled || this.track.muted || this.track.readyState !== "live") {
       this.activity = undefined;
+      this.lastDb = -100;
     } else {
       this.analyser.getFloatTimeDomainData(this.samples);
       let energy = 0;
       for (let i = 0; i < this.samples.length; i++) energy += this.samples[i] ** 2;
+      const rawDb = 10 * Math.log10(energy / this.samples.length);
+      this.lastDb = Number.isFinite(rawDb) ? Math.max(-100, Math.min(0, rawDb)) : -100;
       this.activity ??= new SpeechActivity();
-      this.activity.sample(10 * Math.log10(energy / this.samples.length), now);
+      this.activity.sample(rawDb, now);
     }
     return previous !== this.speaking;
   }
@@ -124,6 +128,17 @@ export class SpeakingMonitor {
       if (dirty) this.changed();
     }, SAMPLE_MS);
     return active;
+  }
+
+  /** Returns the loudest remote microphone level in dB (-100..0), or null if no remote meter is active. */
+  maxRemoteDb(room: Room): number | null {
+    let max: number | null = null;
+    for (const [p, meter] of this.meters) {
+      if (p === room.localParticipant) continue;
+      if (meter.track.readyState !== "live" || meter.track.muted || !meter.track.enabled) continue;
+      max = max === null ? meter.lastDb : Math.max(max, meter.lastDb);
+    }
+    return max;
   }
 
   clear() {

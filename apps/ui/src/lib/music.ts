@@ -173,6 +173,15 @@ export interface BotAccount {
   created_at: number;
 }
 
+export const DUCK_THRESHOLD_MIN_DB = -60;
+export const DUCK_THRESHOLD_MAX_DB = -15;
+export const DUCK_THRESHOLD_DEFAULT_DB = -38;
+const DUCK_HYSTERESIS_DB = 4;
+const DUCK_ATTACK_MS = 280;
+const DUCK_RELEASE_DELAY_MS = 3000;
+const DUCK_FADE_MS = 500;
+const DUCK_FADE_STEP_MS = 20;
+
 export interface MusicClientSnapshot {
   guildId: string | null;
   state: MusicState | null;
@@ -180,6 +189,7 @@ export interface MusicClientSnapshot {
   localVolume: number; // 0..100
   localMuted: boolean;
   autoDuck: boolean;
+  duckThresholdDb: number; // -60..-15 dB
   ducking: boolean;
   listening: boolean;
   autoplayBlocked: boolean;
@@ -191,32 +201,55 @@ export interface MusicClientSnapshot {
 
 const PREF_KEY = "tiscord.music.local_prefs";
 
-function loadLocalPrefs(): { localVolume: number; localMuted: boolean; autoDuck: boolean; listening: boolean } {
+interface LocalMusicPrefs {
+  localVolume: number;
+  localMuted: boolean;
+  autoDuck: boolean;
+  duckThresholdDb: number;
+  listening: boolean;
+}
+
+function clampDuckThresholdDb(db: number): number {
+  return Math.max(DUCK_THRESHOLD_MIN_DB, Math.min(DUCK_THRESHOLD_MAX_DB, Math.round(db)));
+}
+
+function loadLocalPrefs(): LocalMusicPrefs {
   try {
     const raw = localStorage.getItem(PREF_KEY);
     if (raw) {
-      const p = JSON.parse(raw) as Partial<{
-        localVolume: number;
-        localMuted: boolean;
-        autoDuck: boolean;
-        listening: boolean;
-      }>;
+      const p = JSON.parse(raw) as Partial<LocalMusicPrefs>;
       return {
         localVolume: typeof p.localVolume === "number" ? Math.max(0, Math.min(100, p.localVolume)) : 75,
         localMuted: Boolean(p.localMuted),
         autoDuck: p.autoDuck !== false,
+        duckThresholdDb:
+          typeof p.duckThresholdDb === "number" && Number.isFinite(p.duckThresholdDb)
+            ? clampDuckThresholdDb(p.duckThresholdDb)
+            : DUCK_THRESHOLD_DEFAULT_DB,
         listening: p.listening !== false,
       };
     }
   } catch {
     /* ignore */
   }
-  return { localVolume: 75, localMuted: false, autoDuck: true, listening: true };
+  return {
+    localVolume: 75,
+    localMuted: false,
+    autoDuck: true,
+    duckThresholdDb: DUCK_THRESHOLD_DEFAULT_DB,
+    listening: true,
+  };
 }
 
-function saveLocalPrefs(p: { localVolume: number; localMuted: boolean; autoDuck: boolean; listening: boolean }) {
+function saveLocalPrefs(p: LocalMusicPrefs) {
   try {
-    localStorage.setItem(PREF_KEY, JSON.stringify(p));
+    localStorage.setItem(PREF_KEY, JSON.stringify({
+      localVolume: p.localVolume,
+      localMuted: p.localMuted,
+      autoDuck: p.autoDuck,
+      duckThresholdDb: p.duckThresholdDb,
+      listening: p.listening,
+    }));
   } catch {
     /* ignore */
   }
@@ -252,16 +285,13 @@ export function isLikelyUrl(q: string): boolean {
   return s.startsWith("http://") || s.startsWith("https://") || s.startsWith("spotify:");
 }
 
-const DUCK_RELEASE_DELAY_MS = 3000;
-const DUCK_FADE_MS = 500;
-const DUCK_FADE_STEP_MS = 20;
-
 class MusicClient {
   private snap: MusicClientSnapshot;
   private listeners = new Set<() => void>();
   private audio: HTMLAudioElement | null = null;
   private unsubWs: (() => void) | null = null;
   private tickTimer: number | null = null;
+  private duckAttackTimer: number | null = null;
   private duckReleaseTimer: number | null = null;
   private volumeFadeTimer: number | null = null;
   private activeTrackId: string | null = null;
@@ -276,6 +306,7 @@ class MusicClient {
       localVolume: prefs.localVolume,
       localMuted: prefs.localMuted,
       autoDuck: prefs.autoDuck,
+      duckThresholdDb: prefs.duckThresholdDb,
       ducking: false,
       listening: prefs.listening,
       autoplayBlocked: false,
@@ -346,6 +377,13 @@ class MusicClient {
     return Math.max(0, Math.min(1, serverVol * localVol * duckFactor));
   }
 
+  private clearDuckAttackTimer() {
+    if (this.duckAttackTimer !== null) {
+      window.clearTimeout(this.duckAttackTimer);
+      this.duckAttackTimer = null;
+    }
+  }
+
   private clearDuckReleaseTimer() {
     if (this.duckReleaseTimer !== null) {
       window.clearTimeout(this.duckReleaseTimer);
@@ -391,11 +429,18 @@ class MusicClient {
     if (someoneSpeaking) {
       this.clearDuckReleaseTimer();
       if (this.snap.ducking) return;
-      this.snap = { ...this.snap, ducking: true };
-      this.applyVolume(DUCK_FADE_MS);
-      this.emit();
+      // Ignore very short sounds (clicks, coughs, brief bumps) under DUCK_ATTACK_MS.
+      if (this.duckAttackTimer !== null) return;
+      this.duckAttackTimer = window.setTimeout(() => {
+        this.duckAttackTimer = null;
+        if (this.snap.ducking) return;
+        this.snap = { ...this.snap, ducking: true };
+        this.applyVolume(DUCK_FADE_MS);
+        this.emit();
+      }, DUCK_ATTACK_MS);
       return;
     }
+    this.clearDuckAttackTimer();
     if (!this.snap.ducking) {
       this.clearDuckReleaseTimer();
       return;
@@ -408,6 +453,14 @@ class MusicClient {
       this.applyVolume(DUCK_FADE_MS);
       this.emit();
     }, DUCK_RELEASE_DELAY_MS);
+  }
+
+  setDuckThresholdDb(db: number) {
+    const next = clampDuckThresholdDb(db);
+    if (this.snap.duckThresholdDb === next) return;
+    this.snap = { ...this.snap, duckThresholdDb: next };
+    saveLocalPrefs(this.snap);
+    this.emit();
   }
 
   setLocalVolume(vol: number) {
@@ -610,12 +663,28 @@ export function useMusic(): MusicClientSnapshot {
   return useSyncExternalStore(musicClient.subscribe, musicClient.getSnapshot, musicClient.getSnapshot);
 }
 
-/** Hooks voice speaking state into Muse-style automatic music ducking. */
+/** Hooks voice audio levels + speaking state into smart auto-ducking (attack debounce, dB threshold, 3s hold, 0.5s fade). */
 export function useMusicDuckingSync() {
   const v = useVoice();
-  const someoneSpeaking = v.status === "connected" && v.peers.some((p) => !p.isLocal && p.speaking);
+  const fallbackSpeaking = v.status === "connected" && v.peers.some((p) => !p.isLocal && p.speaking);
+  const connected = v.status === "connected";
   useEffect(() => {
-    musicClient.setSpeakingDuck(someoneSpeaking);
-  }, [someoneSpeaking]);
-  void voice;
+    if (!connected) {
+      musicClient.setSpeakingDuck(false);
+      return;
+    }
+    const evaluate = () => {
+      const snap = musicClient.getSnapshot();
+      const db = voice.getRemoteSpeechDb();
+      if (db !== null) {
+        const threshold = snap.ducking ? snap.duckThresholdDb - DUCK_HYSTERESIS_DB : snap.duckThresholdDb;
+        musicClient.setSpeakingDuck(db >= threshold);
+      } else {
+        musicClient.setSpeakingDuck(fallbackSpeaking);
+      }
+    };
+    evaluate();
+    const id = window.setInterval(evaluate, 60);
+    return () => window.clearInterval(id);
+  }, [connected, fallbackSpeaking]);
 }

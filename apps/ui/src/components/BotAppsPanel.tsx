@@ -30,6 +30,7 @@ import {
   Shuffle,
   SkipBack,
   SkipForward,
+  SlidersHorizontal,
   Sparkles,
   Trash2,
   UserCheck,
@@ -37,12 +38,14 @@ import {
   VolumeX,
   X,
 } from "lucide-react";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import { api, type GuildRole } from "../lib/api";
 import {
   type ArtistProfile,
   type BotAccount,
+  DUCK_THRESHOLD_MAX_DB,
+  DUCK_THRESHOLD_MIN_DB,
   formatDuration,
   type GuildAppsPayload,
   isLikelyUrl,
@@ -53,10 +56,85 @@ import {
   useMusic,
 } from "../lib/music";
 import { toast } from "../lib/toast";
-import { useVoice } from "../lib/voice";
+import { useVoice, voice } from "../lib/voice";
 import { Button, Input, Modal, Segmented, Select, Spinner, Switch } from "./ui";
 
 export type BotAppsTab = "player" | "artists" | "playlists" | "dj" | "bots";
+
+function DuckThresholdButton({ thresholdDb, ducking }: { thresholdDb: number; ducking: boolean }) {
+  const [open, setOpen] = useState(false);
+  const [liveDb, setLiveDb] = useState<number | null>(null);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const tick = () => setLiveDb(voice.getRemoteSpeechDb());
+    tick();
+    const id = window.setInterval(tick, 80);
+    const onDown = (e: MouseEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDown);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      window.clearInterval(id);
+      document.removeEventListener("mousedown", onDown);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
+
+  const span = DUCK_THRESHOLD_MAX_DB - DUCK_THRESHOLD_MIN_DB;
+  const toPct = (db: number) => Math.max(0, Math.min(100, ((db - DUCK_THRESHOLD_MIN_DB) / span) * 100));
+  const meterPct = liveDb === null ? 0 : toPct(liveDb);
+  const markerPct = toPct(thresholdDb);
+  const hot = liveDb !== null && liveDb >= thresholdDb;
+
+  return (
+    <div className="m-duck-pop-wrap" ref={wrapRef}>
+      <button
+        type="button"
+        className={"m-icon-btn m-duck-tune" + (open ? " active" : "")}
+        title={`Ducking sensitivity threshold (${thresholdDb} dB)`}
+        aria-label="Ducking sensitivity threshold"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <SlidersHorizontal size={13} />
+      </button>
+      {open && (
+        <div className="m-duck-pop" role="dialog" aria-label="Ducking threshold">
+          <div className="m-duck-pop-head">
+            <span>Duck threshold</span>
+            <strong>{thresholdDb} dB</strong>
+          </div>
+          <div className="m-duck-meter" aria-hidden="true">
+            <div className={"m-duck-meter-fill" + (hot ? " hot" : "")} style={{ width: `${meterPct}%` }} />
+            <div className="m-duck-meter-mark" style={{ left: `${markerPct}%` }} />
+          </div>
+          <input
+            type="range"
+            min={DUCK_THRESHOLD_MIN_DB}
+            max={DUCK_THRESHOLD_MAX_DB}
+            step={1}
+            value={thresholdDb}
+            aria-label="Ducking threshold in dB"
+            className="m-duck-slider"
+            onChange={(e) => musicClient.setDuckThresholdDb(Number(e.target.value))}
+          />
+          <div className="m-duck-scale">
+            <span>Sensitive</span>
+            <span>{ducking ? "Ducking" : liveDb === null ? "No meter" : `${Math.round(liveDb)} dB`}</span>
+            <span>Loud only</span>
+          </div>
+          <p className="m-duck-hint">Ignores sounds shorter than ~0.3s or quieter than {thresholdDb} dB (0.5s fade, 3s hold).</p>
+        </div>
+      )}
+    </div>
+  );
+}
 
 function sourceBadgeClass(src: string): string {
   switch (src) {
@@ -216,6 +294,13 @@ export function BotAppsPanel({
 
   // Search & add state
   const [query, setQuery] = useState("");
+  const [searchSource, setSearchSource] = useState<"auto" | "soundcloud" | "ytmusic" | "youtube">(() => {
+    try {
+      const saved = localStorage.getItem("tiscord.music.search_source");
+      if (saved === "soundcloud" || saved === "ytmusic" || saved === "youtube" || saved === "auto") return saved;
+    } catch { /* ignore */ }
+    return "auto";
+  });
   const [searching, setSearching] = useState(false);
   const [adding, setAdding] = useState(false);
   const [results, setResults] = useState<MusicTrackDraft[]>([]);
@@ -294,7 +379,7 @@ export function BotAppsPanel({
     setResultPlaylistName(null);
     try {
       const res = await api<{ results: MusicTrackDraft[]; playlist_name?: string | null }>(
-        `/guilds/${guildId}/music/search?q=${encodeURIComponent(q)}`,
+        `/guilds/${guildId}/music/search?q=${encodeURIComponent(q)}&source=${encodeURIComponent(searchSource)}`,
       );
       setResults(res.results ?? []);
       setResultPlaylistName(res.playlist_name ?? null);
@@ -314,7 +399,7 @@ export function BotAppsPanel({
         "POST",
         {
           ...payload,
-          source: "auto",
+          source: searchSource,
           channel_id: v.channel?.guild_id === guildId ? v.channel.id : undefined,
         },
       );
@@ -754,11 +839,12 @@ export function BotAppsPanel({
                     <button
                       type="button"
                       className={"m-duck-chip" + (m.autoDuck ? " on" : "")}
-                      title="Auto-lower music volume while someone speaks in voice (0.5s fade, 3s hold)"
+                      title="Smart auto-ducking: ignores short/quiet sounds, 0.5s fade, 3s hold"
                       onClick={() => musicClient.toggleAutoDuck()}
                     >
                       Duck
                     </button>
+                    {m.autoDuck && <DuckThresholdButton thresholdDb={m.duckThresholdDb} ducking={m.ducking} />}
                   </div>
                 </div>
               </div>
@@ -766,6 +852,34 @@ export function BotAppsPanel({
 
             {/* Universal Search & Smart URL Paste */}
             <form className="m-search-bar" onSubmit={(e) => void runSearch(e)}>
+              <div className="m-search-sources">
+                <Segmented
+                  aria-label="Music search source"
+                  value={searchSource}
+                  onValueChange={(val) => {
+                    const next = val as "auto" | "soundcloud" | "ytmusic" | "youtube";
+                    setSearchSource(next);
+                    try { localStorage.setItem("tiscord.music.search_source", next); } catch { /* ignore */ }
+                  }}
+                  items={[
+                    { value: "auto", label: "Auto" },
+                    { value: "soundcloud", label: "SoundCloud" },
+                    { value: "ytmusic", label: "YT Music" },
+                    { value: "youtube", label: "YouTube" },
+                  ]}
+                />
+                <span className="m-mode-pill">
+                  {isLikelyUrl(query)
+                    ? "Link auto-detected"
+                    : searchSource === "soundcloud"
+                      ? "Direct SoundCloud search"
+                      : searchSource === "ytmusic"
+                        ? "YouTube Music search"
+                        : searchSource === "youtube"
+                          ? "YouTube search"
+                          : "YT Music → SoundCloud"}
+                </span>
+              </div>
               <div className="m-search-row">
                 <Input
                   placeholder="Search songs or paste YouTube / YT Music / SoundCloud / Spotify link…"
