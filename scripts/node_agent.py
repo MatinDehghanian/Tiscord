@@ -25,6 +25,7 @@ ALLOWED_SERVICES = ("tiscord", "livekit", "caddy", "hbbr", "regional")
 ALLOWED_ENV_KEYS = frozenset({
     # Music & Resolver
     "TISCORD_YOUTUBE_COOKIE",
+    "TISCORD_MUSIC_PROXY",
     "SPOTIFY_CLIENT_ID",
     "SPOTIFY_CLIENT_SECRET",
     "SOUNDCLOUD_CLIENT_ID",

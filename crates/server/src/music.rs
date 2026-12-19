@@ -66,6 +66,7 @@ pub struct EngineStatus {
     pub spotify_api_configured: bool,
     pub invidious_fallbacks: usize,
     pub piped_fallbacks: usize,
+    pub proxy_configured: bool,
     pub cache_dir: String,
     pub cache_limit_mb: u64,
 }
@@ -83,14 +84,17 @@ struct MusicRuntimeConfig {
     cache_limit_bytes: u64,
     spotify_client_id: Option<String>,
     spotify_client_secret: Option<String>,
+    proxy_url: Option<String>,
 }
+
+const MUSIC_UA: &str = "Mozilla/5.0 (compatible; TiscordMusicBot/1.0)";
 
 #[derive(Clone)]
 pub struct MusicEngine {
     resolver: NativeResolver,
     cache_dir: PathBuf,
     runtime: Arc<std::sync::RwLock<MusicRuntimeConfig>>,
-    http: Client,
+    http: Arc<std::sync::RwLock<Client>>,
     spotify_token: Arc<Mutex<Option<(String, i64)>>>,
     inflight_downloads: Arc<Mutex<HashSet<String>>>,
     prefetch_workers: Arc<Mutex<HashSet<String>>>,
@@ -116,12 +120,15 @@ impl MusicEngine {
             .ok()
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty());
-        let http = Client::builder()
-            .use_preconfigured_tls(crate::config::outbound_tls_config())
-            .timeout(Duration::from_secs(15))
-            .user_agent("Mozilla/5.0 (compatible; TiscordMusicBot/1.0)")
-            .build()
-            .expect("music reqwest client");
+        let proxy_url = std::env::var("TISCORD_MUSIC_PROXY")
+            .ok()
+            .and_then(|v| crate::media_resolver::validate_proxy_url(&v).ok())
+            .filter(|v| !v.is_empty());
+        let http = crate::media_resolver::build_outbound_client(15, MUSIC_UA, proxy_url.as_deref())
+            .unwrap_or_else(|_| {
+                crate::media_resolver::build_outbound_client(15, MUSIC_UA, None)
+                    .expect("music reqwest client")
+            });
         Self {
             resolver: NativeResolver::from_env(),
             cache_dir,
@@ -129,18 +136,24 @@ impl MusicEngine {
                 cache_limit_bytes: cache_limit_mb * 1024 * 1024,
                 spotify_client_id,
                 spotify_client_secret,
+                proxy_url,
             })),
-            http,
+            http: Arc::new(std::sync::RwLock::new(http)),
             spotify_token: Arc::new(Mutex::new(None)),
             inflight_downloads: Arc::new(Mutex::new(HashSet::new())),
             prefetch_workers: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
+    fn client(&self) -> Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub async fn apply_runtime_config(
         &self,
         yt_cookie: Option<String>,
+        proxy_url: Option<String>,
         sc_client_id_override: Option<String>,
         invidious_instances: Vec<String>,
         piped_instances: Vec<String>,
@@ -148,13 +161,17 @@ impl MusicEngine {
         spotify_client_secret: Option<String>,
         cache_limit_mb: u64,
     ) {
+        let norm_proxy = proxy_url
+            .and_then(|s| crate::media_resolver::validate_proxy_url(&s).ok())
+            .filter(|s| !s.is_empty());
         self.resolver.apply_config(
             sc_client_id_override,
             yt_cookie,
+            norm_proxy.clone(),
             invidious_instances,
             piped_instances,
         );
-        let creds_changed = {
+        let (creds_changed, proxy_changed) = {
             let mut rt = self.runtime.write().unwrap_or_else(|e| e.into_inner());
             let new_cid = spotify_client_id
                 .map(|s| s.trim().to_string())
@@ -162,15 +179,77 @@ impl MusicEngine {
             let new_sec = spotify_client_secret
                 .map(|s| s.trim().to_string())
                 .filter(|s| !s.is_empty());
-            let changed = rt.spotify_client_id != new_cid || rt.spotify_client_secret != new_sec;
+            let c_changed = rt.spotify_client_id != new_cid || rt.spotify_client_secret != new_sec;
+            let p_changed = rt.proxy_url != norm_proxy;
             rt.spotify_client_id = new_cid;
             rt.spotify_client_secret = new_sec;
+            rt.proxy_url = norm_proxy.clone();
             rt.cache_limit_bytes = cache_limit_mb.clamp(64, 51_200) * 1024 * 1024;
-            changed
+            (c_changed, p_changed)
         };
+        if proxy_changed
+            && let Ok(new_client) =
+                crate::media_resolver::build_outbound_client(15, MUSIC_UA, norm_proxy.as_deref())
+        {
+            *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_client;
+        }
         if creds_changed {
             *self.spotify_token.lock().await = None;
         }
+    }
+
+    pub fn proxy_info(&self) -> crate::media_resolver::ProxyInfo {
+        self.resolver.proxy_info()
+    }
+
+    pub async fn test_proxy(&self) -> Value {
+        let info = self.proxy_info();
+        let client = self.client();
+        let targets = [
+            ("YouTube Music", "https://music.youtube.com/robots.txt"),
+            ("SoundCloud", "https://soundcloud.com/robots.txt"),
+            (
+                "Spotify",
+                "https://open.spotify.com/oembed?url=https://open.spotify.com/track/4cOdK2wGLETKBW3PvgPWqT",
+            ),
+        ];
+        let mut results = Vec::with_capacity(targets.len());
+        for (platform, url) in targets {
+            let started = std::time::Instant::now();
+            match client
+                .get(url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let status = resp.status();
+                    results.push(json!({
+                        "platform": platform,
+                        "url": url,
+                        "ok": status.is_success() || status.is_redirection(),
+                        "status": status.as_u16(),
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "error": Value::Null,
+                    }));
+                }
+                Err(err) => {
+                    results.push(json!({
+                        "platform": platform,
+                        "url": url,
+                        "ok": false,
+                        "status": Value::Null,
+                        "elapsed_ms": started.elapsed().as_millis() as u64,
+                        "error": err.to_string(),
+                    }));
+                }
+            }
+        }
+        json!({
+            "via_proxy": info.configured,
+            "proxy": info,
+            "results": results,
+        })
     }
 
     pub fn cookie_stats(&self) -> crate::media_resolver::CookieStats {
@@ -319,6 +398,7 @@ impl MusicEngine {
             spotify_api_configured: spotify_configured,
             invidious_fallbacks: inv_count,
             piped_fallbacks: piped_count,
+            proxy_configured: self.resolver.has_proxy(),
             cache_dir: self.cache_dir.display().to_string(),
             cache_limit_mb: cache_limit_bytes / (1024 * 1024),
         }
@@ -408,7 +488,11 @@ impl MusicEngine {
             "youtube" | "ytmusic" => self.resolver.extract_youtube_url(url, source).await,
             "soundcloud" => self.resolver.extract_soundcloud_url(url).await,
             _ => {
-                crate::media_resolver::validate_public_http_url(url).await?;
+                crate::media_resolver::validate_public_http_url_with_proxy(
+                    url,
+                    self.resolver.has_proxy(),
+                )
+                .await?;
                 let title = Url::parse(url)
                     .ok()
                     .and_then(|u| {
@@ -520,7 +604,7 @@ impl MusicEngine {
             }
         }
         let res = self
-            .http
+            .client()
             .post("https://accounts.spotify.com/api/token")
             .basic_auth(&cid, Some(&secret))
             .header("content-type", "application/x-www-form-urlencoded")
@@ -568,7 +652,7 @@ impl MusicEngine {
             _ => return Err(ApiError::BadRequest("unsupported Spotify link type")),
         };
         let res = self
-            .http
+            .client()
             .get(&endpoint)
             .bearer_auth(token)
             .send()
@@ -593,7 +677,7 @@ impl MusicEngine {
     ) -> ApiResult<(Option<String>, Vec<TrackDraft>)> {
         let embed_url = format!("https://open.spotify.com/embed/{kind}/{id}");
         let res = self
-            .http
+            .client()
             .get(&embed_url)
             .send()
             .await
@@ -615,7 +699,7 @@ impl MusicEngine {
         // Minimal oEmbed fallback for single tracks or locked embeds.
         let oembed_url =
             format!("https://open.spotify.com/oembed?url=https://open.spotify.com/{kind}/{id}");
-        if let Ok(r) = self.http.get(&oembed_url).send().await
+        if let Ok(r) = self.client().get(&oembed_url).send().await
             && r.status().is_success()
             && let Ok(text) = r.text().await
             && let Ok(v) = serde_json::from_str::<Value>(&text)

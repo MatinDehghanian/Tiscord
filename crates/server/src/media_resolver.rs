@@ -269,29 +269,122 @@ pub fn inspect_cookie_stats(cookie: Option<&str>) -> CookieStats {
     }
 }
 
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct ProxyInfo {
+    pub configured: bool,
+    pub scheme: String,
+    pub endpoint_redacted: String,
+    pub has_auth: bool,
+    pub remote_dns: bool,
+}
+
+/// Validates an outbound HTTP/HTTPS/SOCKS proxy URL for the music bot.
+/// Accepts `http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://`.
+pub fn validate_proxy_url(raw: &str) -> ApiResult<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(ApiError::BadRequest(
+            "proxy URL cannot contain whitespace or control characters",
+        ));
+    }
+    let parsed = Url::parse(trimmed).map_err(|_| {
+        ApiError::BadRequest(
+            "invalid proxy URL (use e.g. socks5h://127.0.0.1:1080 or http://user:pass@host:port)",
+        )
+    })?;
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    if !matches!(
+        scheme.as_str(),
+        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
+    ) {
+        return Err(ApiError::BadRequest(
+            "unsupported proxy scheme (allowed: http, https, socks4, socks4a, socks5, socks5h)",
+        ));
+    }
+    if parsed.host_str().is_none_or(|h| h.is_empty()) {
+        return Err(ApiError::BadRequest("proxy URL must include a host"));
+    }
+    // Verify reqwest accepts the proxy format too.
+    reqwest::Proxy::all(trimmed).map_err(|_| ApiError::BadRequest("invalid proxy URL format"))?;
+    Ok(trimmed.to_string())
+}
+
+pub fn redact_proxy_url(raw: &str) -> String {
+    let Ok(parsed) = Url::parse(raw.trim()) else {
+        return "(invalid)".into();
+    };
+    let scheme = parsed.scheme();
+    let host = parsed.host_str().unwrap_or("");
+    let port = parsed.port().map(|p| format!(":{p}")).unwrap_or_default();
+    let auth = if !parsed.username().is_empty() || parsed.password().is_some() {
+        "***@"
+    } else {
+        ""
+    };
+    format!("{scheme}://{auth}{host}{port}")
+}
+
+pub fn parse_proxy_info(raw: Option<&str>) -> ProxyInfo {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return ProxyInfo::default();
+    };
+    let Ok(parsed) = Url::parse(s) else {
+        return ProxyInfo::default();
+    };
+    let scheme = parsed.scheme().to_ascii_lowercase();
+    let has_auth = !parsed.username().is_empty() || parsed.password().is_some();
+    let remote_dns = matches!(scheme.as_str(), "http" | "https" | "socks4a" | "socks5h");
+    ProxyInfo {
+        configured: true,
+        scheme,
+        endpoint_redacted: redact_proxy_url(s),
+        has_auth,
+        remote_dns,
+    }
+}
+
+pub fn build_outbound_client(
+    timeout_secs: u64,
+    user_agent: &str,
+    proxy_url: Option<&str>,
+) -> ApiResult<Client> {
+    let mut builder = Client::builder()
+        .use_preconfigured_tls(crate::config::outbound_tls_config())
+        .timeout(Duration::from_secs(timeout_secs))
+        .user_agent(user_agent);
+    if let Some(p) = proxy_url.map(str::trim).filter(|s| !s.is_empty()) {
+        let proxy =
+            reqwest::Proxy::all(p).map_err(|_| ApiError::BadRequest("invalid proxy URL format"))?;
+        builder = builder.proxy(proxy);
+    }
+    builder
+        .build()
+        .map_err(|e| ApiError::Internal(format!("failed to build HTTP client: {e}")))
+}
+
 #[derive(Clone, Default)]
 struct ResolverConfig {
     sc_client_id_override: Option<String>,
     yt_cookie: Option<String>,
+    proxy_url: Option<String>,
     invidious_instances: Vec<String>,
     piped_instances: Vec<String>,
 }
 
+const RESOLVER_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36";
+
 #[derive(Clone)]
 pub struct NativeResolver {
-    http: Client,
+    http: Arc<std::sync::RwLock<Client>>,
     sc_client_id: Arc<Mutex<Option<(String, i64)>>>,
     cfg: Arc<std::sync::RwLock<ResolverConfig>>,
 }
 
 impl NativeResolver {
     pub fn from_env() -> Self {
-        let http = Client::builder()
-            .use_preconfigured_tls(crate::config::outbound_tls_config())
-            .timeout(Duration::from_secs(20))
-            .user_agent("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36")
-            .build()
-            .expect("native resolver reqwest client");
         let split_env = |key: &str| -> Vec<String> {
             std::env::var(key)
                 .ok()
@@ -309,22 +402,37 @@ impl NativeResolver {
             .ok()
             .map(|s| normalize_cookie_input(&s))
             .filter(|s| !s.is_empty());
+        let proxy_url = std::env::var("TISCORD_MUSIC_PROXY")
+            .ok()
+            .and_then(|s| validate_proxy_url(&s).ok())
+            .filter(|s| !s.is_empty());
+        let http =
+            build_outbound_client(20, RESOLVER_UA, proxy_url.as_deref()).unwrap_or_else(|_| {
+                build_outbound_client(20, RESOLVER_UA, None)
+                    .expect("native resolver reqwest client")
+            });
         Self {
-            http,
+            http: Arc::new(std::sync::RwLock::new(http)),
             sc_client_id: Arc::new(Mutex::new(None)),
             cfg: Arc::new(std::sync::RwLock::new(ResolverConfig {
                 sc_client_id_override: sc_override,
                 yt_cookie,
+                proxy_url,
                 invidious_instances: split_env("TISCORD_INVIDIOUS_INSTANCES"),
                 piped_instances: split_env("TISCORD_PIPED_INSTANCES"),
             })),
         }
     }
 
+    pub fn client(&self) -> Client {
+        self.http.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
     pub fn apply_config(
         &self,
         sc_client_id_override: Option<String>,
         yt_cookie: Option<String>,
+        proxy_url: Option<String>,
         invidious_instances: Vec<String>,
         piped_instances: Vec<String>,
     ) {
@@ -334,17 +442,43 @@ impl NativeResolver {
         let norm_sc = sc_client_id_override
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
+        let norm_proxy = proxy_url
+            .and_then(|s| validate_proxy_url(&s).ok())
+            .filter(|s| !s.is_empty());
         let norm_urls = |urls: Vec<String>| -> Vec<String> {
             urls.into_iter()
                 .map(|s| s.trim().trim_end_matches('/').to_string())
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
                 .collect()
         };
-        let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
-        guard.sc_client_id_override = norm_sc;
-        guard.yt_cookie = norm_cookie;
-        guard.invidious_instances = norm_urls(invidious_instances);
-        guard.piped_instances = norm_urls(piped_instances);
+        let proxy_changed = {
+            let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
+            let changed = guard.proxy_url != norm_proxy;
+            guard.sc_client_id_override = norm_sc;
+            guard.yt_cookie = norm_cookie;
+            guard.proxy_url = norm_proxy.clone();
+            guard.invidious_instances = norm_urls(invidious_instances);
+            guard.piped_instances = norm_urls(piped_instances);
+            changed
+        };
+        if proxy_changed
+            && let Ok(new_client) = build_outbound_client(20, RESOLVER_UA, norm_proxy.as_deref())
+        {
+            *self.http.write().unwrap_or_else(|e| e.into_inner()) = new_client;
+        }
+    }
+
+    pub fn has_proxy(&self) -> bool {
+        self.cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .proxy_url
+            .is_some()
+    }
+
+    pub fn proxy_info(&self) -> ProxyInfo {
+        let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+        parse_proxy_info(guard.proxy_url.as_deref())
     }
 
     pub fn has_yt_cookie(&self) -> bool {
@@ -428,7 +562,7 @@ impl NativeResolver {
             "params": "EgWKAQIgAWoKEAMQBBAJEAoQBQ%3D%3D" // Artists filter
         });
         let res = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://music.youtube.com")
@@ -464,7 +598,7 @@ impl NativeResolver {
                 .append_pair("client_id", &cid)
                 .append_pair("limit", &max.to_string());
             let res =
-                self.http.get(u).send().await.map_err(|e| {
+                self.client().get(u).send().await.map_err(|e| {
                     ApiError::Internal(format!("SoundCloud user search failed: {e}"))
                 })?;
             if (res.status() == reqwest::StatusCode::UNAUTHORIZED
@@ -547,7 +681,7 @@ impl NativeResolver {
             "browseId": artist.id
         });
         if let Ok(res) = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://music.youtube.com")
@@ -605,7 +739,7 @@ impl NativeResolver {
             "browseId": browse_id
         });
         let res = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://music.youtube.com")
@@ -640,7 +774,7 @@ impl NativeResolver {
             .append_pair("client_id", &cid)
             .append_pair("limit", &limit.min(50).to_string());
         let res = self
-            .http
+            .client()
             .get(u)
             .send()
             .await
@@ -708,7 +842,7 @@ impl NativeResolver {
             "params": "EgIQAQ%3D%3D" // Videos filter
         });
         let res = self
-            .http
+            .client()
             .post("https://www.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header("X-YouTube-Client-Name", "1")
@@ -746,7 +880,7 @@ impl NativeResolver {
             "params": "EgWKAQIIAWoKEAMQBBAJEAoQBQ%3D%3D" // Songs filter
         });
         let res = self
-            .http
+            .client()
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::ORIGIN, "https://music.youtube.com")
@@ -819,7 +953,7 @@ impl NativeResolver {
             "browseId": format!("VL{playlist_id}")
         });
         let res = self
-            .http
+            .client()
             .post("https://www.youtube.com/youtubei/v1/browse?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .header("X-YouTube-Client-Name", "1")
@@ -866,7 +1000,7 @@ impl NativeResolver {
             "videoId": video_id
         });
         let res = self
-            .http
+            .client()
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
             .header(header::CONTENT_TYPE, "application/json")
             .body(body.to_string())
@@ -926,7 +1060,7 @@ impl NativeResolver {
                 p.client_name, p.client_version, p.extra_client_json, video_id
             );
             let mut req = self
-                .http
+                .client()
                 .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
                 .header(header::CONTENT_TYPE, "application/json")
                 .header(header::USER_AGENT, p.user_agent)
@@ -961,7 +1095,7 @@ impl NativeResolver {
         }
 
         // Watch HTML fallback (`ytInitialPlayerResponse`).
-        let mut watch_req = self.http.get(&webpage);
+        let mut watch_req = self.client().get(&webpage);
         if let Some(ref cookie) = yt_cookie {
             watch_req = watch_req.header(header::COOKIE, cookie);
         }
@@ -977,7 +1111,7 @@ impl NativeResolver {
         // Optional Invidious fallback instances.
         for base in &invidious_instances {
             let api_url = format!("{base}/api/v1/videos/{video_id}");
-            if let Ok(resp) = self.http.get(&api_url).send().await
+            if let Ok(resp) = self.client().get(&api_url).send().await
                 && resp.status().is_success()
                 && let Ok(txt) = resp.text().await
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
@@ -990,7 +1124,7 @@ impl NativeResolver {
         // Optional Piped fallback instances.
         for base in &piped_instances {
             let api_url = format!("{base}/streams/{video_id}");
-            if let Ok(resp) = self.http.get(&api_url).send().await
+            if let Ok(resp) = self.client().get(&api_url).send().await
                 && resp.status().is_success()
                 && let Ok(txt) = resp.text().await
                 && let Ok(val) = serde_json::from_str::<Value>(&txt)
@@ -1026,7 +1160,7 @@ impl NativeResolver {
             }
         }
         let html = self
-            .http
+            .client()
             .get("https://soundcloud.com")
             .send()
             .await
@@ -1052,7 +1186,7 @@ impl NativeResolver {
         }
         // Check newest/last bundles first — SoundCloud places client_id near the tail bundles.
         for js_url in js_urls.into_iter().rev().take(8) {
-            if let Ok(resp) = self.http.get(js_url).send().await
+            if let Ok(resp) = self.client().get(js_url).send().await
                 && resp.status().is_success()
                 && let Ok(js) = resp.text().await
                 && let Some(cid) = extract_sc_client_id(&js)
@@ -1077,7 +1211,7 @@ impl NativeResolver {
                 .append_pair("client_id", &cid)
                 .append_pair("limit", &max.to_string());
             let res = self
-                .http
+                .client()
                 .get(u)
                 .send()
                 .await
@@ -1120,7 +1254,7 @@ impl NativeResolver {
         let mut target = raw_url.to_string();
         // Expand short links like on.soundcloud.com/...
         if raw_url.contains("on.soundcloud.com")
-            && let Ok(resp) = self.http.get(raw_url).send().await
+            && let Ok(resp) = self.client().get(raw_url).send().await
         {
             target = resp.url().to_string();
         }
@@ -1155,7 +1289,7 @@ impl NativeResolver {
                 .append_pair("url", target_url)
                 .append_pair("client_id", &cid);
             let res = self
-                .http
+                .client()
                 .get(u)
                 .send()
                 .await
@@ -1231,7 +1365,7 @@ impl NativeResolver {
             .map_err(|_| ApiError::Internal("invalid SoundCloud transcoding URL".into()))?;
         req_u.query_pairs_mut().append_pair("client_id", &cid);
         let resp = self
-            .http
+            .client()
             .get(req_u)
             .send()
             .await
@@ -1366,7 +1500,7 @@ impl NativeResolver {
 
         // Direct HTTP/HTTPS audio URL (SSRF-validated).
         if t.starts_with("https://") || t.starts_with("http://") {
-            validate_public_http_url(t).await?;
+            validate_public_http_url_with_proxy(t, self.has_proxy()).await?;
             let ext = guess_audio_ext_from_url(t);
             return Ok(ResolvedStream::direct(
                 t.to_string(),
@@ -1386,7 +1520,7 @@ impl NativeResolver {
         cache_dir: &Path,
         key: &str,
     ) -> ApiResult<PathBuf> {
-        validate_public_http_url(&stream.url).await?;
+        validate_public_http_url_with_proxy(&stream.url, self.has_proxy()).await?;
         let final_path = cache_dir.join(format!("{key}.{}", stream.ext));
         let part_path = cache_dir.join(format!("{key}.{}.part", stream.ext));
 
@@ -1409,7 +1543,7 @@ impl NativeResolver {
             let _ = tokio::fs::remove_file(&part_path).await;
         }
 
-        let mut req = self.http.get(&stream.url).header(header::ACCEPT, "*/*");
+        let mut req = self.client().get(&stream.url).header(header::ACCEPT, "*/*");
         if let Some(ref ua) = stream.user_agent {
             req = req.header(header::USER_AGENT, ua);
         }
@@ -1476,7 +1610,7 @@ impl NativeResolver {
         while offset < total_len {
             let end = (offset + CHUNK - 1).min(total_len - 1);
             let mut req = self
-                .http
+                .client()
                 .get(&stream.url)
                 .header(header::ACCEPT, "*/*")
                 .header(header::RANGE, format!("bytes={offset}-{end}"));
@@ -1531,7 +1665,7 @@ impl NativeResolver {
         let base_url =
             Url::parse(&stream.url).map_err(|_| ApiError::BadRequest("invalid HLS URL"))?;
         let manifest = self
-            .http
+            .client()
             .get(&stream.url)
             .send()
             .await
@@ -1578,9 +1712,9 @@ impl NativeResolver {
             .map_err(|e| ApiError::Internal(format!("create HLS cache file failed: {e}")))?;
         let mut total = 0u64;
         for seg_url in seg_urls.iter().take(600) {
-            validate_public_http_url(seg_url).await?;
+            validate_public_http_url_with_proxy(seg_url, self.has_proxy()).await?;
             let resp = self
-                .http
+                .client()
                 .get(seg_url)
                 .send()
                 .await
@@ -1625,7 +1759,10 @@ impl NativeResolver {
 
 // ---------- SSRF Guard ----------
 
-pub async fn validate_public_http_url(raw: &str) -> ApiResult<Vec<SocketAddr>> {
+pub async fn validate_public_http_url_with_proxy(
+    raw: &str,
+    via_proxy: bool,
+) -> ApiResult<Vec<SocketAddr>> {
     let url = Url::parse(raw).map_err(|_| ApiError::BadRequest("invalid URL"))?;
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ApiError::BadRequest("only http and https URLs are allowed"));
@@ -1633,6 +1770,27 @@ pub async fn validate_public_http_url(raw: &str) -> ApiResult<Vec<SocketAddr>> {
     let host = url
         .host_str()
         .ok_or(ApiError::BadRequest("URL missing host"))?;
+    if via_proxy {
+        // When routing through an outbound proxy (e.g. from a filtered network where
+        // local DNS returns sinkhole private IPs like 10.10.34.x), block obvious local
+        // literals and let the proxy perform remote DNS resolution.
+        let lower = host
+            .trim_matches(|c| c == '[' || c == ']')
+            .to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".localhost") || lower.ends_with(".local") {
+            return Err(ApiError::Forbidden(
+                "audio URL resolves to a private or blocked address",
+            ));
+        }
+        if let Ok(ip) = lower.parse::<std::net::IpAddr>()
+            && !is_public_ip(ip)
+        {
+            return Err(ApiError::Forbidden(
+                "audio URL resolves to a private or blocked address",
+            ));
+        }
+        return Ok(vec![]);
+    }
     let port = url.port_or_known_default().unwrap_or(443);
     let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host, port))
         .await
@@ -2820,5 +2978,56 @@ mod tests {
         let ns_stats = inspect_cookie_stats(Some(&parsed));
         assert_eq!(ns_stats.cookie_count, 2);
         assert!(ns_stats.looks_authenticated);
+    }
+
+    #[tokio::test]
+    async fn proxy_validation_redaction_and_ssrf_guard() {
+        assert_eq!(
+            validate_proxy_url("socks5h://user:pass@127.0.0.1:1080").unwrap(),
+            "socks5h://user:pass@127.0.0.1:1080"
+        );
+        assert_eq!(
+            validate_proxy_url("http://proxy.example.com:8080").unwrap(),
+            "http://proxy.example.com:8080"
+        );
+        assert!(validate_proxy_url("ftp://proxy.example.com:21").is_err());
+        assert!(validate_proxy_url("127.0.0.1:1080").is_err());
+        assert!(validate_proxy_url("socks5h://bad host:1080").is_err());
+
+        let info = parse_proxy_info(Some("socks5h://myuser:supersecret@10.0.0.2:1080"));
+        assert!(info.configured);
+        assert_eq!(info.scheme, "socks5h");
+        assert!(info.has_auth);
+        assert!(info.remote_dns);
+        assert_eq!(info.endpoint_redacted, "socks5h://***@10.0.0.2:1080");
+        assert!(!info.endpoint_redacted.contains("supersecret"));
+
+        let socks_local = parse_proxy_info(Some("socks5://127.0.0.1:1080"));
+        assert!(socks_local.configured);
+        assert!(!socks_local.remote_dns);
+        assert!(!socks_local.has_auth);
+
+        // When routing through a proxy, hostnames skip local DNS (avoiding poisoned
+        // private IPs like 10.10.34.x), while literal local/private IPs remain blocked.
+        assert!(
+            validate_public_http_url_with_proxy("https://music.youtube.com/watch?v=abc", true)
+                .await
+                .is_ok()
+        );
+        assert!(
+            validate_public_http_url_with_proxy("http://localhost:8080/secret", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_public_http_url_with_proxy("http://127.0.0.1/admin", true)
+                .await
+                .is_err()
+        );
+        assert!(
+            validate_public_http_url_with_proxy("http://10.10.34.34/", true)
+                .await
+                .is_err()
+        );
     }
 }

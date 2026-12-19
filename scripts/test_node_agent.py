@@ -87,6 +87,7 @@ class AgentTest(unittest.TestCase):
             note = agent.sync_env_file({
                 "SPOTIFY_CLIENT_ID": "new_id",
                 "TISCORD_YOUTUBE_COOKIE": "SAPISID=a$b; SID=c",
+                "TISCORD_MUSIC_PROXY": "socks5h://u:p@127.0.0.1:1080",
             }, recreate_tiscord=True)
             self.assertIn("recreated tiscord", note)
             mock_run.assert_called_once_with("docker", "compose", "up", "-d", "tiscord", timeout=180)

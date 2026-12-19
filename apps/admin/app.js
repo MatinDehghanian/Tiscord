@@ -558,6 +558,16 @@ async function configView(seq) {
         meta.append(health);
       }
 
+      if (s.key === "TISCORD_MUSIC_PROXY" && s.meta?.configured) {
+        const pLine = el("div", null, "env-key-line");
+        pLine.append(
+          pill(s.meta.scheme.toUpperCase(), "indigo"),
+          pill(s.meta.remote_dns ? "Remote DNS" : "Local DNS", s.meta.remote_dns ? "ok" : "warn"),
+          el("small", s.meta.endpoint_redacted, "mono"),
+        );
+        meta.append(pLine);
+      }
+
       const ctrl = el("div", null, "env-ctrl");
       if (s.kind === "readonly") {
         let display = s.is_secret
@@ -686,15 +696,97 @@ async function music(seq) {
 
   const stats = el("div", null, "stats");
   const ck = m.cookie || {};
+  const px = m.proxy || {};
   stats.append(
     statBox("Resolver Engine", "Native Rust", "Zero Python / yt-dlp / ffmpeg"),
+    statBox("Outbound Proxy", px.configured ? px.scheme.toUpperCase() : "Direct", px.configured ? px.endpoint_redacted : "No proxy configured"),
     statBox("YouTube Cookie", ck.configured ? (ck.looks_authenticated ? "Authenticated" : "Basic") : "Not Set", ck.configured ? ck.cookie_count + " cookies (" + m.cookie_source + ")" : "Paste or upload below"),
     statBox("Spotify API", m.spotify_secret_set ? "Official API" : "Embed Mode", m.spotify_secret_set ? "Client credentials ready" : "Key-free fallback active"),
-    statBox("SoundCloud", m.soundcloud_override_set ? "Manual ID" : "Auto-Discover", "API v2 client_id"),
     statBox("Fallbacks", (m.invidious_instances.length + m.piped_instances.length), m.invidious_instances.length + " Invidious · " + m.piped_instances.length + " Piped"),
     statBox("Disk Cache", fmtBytes(m.cache.total_bytes), m.cache.file_count + " files / " + fmtBytes(m.cache.limit_bytes)),
   );
   content.append(stats);
+
+  // --- Outbound Proxy (for filtered regions / Iran servers) ---
+  const proxyCard = card(
+    "Outbound Proxy (Bypass Filtering)",
+    "Route all music bot requests (YouTube, YT Music, SoundCloud, Spotify, Invidious/Piped, and audio downloads) through an HTTP, HTTPS, or SOCKS5 proxy. Recommended for servers in filtered regions — use socks5h:// so DNS resolution happens remotely on the proxy.",
+  );
+  const pHealth = el("div", null, "cookie-health");
+  if (px.configured) {
+    pHealth.append(
+      pill("Active · " + px.scheme.toUpperCase(), "ok"),
+      pill("Source: " + (m.proxy_source || "panel"), "indigo"),
+      pill(px.remote_dns ? "Remote DNS" : "Local DNS (prefer socks5h://)", px.remote_dns ? "ok" : "warn"),
+      ...(px.has_auth ? [pill("Auth Set", "info")] : []),
+      el("small", px.endpoint_redacted, "mono"),
+    );
+  } else {
+    pHealth.append(
+      pill("Direct Connection (No Proxy)", "warn"),
+      el("small", "Configure an HTTP or SOCKS5 proxy below if YouTube, SoundCloud, or Spotify are blocked on this server."),
+    );
+  }
+  proxyCard.append(pHealth);
+
+  if (isOwner) {
+    const pxForm = el("form", null, "toolbar");
+    const pxIn = el("input");
+    pxIn.type = "password";
+    pxIn.autocomplete = "off";
+    pxIn.placeholder = px.configured
+      ? "Enter new proxy URL to replace (credentials never shown back)..."
+      : "socks5h://127.0.0.1:1080  or  http://user:pass@proxy.example.com:8080";
+    pxIn.style.flex = "1 1 320px";
+    const pxSave = el("button", "Save & Apply Proxy");
+    pxForm.append(pxIn, pxSave);
+    if (m.proxy_source === "panel") {
+      const pxClear = el("button", "Clear Proxy", "danger btn-sm");
+      pxClear.type = "button";
+      pxClear.onclick = () => {
+        if (!confirm("Remove the music bot outbound proxy override?")) return;
+        run(async () => {
+          await api("music/proxy", "DELETE");
+          notice("Outbound proxy cleared — using direct/env connection");
+          await render();
+        });
+      };
+      pxForm.append(pxClear);
+    }
+    pxForm.onsubmit = e => {
+      e.preventDefault();
+      if (!pxIn.value.trim()) { notice("Enter a proxy URL first.", true); return; }
+      run(async () => {
+        await api("music/config", "PUT", { proxy_url: pxIn.value.trim() });
+        pxIn.value = "";
+        notice("Outbound proxy saved and applied live!");
+        await render();
+      });
+    };
+    proxyCard.append(pxForm);
+  }
+
+  if (canOperate) {
+    const pxTestBar = el("div", null, "controls-strip");
+    const pxTestOut = el("div");
+    action(pxTestBar, "Test Platform Connectivity", async () => {
+      const res = await api("music/proxy/test", "POST", {});
+      pxTestOut.replaceChildren();
+      const box = el("div", null, "preview");
+      box.append(el("strong", res.via_proxy ? ("Tested via proxy: " + (res.proxy?.endpoint_redacted || "active")) : "Tested via direct server connection (no proxy)"));
+      const list = el("div", null, "track-list");
+      for (const r of (res.results || [])) {
+        const item = el("div", null, "track-item");
+        const l = el("div");
+        l.append(el("strong", r.platform), el("small", r.error ? r.error : ("HTTP " + r.status + " · " + r.elapsed_ms + " ms")));
+        item.append(l, pill(r.ok ? ("OK · " + r.elapsed_ms + " ms") : (r.status ? "HTTP " + r.status : "Blocked / Error"), r.ok ? "ok" : "bad"));
+        list.append(item);
+      }
+      box.append(list);
+      pxTestOut.append(box);
+    });
+    proxyCard.append(pxTestBar, pxTestOut);
+  }
 
   // Two-column Studio: Cookies on left, Providers & Cache on right
   const grid = el("div", null, "grid-2");

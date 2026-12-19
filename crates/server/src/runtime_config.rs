@@ -47,6 +47,16 @@ pub const SPECS: &[SettingSpec] = &[
         default_val: "",
     },
     SettingSpec {
+        key: "TISCORD_MUSIC_PROXY",
+        category: "music",
+        label: "Music Bot Outbound Proxy",
+        description: "Route all music resolver requests (YouTube, YT Music, SoundCloud, Spotify, fallbacks, audio downloads) through an HTTP, HTTPS, or SOCKS5 proxy. Recommended on filtered networks (use socks5h:// for remote DNS). Stored encrypted; credentials are never returned.",
+        kind: "secret",
+        is_secret: true,
+        live: true,
+        default_val: "",
+    },
+    SettingSpec {
         key: "SPOTIFY_CLIENT_ID",
         category: "music",
         label: "Spotify Client ID",
@@ -510,6 +520,7 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
             let norm = normalize_cookie_input(raw);
             Ok(norm)
         }
+        "TISCORD_MUSIC_PROXY" => crate::media_resolver::validate_proxy_url(raw),
         "TISCORD_INVIDIOUS_INSTANCES"
         | "TISCORD_PIPED_INSTANCES"
         | "TISCORD_PUBLIC_URL"
@@ -606,6 +617,7 @@ pub async fn apply_all(s: &AppState) -> ApiResult<()> {
     let overrides = load_overrides(&s.db, &s.config).await?;
 
     let yt_cookie = effective_value("TISCORD_YOUTUBE_COOKIE", &overrides);
+    let proxy_url = effective_value("TISCORD_MUSIC_PROXY", &overrides);
     let sc_id = effective_value("SOUNDCLOUD_CLIENT_ID", &overrides);
     let inv = effective_value("TISCORD_INVIDIOUS_INSTANCES", &overrides)
         .map(|v| split_urls(&v))
@@ -621,7 +633,9 @@ pub async fn apply_all(s: &AppState) -> ApiResult<()> {
         .clamp(64, 51_200);
 
     s.music
-        .apply_runtime_config(yt_cookie, sc_id, inv, piped, sp_id, sp_sec, cache_mb)
+        .apply_runtime_config(
+            yt_cookie, proxy_url, sc_id, inv, piped, sp_id, sp_sec, cache_mb,
+        )
         .await;
 
     let otel = effective_value("OTEL_EXPORTER_OTLP_ENDPOINT", &overrides);
@@ -701,6 +715,9 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
         if spec.key == "TISCORD_YOUTUBE_COOKIE" {
             let stats = inspect_cookie_stats(eff.as_deref());
             meta = serde_json::to_value(stats).unwrap_or(json!({}));
+        } else if spec.key == "TISCORD_MUSIC_PROXY" {
+            let pinfo = crate::media_resolver::parse_proxy_info(eff.as_deref());
+            meta = serde_json::to_value(pinfo).unwrap_or(json!({}));
         } else if spec.key == "TISCORD_JWT_SECRET" {
             meta = json!({
                 "secure": s.config.jwt_secret != "dev-secret-change-me" && s.config.jwt_secret.len() >= 16
@@ -1063,5 +1080,13 @@ mod tests {
         let cc = find_spec("TISCORD_NODE_COUNTRY").unwrap();
         assert_eq!(validate_and_normalize(cc, "ir").unwrap(), "IR");
         assert!(validate_and_normalize(cc, "IRAN").is_err());
+
+        let px = find_spec("TISCORD_MUSIC_PROXY").unwrap();
+        assert!(px.is_secret && px.live);
+        assert_eq!(
+            validate_and_normalize(px, "socks5h://u:p@127.0.0.1:1080").unwrap(),
+            "socks5h://u:p@127.0.0.1:1080"
+        );
+        assert!(validate_and_normalize(px, "ftp://bad:21").is_err());
     }
 }

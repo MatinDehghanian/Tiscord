@@ -83,6 +83,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/music/config", put(music_update_config))
         .route("/api/admin/music/cookie", axum::routing::delete(music_clear_cookie))
         .route("/api/admin/music/cookie/upload", post(music_upload_cookie))
+        .route("/api/admin/music/proxy", axum::routing::delete(music_clear_proxy))
+        .route("/api/admin/music/proxy/test", post(music_test_proxy))
         .route("/api/admin/music/cache/clear", post(music_clear_cache))
         .route("/api/admin/music/soundcloud/refresh", post(music_refresh_sc))
         .route("/api/admin/music/test", post(music_test_resolve))
@@ -2466,6 +2468,8 @@ async fn music_overview(State(s): State<AppState>, _: PanelUser) -> ApiResult<Js
         "cache": cache,
         "cookie": cookie,
         "cookie_source": if overrides.contains_key("TISCORD_YOUTUBE_COOKIE") { "panel" } else if std::env::var("TISCORD_YOUTUBE_COOKIE").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
+        "proxy": s.music.proxy_info(),
+        "proxy_source": if overrides.contains_key("TISCORD_MUSIC_PROXY") { "panel" } else if std::env::var("TISCORD_MUSIC_PROXY").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
         "spotify_client_id": spotify_client_id,
         "spotify_secret_set": status.spotify_api_configured,
         "spotify_secret_source": if overrides.contains_key("SPOTIFY_CLIENT_SECRET") { "panel" } else if std::env::var("SPOTIFY_CLIENT_SECRET").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
@@ -2482,6 +2486,7 @@ async fn music_overview(State(s): State<AppState>, _: PanelUser) -> ApiResult<Js
 #[derive(Deserialize, Default)]
 struct MusicConfigUpdate {
     youtube_cookie: Option<String>,
+    proxy_url: Option<String>,
     spotify_client_id: Option<String>,
     spotify_client_secret: Option<String>,
     soundcloud_client_id: Option<String>,
@@ -2503,6 +2508,11 @@ async fn music_update_config(
         && !v.trim().is_empty()
     {
         updates.insert("TISCORD_YOUTUBE_COOKIE".to_string(), v);
+    }
+    if let Some(v) = body.proxy_url
+        && !v.trim().is_empty()
+    {
+        updates.insert("TISCORD_MUSIC_PROXY".to_string(), v);
     }
     if let Some(v) = body.spotify_client_id {
         updates.insert("SPOTIFY_CLIENT_ID".to_string(), v);
@@ -2581,6 +2591,21 @@ async fn music_clear_cookie(State(s): State<AppState>, actor: PanelUser) -> ApiR
     }
     crate::runtime_config::reset_key(&s, &actor, "TISCORD_YOUTUBE_COOKIE").await?;
     music_overview(State(s), actor).await
+}
+
+async fn music_clear_proxy(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    crate::runtime_config::reset_key(&s, &actor, "TISCORD_MUSIC_PROXY").await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_test_proxy(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    Ok(Json(s.music.test_proxy().await))
 }
 
 async fn music_clear_cache(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
