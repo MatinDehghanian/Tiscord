@@ -1081,6 +1081,139 @@ async function music(seq) {
     };
     tForm.append(tInput, tSrc, tBtn);
     testCard.append(tForm, tOut);
+
+    // --- YouTube Deep Diagnostics Matrix ---
+    const ytDbgCard = card(
+      "YouTube Debug Matrix",
+      "Tests every configured cookie (plus anonymous), every InnerTube client profile, Watch HTML, Invidious/Piped fallbacks, and SoundCloud fallback queries. Probes both bytes 0–1 and 300 KB to catch YouTube's 256 KiB PO-Token HTTP 403 gate. No cookie secrets or signed URLs are ever returned.",
+    );
+    const ytForm = el("form", null, "toolbar");
+    const ytInput = el("input");
+    ytInput.placeholder = "Paste a YouTube / YT Music URL, 11-char video ID, or song search query...";
+    const ytBtn = el("button", "Run YouTube Debug");
+    const ytOut = el("div");
+    const fmtProbe = v => {
+      if (v === null || v === undefined) return "—";
+      if (typeof v === "object") {
+        if ("Ok" in v) return String(v.Ok);
+        if ("Err" in v) return String(v.Err);
+      }
+      return String(v);
+    };
+    const verdictPill = v => {
+      switch (v) {
+        case "playable": return pill("Playable", "ok");
+        case "gated_256k": return pill("403 @ 300KB (PO-Token)", "bad");
+        case "stream_403": return pill("403 @ Byte 0", "bad");
+        case "bot_check": return pill("Bot Check / Login", "warn");
+        case "ciphered_only": return pill("Ciphered Only", "warn");
+        case "api_error": return pill("API Error", "bad");
+        case "stream_err": return pill("Stream Error", "bad");
+        default: return pill(v || "No Audio", "");
+      }
+    };
+    ytForm.onsubmit = e => {
+      e.preventDefault();
+      if (!ytInput.value.trim()) return;
+      run(async () => {
+        ytOut.replaceChildren(el("p", "Running YouTube matrix across cookies, clients, and fallbacks…"));
+        const res = await api("music/youtube/debug", "POST", { input: ytInput.value.trim() });
+        ytOut.replaceChildren();
+        const box = el("div", null, "preview");
+        const top = el("div", null, "controls-strip");
+        top.append(
+          pill(res.ok ? "Playable Path Found" : "YouTube Blocked", res.ok ? "ok" : "bad"),
+          ...(res.video_id ? [pill("id: " + res.video_id, "mono")] : []),
+          pill(res.proxy?.configured ? ("Proxy: " + (res.proxy.endpoint_redacted || "active")) : "Direct (No Proxy)", res.proxy?.configured ? "info" : "warn"),
+          ...(res.summary ? [
+            pill(res.summary.playable + " playable", res.summary.playable > 0 ? "ok" : "bad"),
+            pill(res.summary.gated_256k + " gated@300K", res.summary.gated_256k > 0 ? "bad" : ""),
+            pill(res.summary.bot_check + " bot-check", res.summary.bot_check > 0 ? "warn" : ""),
+          ] : []),
+        );
+        box.append(top);
+        if (res.error) {
+          box.append(el("pre", res.error));
+        } else {
+          if (res.title) {
+            box.append(el("p", (res.artist ? res.artist + " — " : "") + res.title + (res.duration_ms ? " (" + fmtDuration(res.duration_ms) + ")" : "")));
+          }
+          if (res.diagnosis?.length) {
+            const diagList = el("ul");
+            for (const line of res.diagnosis) diagList.append(el("li", line));
+            box.append(diagList);
+          }
+          if (res.matrix?.length) {
+            makeTable(
+              box,
+              ["Cookie", "Client", "API", "Playability", "Formats", "0–1B", "300KB", "Flags", "Latency", "Verdict"],
+              res.matrix.map(r => {
+                const flags = r.url_flags
+                  ? [
+                      r.url_flags.client ? "c=" + r.url_flags.client : null,
+                      r.url_flags.has_n ? "n" : "no-n",
+                      r.url_flags.has_pot ? "pot" : "no-pot",
+                      r.url_flags.gcr ? "gcr=" + r.url_flags.gcr : null,
+                    ].filter(Boolean).join(" ")
+                  : "—";
+                const playTxt = [r.playability_status, r.playability_reason].filter(Boolean).join(": ") || "—";
+                const fmtTxt = r.audio_formats + " direct" + (r.ciphered_formats ? " / " + r.ciphered_formats + " ciphered" : "") + (r.picked_mime ? " (" + r.picked_mime + ")" : "");
+                return [
+                  r.cookie_label,
+                  r.profile,
+                  String(r.api_status ?? "—"),
+                  playTxt,
+                  fmtTxt,
+                  fmtProbe(r.probe_0_1),
+                  fmtProbe(r.probe_300k),
+                  flags,
+                  (r.latency_ms ?? 0) + " ms",
+                  verdictPill(r.verdict),
+                ];
+              }),
+            );
+          }
+          if (res.fallbacks?.length) {
+            box.append(el("h4", "Invidious / Piped Fallbacks"));
+            makeTable(
+              box,
+              ["Type", "Instance", "API", "300KB Probe", "Latency", "Status"],
+              res.fallbacks.map(f => [
+                f.kind,
+                f.instance,
+                String(f.api_status ?? "—"),
+                fmtProbe(f.probe_300k),
+                (f.latency_ms ?? 0) + " ms",
+                pill(f.ok ? "OK" : "Failed", f.ok ? "ok" : "bad"),
+              ]),
+            );
+          }
+          if (res.soundcloud_fallback?.queries?.length) {
+            box.append(el("h4", "SoundCloud Fallback Queries"));
+            const qWrap = el("div", null, "controls-strip");
+            for (const q of res.soundcloud_fallback.queries) qWrap.append(pill(q, "info"));
+            box.append(qWrap);
+            if (res.soundcloud_fallback.matches?.length) {
+              makeTable(
+                box,
+                ["Query", "Best Match", "Artist", "Duration", "Score", "Accepted"],
+                res.soundcloud_fallback.matches.map(sm => [
+                  sm.query,
+                  sm.title,
+                  sm.artist || "—",
+                  fmtDuration(sm.duration_ms),
+                  String(sm.score),
+                  pill(sm.accepted ? "Yes" : "No", sm.accepted ? "ok" : "warn"),
+                ]),
+              );
+            }
+          }
+        }
+        ytOut.append(box);
+      });
+    };
+    ytForm.append(ytInput, ytBtn);
+    ytDbgCard.append(ytForm, ytOut);
   }
 
   // --- Per-Server Music Bots & Queue Control ---

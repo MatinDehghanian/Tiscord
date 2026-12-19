@@ -1384,7 +1384,6 @@ impl NativeResolver {
                     Ok(())
                 } else {
                     tracing::info!(
-                        target: "tiscord::music",
                         range,
                         status = code,
                         "stream probe rejected upstream audio URL"
@@ -1600,6 +1599,546 @@ impl NativeResolver {
         Err(ApiError::BadRequestMsg(format!(
             "Native YouTube resolver could not obtain an audio stream ({last_err}). Configure TISCORD_INVIDIOUS_INSTANCES or TISCORD_PIPED_INSTANCES as fallback if YouTube restricts this server IP."
         )))
+    }
+
+    /// Runs a full secret-safe diagnostic matrix across every cookie (plus anonymous),
+    /// every InnerTube player profile, Watch HTML, configured Invidious/Piped instances,
+    /// and SoundCloud fallback query matching. Never returns plaintext cookies, proxy creds,
+    /// or signed media URLs/IPs.
+    pub async fn debug_youtube(&self, raw_input: &str) -> Value {
+        let input = raw_input.trim();
+        let proxy = self.proxy_info();
+        let (invidious_instances, piped_instances) = {
+            let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
+            (
+                guard.invidious_instances.clone(),
+                guard.piped_instances.clone(),
+            )
+        };
+
+        let mut target_title = String::new();
+        let mut target_artist = String::new();
+        let mut target_duration_ms = 0i64;
+        let video_id = if let Some(vid) = extract_youtube_video_id(input) {
+            vid
+        } else if input.len() == 11
+            && input
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+        {
+            input.to_string()
+        } else {
+            let q = if input.is_empty() {
+                "official audio"
+            } else {
+                input
+            };
+            match self.search_youtube(q, true, 1).await {
+                Ok(mut tracks) if !tracks.is_empty() => {
+                    let first = tracks.remove(0);
+                    target_title = first.title;
+                    target_artist = first.artist;
+                    target_duration_ms = first.duration_ms;
+                    match extract_youtube_video_id(&first.source_url) {
+                        Some(vid) => vid,
+                        None => {
+                            return json!({
+                                "ok": false,
+                                "error": "YouTube search result did not contain a video ID",
+                                "input": input,
+                                "proxy": proxy,
+                            });
+                        }
+                    }
+                }
+                Ok(_) => {
+                    return json!({
+                        "ok": false,
+                        "error": "No YouTube search results found for that query",
+                        "input": input,
+                        "proxy": proxy,
+                    });
+                }
+                Err(e) => {
+                    return json!({
+                        "ok": false,
+                        "error": format!("YouTube search failed: {}", format_api_err(&e)),
+                        "input": input,
+                        "proxy": proxy,
+                    });
+                }
+            }
+        };
+
+        let webpage = format!("https://www.youtube.com/watch?v={video_id}");
+        let mut attempts: Vec<Option<CookieEntry>> = self
+            .ordered_cookie_candidates()
+            .into_iter()
+            .map(Some)
+            .collect();
+        attempts.push(None);
+
+        let mut matrix = Vec::new();
+        let mut playable_count = 0usize;
+        let mut gated_256k_count = 0usize;
+        let mut stream_403_count = 0usize;
+        let mut bot_check_count = 0usize;
+
+        for candidate in attempts {
+            let (cookie_label, cookie_auth_keys, cookie_header) = match &candidate {
+                Some(c) => {
+                    let st = inspect_cookie_stats(Some(&c.value));
+                    (c.label.clone(), st.auth_keys, Some(c.value.as_str()))
+                }
+                None => ("Anonymous (no cookie)".to_string(), Vec::new(), None),
+            };
+
+            for p in PLAYER_PROFILES {
+                let t0 = std::time::Instant::now();
+                let payload_str = format!(
+                    r#"{{"context":{{"client":{{"clientName":"{}","clientVersion":"{}"{}}}}},"videoId":"{}","contentCheckOk":true,"racyCheckOk":true}}"#,
+                    p.client_name, p.client_version, p.extra_client_json, video_id
+                );
+                let mut req = self
+                    .client()
+                    .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::USER_AGENT, p.user_agent)
+                    .header("X-YouTube-Client-Name", p.client_id_header)
+                    .header("X-YouTube-Client-Version", p.client_version);
+                if let Some(origin) = p.origin {
+                    req = req
+                        .header(header::ORIGIN, origin)
+                        .header(header::REFERER, &webpage);
+                }
+                if let Some(cookie) = cookie_header {
+                    req = req.header(header::COOKIE, cookie);
+                }
+
+                let mut row = json!({
+                    "cookie_label": cookie_label,
+                    "cookie_auth_keys": cookie_auth_keys,
+                    "profile": p.name,
+                    "api_status": Value::Null,
+                    "playability_status": Value::Null,
+                    "playability_reason": Value::Null,
+                    "audio_formats": 0,
+                    "ciphered_formats": 0,
+                    "picked_mime": Value::Null,
+                    "content_length": Value::Null,
+                    "probe_0_1": Value::Null,
+                    "probe_300k": Value::Null,
+                    "url_flags": Value::Null,
+                    "latency_ms": 0,
+                    "verdict": "api_error",
+                });
+
+                let resp = match req
+                    .timeout(Duration::from_secs(12))
+                    .body(payload_str)
+                    .send()
+                    .await
+                {
+                    Ok(r) => r,
+                    Err(e) => {
+                        row["api_status"] = json!(format!("ERR: {e}"));
+                        row["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+                        matrix.push(row);
+                        continue;
+                    }
+                };
+                let api_code = resp.status().as_u16();
+                row["api_status"] = json!(api_code);
+                if !resp.status().is_success() {
+                    row["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+                    matrix.push(row);
+                    continue;
+                }
+                let Ok(txt) = resp.text().await else {
+                    row["verdict"] = json!("api_error");
+                    row["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+                    matrix.push(row);
+                    continue;
+                };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                    row["verdict"] = json!("api_error");
+                    row["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+                    matrix.push(row);
+                    continue;
+                };
+
+                if target_title.is_empty()
+                    && let Some(vd) = val.get("videoDetails")
+                {
+                    if let Some(t) = vd.get("title").and_then(Value::as_str) {
+                        target_title = t.to_string();
+                    }
+                    if let Some(a) = vd.get("author").and_then(Value::as_str) {
+                        target_artist = a.to_string();
+                    }
+                    if let Some(sec) = vd
+                        .get("lengthSeconds")
+                        .and_then(Value::as_str)
+                        .and_then(|s| s.parse::<i64>().ok())
+                    {
+                        target_duration_ms = sec * 1000;
+                    }
+                }
+
+                let play_status = val
+                    .get("playabilityStatus")
+                    .and_then(|s| s.get("status"))
+                    .and_then(Value::as_str);
+                let play_reason = val
+                    .get("playabilityStatus")
+                    .and_then(|s| s.get("reason"))
+                    .and_then(Value::as_str);
+                row["playability_status"] = json!(play_status);
+                row["playability_reason"] = json!(play_reason);
+
+                let (direct_cnt, cipher_cnt) = count_audio_formats(&val);
+                row["audio_formats"] = json!(direct_cnt);
+                row["ciphered_formats"] = json!(cipher_cnt);
+
+                if let Some(mut stream) = pick_best_audio_format(&val, &webpage) {
+                    stream.user_agent = Some(p.user_agent.to_string());
+                    if let Some(origin) = p.origin {
+                        stream.origin = Some(origin.to_string());
+                        stream.referer = Some(webpage.clone());
+                    }
+                    row["content_length"] = json!(stream.content_length);
+                    row["picked_mime"] = json!(stream.ext);
+                    row["url_flags"] = safe_googlevideo_flags(&stream.url);
+
+                    let p0 = self.probe_range_status(&stream, "bytes=0-1").await;
+                    let p300 = if stream.content_length.is_some_and(|cl| cl > 320 * 1024)
+                        || (stream.content_length.is_none()
+                            && stream.url.contains("googlevideo.com"))
+                    {
+                        Some(
+                            self.probe_range_status(&stream, "bytes=300000-300001")
+                                .await,
+                        )
+                    } else {
+                        None
+                    };
+                    row["probe_0_1"] = json!(p0);
+                    row["probe_300k"] = json!(p300);
+
+                    let p0_ok = matches!(p0, Ok(200 | 206));
+                    let p300_ok = p300.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
+                    let verdict = if p0_ok && p300_ok {
+                        playable_count += 1;
+                        "playable"
+                    } else if p0_ok && matches!(p300, Some(Ok(403 | 401 | 429))) {
+                        gated_256k_count += 1;
+                        "gated_256k"
+                    } else if matches!(p0, Ok(403 | 401 | 429)) {
+                        stream_403_count += 1;
+                        "stream_403"
+                    } else {
+                        "stream_err"
+                    };
+                    row["verdict"] = json!(verdict);
+                } else if classify_cookie_failure(None, play_reason).is_some()
+                    || play_status == Some("LOGIN_REQUIRED")
+                {
+                    bot_check_count += 1;
+                    row["verdict"] = json!("bot_check");
+                } else if cipher_cnt > 0 {
+                    row["verdict"] = json!("ciphered_only");
+                } else {
+                    row["verdict"] = json!("no_audio");
+                }
+
+                row["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+                matrix.push(row);
+            }
+
+            // Watch HTML check for this cookie/anonymous attempt.
+            let t0 = std::time::Instant::now();
+            let mut watch_req = self.client().get(&webpage);
+            if let Some(cookie) = cookie_header {
+                watch_req = watch_req.header(header::COOKIE, cookie);
+            }
+            let mut wrow = json!({
+                "cookie_label": cookie_label,
+                "cookie_auth_keys": cookie_auth_keys,
+                "profile": "WATCH_HTML",
+                "api_status": Value::Null,
+                "playability_status": Value::Null,
+                "playability_reason": Value::Null,
+                "audio_formats": 0,
+                "ciphered_formats": 0,
+                "picked_mime": Value::Null,
+                "content_length": Value::Null,
+                "probe_0_1": Value::Null,
+                "probe_300k": Value::Null,
+                "url_flags": Value::Null,
+                "latency_ms": 0,
+                "verdict": "api_error",
+            });
+            if let Ok(resp) = watch_req.timeout(Duration::from_secs(12)).send().await {
+                let code = resp.status().as_u16();
+                wrow["api_status"] = json!(code);
+                if resp.status().is_success()
+                    && let Ok(html) = resp.text().await
+                    && let Some(val) =
+                        extract_json_after_marker(&html, "ytInitialPlayerResponse = ")
+                {
+                    let ps = val
+                        .get("playabilityStatus")
+                        .and_then(|s| s.get("status"))
+                        .and_then(Value::as_str);
+                    let pr = val
+                        .get("playabilityStatus")
+                        .and_then(|s| s.get("reason"))
+                        .and_then(Value::as_str);
+                    wrow["playability_status"] = json!(ps);
+                    wrow["playability_reason"] = json!(pr);
+                    let (direct_cnt, cipher_cnt) = count_audio_formats(&val);
+                    wrow["audio_formats"] = json!(direct_cnt);
+                    wrow["ciphered_formats"] = json!(cipher_cnt);
+                    if let Some(mut stream) = pick_best_audio_format(&val, &webpage) {
+                        stream.origin = Some("https://www.youtube.com".to_string());
+                        stream.referer = Some(webpage.clone());
+                        wrow["content_length"] = json!(stream.content_length);
+                        wrow["picked_mime"] = json!(stream.ext);
+                        wrow["url_flags"] = safe_googlevideo_flags(&stream.url);
+                        let p0 = self.probe_range_status(&stream, "bytes=0-1").await;
+                        let p300 = Some(
+                            self.probe_range_status(&stream, "bytes=300000-300001")
+                                .await,
+                        );
+                        wrow["probe_0_1"] = json!(p0);
+                        wrow["probe_300k"] = json!(p300);
+                        let p0_ok = matches!(p0, Ok(200 | 206));
+                        let p300_ok = p300.as_ref().is_none_or(|r| matches!(r, Ok(200 | 206)));
+                        let verdict = if p0_ok && p300_ok {
+                            playable_count += 1;
+                            "playable"
+                        } else if p0_ok && matches!(p300, Some(Ok(403 | 401 | 429))) {
+                            gated_256k_count += 1;
+                            "gated_256k"
+                        } else if matches!(p0, Ok(403 | 401 | 429)) {
+                            stream_403_count += 1;
+                            "stream_403"
+                        } else {
+                            "stream_err"
+                        };
+                        wrow["verdict"] = json!(verdict);
+                    } else if classify_cookie_failure(None, pr).is_some()
+                        || ps == Some("LOGIN_REQUIRED")
+                    {
+                        bot_check_count += 1;
+                        wrow["verdict"] = json!("bot_check");
+                    } else if cipher_cnt > 0 {
+                        wrow["verdict"] = json!("ciphered_only");
+                    } else {
+                        wrow["verdict"] = json!("no_audio");
+                    }
+                } else {
+                    wrow["verdict"] = json!("no_audio");
+                }
+            }
+            wrow["latency_ms"] = json!(t0.elapsed().as_millis() as u64);
+            matrix.push(wrow);
+        }
+
+        // Probe configured Invidious & Piped fallback instances.
+        let mut fallbacks = Vec::new();
+        for base in &invidious_instances {
+            let api_url = format!("{base}/api/v1/videos/{video_id}");
+            let t0 = std::time::Instant::now();
+            let (status, probe, ok) = match self
+                .client()
+                .get(&api_url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success()
+                        && let Ok(txt) = resp.text().await
+                        && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                        && let Some(stream) = pick_invidious_audio(&val, &webpage)
+                    {
+                        let p = self
+                            .probe_range_status(&stream, "bytes=300000-300001")
+                            .await;
+                        let good = matches!(p, Ok(200 | 206));
+                        (json!(code), json!(p), good)
+                    } else {
+                        (json!(code), Value::Null, false)
+                    }
+                }
+                Err(e) => (json!(format!("ERR: {e}")), Value::Null, false),
+            };
+            if ok {
+                playable_count += 1;
+            }
+            fallbacks.push(json!({
+                "kind": "invidious",
+                "instance": base,
+                "api_status": status,
+                "probe_300k": probe,
+                "ok": ok,
+                "latency_ms": t0.elapsed().as_millis() as u64,
+            }));
+        }
+        for base in &piped_instances {
+            let api_url = format!("{base}/streams/{video_id}");
+            let t0 = std::time::Instant::now();
+            let (status, probe, ok) = match self
+                .client()
+                .get(&api_url)
+                .timeout(Duration::from_secs(10))
+                .send()
+                .await
+            {
+                Ok(resp) => {
+                    let code = resp.status().as_u16();
+                    if resp.status().is_success()
+                        && let Ok(txt) = resp.text().await
+                        && let Ok(val) = serde_json::from_str::<Value>(&txt)
+                        && let Some(stream) = pick_piped_audio(&val, &webpage)
+                    {
+                        let p = self
+                            .probe_range_status(&stream, "bytes=300000-300001")
+                            .await;
+                        let good = matches!(p, Ok(200 | 206));
+                        (json!(code), json!(p), good)
+                    } else {
+                        (json!(code), Value::Null, false)
+                    }
+                }
+                Err(e) => (json!(format!("ERR: {e}")), Value::Null, false),
+            };
+            if ok {
+                playable_count += 1;
+            }
+            fallbacks.push(json!({
+                "kind": "piped",
+                "instance": base,
+                "api_status": status,
+                "probe_300k": probe,
+                "ok": ok,
+                "latency_ms": t0.elapsed().as_millis() as u64,
+            }));
+        }
+
+        // Check SoundCloud fallback queries & top scored candidates.
+        let sc_queries = if !target_title.is_empty() {
+            build_soundcloud_fallback_queries(&target_title, &target_artist)
+        } else if !input.is_empty() && extract_youtube_video_id(input).is_none() {
+            build_soundcloud_fallback_queries(input, "")
+        } else {
+            Vec::new()
+        };
+        let mut sc_top = Vec::new();
+        let clean_title = clean_youtube_title(&target_title);
+        for q in &sc_queries {
+            if let Ok(mut cands) = self.search_soundcloud(q, 4).await {
+                cands.sort_by_key(|c| {
+                    std::cmp::Reverse(score_track_match(
+                        &clean_title,
+                        &target_artist,
+                        target_duration_ms,
+                        c,
+                    ))
+                });
+                if let Some(best) = cands.first() {
+                    let score =
+                        score_track_match(&clean_title, &target_artist, target_duration_ms, best);
+                    sc_top.push(json!({
+                        "query": q,
+                        "title": best.title,
+                        "artist": best.artist,
+                        "duration_ms": best.duration_ms,
+                        "score": score,
+                        "accepted": score >= 55 && !is_unwanted_variant(&clean_title, &best.title),
+                    }));
+                }
+            }
+        }
+
+        let mut diagnosis = Vec::new();
+        if playable_count > 0 {
+            diagnosis.push(format!(
+                "{playable_count} playable YouTube/fallback path(s) succeeded past 256 KiB."
+            ));
+        }
+        if gated_256k_count > 0 {
+            diagnosis.push(format!(
+                "{gated_256k_count} attempt(s) returned 206 for bytes 0–1 but HTTP 403 at 300 KB — YouTube is enforcing a PO Token / IP gate on those clients."
+            ));
+        }
+        if stream_403_count > 0 {
+            diagnosis.push(format!(
+                "{stream_403_count} attempt(s) returned HTTP 403/401/429 immediately on byte 0."
+            ));
+        }
+        if bot_check_count > 0 {
+            diagnosis.push(format!(
+                "{bot_check_count} attempt(s) hit YouTube bot-check / LOGIN_REQUIRED (proxy/server IP flagged or cookie expired)."
+            ));
+        }
+        if playable_count == 0 {
+            diagnosis.push(
+                "No direct YouTube client is currently playable from this IP/proxy. Configure a working Invidious/Piped instance or residential proxy for native YouTube; otherwise playback automatically falls back to SoundCloud."
+                    .to_string(),
+            );
+        }
+
+        json!({
+            "ok": playable_count > 0,
+            "input": input,
+            "video_id": video_id,
+            "title": target_title,
+            "artist": target_artist,
+            "duration_ms": target_duration_ms,
+            "proxy": proxy,
+            "summary": {
+                "total_attempts": matrix.len(),
+                "playable": playable_count,
+                "gated_256k": gated_256k_count,
+                "stream_403": stream_403_count,
+                "bot_check": bot_check_count,
+            },
+            "diagnosis": diagnosis,
+            "matrix": matrix,
+            "fallbacks": fallbacks,
+            "soundcloud_fallback": {
+                "queries": sc_queries,
+                "matches": sc_top,
+            },
+        })
+    }
+
+    async fn probe_range_status(
+        &self,
+        stream: &ResolvedStream,
+        range: &str,
+    ) -> Result<u16, String> {
+        if validate_public_http_url_with_proxy(&stream.url, self.has_proxy())
+            .await
+            .is_err()
+        {
+            return Err("blocked_url".to_string());
+        }
+        let req = apply_stream_headers(
+            self.client()
+                .get(&stream.url)
+                .header(header::ACCEPT, "*/*")
+                .header(header::RANGE, range),
+            stream,
+        )
+        .timeout(Duration::from_secs(8));
+        match req.send().await {
+            Ok(resp) => Ok(resp.status().as_u16()),
+            Err(e) => Err(format!("ERR: {e}")),
+        }
     }
 
     // ---------- SoundCloud API v2 (pure Rust + auto client_id discovery) ----------
@@ -1880,7 +2419,6 @@ impl NativeResolver {
                 }
                 if let Ok(stream) = self.resolve_soundcloud_stream(&cand.source_url).await {
                     tracing::info!(
-                        target: "tiscord::music",
                         query = %q,
                         matched_title = %cand.title,
                         matched_artist = %cand.artist,
@@ -2884,6 +3422,69 @@ pub fn parse_youtube_playlist_json(val: &Value, source_tag: &str) -> Vec<TrackDr
         }
     }
     out
+}
+
+fn format_api_err(e: &ApiError) -> String {
+    match e {
+        ApiError::BadRequest(m) => (*m).to_string(),
+        ApiError::BadRequestMsg(m) | ApiError::Internal(m) => m.clone(),
+        ApiError::ServiceUnavailable(m) => (*m).to_string(),
+        ApiError::Forbidden(m) => (*m).to_string(),
+        _ => "resolver error".to_string(),
+    }
+}
+
+fn count_audio_formats(player_json: &Value) -> (usize, usize) {
+    let Some(formats) = player_json
+        .get("streamingData")
+        .and_then(|s| s.get("adaptiveFormats"))
+        .and_then(Value::as_array)
+    else {
+        return (0, 0);
+    };
+    let mut direct = 0usize;
+    let mut ciphered = 0usize;
+    for f in formats {
+        let mime = f
+            .get("mimeType")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if !mime.starts_with("audio/") {
+            continue;
+        }
+        if f.get("url").and_then(Value::as_str).is_some() {
+            direct += 1;
+        } else if f.get("signatureCipher").is_some() || f.get("cipher").is_some() {
+            ciphered += 1;
+        }
+    }
+    (direct, ciphered)
+}
+
+/// Returns only non-sensitive diagnostic flags from a YouTube media URL (never the URL, sig, or IP).
+fn safe_googlevideo_flags(raw_url: &str) -> Value {
+    let Ok(u) = Url::parse(raw_url) else {
+        return Value::Null;
+    };
+    let mut has_n = false;
+    let mut has_pot = false;
+    let mut client = String::new();
+    let mut gcr = String::new();
+    for (k, v) in u.query_pairs() {
+        match k.as_ref() {
+            "n" => has_n = true,
+            "pot" => has_pot = true,
+            "c" => client = v.into_owned(),
+            "gcr" => gcr = v.into_owned(),
+            _ => {}
+        }
+    }
+    json!({
+        "has_n": has_n,
+        "has_pot": has_pot,
+        "client": if client.is_empty() { Value::Null } else { json!(client) },
+        "gcr": if gcr.is_empty() { Value::Null } else { json!(gcr) },
+    })
 }
 
 pub fn pick_best_audio_format(player_json: &Value, webpage_url: &str) -> Option<ResolvedStream> {

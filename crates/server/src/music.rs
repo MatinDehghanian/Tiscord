@@ -202,6 +202,10 @@ impl MusicEngine {
         self.resolver.proxy_info()
     }
 
+    pub async fn debug_youtube(&self, input: &str) -> Value {
+        self.resolver.debug_youtube(input).await
+    }
+
     pub async fn test_proxy(&self) -> Value {
         let info = self.proxy_info();
         let client = self.client();

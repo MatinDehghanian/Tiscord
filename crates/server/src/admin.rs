@@ -90,6 +90,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/music/cookies/{id}/reset-health", post(music_reset_cookie_health))
         .route("/api/admin/music/proxy", axum::routing::delete(music_clear_proxy))
         .route("/api/admin/music/proxy/test", post(music_test_proxy))
+        .route("/api/admin/music/youtube/debug", post(music_debug_youtube))
         .route("/api/admin/music/cache/clear", post(music_clear_cache))
         .route("/api/admin/music/soundcloud/refresh", post(music_refresh_sc))
         .route("/api/admin/music/test", post(music_test_resolve))
@@ -2785,6 +2786,23 @@ async fn music_test_proxy(State(s): State<AppState>, actor: PanelUser) -> ApiRes
         return Err(ApiError::Forbidden("owner or operator role required"));
     }
     Ok(Json(s.music.test_proxy().await))
+}
+
+#[derive(Deserialize)]
+struct YouTubeDebugBody {
+    #[serde(default)]
+    input: String,
+}
+
+async fn music_debug_youtube(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<YouTubeDebugBody>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    Ok(Json(s.music.debug_youtube(&body.input).await))
 }
 
 async fn music_clear_cache(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
