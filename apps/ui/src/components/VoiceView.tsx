@@ -2,13 +2,13 @@ import {
   Maximize2,
   Minimize2,
   ArrowRightLeft,
+  Eye,
   HeadphoneOff,
   Lock,
   Menu,
   MessageSquare,
   MicOff,
   Monitor,
-  MonitorOff,
   Music,
   PhoneOff,
   Radio,
@@ -22,6 +22,7 @@ import {
 import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { TrackView } from "./TrackView";
 import { ScreenShareView } from "./ScreenShareView";
+import { StreamControlsPopover } from "./MediaPopovers";
 
 import { type Channel, type Member, type VoiceMember } from "../lib/api";
 import { on } from "../lib/events";
@@ -228,6 +229,16 @@ function PeerTile({
           {peer.cameraOn && <Video size={14} aria-label="Camera on" />}
           {peer.sharing && <LiveBadge name={peer.name} watching={peer.watching}
             onWatch={peer.isLocal ? undefined : enabled => voice.watch(enabled ? peer.identity : null)} />}
+          {peer.sharing && peer.viewers.length > 0 && (
+            <span
+              className="stream-viewers-chip"
+              title={`Watching: ${peer.viewers.map((w) => w.name).join(", ")}`}
+              aria-label={`${peer.viewers.length} watching: ${peer.viewers.map((w) => w.name).join(", ")}`}
+            >
+              <Eye size={12} strokeWidth={2} />
+              <span>{peer.viewers.length}</span>
+            </span>
+          )}
           {peer.isLocal && <span className="you-tag">You</span>}
           {!peer.isLocal && localMuted && <span className="v-flag danger" title="Muted for you"><VolumeX size={13} strokeWidth={2} /></span>}
         </div>
@@ -246,6 +257,64 @@ function PeerTile({
           </div>
         )}
       </div>
+    </div>
+  );
+}
+
+export function StreamViewersBadge({ viewers }: { viewers: { identity: string; name: string }[] }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  useEffect(() => {
+    if (!open) return;
+    const onDown = (e: PointerEvent) => {
+      if (wrapRef.current && !wrapRef.current.contains(e.target as Node)) setOpen(false);
+    };
+    window.addEventListener("pointerdown", onDown);
+    return () => window.removeEventListener("pointerdown", onDown);
+  }, [open]);
+
+  const title = viewers.length
+    ? `Watching (${viewers.length}): ${viewers.map((v) => v.name).join(", ")}`
+    : "No viewers yet";
+
+  return (
+    <div
+      ref={wrapRef}
+      className="stream-viewers-wrap"
+      onMouseEnter={() => { if (viewers.length) setOpen(true); }}
+      onMouseLeave={() => setOpen(false)}
+    >
+      <button
+        type="button"
+        className={"stream-viewers-btn" + (viewers.length ? " has-viewers" : "")}
+        title={title}
+        aria-label={title}
+        aria-expanded={open}
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        <Eye size={13} strokeWidth={2} />
+        <span>{viewers.length}</span>
+      </button>
+      {open && (
+        <div className="stream-viewers-pop" role="tooltip">
+          <div className="stream-viewers-head">
+            Watching ({viewers.length})
+          </div>
+          {viewers.length ? (
+            <ul className="stream-viewers-list">
+              {viewers.map((v) => (
+                <li key={v.identity}>{v.name}</li>
+              ))}
+            </ul>
+          ) : (
+            <div className="stream-viewers-empty">Nobody is watching yet.</div>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -286,6 +355,7 @@ export function VoiceView({
   const [channelStatus, setChannelStatus] = useState<VoiceChannelStatusSnapshot | null>(null);
   const [statusDraft, setStatusDraft] = useState("");
   const [editingStatus, setEditingStatus] = useState(false);
+  const [streamMenuAnchor, setStreamMenuAnchor] = useState<HTMLElement | null>(null);
   const watchingId = v.peers.find(p => p.watching)?.identity;
   useEffect(() => setFocus(watchingId ?? null), [watchingId]);
 
@@ -487,14 +557,29 @@ export function VoiceView({
           <Button
             size="sm"
             variant={v.sharing ? "primary" : "secondary"}
-            title={v.sharing ? "Stop Stream" : "Stream"}
-            aria-label={v.sharing ? "Stop Stream" : "Stream"}
-            icon={v.sharing ? <MonitorOff size={14} strokeWidth={1.8} /> : <Monitor size={14} strokeWidth={1.8} />}
+            title={v.sharing ? "Stream settings" : "Stream"}
+            aria-label={v.sharing ? "Stream settings" : "Stream"}
+            aria-expanded={v.sharing ? !!streamMenuAnchor : undefined}
+            icon={<Monitor size={14} strokeWidth={1.8} />}
             disabled={v.audioOnly || (!v.sharing && !v.canSpeak)}
-            onClick={() => (v.sharing ? void voice.toggleShare() : onOpenStreamPicker())}
+            onClick={(e) => {
+              if (v.sharing) setStreamMenuAnchor((cur) => (cur ? null : e.currentTarget));
+              else onOpenStreamPicker();
+            }}
           >
-            {v.sharing ? "Stop Stream" : "Stream"}
+            {v.sharing ? "Streaming" : "Stream"}
           </Button>
+          {v.sharing && streamMenuAnchor && (
+            <StreamControlsPopover
+              anchor={streamMenuAnchor}
+              options={voice.getShareOptions()}
+              viewerCount={v.peers.find((p) => p.isLocal)?.viewers.length ?? 0}
+              onClose={() => setStreamMenuAnchor(null)}
+              onChange={(patch) => voice.updateShareOptions(patch)}
+              onChangeSource={onOpenStreamPicker}
+              onStop={() => voice.toggleShare()}
+            />
+          )}
           {onToggleChat && (
             <Button
               size="sm"
@@ -533,6 +618,7 @@ export function VoiceView({
               <div className="stage-label">
                 <Monitor size={14} strokeWidth={1.8} />
                 <span>{focused.name}'s screen</span>
+                <StreamViewersBadge viewers={focused.viewers} />
                 {focused.watching && <Button size="sm" variant="secondary" onClick={() => voice.watch(null)}>Stop watching</Button>}
               </div>
             </ScreenShareView>

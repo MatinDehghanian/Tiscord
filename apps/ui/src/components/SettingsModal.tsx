@@ -569,10 +569,10 @@ export function SettingsModal({
               {s.soundsEnabled && <SettingRow title="Alert volume" value={s.alertVolume + "%"}>
                 <Slider aria-label="Alert volume" min={0} max={100} value={s.alertVolume} onValueChange={alertVolume => updateSettings({ alertVolume })} />
                 <div className="alert-previews">
-                  {(["dm", "join", "leave"] as const).map(kind =>
+                  {(["dm", "join", "leave", "mute", "deafen", "stream"] as const).map(kind =>
                     <Button key={kind} size="sm" variant="secondary" disabled={!s.alertVolume}
                       icon={<Volume2 size={14} />} onClick={() => previewAlert(kind)}>
-                      {{dm: "Message", join: "Join", leave: "Leave"}[kind]}
+                      {{dm: "Message", join: "Join", leave: "Leave", mute: "Mute", deafen: "Deafen", stream: "Stream"}[kind]}
                     </Button>)}
                 </div>
               </SettingRow>}

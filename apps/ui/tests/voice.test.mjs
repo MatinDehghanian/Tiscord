@@ -905,15 +905,30 @@ test("voice channels and direct calls attach the mic processor before publishing
 });
 
 let sounds = 0;
+let playedUrls = [];
 function installAudioMock() {
-  const param = { setValueAtTime() {}, exponentialRampToValueAtTime() {} };
-  window.AudioContext = class {
-    currentTime = 0;
-    createOscillator() {
-      return { frequency: param, connect() {}, start() { sounds++; }, stop() {} };
+  playedUrls = [];
+  const MockAudio = class {
+    constructor(src = "") {
+      this.src = src;
+      this.volume = 1;
+      this.preload = "auto";
     }
-    createGain() { return { gain: param, connect() {} }; }
+    canPlayType(type) {
+      return type.includes("ogg") ? "probably" : "";
+    }
+    cloneNode() {
+      return new MockAudio(this.src);
+    }
+    play() {
+      sounds++;
+      playedUrls.push(this.src);
+      return Promise.resolve();
+    }
+    pause() {}
   };
+  globalThis.Audio = MockAudio;
+  window.Audio = MockAudio;
 }
 
 test("a new stream chimes once, existing streams and deafened listeners stay quiet", () => {
@@ -969,14 +984,77 @@ test("voice membership chimes only for live peers and respects separate join and
   setDndMode(false);
   assert.equal(sounds, baseline);
   join();
-  assert.equal(sounds, baseline + 3);
+  assert.equal(sounds, baseline + 1);
+  assert.equal(playedUrls.at(-1), "/sounds/user_join_voice.ogg");
   updateSettings({ soundAlerts: {join: false} });
   join();
   leave();
-  assert.equal(sounds, baseline + 5);
+  assert.equal(sounds, baseline + 2);
+  assert.equal(playedUrls.at(-1), "/sounds/user_leave_voice.ogg");
   updateSettings({ alertVolume: 0 });
   leave();
-  assert.equal(sounds, baseline + 5);
+  assert.equal(sounds, baseline + 2);
+});
+
+test("stream viewer list updates, broadcasts, and plays Stoat join/leave sounds without retry spam", async () => {
+  installAudioMock();
+  const sent = [];
+  const room = new EventEmitter();
+  const viewerPeer = { identity: "viewer1", name: "Viewer 1", trackPublications: new Map() };
+  room.localParticipant = {
+    identity: "host",
+    sid: "host-sid",
+    permissions: { canPublish: true, canPublishData: true, canPublishSources: [] },
+    async publishData(bytes) {
+      sent.push(JSON.parse(new TextDecoder().decode(bytes)));
+    },
+  };
+  room.remoteParticipants = new Map([["viewer1", viewerPeer]]);
+  const hostRoute = { ...route, keys: undefined };
+  const streams = new Streams(room, () => {}, () => false, hostRoute);
+  streams.connected();
+
+  // Remote viewer list message is tracked cleanly for viewers too.
+  const sid = crypto.randomUUID();
+  room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ type: "live", id: sid, codec: "vp8", existing: true })), viewerPeer, undefined, "tiscord.rustdesk.v1");
+  room.emit(RoomEvent.DataReceived, new TextEncoder().encode(JSON.stringify({ type: "viewers", id: sid, peers: ["alice", "bob"] })), viewerPeer, undefined, "tiscord.rustdesk.v1");
+  assert.deepEqual(streams.viewers("viewer1"), ["alice", "bob"]);
+
+  // Simulate host sharing and receiving watch + retry + leave.
+  const viewersMap = new Map();
+  const hid = crypto.randomUUID();
+  streams.host = {
+    id: hid,
+    codec: "vp8",
+    encoder: {
+      viewers: viewersMap,
+      remove(id) { viewersMap.delete(id); },
+      stop() { viewersMap.clear(); },
+    },
+    capture: { stop() {} },
+  };
+  const baseSounds = sounds;
+  const pair = crypto.randomUUID();
+  const { ephemeral } = await vite.ssrLoadModule("/src/lib/rustdesk.ts");
+  const { pub: pubKey } = ephemeral();
+  const watchMsg = new TextEncoder().encode(JSON.stringify({ type: "watch", id: hid, pair, pub: pubKey }));
+  room.emit(RoomEvent.DataReceived, watchMsg, viewerPeer, undefined, "tiscord.rustdesk.v1");
+  assert.deepEqual(streams.viewers("host"), ["viewer1"]);
+  assert.equal(sounds, baseSounds + 1);
+  assert.equal(playedUrls.at(-1), "/sounds/user_join_voice.ogg");
+  assert.deepEqual(sent.find(m => m.type === "viewers" && m.id === hid)?.peers, ["viewer1"]);
+
+  // Duplicate watch retry with the same pair does not replay sound.
+  room.emit(RoomEvent.DataReceived, watchMsg, viewerPeer, undefined, "tiscord.rustdesk.v1");
+  assert.equal(sounds, baseSounds + 1);
+
+  // Leave removes viewer, broadcasts empty list, and plays leave cue.
+  const leaveMsg = new TextEncoder().encode(JSON.stringify({ type: "leave", id: hid, pair }));
+  room.emit(RoomEvent.DataReceived, leaveMsg, viewerPeer, undefined, "tiscord.rustdesk.v1");
+  assert.deepEqual(streams.viewers("host"), []);
+  assert.equal(sounds, baseSounds + 2);
+  assert.equal(playedUrls.at(-1), "/sounds/user_leave_voice.ogg");
+  assert.deepEqual(sent.filter(m => m.type === "viewers" && m.id === hid).at(-1)?.peers, []);
 });
 
 test("desktop alerts filter events independently of sounds and hide names and bodies", async t => {

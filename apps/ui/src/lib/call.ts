@@ -15,7 +15,7 @@ import { nodeManager } from "./nodes";
 import { notificationMode } from "./notificationPreferences";
 import { pushEnabled } from "./pwa";
 import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone } from "./noise";
-import { getSettings, subscribeSettings, type Settings } from "./settings";
+import { getSettings, subscribeSettings, updateSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { wsUrl } from "./session";
 import { screenTicket } from "./rustdesk";
@@ -61,6 +61,7 @@ export interface ActiveCall {
   remoteScreen?: MediaStreamTrack;
   remoteSharing: boolean;
   watching: boolean;
+  myViewers: string[];
   remoteSpeaking: boolean;
   localSpeaking: boolean;
 }
@@ -271,6 +272,7 @@ class CallEngine {
         deafened: voice.getSnapshot().deafened,
         remoteSharing: false,
         watching: false,
+        myViewers: [],
         cameraOn: false,
         sharing: false,
         minimized: false,
@@ -400,6 +402,7 @@ class CallEngine {
         remoteVideo: rp?.isCameraEnabled ? rp.getTrackPublication(Track.Source.Camera)?.track : undefined,
         remoteSharing: !!rp && !!this.streams?.sharing(rp),
         watching: !!rp && !!this.streams?.watching(rp),
+        myViewers: (this.streams?.viewers(lp) ?? []).map(id => (rp?.identity === id ? rp.name || id : id)),
         remoteScreen: rp && this.streams?.screen(rp),
       },
     });
@@ -431,6 +434,75 @@ class CallEngine {
 
   toggleMute() { return voice.toggleMute(); }
   toggleDeafen() { return voice.toggleDeafen(); }
+
+  getShareOptions(): StreamShareOptions | null {
+    return this.streams?.getShareOptions() ?? null;
+  }
+
+  async updateShareOptions(patch: Partial<Pick<StreamShareOptions, "resolution" | "fps">>) {
+    const streams = this.streams;
+    if (!streams || !this.snap.active?.sharing) return;
+    try {
+      await streams.updateShareOptions(patch);
+      const saved = streams.getShareOptions();
+      if (saved) {
+        try { localStorage.setItem("tiscord.stream.prefs.v1", JSON.stringify(saved)); } catch { /* ignore */ }
+      }
+    } catch (e) {
+      this.set({ notice: classifyScreenShareError(e).message });
+    }
+    this.refresh();
+  }
+
+  async applyCameraSettings(
+    patch: Partial<Pick<Settings, "cameraDeviceId" | "cameraQuality" | "cameraFps" | "cameraBackground" | "cameraBackgroundColor">>,
+  ) {
+    const prev = getSettings();
+    updateSettings(patch);
+    const cur = this.snap.active;
+    const room = this.room;
+    const lp = room?.localParticipant;
+    if (!cur || !room || !lp || (!cur.cameraOn && !this.activeCamera)) return;
+
+    const onlyBg =
+      patch.cameraDeviceId === undefined &&
+      patch.cameraQuality === undefined &&
+      patch.cameraFps === undefined &&
+      (patch.cameraBackground !== undefined || patch.cameraBackgroundColor !== undefined);
+
+    if (onlyBg && this.activeCamera?.pipeline) {
+      const next = getSettings();
+      const goingNone = next.cameraBackground === "none";
+      const wasNone = prev.cameraBackground === "none";
+      if (!goingNone && !wasNone) {
+        this.activeCamera.pipeline.updateBackground(next.cameraBackground, next.cameraBackgroundColor);
+        return;
+      }
+    }
+
+    try {
+      const active = this.activeCamera;
+      this.activeCamera = null;
+      await disableCallCamera(lp, active);
+      const cfg = cameraConfigFromSettings(getSettings());
+      const cam = await enableCallCamera(lp, cfg, (info) => {
+        if (this.activeCamera === cam) this.activeCamera = null;
+        if (this.room === room) {
+          this.set({ notice: info.message });
+          this.refresh();
+        }
+      });
+      if (this.room !== room) {
+        await disableCallCamera(lp, cam).catch(() => {});
+        return;
+      }
+      this.activeCamera = cam;
+    } catch (e) {
+      this.activeCamera = null;
+      this.set({ notice: classifyCameraError(e).message });
+    }
+    this.refresh();
+  }
 
   async toggleCamera() {
     const cur = this.snap.active;

@@ -1,6 +1,6 @@
 import { Room, RoomEvent, Track, type LocalParticipant, type Participant, type RemoteParticipant } from "livekit-client";
 import { tauri } from "./session";
-import { notifyDesktop, playStreamSound } from "./sound";
+import { notifyDesktop, playStreamSound, playStreamViewerSound } from "./sound";
 import { NativeScreen } from "./nativeScreen";
 import {
   ephemeral, frameCipher, isAvc, RelayLeg, screenDecoder, ScreenEncoder, videoConfig,
@@ -180,9 +180,10 @@ const topic = "tiscord.rustdesk.v1";
 type Live = { id: string; codec: Codec };
 type Signal = { type: "hello" } | ({ type: "live"; existing?: boolean } & Live) |
   { type: "end"; id: string } | { type: "leave"; id: string; pair: string } |
+  { type: "viewers"; id: string; peers: string[] } |
   { type: "watch" | "offer"; id: string; pair: string; pub: string };
 type Capture = { video: MediaStreamTrack; audio?: MediaStreamTrack; width?: number; height?: number; stop: () => void };
-type Host = Live & { encoder: ScreenEncoder; capture: Capture };
+type Host = Live & { encoder: ScreenEncoder; capture: Capture; opts: StreamShareOptions };
 type Selection = Live & {
   peer: string;
   pair: string;
@@ -196,6 +197,7 @@ type Selection = Live & {
 
 export class Streams {
   private live = new Map<string, Live>();
+  private viewerMap = new Map<string, string[]>();
   private selected?: Selection;
   private host?: Host;
   private waiting?: { peer: string; timer: number };
@@ -216,11 +218,15 @@ export class Streams {
       })
       .on(RoomEvent.ParticipantConnected, peer => this.announce(true, peer.identity))
       .on(RoomEvent.ParticipantDisconnected, peer => {
-        this.host?.encoder.remove(peer.identity);
+        if (this.host?.encoder.viewers.has(peer.identity)) {
+          this.host.encoder.remove(peer.identity);
+          this.syncHostViewers("leave");
+        }
         this.forget(peer.identity);
       })
       .on(RoomEvent.Reconnected, () => {
         this.live.clear();
+        this.viewerMap.clear();
         this.watch(null);
         this.connected();
         this.announce(true);
@@ -246,6 +252,34 @@ export class Streams {
     if (!this.host) return;
     const { id, codec } = this.host;
     void this.send({ type: "live", id, codec, existing }, to).catch(() => {});
+    const peers = [...this.host.encoder.viewers.keys()];
+    if (peers.length) {
+      void this.send({ type: "viewers", id, peers }, to).catch(() => {});
+    }
+  }
+
+  private syncHostViewers(change?: "join" | "leave") {
+    const host = this.host;
+    if (!host) return;
+    const peers = [...host.encoder.viewers.keys()];
+    const selfId = this.room.localParticipant.identity;
+    if (peers.length) this.viewerMap.set(selfId, peers);
+    else this.viewerMap.delete(selfId);
+    if (this.ready) {
+      void this.send({ type: "viewers", id: host.id, peers }).catch(() => {});
+    }
+    if (change && !this.deafened()) {
+      playStreamViewerSound(change);
+    }
+    this.sync();
+  }
+
+  viewers(peer: Participant | string): string[] {
+    const id = typeof peer === "string" ? peer : peer.identity;
+    if (id === this.room.localParticipant.identity && this.host) {
+      return [...this.host.encoder.viewers.keys()];
+    }
+    return this.viewerMap.get(id) ?? [];
   }
 
   connected() {
@@ -265,6 +299,7 @@ export class Streams {
     this.ready = false;
     this.clearSelection();
     this.live.clear();
+    this.viewerMap.clear();
     void this.stopShare();
   }
 
@@ -288,11 +323,13 @@ export class Streams {
     const host = this.host;
     if (!host) return;
     this.host = undefined;
+    this.viewerMap.delete(this.room.localParticipant.identity);
     host.encoder.stop();
     host.capture.stop();
     if (this.ready) {
       this.sync();
       void this.send({ type: "end", id: host.id }).catch(() => {});
+      if (!this.deafened()) playStreamSound("end");
     }
     if (host.capture.audio) await this.room.localParticipant.unpublishTrack(host.capture.audio).catch(() => {});
   }
@@ -341,7 +378,7 @@ export class Streams {
         if (this.pending !== pending) { await lp.unpublishTrack(capture.audio); return; }
       }
       const encoder = new ScreenEncoder(capture.video, codec, config, () => failure("RustDesk encoding failed."));
-      this.host = { id, codec, encoder, capture };
+      this.host = { id, codec, encoder, capture, opts };
       this.pending = undefined;
       await this.send({ type: "live", id, codec });
       if (this.host?.id !== id) return;
@@ -360,6 +397,35 @@ export class Streams {
     }
   }
 
+  getShareOptions(): StreamShareOptions | null {
+    return this.host ? { ...this.host.opts } : null;
+  }
+
+  async updateShareOptions(patch: Partial<Pick<StreamShareOptions, "resolution" | "fps">>) {
+    const host = this.host;
+    if (!host) return;
+    const next: StreamShareOptions = { ...host.opts, ...patch };
+    const bitrate = { "720p": 2_500_000, "1080p": 5_000_000, source: 8_000_000 }[next.resolution];
+    const { config } = await videoConfig(host.capture.video, next.fps, bitrate, {
+      width: host.capture.width,
+      height: host.capture.height,
+    });
+    if (this.host !== host) return;
+    host.opts = next;
+    host.encoder.reconfigure(config);
+    if (!host.opts.display && typeof host.capture.video.applyConstraints === "function") {
+      const size = next.resolution === "720p" ? [1280, 720] : next.resolution === "1080p" ? [1920, 1080] : [2560, 1440];
+      void host.capture.video
+        .applyConstraints({
+          width: { max: size[0] },
+          height: { max: size[1] },
+          frameRate: { max: next.fps },
+        })
+        .catch(() => {});
+    }
+    this.sync();
+  }
+
   sharing(peer: Participant) {
     return peer === this.room.localParticipant ? !!this.host : this.live.has(peer.identity);
   }
@@ -375,6 +441,7 @@ export class Streams {
 
   private forget(peer: string) {
     this.live.delete(peer);
+    this.viewerMap.delete(peer);
     if (this.selected?.peer === peer || this.waiting?.peer === peer) this.clearSelection();
     this.sync();
   }
@@ -446,12 +513,28 @@ export class Streams {
       return this.sync();
     }
     if (msg.type === "end") {
-      if (this.live.get(who)?.id === msg.id) this.forget(who);
+      if (this.live.get(who)?.id === msg.id) {
+        if (!this.deafened()) playStreamSound("end");
+        this.forget(who);
+      }
+      return;
+    }
+    if (msg.type === "viewers") {
+      if (this.live.get(who)?.id !== msg.id || !Array.isArray(msg.peers)) return;
+      const clean = msg.peers
+        .filter((p): p is string => typeof p === "string" && p.length > 0 && p.length <= 128)
+        .slice(0, 100);
+      if (clean.length) this.viewerMap.set(who, clean);
+      else this.viewerMap.delete(who);
+      this.sync();
       return;
     }
     const host = this.host;
     if (msg.type === "leave") {
-      if (host && host.id === msg.id && host.encoder.viewers.get(who)?.pair === msg.pair) host.encoder.remove(who);
+      if (host && host.id === msg.id && host.encoder.viewers.get(who)?.pair === msg.pair) {
+        host.encoder.remove(who);
+        this.syncHostViewers("leave");
+      }
       return;
     }
     if (typeof msg.pair !== "string" || msg.pair.length !== 36 || typeof msg.pub !== "string" || msg.pub.length !== 44) return;
@@ -469,12 +552,15 @@ export class Streams {
       const { pub, secret } = ephemeral();
       const cipher = frameCipher(secret, msg.pub, msg.id, msg.pair, this.epoch(lp.identity));
       secret.fill(0);
+      const alreadyWatching = host.encoder.viewers.has(who);
       host.encoder.remove(who);
       const fail = () => {
         if (host.encoder.viewers.get(who)?.pair !== msg.pair) return;
         host.encoder.remove(who);
+        this.syncHostViewers("leave");
       };
       host.encoder.viewers.set(who, new RelayLeg(route, lp.sid, who, msg.pair, cipher, fail, pub));
+      this.syncHostViewers(alreadyWatching ? undefined : "join");
       void this.send({ type: "offer", id: msg.id, pair: msg.pair, pub }, who).catch(fail);
     }
     const s = this.selected;

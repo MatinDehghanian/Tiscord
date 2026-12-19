@@ -130,6 +130,7 @@ export class RelayLeg {
   }
 
   get awaitingKey() { return this.ready && this.needsKey && this.socket.bufferedAmount <= 512 * 1024; }
+  requestKey() { this.needsKey = true; }
 
   send(frame: Uint8Array, key: boolean) {
     if (!this.ready || this.socket.readyState !== WebSocket.OPEN) return;
@@ -182,6 +183,7 @@ export class ScreenEncoder {
   private timer?: number;
   private worker?: Worker;
   private workerUrl?: string;
+  private tickFn: () => void;
 
   constructor(track: MediaStreamTrack, codec: Codec, config: VideoEncoderConfig, fail: () => void) {
     const el = this.video;
@@ -197,8 +199,7 @@ export class ScreenEncoder {
     encoder.configure(config);
     void el.play().catch(() => { if (el.srcObject) fail(); });
     let lastKey = -Infinity;
-    const intervalMs = Math.ceil(1000 / config.framerate!);
-    const tick = () => {
+    this.tickFn = () => {
       if (!this.viewers.size || encoder.encodeQueueSize > 1 || el.readyState < 2) return;
       const now = performance.now();
       const keyFrame = now - lastKey >= 1000 || [...this.viewers.values()].some(leg => leg.awaitingKey);
@@ -208,30 +209,33 @@ export class ScreenEncoder {
         if (keyFrame) lastKey = now;
       } catch { fail(); }
     };
+    this.startLoop(config.framerate ?? 30);
+  }
+
+  private startLoop(fps: number) {
+    const intervalMs = Math.max(16, Math.ceil(1000 / Math.max(1, fps)));
     // Background tabs clamp window.setInterval to >=1000ms (1 FPS). Use a Web Worker
     // timer where available so screen sharing stays smooth when the tab is occluded.
     if (typeof Worker !== "undefined" && typeof Blob !== "undefined" && typeof URL?.createObjectURL === "function") {
       try {
         const url = URL.createObjectURL(new Blob([`setInterval(()=>postMessage(0),${intervalMs});`], { type: "text/javascript" }));
         const worker = new Worker(url);
-        worker.onmessage = tick;
+        worker.onmessage = this.tickFn;
         this.worker = worker;
         this.workerUrl = url;
+        return;
       } catch {
-        this.timer = window.setInterval(tick, intervalMs);
+        /* fall back to setInterval */
       }
-    } else {
-      this.timer = window.setInterval(tick, intervalMs);
     }
+    this.timer = window.setInterval(this.tickFn, intervalMs);
   }
 
-  remove(peer: string) {
-    this.viewers.get(peer)?.stop();
-    this.viewers.delete(peer);
-  }
-
-  stop() {
-    if (this.timer !== undefined) clearInterval(this.timer);
+  private stopLoop() {
+    if (this.timer !== undefined) {
+      clearInterval(this.timer);
+      this.timer = undefined;
+    }
     if (this.worker) {
       this.worker.terminate();
       this.worker = undefined;
@@ -240,6 +244,23 @@ export class ScreenEncoder {
       URL.revokeObjectURL(this.workerUrl);
       this.workerUrl = undefined;
     }
+  }
+
+  reconfigure(config: VideoEncoderConfig) {
+    if (this.encoder.state === "closed") return;
+    this.stopLoop();
+    this.encoder.configure(config);
+    for (const leg of this.viewers.values()) leg.requestKey();
+    this.startLoop(config.framerate ?? 30);
+  }
+
+  remove(peer: string) {
+    this.viewers.get(peer)?.stop();
+    this.viewers.delete(peer);
+  }
+
+  stop() {
+    this.stopLoop();
     for (const leg of this.viewers.values()) leg.stop();
     this.viewers.clear();
     if (this.encoder.state !== "closed") this.encoder.close();

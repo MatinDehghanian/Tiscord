@@ -6,12 +6,10 @@ import {
   MicOff,
   Minimize2,
   Monitor,
-  MonitorOff,
   Phone,
   PhoneIncoming,
   PhoneOff,
   Video,
-  VideoOff,
 } from "lucide-react";
 import { useEffect, useState, useSyncExternalStore } from "react";
 
@@ -21,6 +19,7 @@ import { toast } from "../lib/toast";
 import { LiveBadge } from "./LiveBadge";
 import { NetworkStatus } from "./NetworkStatus";
 import { StreamPickerModal } from "./VoiceExtras";
+import { CameraControlsPopover, StreamControlsPopover } from "./MediaPopovers";
 import { Avatar } from "./Avatar";
 import { TrackView } from "./TrackView";
 import { ScreenShareView } from "./ScreenShareView";
@@ -31,7 +30,9 @@ import { Button } from "./ui";
 export function CallLayer() {
   const c = useCall();
   const [picker, setPicker] = useState(false);
-  useEffect(() => setPicker(false), [c.active?.id]);
+  const [camMenuAnchor, setCamMenuAnchor] = useState<HTMLElement | null>(null);
+  const [streamMenuAnchor, setStreamMenuAnchor] = useState<HTMLElement | null>(null);
+  useEffect(() => { setPicker(false); setCamMenuAnchor(null); setStreamMenuAnchor(null); }, [c.active?.id]);
   const [, setTick] = useState(0);
   const volume = useUserVolume(c.active?.peerId ?? "");
   const localMuted = useSyncExternalStore(voice.subscribe, () => voice.isUserMuted(c.active?.peerId ?? ""));
@@ -156,6 +157,11 @@ export function CallLayer() {
                 <b>{c.active.peerName}</b>
                 {c.active.remoteVideo && <Video size={14} aria-label="Camera on" />}
                 {c.active.remoteSharing && <LiveBadge name={c.active.peerName} watching={c.active.watching} onWatch={enabled => callEngine.watch(enabled)} />}
+                {c.active.sharing && c.active.myViewers.length > 0 && (
+                  <span className="stream-viewers-chip" title={`Watching: ${c.active.myViewers.join(", ")}`}>
+                    {c.active.myViewers.length} watching
+                  </span>
+                )}
                 <span className="head-meta">{elapsed}</span>
               </div>
               <button type="button" className="ui-close" aria-label={expanded ? "Restore call size" : "Enlarge call"}
@@ -224,18 +230,45 @@ export function CallLayer() {
               />
               <Button
                 variant={c.active.cameraOn ? "primary" : "secondary"}
-                icon={c.active.cameraOn ? <VideoOff size={17} strokeWidth={1.8} /> : <Video size={17} strokeWidth={1.8} />}
-                aria-label={c.active.cameraOn ? "Turn off camera" : "Turn on camera"}
-                title={c.active.cameraOn ? "Turn off camera" : "Turn on camera"}
-                onClick={() => void callEngine.toggleCamera()}
+                icon={<Video size={17} strokeWidth={1.8} />}
+                aria-label={c.active.cameraOn ? "Camera settings" : "Turn on camera"}
+                title={c.active.cameraOn ? "Camera settings" : "Turn on camera"}
+                aria-expanded={c.active.cameraOn ? !!camMenuAnchor : undefined}
+                onClick={(e) => {
+                  if (c.active?.cameraOn) setCamMenuAnchor((cur) => (cur ? null : e.currentTarget));
+                  else void callEngine.toggleCamera();
+                }}
               />
+              {c.active.cameraOn && camMenuAnchor && (
+                <CameraControlsPopover
+                  anchor={camMenuAnchor}
+                  onClose={() => setCamMenuAnchor(null)}
+                  onChange={(patch) => callEngine.applyCameraSettings(patch)}
+                  onStop={() => callEngine.toggleCamera()}
+                />
+              )}
               <Button
                 variant={c.active.sharing ? "primary" : "secondary"}
-                icon={c.active.sharing ? <MonitorOff size={17} strokeWidth={1.8} /> : <Monitor size={17} strokeWidth={1.8} />}
-                aria-label={c.active.sharing ? "Stop sharing screen" : "Share screen"}
-                title={c.active.sharing ? "Stop sharing screen" : "Share screen"}
-                onClick={() => c.active?.sharing ? void callEngine.toggleShare() : setPicker(true)}
+                icon={<Monitor size={17} strokeWidth={1.8} />}
+                aria-label={c.active.sharing ? "Stream settings" : "Share screen"}
+                title={c.active.sharing ? "Stream settings" : "Share screen"}
+                aria-expanded={c.active.sharing ? !!streamMenuAnchor : undefined}
+                onClick={(e) => {
+                  if (c.active?.sharing) setStreamMenuAnchor((cur) => (cur ? null : e.currentTarget));
+                  else setPicker(true);
+                }}
               />
+              {c.active.sharing && streamMenuAnchor && (
+                <StreamControlsPopover
+                  anchor={streamMenuAnchor}
+                  options={callEngine.getShareOptions()}
+                  viewerCount={c.active.myViewers.length}
+                  onClose={() => setStreamMenuAnchor(null)}
+                  onChange={(patch) => callEngine.updateShareOptions(patch)}
+                  onChangeSource={() => setPicker(true)}
+                  onStop={() => callEngine.toggleShare()}
+                />
+              )}
               <Button
                 variant="danger"
                 icon={<PhoneOff size={17} strokeWidth={2} />}

@@ -23,7 +23,6 @@ import {
   Mic,
   MicOff,
   Monitor,
-  MonitorOff,
   MonitorUp,
   MoreHorizontal,
   Music,
@@ -46,7 +45,6 @@ import {
   UserPlus,
   Users,
   Video,
-  VideoOff,
   Volume2,
   VolumeX,
 } from "lucide-react";
@@ -139,6 +137,7 @@ import {
   WhisperModal,
 } from "./VoiceExtras";
 import { LiveBadge } from "./LiveBadge";
+import { CameraControlsPopover, StreamControlsPopover } from "./MediaPopovers";
 import { NetworkStatus } from "./NetworkStatus";
 import { type VoiceModPayload, VoiceView } from "./VoiceView";
 import { Button, ConfirmDialog, DropdownMenu, Input, type MenuItem, Modal, Segmented, Select, Switch } from "./ui";
@@ -367,6 +366,8 @@ export function Shell({
   const [botAppsTab, setBotAppsTab] = useState<BotAppsTab | null>(null);
   const [whisperOpen, setWhisperOpen] = useState(false);
   const [streamPickerOpen, setStreamPickerOpen] = useState(false);
+  const [camMenuAnchor, setCamMenuAnchor] = useState<HTMLElement | null>(null);
+  const [streamMenuAnchor, setStreamMenuAnchor] = useState<HTMLElement | null>(null);
   useMusicDuckingSync();
 
   const v = useVoice();
@@ -3549,21 +3550,48 @@ export function Shell({
               <Button
                 size="sm"
                 variant={v.cameraOn ? "primary" : "ghost"}
-                icon={v.cameraOn ? <VideoOff size={15} strokeWidth={1.8} /> : <Video size={15} strokeWidth={1.8} />}
-                title={(v.cameraOn ? "Turn off camera" : "Turn on camera") + shortcutHint("camera")}
-                aria-label={v.cameraOn ? "Turn off camera" : "Turn on camera"}
+                icon={<Video size={15} strokeWidth={1.8} />}
+                title={(v.cameraOn ? "Camera settings" : "Turn on camera") + shortcutHint("camera")}
+                aria-label={v.cameraOn ? "Camera settings" : "Turn on camera"}
+                aria-expanded={v.cameraOn ? !!camMenuAnchor : undefined}
                 disabled={v.audioOnly}
-                onClick={() => void voice.toggleCamera()}
+                onClick={(e) => {
+                  if (v.cameraOn) setCamMenuAnchor((cur) => (cur ? null : e.currentTarget));
+                  else void voice.toggleCamera();
+                }}
               />
+              {v.cameraOn && camMenuAnchor && (
+                <CameraControlsPopover
+                  anchor={camMenuAnchor}
+                  onClose={() => setCamMenuAnchor(null)}
+                  onChange={(patch) => voice.applyCameraSettings(patch)}
+                  onStop={() => voice.toggleCamera()}
+                />
+              )}
               <Button
                 size="sm"
                 variant={v.sharing ? "primary" : "ghost"}
-                icon={v.sharing ? <MonitorOff size={15} strokeWidth={1.8} /> : <Monitor size={15} strokeWidth={1.8} />}
-                title={v.sharing ? "Stop screen share" : "Share screen (choose quality & audio)"}
-                aria-label={v.sharing ? "Stop screen share" : "Share screen"}
+                icon={<Monitor size={15} strokeWidth={1.8} />}
+                title={v.sharing ? "Stream settings" : "Share screen (choose quality & audio)"}
+                aria-label={v.sharing ? "Stream settings" : "Share screen"}
+                aria-expanded={v.sharing ? !!streamMenuAnchor : undefined}
                 disabled={v.audioOnly || (!v.sharing && !v.canSpeak)}
-                onClick={() => (v.sharing ? void voice.toggleShare() : setStreamPickerOpen(true))}
+                onClick={(e) => {
+                  if (v.sharing) setStreamMenuAnchor((cur) => (cur ? null : e.currentTarget));
+                  else setStreamPickerOpen(true);
+                }}
               />
+              {v.sharing && streamMenuAnchor && (
+                <StreamControlsPopover
+                  anchor={streamMenuAnchor}
+                  options={voice.getShareOptions()}
+                  viewerCount={v.peers.find((p) => p.isLocal)?.viewers.length ?? 0}
+                  onClose={() => setStreamMenuAnchor(null)}
+                  onChange={(patch) => voice.updateShareOptions(patch)}
+                  onChangeSource={() => setStreamPickerOpen(true)}
+                  onStop={() => voice.toggleShare()}
+                />
+              )}
               <Button
                 size="sm"
                 variant="ghost"

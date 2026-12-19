@@ -17,7 +17,7 @@ import { onAnyNode, sendToNode } from "./events";
 import { nodeManager } from "./nodes";
 import { applyMicSettings, micSettingsChanged, preloadMicProcessing, publishProcessedMicrophone, type MicPlayback } from "./noise";
 import { chord, matchesPtt, mouseCode } from "./keybinds";
-import { getSettings, subscribeSettings, type Settings } from "./settings";
+import { getSettings, subscribeSettings, updateSettings, type Settings } from "./settings";
 import { SpeakingMonitor } from "./speaking";
 import { screenTicket } from "./rustdesk";
 import { Streams, classifyScreenShareError, type StreamShareOptions } from "./streams";
@@ -25,8 +25,13 @@ import { cameraConfigFromSettings, classifyCameraError, disableCallCamera, enabl
 import { streamWatch } from "./streamWatch";
 export type { StreamShareOptions } from "./streams";
 import { tauri, wsUrl } from "./session";
-import { notifyDesktop, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
+import { notifyDesktop, playDeafenSound, playMuteSound, playSoundboardClip, playVoiceJoinSound, playVoiceLeaveSound } from "./sound";
 import { isWebRtcSupported, notifyWebRtcUnavailable } from "./webrtc";
+
+export interface StreamViewer {
+  identity: string;
+  name: string;
+}
 
 export interface Peer {
   identity: string;
@@ -36,6 +41,7 @@ export interface Peer {
   isLocal: boolean;
   sharing: boolean;
   watching: boolean;
+  viewers: StreamViewer[];
   cameraOn: boolean;
   screen?: MediaStreamTrack;
   camera?: Track;
@@ -811,6 +817,7 @@ class VoiceEngine {
     const room = this.room;
     if (!room) return;
     const all: Participant[] = [room.localParticipant, ...room.remoteParticipants.values()];
+    const nameById = new Map<string, string>(all.map((p) => [p.identity, p.name || p.identity]));
     const speakers = this.speaking.sync(room, this.effectiveMicOn());
     const peers = all.map<Peer>((p) => ({
       identity: p.identity,
@@ -820,6 +827,10 @@ class VoiceEngine {
       isLocal: p === room.localParticipant,
       sharing: !!this.streams?.sharing(p),
       watching: !!this.streams?.watching(p),
+      viewers: (this.streams?.viewers(p) ?? []).map((id) => ({
+        identity: id,
+        name: nameById.get(id) ?? id,
+      })),
       cameraOn: p.isCameraEnabled,
       screen: this.streams?.screen(p),
       camera: p.isCameraEnabled ? p.getTrackPublication(Track.Source.Camera)?.track : undefined,
@@ -890,7 +901,8 @@ class VoiceEngine {
   }
   private setAudioState(selfMuted: boolean, deafened: boolean) {
     const muted = selfMuted || deafened;
-    playMuteSound(deafened !== this.snap.deafened ? deafened : muted);
+    if (deafened !== this.snap.deafened) playDeafenSound(deafened);
+    else if (muted !== this.snap.muted) playMuteSound(muted);
     this.selfMuted = selfMuted;
     const syncing = this.applyAudioState(deafened);
     this.savePrefs();
@@ -1053,6 +1065,74 @@ class VoiceEngine {
     } catch (e) {
       const info = classifyScreenShareError(e);
       if (!info.cancelled) report(info.message);
+    }
+    this.refresh();
+  }
+
+  getShareOptions(): StreamShareOptions | null {
+    return this.streams?.getShareOptions() ?? null;
+  }
+
+  async updateShareOptions(patch: Partial<Pick<StreamShareOptions, "resolution" | "fps">>) {
+    const streams = this.streams;
+    if (!streams || !this.snap.sharing) return;
+    try {
+      await streams.updateShareOptions(patch);
+      const saved = streams.getShareOptions();
+      if (saved) {
+        try { localStorage.setItem("tiscord.stream.prefs.v1", JSON.stringify(saved)); } catch { /* ignore */ }
+      }
+    } catch (e) {
+      this.set({ error: classifyScreenShareError(e).message });
+    }
+    this.refresh();
+  }
+
+  async applyCameraSettings(
+    patch: Partial<Pick<Settings, "cameraDeviceId" | "cameraQuality" | "cameraFps" | "cameraBackground" | "cameraBackgroundColor">>,
+  ) {
+    const prev = getSettings();
+    updateSettings(patch);
+    const room = this.room;
+    const lp = room?.localParticipant;
+    if (!room || !lp || (!lp.isCameraEnabled && !this.activeCamera)) return;
+
+    const onlyBg =
+      patch.cameraDeviceId === undefined &&
+      patch.cameraQuality === undefined &&
+      patch.cameraFps === undefined &&
+      (patch.cameraBackground !== undefined || patch.cameraBackgroundColor !== undefined);
+
+    if (onlyBg && this.activeCamera?.pipeline) {
+      const next = getSettings();
+      const goingNone = next.cameraBackground === "none";
+      const wasNone = prev.cameraBackground === "none";
+      if (!goingNone && !wasNone) {
+        this.activeCamera.pipeline.updateBackground(next.cameraBackground, next.cameraBackgroundColor);
+        return;
+      }
+    }
+
+    try {
+      const cur = this.activeCamera;
+      this.activeCamera = null;
+      await disableCallCamera(lp, cur);
+      const cfg = cameraConfigFromSettings(getSettings());
+      const cam = await enableCallCamera(lp, cfg, (info) => {
+        if (this.activeCamera === cam) this.activeCamera = null;
+        if (this.room === room) {
+          this.set({ error: info.message });
+          this.refresh();
+        }
+      });
+      if (this.room !== room) {
+        await disableCallCamera(lp, cam).catch(() => {});
+        return;
+      }
+      this.activeCamera = cam;
+    } catch (e) {
+      this.activeCamera = null;
+      if (this.room === room) this.set({ error: classifyCameraError(e).message });
     }
     this.refresh();
   }

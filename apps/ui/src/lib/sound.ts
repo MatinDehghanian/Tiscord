@@ -1,15 +1,155 @@
-// Zero-asset synthesized notification, Poke, voice UI, and Soundboard sounds (Web Audio API) + desktop alerts.
+// Authentic Stoat (AGPL-3.0) audio assets for notifications, Poke, calls, voice UI, and screen sharing,
+// plus custom/built-in Soundboard playback and desktop alerts.
 import { soundUrl } from "./api";
 import { tauri } from "./session";
 import { getSettings, defaultDesktopAlerts, type AlertKind, type DesktopKind } from "./settings";
 
-let ctx: AudioContext | null = null;
+export type StoatSoundName =
+  | "message"
+  | "inbound"
+  | "outbound"
+  | "call_join"
+  | "call_leave"
+  | "user_join_voice"
+  | "user_leave_voice"
+  | "mute"
+  | "unmute"
+  | "deafen"
+  | "undeafen"
+  | "stream_start"
+  | "stream_end";
+
+const MP3_AVAILABLE = new Set<StoatSoundName>([
+  "message",
+  "inbound",
+  "outbound",
+  "call_join",
+  "call_leave",
+]);
+
+let oggSupported: boolean | null = null;
+function supportsOggVorbis(): boolean {
+  if (oggSupported !== null) return oggSupported;
+  if (typeof Audio === "undefined") return true;
+  try {
+    const probe = new Audio();
+    const result = probe.canPlayType?.('audio/ogg; codecs="vorbis"') ?? "";
+    oggSupported = result === "probably" || result === "maybe";
+  } catch {
+    oggSupported = true;
+  }
+  return oggSupported;
+}
+
+export function stoatSoundUrl(name: StoatSoundName): string {
+  const ext = !supportsOggVorbis() && MP3_AVAILABLE.has(name) ? "mp3" : "ogg";
+  return `/sounds/${name}.${ext}`;
+}
+
 let dndActive = false;
 
 export function setDndMode(dnd: boolean) {
   dndActive = dnd;
 }
 
+function audible(kind: AlertKind) {
+  const s = getSettings();
+  return !dndActive && s.soundsEnabled && s.alertVolume > 0 && s.soundAlerts[kind] !== false;
+}
+
+const audioCache = new Map<string, HTMLAudioElement>();
+
+function playAsset(name: StoatSoundName, volumeGain = 1): HTMLAudioElement | null {
+  if (typeof Audio === "undefined") return null;
+  const scale = Math.min(1, Math.max(0, (getSettings().alertVolume / 100) * volumeGain));
+  if (scale <= 0) return null;
+  const url = stoatSoundUrl(name);
+  try {
+    let base = audioCache.get(url);
+    if (!base) {
+      base = new Audio(url);
+      base.preload = "auto";
+      audioCache.set(url, base);
+    }
+    const el = typeof base.cloneNode === "function" ? (base.cloneNode(true) as HTMLAudioElement) : new Audio(url);
+    el.src = url;
+    el.volume = scale;
+    const p = el.play();
+    if (p && typeof p.catch === "function") void p.catch(() => {});
+    return el;
+  } catch {
+    return null;
+  }
+}
+
+export function playMessageSound(kind: AlertKind = "dm") {
+  if (!audible(kind)) return;
+  playAsset("message");
+}
+
+export function previewAlert(kind: "dm" | "join" | "leave" | "mute" | "deafen" | "stream") {
+  switch (kind) {
+    case "join":
+      playAsset("call_join");
+      break;
+    case "leave":
+      playAsset("call_leave");
+      break;
+    case "mute":
+      playAsset("mute");
+      break;
+    case "deafen":
+      playAsset("deafen");
+      break;
+    case "stream":
+      playAsset("stream_start");
+      break;
+    case "dm":
+    default:
+      playAsset("message");
+      break;
+  }
+}
+
+export function playPokeSound() {
+  if (!audible("poke")) return;
+  playAsset("inbound", 1);
+}
+
+export function playStreamSound(kind: "start" | "end" = "start") {
+  if (!audible("stream")) return;
+  playAsset(kind === "end" ? "stream_end" : "stream_start");
+}
+
+export function playStreamViewerSound(kind: "join" | "leave") {
+  if (!audible("stream")) return;
+  // Subtle Stoat join/leave cue when someone enters or exits your stream (Discord-style).
+  playAsset(kind === "join" ? "user_join_voice" : "user_leave_voice", kind === "join" ? 0.68 : 0.62);
+}
+
+export function playVoiceJoinSound(peer = false) {
+  if (!audible(peer ? "join" : "connection")) return;
+  playAsset(peer ? "user_join_voice" : "call_join");
+}
+
+export function playVoiceLeaveSound(peer = false) {
+  if (!audible(peer ? "leave" : "connection")) return;
+  playAsset(peer ? "user_leave_voice" : "call_leave");
+}
+
+export function playMuteSound(muted: boolean) {
+  if (!audible("mute")) return;
+  playAsset(muted ? "mute" : "unmute");
+}
+
+export function playDeafenSound(deafened: boolean) {
+  if (!audible("mute")) return;
+  playAsset(deafened ? "deafen" : "undeafen");
+}
+
+// ---------- Soundboard (custom uploaded clips + fallback built-in pads) ----------
+
+let ctx: AudioContext | null = null;
 function audio(): AudioContext | null {
   if (typeof window === "undefined") return null;
   try {
@@ -23,11 +163,6 @@ function audio(): AudioContext | null {
   } catch {
     return null;
   }
-}
-
-function tone(freq: number, start: number, duration: number, peak: number, type: OscillatorType = "sine") {
-  const scale = getSettings().alertVolume / 100;
-  if (scale > 0) rawTone(freq, start, duration, peak * scale, type);
 }
 
 function rawTone(freq: number, startOffset: number, duration: number, gainPeak = 0.08, type: OscillatorType = "sine") {
@@ -45,63 +180,6 @@ function rawTone(freq: number, startOffset: number, duration: number, gainPeak =
   gain.connect(c.destination);
   osc.start(now);
   osc.stop(now + duration + 0.02);
-}
-
-function audible(kind: AlertKind) {
-  const s = getSettings();
-  return !dndActive && s.soundsEnabled && s.alertVolume > 0 && s.soundAlerts[kind] !== false;
-}
-
-export function playMessageSound(kind: AlertKind = "dm") {
-  if (!audible(kind)) return;
-  previewAlert("dm");
-}
-
-export function previewAlert(kind: "dm" | "join" | "leave") {
-  if (kind === "join") {
-    tone(523.25, 0, 0.08, 0.06);
-    tone(659.25, 0.065, 0.08, 0.06);
-    tone(783.99, 0.13, 0.13, 0.065);
-  } else if (kind === "leave") {
-    tone(659.25, 0, 0.08, 0.06);
-    tone(440, 0.075, 0.13, 0.06);
-  } else {
-    tone(587.33, 0, 0.09, 0.07);
-    tone(880, 0.07, 0.12, 0.06);
-  }
-}
-
-export function playPokeSound() {
-  if (!audible("poke")) return;
-  // Classic TeamSpeak-inspired triple attention chime
-  tone(783.99, 0, 0.09, 0.1, "triangle");
-  tone(1046.5, 0.1, 0.09, 0.1, "triangle");
-  tone(1318.5, 0.2, 0.18, 0.11, "triangle");
-}
-
-export function playStreamSound() {
-  if (!audible("stream")) return;
-  tone(659, 0, 0.11, 0.06);
-  tone(988, 0.09, 0.16, 0.06);
-}
-
-export function playVoiceJoinSound(peer = false) {
-  if (audible(peer ? "join" : "connection")) previewAlert("join");
-}
-
-export function playVoiceLeaveSound(peer = false) {
-  if (audible(peer ? "leave" : "connection")) previewAlert("leave");
-}
-
-export function playMuteSound(muted: boolean) {
-  if (!audible("mute")) return;
-  if (muted) {
-    tone(420, 0, 0.06, 0.05);
-    tone(310, 0.05, 0.08, 0.05);
-  } else {
-    tone(420, 0, 0.06, 0.05);
-    tone(560, 0.05, 0.08, 0.05);
-  }
 }
 
 export function playSoundboardClip(soundId: string, builtin: boolean) {
@@ -133,54 +211,56 @@ export function playSoundboardClip(soundId: string, builtin: boolean) {
       tone(1180, 0.22, 0.24, g * 0.55, "square");
       break;
     case "builtin:ding":
-      tone(1046.5, 0, 0.35, g, "sine");
-      tone(2093, 0, 0.22, g * 0.4, "sine");
+      playAsset("message", vol);
       break;
     case "builtin:fanfare":
-      tone(523.25, 0, 0.11, g, "triangle");
-      tone(659.25, 0.11, 0.11, g, "triangle");
-      tone(783.99, 0.22, 0.11, g, "triangle");
-      tone(1046.5, 0.34, 0.38, g * 1.1, "triangle");
+      playAsset("stream_start", vol);
       break;
     case "builtin:trombone":
-      tone(311.13, 0, 0.24, g, "sawtooth");
-      tone(293.66, 0.25, 0.24, g, "sawtooth");
-      tone(277.18, 0.5, 0.24, g, "sawtooth");
-      tone(261.63, 0.75, 0.52, g * 0.9, "sawtooth");
+      playAsset("stream_end", vol);
       break;
     case "builtin:applause":
     default:
-      tone(659.25, 0, 0.09, g * 0.8, "sine");
-      tone(880, 0.06, 0.09, g * 0.8, "sine");
-      tone(1174.66, 0.12, 0.12, g * 0.8, "sine");
-      tone(1567.98, 0.19, 0.22, g * 0.85, "sine");
+      playAsset("call_join", vol);
       break;
   }
 }
 
 let ringTimer: number | null = null;
+let ringAudio: HTMLAudioElement | null = null;
 
 export function startRingtone(kind: "incoming" | "outgoing") {
   stopRingtone();
+  const asset: StoatSoundName = kind === "incoming" ? "inbound" : "outbound";
   const pulse = () => {
     if (!audible("call")) return;
-    if (kind === "incoming") {
-      tone(659.25, 0, 0.14, 0.065);
-      tone(783.99, 0.16, 0.14, 0.065);
-      tone(987.77, 0.32, 0.22, 0.07);
-    } else {
-      tone(440, 0, 0.25, 0.045);
-      tone(480, 0, 0.25, 0.035);
+    if (ringAudio) {
+      try {
+        ringAudio.pause();
+        ringAudio.currentTime = 0;
+      } catch {
+        /* ignore */
+      }
     }
+    ringAudio = playAsset(asset);
   };
   pulse();
-  ringTimer = window.setInterval(pulse, kind === "incoming" ? 2100 : 2600);
+  ringTimer = window.setInterval(pulse, kind === "incoming" ? 2400 : 2800);
 }
 
 export function stopRingtone() {
   if (ringTimer !== null) {
     window.clearInterval(ringTimer);
     ringTimer = null;
+  }
+  if (ringAudio) {
+    try {
+      ringAudio.pause();
+      ringAudio.currentTime = 0;
+    } catch {
+      /* ignore */
+    }
+    ringAudio = null;
   }
 }
 
