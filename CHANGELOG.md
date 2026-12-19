@@ -4,6 +4,14 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.9] - 2026-12-19
+
+### Added
+- **Music Bot Outbound Proxy (`TISCORD_MUSIC_PROXY`)**: Enabled `reqwest` `socks` feature (`http://`, `https://`, `socks4://`, `socks4a://`, `socks5://`, `socks5h://` with auth) for hot-reloadable outbound proxying across YouTube, YT Music, SoundCloud, Spotify, Invidious/Piped, and direct audio downloads. Skips local DNS checks when proxied (avoiding poisoned DNS sinkhole IPs in filtered networks while still blocking literal local/private IPs). Added encrypted storage, redacted status display, Superadmin **Outbound Proxy** card, `DELETE /api/admin/music/proxy`, `POST /api/admin/music/proxy/test`, Compose env passthrough, and `node_agent.py` allowlist support.
+- **Authentic Stoat Sound Effects (AGPL-3.0)**: Replaced synthesized sine-wave beeps across notifications, DM/group/channel/mention/friend alerts, incoming/outgoing ringtones, poke, call join/leave, voice user join/leave, mute/unmute, deafen/undeafen, and stream start/end with real Stoat audio assets (`stoatchat/for-android` and `stoatchat/for-legacy-web`) bundled under `apps/ui/public/sounds/` with automatic `.ogg` / `.mp3` fallback and added `Mute`, `Deafen`, and `Stream` previews in Settings.
+- **Live Stream Viewers List & Join/Leave Audio**: Added real-time viewer tracking and `{ type: "viewers" }` room broadcasts in `streams.ts`, Discord-style subtle viewer join/leave cues for the streamer (without retry spam), hover/click viewer list popover on the stream stage, and viewer count badges on streamer tiles and DM calls.
+- **Live Stream & Camera Settings Popovers**: Added `<StreamControlsPopover>` (live resolution `720p`/`1080p`/`Source`, FPS `5`/`15`/`30`/`60`, viewer count, change source, stop stream via `ScreenEncoder.reconfigure()`) and `<CameraControlsPopover>` (device picker, quality `480p`/`720p`/`1080p`, FPS `15`/`30`, background `Off`/`Blur`/`Color` + swatches, turn off camera) wired into the voice dock (`Shell.tsx`), voice channel header (`VoiceView.tsx`), and direct calls (`CallLayer.tsx`).
+
 ## [0.4.8] - 2026-12-19 (Server)
 
 ### Added
