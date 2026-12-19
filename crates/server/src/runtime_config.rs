@@ -9,7 +9,7 @@ use crate::{
     AppState,
     admin::{self, PanelUser},
     error::{ApiError, ApiResult},
-    media_resolver::{inspect_cookie_stats, normalize_cookie_input},
+    media_resolver::inspect_cookie_stats,
     now,
 };
 use serde_json::{Value, json};
@@ -19,7 +19,7 @@ use tiscord_crypto::{
     aes256gcm_decrypt, aes256gcm_encrypt, b64u_decode, b64u_encode, hkdf_sha256_32, random_bytes,
 };
 
-const MAX_VALUE_LEN: usize = 64 * 1024; // 64 KiB (ample for Netscape cookies.txt exports)
+const MAX_VALUE_LEN: usize = 256 * 1024; // 256 KiB (ample for multi-cookie Netscape pools)
 
 #[derive(Clone, Copy)]
 pub struct SettingSpec {
@@ -517,8 +517,8 @@ fn validate_and_normalize(spec: &SettingSpec, raw: &str) -> ApiResult<String> {
     }
     match spec.key {
         "TISCORD_YOUTUBE_COOKIE" => {
-            let norm = normalize_cookie_input(raw);
-            Ok(norm)
+            let entries = crate::media_resolver::parse_cookie_pool(raw);
+            Ok(crate::media_resolver::serialize_cookie_pool(&entries))
         }
         "TISCORD_MUSIC_PROXY" => crate::media_resolver::validate_proxy_url(raw),
         "TISCORD_INVIDIOUS_INSTANCES"
@@ -713,8 +713,35 @@ pub async fn list_view(s: &AppState) -> ApiResult<Value> {
 
         let mut meta = json!({});
         if spec.key == "TISCORD_YOUTUBE_COOKIE" {
-            let stats = inspect_cookie_stats(eff.as_deref());
-            meta = serde_json::to_value(stats).unwrap_or(json!({}));
+            let entries = eff
+                .as_deref()
+                .map(crate::media_resolver::parse_cookie_pool)
+                .unwrap_or_default();
+            let mut total_cookies = 0usize;
+            let mut total_bytes = 0usize;
+            let mut auth_keys: Vec<String> = Vec::new();
+            let mut looks_auth = false;
+            for e in &entries {
+                let st = inspect_cookie_stats(Some(&e.value));
+                total_cookies += st.cookie_count;
+                total_bytes += st.byte_len;
+                if st.looks_authenticated {
+                    looks_auth = true;
+                }
+                for k in st.auth_keys {
+                    if !auth_keys.iter().any(|x| x == &k) {
+                        auth_keys.push(k);
+                    }
+                }
+            }
+            meta = json!({
+                "configured": !entries.is_empty(),
+                "pool_count": entries.len(),
+                "cookie_count": total_cookies,
+                "byte_len": total_bytes,
+                "auth_keys": auth_keys,
+                "looks_authenticated": looks_auth,
+            });
         } else if spec.key == "TISCORD_MUSIC_PROXY" {
             let pinfo = crate::media_resolver::parse_proxy_info(eff.as_deref());
             meta = serde_json::to_value(pinfo).unwrap_or(json!({}));

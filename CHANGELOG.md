@@ -4,6 +4,12 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.10] - 2026-12-19 (Server)
+
+### Added
+- **YouTube / YT Music Multi-Cookie Failover Pool**: Upgraded encrypted `TISCORD_YOUTUBE_COOKIE` storage to support up to 20 ordered cookies (JSON array, `---`-separated paste, or legacy single raw/Netscape cookie strings) with zero DB migrations and `256 KB` value capacity. Added automatic failover across `PLAYER_PROFILES` and Watch HTML fallback with per-cookie in-memory health tracking and escalating cooldown on bot-check, `LOGIN_REQUIRED`, and HTTP `401`/`403`/`429` responses (ignoring unrelated errors like `Video unavailable`), plus anonymous fallback before Invidious/Piped.
+- **Superadmin Cookie Pool UI & API**: Added `POST /api/admin/music/cookies`, `POST /api/admin/music/cookies/upload`, `POST /api/admin/music/cookies/{id}/move` (`top`/`up`/`down`), `POST /api/admin/music/cookies/{id}/reset-health`, and `DELETE /api/admin/music/cookies/{id}` (never exposing plaintext cookie secrets), alongside the ordered **YouTube / YT Music Cookie Pool** management card in `/admin/` with priority controls, health/cooldown badges, `ok`/`fail` counters, and pool counts in Music KPI and `.env` views.
+
 ## [0.4.9] - 2026-12-19
 
 ### Added

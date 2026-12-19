@@ -83,6 +83,11 @@ pub fn routes() -> Router<AppState> {
         .route("/api/admin/music/config", put(music_update_config))
         .route("/api/admin/music/cookie", axum::routing::delete(music_clear_cookie))
         .route("/api/admin/music/cookie/upload", post(music_upload_cookie))
+        .route("/api/admin/music/cookies", post(music_add_cookie))
+        .route("/api/admin/music/cookies/upload", post(music_upload_cookie))
+        .route("/api/admin/music/cookies/{id}", axum::routing::delete(music_remove_cookie))
+        .route("/api/admin/music/cookies/{id}/move", post(music_move_cookie))
+        .route("/api/admin/music/cookies/{id}/reset-health", post(music_reset_cookie_health))
         .route("/api/admin/music/proxy", axum::routing::delete(music_clear_proxy))
         .route("/api/admin/music/proxy/test", post(music_test_proxy))
         .route("/api/admin/music/cache/clear", post(music_clear_cache))
@@ -2463,10 +2468,19 @@ async fn music_overview(State(s): State<AppState>, _: PanelUser) -> ApiResult<Js
     .fetch_all(&s.db)
     .await?;
 
+    let cookie_pool = s.music.cookie_pool_views();
+    let cookie_healthy_count = cookie_pool
+        .iter()
+        .filter(|c| c.health.state != "cooldown")
+        .count();
+
     Ok(Json(json!({
         "engine": status,
         "cache": cache,
         "cookie": cookie,
+        "cookies": cookie_pool,
+        "cookie_pool_count": cookie_pool.len(),
+        "cookie_healthy_count": cookie_healthy_count,
         "cookie_source": if overrides.contains_key("TISCORD_YOUTUBE_COOKIE") { "panel" } else if std::env::var("TISCORD_YOUTUBE_COOKIE").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
         "proxy": s.music.proxy_info(),
         "proxy_source": if overrides.contains_key("TISCORD_MUSIC_PROXY") { "panel" } else if std::env::var("TISCORD_MUSIC_PROXY").is_ok_and(|v| !v.trim().is_empty()) { "env" } else { "none" },
@@ -2545,6 +2559,74 @@ async fn music_update_config(
     music_overview(State(s), actor).await
 }
 
+async fn load_current_cookie_pool(
+    s: &AppState,
+) -> ApiResult<Vec<crate::media_resolver::CookieEntry>> {
+    let overrides = crate::runtime_config::load_overrides(&s.db, &s.config).await?;
+    let raw = overrides
+        .get("TISCORD_YOUTUBE_COOKIE")
+        .map(|(v, _, _)| v.clone())
+        .or_else(|| std::env::var("TISCORD_YOUTUBE_COOKIE").ok())
+        .unwrap_or_default();
+    Ok(crate::media_resolver::parse_cookie_pool(&raw))
+}
+
+async fn save_cookie_pool(
+    s: &AppState,
+    actor: &PanelUser,
+    pool: &[crate::media_resolver::CookieEntry],
+) -> ApiResult<()> {
+    if pool.is_empty() {
+        crate::runtime_config::reset_key(s, actor, "TISCORD_YOUTUBE_COOKIE").await?;
+        return Ok(());
+    }
+    let serialized = crate::media_resolver::serialize_cookie_pool(pool);
+    let mut updates = HashMap::new();
+    updates.insert("TISCORD_YOUTUBE_COOKIE".to_string(), serialized);
+    crate::runtime_config::upsert_values(s, actor, &updates).await?;
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct AddCookieBody {
+    #[serde(default)]
+    label: String,
+    cookie: String,
+}
+
+async fn music_add_cookie(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Json(body): Json<AddCookieBody>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    let normalized = crate::media_resolver::normalize_cookie_input(&body.cookie);
+    if normalized.is_empty() {
+        return Err(ApiError::BadRequest(
+            "no valid YouTube/Google cookies found in input",
+        ));
+    }
+    let mut pool = load_current_cookie_pool(&s).await?;
+    if pool.len() >= 20 {
+        return Err(ApiError::BadRequest("cookie pool limit reached (max 20)"));
+    }
+    let label = if body.label.trim().is_empty() {
+        format!("Cookie {}", pool.len() + 1)
+    } else {
+        body.label.trim().chars().take(48).collect()
+    };
+    let id = format!("ck_{}", &new_id().replace('-', "")[..12]);
+    pool.push(crate::media_resolver::CookieEntry {
+        id,
+        label,
+        value: normalized,
+    });
+    save_cookie_pool(&s, &actor, &pool).await?;
+    music_overview(State(s), actor).await
+}
+
 async fn music_upload_cookie(
     State(s): State<AppState>,
     actor: PanelUser,
@@ -2553,12 +2635,34 @@ async fn music_upload_cookie(
     if actor.role != Role::Owner {
         return Err(ApiError::Forbidden("installation owner role required"));
     }
+    let mut label = String::new();
+    let mut file_text: Option<String> = None;
     while let Some(field) = multipart
         .next_field()
         .await
         .map_err(|_| ApiError::BadRequest("invalid multipart upload"))?
     {
+        if field.name() == Some("label") {
+            if let Ok(t) = field.text().await {
+                label = t.trim().chars().take(48).collect();
+            }
+            continue;
+        }
         if field.name() == Some("file") || field.file_name().is_some() {
+            if label.is_empty()
+                && let Some(fname) = field.file_name()
+            {
+                let stem = fname
+                    .rsplit(['/', '\\'])
+                    .next()
+                    .unwrap_or(fname)
+                    .trim_end_matches(".txt")
+                    .trim_end_matches(".cookies")
+                    .trim();
+                if !stem.is_empty() {
+                    label = stem.chars().take(48).collect();
+                }
+            }
             let bytes = field
                 .bytes()
                 .await
@@ -2570,19 +2674,94 @@ async fn music_upload_cookie(
             }
             let text = String::from_utf8(bytes.to_vec())
                 .map_err(|_| ApiError::BadRequest("cookie file must be UTF-8 text"))?;
-            let normalized = crate::media_resolver::normalize_cookie_input(&text);
-            if normalized.is_empty() {
-                return Err(ApiError::BadRequest(
-                    "no valid YouTube/Google cookies found in the uploaded file",
-                ));
-            }
-            let mut updates = HashMap::new();
-            updates.insert("TISCORD_YOUTUBE_COOKIE".to_string(), text);
-            crate::runtime_config::upsert_values(&s, &actor, &updates).await?;
-            return music_overview(State(s), actor).await;
+            file_text = Some(text);
         }
     }
-    Err(ApiError::BadRequest("missing cookie file field"))
+    let Some(text) = file_text else {
+        return Err(ApiError::BadRequest("missing cookie file field"));
+    };
+    let normalized = crate::media_resolver::normalize_cookie_input(&text);
+    if normalized.is_empty() {
+        return Err(ApiError::BadRequest(
+            "no valid YouTube/Google cookies found in the uploaded file",
+        ));
+    }
+    let mut pool = load_current_cookie_pool(&s).await?;
+    if pool.len() >= 20 {
+        return Err(ApiError::BadRequest("cookie pool limit reached (max 20)"));
+    }
+    if label.is_empty() {
+        label = format!("Cookie {}", pool.len() + 1);
+    }
+    let id = format!("ck_{}", &new_id().replace('-', "")[..12]);
+    pool.push(crate::media_resolver::CookieEntry {
+        id,
+        label,
+        value: normalized,
+    });
+    save_cookie_pool(&s, &actor, &pool).await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_remove_cookie(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(cookie_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    let mut pool = load_current_cookie_pool(&s).await?;
+    let before = pool.len();
+    pool.retain(|c| c.id != cookie_id);
+    if pool.len() == before {
+        return Err(ApiError::NotFound);
+    }
+    save_cookie_pool(&s, &actor, &pool).await?;
+    music_overview(State(s), actor).await
+}
+
+#[derive(Deserialize)]
+struct MoveCookieBody {
+    dir: String,
+}
+
+async fn music_move_cookie(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(cookie_id): Path<String>,
+    Json(body): Json<MoveCookieBody>,
+) -> ApiResult<Json<Value>> {
+    if actor.role != Role::Owner {
+        return Err(ApiError::Forbidden("installation owner role required"));
+    }
+    let mut pool = load_current_cookie_pool(&s).await?;
+    let Some(idx) = pool.iter().position(|c| c.id == cookie_id) else {
+        return Err(ApiError::NotFound);
+    };
+    match body.dir.as_str() {
+        "top" if idx > 0 => {
+            let item = pool.remove(idx);
+            pool.insert(0, item);
+        }
+        "up" if idx > 0 => pool.swap(idx - 1, idx),
+        "down" if idx + 1 < pool.len() => pool.swap(idx, idx + 1),
+        _ => {}
+    }
+    save_cookie_pool(&s, &actor, &pool).await?;
+    music_overview(State(s), actor).await
+}
+
+async fn music_reset_cookie_health(
+    State(s): State<AppState>,
+    actor: PanelUser,
+    Path(cookie_id): Path<String>,
+) -> ApiResult<Json<Value>> {
+    if !matches!(actor.role, Role::Owner | Role::Operator) {
+        return Err(ApiError::Forbidden("owner or operator role required"));
+    }
+    s.music.reset_cookie_health(&cookie_id);
+    music_overview(State(s), actor).await
 }
 
 async fn music_clear_cookie(State(s): State<AppState>, actor: PanelUser) -> ApiResult<Json<Value>> {
@@ -4075,5 +4254,160 @@ mod tests {
         assert_eq!(rec["last_restore_test"]["verified_files"], true);
 
         let _ = std::fs::remove_dir_all(temp);
+    }
+
+    #[tokio::test]
+    async fn music_cookie_pool_crud_reorder_and_no_secret_leak() {
+        let s = test_state().await;
+        let app = router(s.clone());
+        let (_owner_chat, _owner_id) = register(&app, "ck_owner").await;
+        let (_aud_chat, aud_id) = register(&app, "ck_auditor").await;
+        let owner_tok = admin_login(&app, "ck_owner").await;
+
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                "/api/admin/members",
+                Some(&owner_tok),
+                json!({
+                    "user_id": aud_id,
+                    "role": "auditor",
+                    "reason": "read-only check",
+                    "password": "password123"
+                })
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let aud_tok = admin_login(&app, "ck_auditor").await;
+
+        let secret1 = "SECRET_SAPISID_ALPHA_111";
+        let secret2 = "SECRET_SAPISID_BETA_222";
+        let (st, res1) = call(
+            &app,
+            "POST",
+            "/api/admin/music/cookies",
+            Some(&owner_tok),
+            json!({
+                "label": "Account 1",
+                "cookie": format!("SAPISID={secret1}; __Secure-1PSID=PSID_ONE")
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res1}");
+        assert_eq!(res1["cookie_pool_count"], 1);
+        assert_eq!(res1["cookie_healthy_count"], 1);
+
+        let (st, res2) = call(
+            &app,
+            "POST",
+            "/api/admin/music/cookies",
+            Some(&owner_tok),
+            json!({
+                "label": "Account 2",
+                "cookie": format!("SAPISID={secret2}; __Secure-1PSID=PSID_TWO")
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res2}");
+        assert_eq!(res2["cookie_pool_count"], 2);
+        assert_eq!(res2["cookie_healthy_count"], 2);
+
+        let (st, overview) = call(
+            &app,
+            "GET",
+            "/api/admin/music",
+            Some(&owner_tok),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{overview}");
+        let raw_json = overview.to_string();
+        assert!(!raw_json.contains(secret1), "secret1 leaked in response");
+        assert!(!raw_json.contains(secret2), "secret2 leaked in response");
+        assert!(
+            !raw_json.contains("PSID_ONE"),
+            "PSID_ONE leaked in response"
+        );
+        assert!(
+            !raw_json.contains("PSID_TWO"),
+            "PSID_TWO leaked in response"
+        );
+
+        let cookies = overview["cookies"].as_array().expect("cookies array");
+        assert_eq!(cookies.len(), 2);
+        assert_eq!(cookies[0]["label"], "Account 1");
+        assert_eq!(cookies[1]["label"], "Account 2");
+        let id1 = cookies[0]["id"].as_str().unwrap().to_string();
+        let id2 = cookies[1]["id"].as_str().unwrap().to_string();
+
+        // Move Account 2 to top (primary).
+        let (st, moved) = call(
+            &app,
+            "POST",
+            &format!("/api/admin/music/cookies/{id2}/move"),
+            Some(&owner_tok),
+            json!({ "dir": "top" }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{moved}");
+        assert_eq!(moved["cookies"][0]["id"], id2);
+        assert_eq!(moved["cookies"][0]["label"], "Account 2");
+        assert_eq!(moved["cookies"][1]["id"], id1);
+
+        // Reset health: owner allowed, auditor forbidden.
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/music/cookies/{id2}/reset-health"),
+                Some(&aud_tok),
+                Value::Null,
+            )
+            .await
+            .0,
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            call(
+                &app,
+                "POST",
+                &format!("/api/admin/music/cookies/{id2}/reset-health"),
+                Some(&owner_tok),
+                Value::Null,
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+
+        // Remove Account 1 -> only Account 2 remains.
+        let (st, removed) = call(
+            &app,
+            "DELETE",
+            &format!("/api/admin/music/cookies/{id1}"),
+            Some(&owner_tok),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{removed}");
+        assert_eq!(removed["cookie_pool_count"], 1);
+        assert_eq!(removed["cookies"][0]["id"], id2);
+
+        // Clear all cookies -> pool empty.
+        let (st, cleared) = call(
+            &app,
+            "DELETE",
+            "/api/admin/music/cookie",
+            Some(&owner_tok),
+            Value::Null,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{cleared}");
+        assert_eq!(cleared["cookie_pool_count"], 0);
+        assert_eq!(cleared["cookie_healthy_count"], 0);
+        assert_eq!(cleared["cookies"].as_array().unwrap().len(), 0);
     }
 }

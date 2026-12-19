@@ -147,6 +147,163 @@ pub struct CookieStats {
     pub looks_authenticated: bool,
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CookieEntry {
+    pub id: String,
+    pub label: String,
+    pub value: String,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CookieHealth {
+    ok_count: u64,
+    fail_count: u64,
+    last_ok_at: Option<i64>,
+    last_fail_at: Option<i64>,
+    last_error: Option<String>,
+    cooldown_until: i64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CookieHealthView {
+    pub state: String, // "healthy" | "cooldown" | "untested"
+    pub ok_count: u64,
+    pub fail_count: u64,
+    pub last_ok_at: Option<i64>,
+    pub last_fail_at: Option<i64>,
+    pub cooldown_secs_left: i64,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct CookieEntryView {
+    pub id: String,
+    pub label: String,
+    pub stats: CookieStats,
+    pub health: CookieHealthView,
+}
+
+const MAX_COOKIE_POOL_SIZE: usize = 20;
+
+fn make_cookie_id(index: usize, value: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(index.to_string().as_bytes());
+    h.update(b":");
+    h.update(value.as_bytes());
+    let hex: String = h
+        .finalize()
+        .iter()
+        .take(6)
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    format!("ck_{hex}")
+}
+
+/// Parses either:
+/// - a JSON array of `CookieEntry` objects (`[{"id":"...","label":"...","value":"..."}]`)
+/// - multiple cookies separated by a standalone `---` line
+/// - or a single raw `Cookie:` header / Netscape `cookies.txt` export.
+pub fn parse_cookie_pool(raw: &str) -> Vec<CookieEntry> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    if trimmed.starts_with('[')
+        && let Ok(parsed) = serde_json::from_str::<Vec<CookieEntry>>(trimmed)
+    {
+        let mut out = Vec::new();
+        for (idx, item) in parsed.into_iter().take(MAX_COOKIE_POOL_SIZE).enumerate() {
+            let norm = normalize_cookie_input(&item.value);
+            if norm.is_empty() {
+                continue;
+            }
+            let id = if item.id.trim().is_empty() {
+                make_cookie_id(idx, &norm)
+            } else {
+                item.id.trim().chars().take(32).collect()
+            };
+            let label = if item.label.trim().is_empty() {
+                format!("Cookie {}", idx + 1)
+            } else {
+                item.label.trim().chars().take(48).collect()
+            };
+            out.push(CookieEntry {
+                id,
+                label,
+                value: norm,
+            });
+        }
+        return out;
+    }
+
+    // Split on lines that are exactly "---" so operators can paste multiple cookies at once.
+    let mut sections: Vec<String> = Vec::new();
+    let mut cur = Vec::new();
+    for line in trimmed.lines() {
+        if line.trim() == "---" {
+            if !cur.is_empty() {
+                sections.push(cur.join("\n"));
+                cur.clear();
+            }
+        } else {
+            cur.push(line);
+        }
+    }
+    if !cur.is_empty() {
+        sections.push(cur.join("\n"));
+    }
+
+    let mut out = Vec::new();
+    for (idx, sec) in sections.into_iter().take(MAX_COOKIE_POOL_SIZE).enumerate() {
+        let norm = normalize_cookie_input(&sec);
+        if norm.is_empty() {
+            continue;
+        }
+        let id = make_cookie_id(idx, &norm);
+        out.push(CookieEntry {
+            id,
+            label: if idx == 0 {
+                "Primary Cookie".to_string()
+            } else {
+                format!("Backup Cookie {}", idx + 1)
+            },
+            value: norm,
+        });
+    }
+    out
+}
+
+pub fn serialize_cookie_pool(entries: &[CookieEntry]) -> String {
+    if entries.is_empty() {
+        return String::new();
+    }
+    serde_json::to_string(entries).unwrap_or_default()
+}
+
+fn classify_cookie_failure(http_status: Option<u16>, reason: Option<&str>) -> Option<i64> {
+    if let Some(code) = http_status {
+        match code {
+            429 => return Some(120),
+            401 | 403 => return Some(180),
+            _ => {}
+        }
+    }
+    if let Some(r) = reason {
+        let lower = r.to_ascii_lowercase();
+        if lower.contains("not a bot")
+            || lower.contains("login_required")
+            || lower.contains("sign in")
+            || lower.contains("confirm your age")
+            || lower.contains("bot")
+            || lower.contains("too many requests")
+            || lower.contains("rate limit")
+        {
+            return Some(300);
+        }
+    }
+    None
+}
+
 /// Converts either a raw `Cookie:` header value or a Netscape `cookies.txt` export
 /// into a safe single-line HTTP `Cookie` header string (filtering to YouTube/Google
 /// domains when parsing Netscape format).
@@ -368,7 +525,7 @@ pub fn build_outbound_client(
 #[derive(Clone, Default)]
 struct ResolverConfig {
     sc_client_id_override: Option<String>,
-    yt_cookie: Option<String>,
+    yt_cookies: Vec<CookieEntry>,
     proxy_url: Option<String>,
     invidious_instances: Vec<String>,
     piped_instances: Vec<String>,
@@ -381,6 +538,7 @@ pub struct NativeResolver {
     http: Arc<std::sync::RwLock<Client>>,
     sc_client_id: Arc<Mutex<Option<(String, i64)>>>,
     cfg: Arc<std::sync::RwLock<ResolverConfig>>,
+    cookie_health: Arc<std::sync::RwLock<std::collections::HashMap<String, CookieHealth>>>,
 }
 
 impl NativeResolver {
@@ -398,10 +556,10 @@ impl NativeResolver {
             .ok()
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
-        let yt_cookie = std::env::var("TISCORD_YOUTUBE_COOKIE")
+        let yt_cookies = std::env::var("TISCORD_YOUTUBE_COOKIE")
             .ok()
-            .map(|s| normalize_cookie_input(&s))
-            .filter(|s| !s.is_empty());
+            .map(|s| parse_cookie_pool(&s))
+            .unwrap_or_default();
         let proxy_url = std::env::var("TISCORD_MUSIC_PROXY")
             .ok()
             .and_then(|s| validate_proxy_url(&s).ok())
@@ -416,11 +574,12 @@ impl NativeResolver {
             sc_client_id: Arc::new(Mutex::new(None)),
             cfg: Arc::new(std::sync::RwLock::new(ResolverConfig {
                 sc_client_id_override: sc_override,
-                yt_cookie,
+                yt_cookies,
                 proxy_url,
                 invidious_instances: split_env("TISCORD_INVIDIOUS_INSTANCES"),
                 piped_instances: split_env("TISCORD_PIPED_INSTANCES"),
             })),
+            cookie_health: Arc::new(std::sync::RwLock::new(std::collections::HashMap::new())),
         }
     }
 
@@ -436,9 +595,7 @@ impl NativeResolver {
         invidious_instances: Vec<String>,
         piped_instances: Vec<String>,
     ) {
-        let norm_cookie = yt_cookie
-            .map(|s| normalize_cookie_input(&s))
-            .filter(|s| !s.is_empty());
+        let yt_cookies = yt_cookie.map(|s| parse_cookie_pool(&s)).unwrap_or_default();
         let norm_sc = sc_client_id_override
             .map(|s| s.trim().to_string())
             .filter(|s| !s.is_empty());
@@ -451,16 +608,21 @@ impl NativeResolver {
                 .filter(|s| s.starts_with("https://") || s.starts_with("http://"))
                 .collect()
         };
+        let keep_ids: HashSet<String> = yt_cookies.iter().map(|c| c.id.clone()).collect();
         let proxy_changed = {
             let mut guard = self.cfg.write().unwrap_or_else(|e| e.into_inner());
             let changed = guard.proxy_url != norm_proxy;
             guard.sc_client_id_override = norm_sc;
-            guard.yt_cookie = norm_cookie;
+            guard.yt_cookies = yt_cookies;
             guard.proxy_url = norm_proxy.clone();
             guard.invidious_instances = norm_urls(invidious_instances);
             guard.piped_instances = norm_urls(piped_instances);
             changed
         };
+        self.cookie_health
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|k, _| keep_ids.contains(k));
         if proxy_changed
             && let Ok(new_client) = build_outbound_client(20, RESOLVER_UA, norm_proxy.as_deref())
         {
@@ -482,16 +644,143 @@ impl NativeResolver {
     }
 
     pub fn has_yt_cookie(&self) -> bool {
-        self.cfg
+        !self
+            .cfg
             .read()
             .unwrap_or_else(|e| e.into_inner())
-            .yt_cookie
-            .is_some()
+            .yt_cookies
+            .is_empty()
     }
 
     pub fn cookie_stats(&self) -> CookieStats {
         let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
-        inspect_cookie_stats(guard.yt_cookie.as_deref())
+        if guard.yt_cookies.is_empty() {
+            return CookieStats::default();
+        }
+        let mut total_cookies = 0usize;
+        let mut total_bytes = 0usize;
+        let mut auth_keys: Vec<String> = Vec::new();
+        let mut looks_auth = false;
+        for c in &guard.yt_cookies {
+            let st = inspect_cookie_stats(Some(&c.value));
+            total_cookies += st.cookie_count;
+            total_bytes += st.byte_len;
+            if st.looks_authenticated {
+                looks_auth = true;
+            }
+            for k in st.auth_keys {
+                if !auth_keys.iter().any(|x| x == &k) {
+                    auth_keys.push(k);
+                }
+            }
+        }
+        CookieStats {
+            configured: true,
+            cookie_count: total_cookies,
+            byte_len: total_bytes,
+            auth_keys,
+            looks_authenticated: looks_auth,
+        }
+    }
+
+    pub fn cookie_pool_views(&self) -> Vec<CookieEntryView> {
+        let entries = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .yt_cookies
+            .clone();
+        let health_map = self.cookie_health.read().unwrap_or_else(|e| e.into_inner());
+        let ts = now();
+        entries
+            .into_iter()
+            .map(|entry| {
+                let stats = inspect_cookie_stats(Some(&entry.value));
+                let h = health_map.get(&entry.id);
+                let (state, cooldown_left) = match h {
+                    Some(x) if x.cooldown_until > ts => ("cooldown", x.cooldown_until - ts),
+                    Some(x) if x.ok_count > 0 => ("healthy", 0),
+                    _ => ("untested", 0),
+                };
+                CookieEntryView {
+                    id: entry.id,
+                    label: entry.label,
+                    stats,
+                    health: CookieHealthView {
+                        state: state.to_string(),
+                        ok_count: h.map(|x| x.ok_count).unwrap_or(0),
+                        fail_count: h.map(|x| x.fail_count).unwrap_or(0),
+                        last_ok_at: h.and_then(|x| x.last_ok_at),
+                        last_fail_at: h.and_then(|x| x.last_fail_at),
+                        cooldown_secs_left: cooldown_left,
+                        last_error: h.and_then(|x| x.last_error.clone()),
+                    },
+                }
+            })
+            .collect()
+    }
+
+    pub fn reset_cookie_health(&self, id: &str) {
+        self.cookie_health
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(id);
+    }
+
+    fn mark_cookie_ok(&self, id: &str) {
+        let mut map = self
+            .cookie_health
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(id.to_string()).or_default();
+        entry.ok_count += 1;
+        entry.last_ok_at = Some(now());
+        entry.cooldown_until = 0;
+        entry.last_error = None;
+    }
+
+    fn mark_cookie_fail(&self, id: &str, err: String, cooldown_secs: i64) {
+        let ts = now();
+        let mut map = self
+            .cookie_health
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(id.to_string()).or_default();
+        entry.fail_count += 1;
+        entry.last_fail_at = Some(ts);
+        entry.last_error = Some(err.chars().take(180).collect());
+        if cooldown_secs > 0 {
+            let mult = (entry.fail_count.min(4)) as i64;
+            let dur = (cooldown_secs * mult).min(1800);
+            entry.cooldown_until = ts + dur;
+        }
+    }
+
+    fn ordered_cookie_candidates(&self) -> Vec<CookieEntry> {
+        let entries = self
+            .cfg
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .yt_cookies
+            .clone();
+        if entries.is_empty() {
+            return Vec::new();
+        }
+        let health_map = self.cookie_health.read().unwrap_or_else(|e| e.into_inner());
+        let ts = now();
+        let mut healthy = Vec::new();
+        let mut cooling: Vec<(i64, CookieEntry)> = Vec::new();
+        for e in entries {
+            let until = health_map.get(&e.id).map(|h| h.cooldown_until).unwrap_or(0);
+            if until > ts {
+                cooling.push((until, e));
+            } else {
+                healthy.push(e);
+            }
+        }
+        cooling.sort_by_key(|(until, _)| *until);
+        healthy.extend(cooling.into_iter().map(|(_, e)| e));
+        healthy
     }
 
     pub fn has_sc_override(&self) -> bool {
@@ -1045,67 +1334,108 @@ impl NativeResolver {
     pub async fn resolve_youtube_stream(&self, video_id: &str) -> ApiResult<ResolvedStream> {
         let webpage = format!("https://www.youtube.com/watch?v={video_id}");
         let mut last_err = String::from("no direct audio stream found");
-        let (yt_cookie, invidious_instances, piped_instances) = {
+        let (invidious_instances, piped_instances) = {
             let guard = self.cfg.read().unwrap_or_else(|e| e.into_inner());
             (
-                guard.yt_cookie.clone(),
                 guard.invidious_instances.clone(),
                 guard.piped_instances.clone(),
             )
         };
 
-        for p in PLAYER_PROFILES {
-            let payload_str = format!(
-                r#"{{"context":{{"client":{{"clientName":"{}","clientVersion":"{}"{}}}}},"videoId":"{}","contentCheckOk":true,"racyCheckOk":true}}"#,
-                p.client_name, p.client_version, p.extra_client_json, video_id
-            );
-            let mut req = self
-                .client()
-                .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-                .header(header::CONTENT_TYPE, "application/json")
-                .header(header::USER_AGENT, p.user_agent)
-                .header("X-YouTube-Client-Name", p.client_id_header)
-                .header("X-YouTube-Client-Version", p.client_version);
-            if let Some(ref cookie) = yt_cookie {
-                req = req.header(header::COOKIE, cookie);
-            }
-            let res = req.body(payload_str).send().await;
-            let Ok(resp) = res else { continue };
-            if !resp.status().is_success() {
-                if !last_err.contains("not a bot") && !last_err.contains("LOGIN_REQUIRED") {
-                    last_err = format!("{} HTTP {}", p.name, resp.status().as_u16());
-                }
-                continue;
-            }
-            let Ok(txt) = resp.text().await else { continue };
-            let Ok(val) = serde_json::from_str::<Value>(&txt) else {
-                continue;
-            };
-            if let Some(mut stream) = pick_best_audio_format(&val, &webpage) {
-                stream.user_agent = Some(p.user_agent.to_string());
-                return Ok(stream);
-            }
-            if let Some(reason) = val
-                .get("playabilityStatus")
-                .and_then(|s| s.get("reason"))
-                .and_then(Value::as_str)
-            {
-                last_err = format!("{}: {reason}", p.name);
-            }
-        }
+        // Build failover attempt list: healthy cookies first, then cooling cookies,
+        // and finally anonymous (no cookie) if every cookie fails.
+        let mut attempts: Vec<Option<CookieEntry>> = self
+            .ordered_cookie_candidates()
+            .into_iter()
+            .map(Some)
+            .collect();
+        attempts.push(None);
 
-        // Watch HTML fallback (`ytInitialPlayerResponse`).
-        let mut watch_req = self.client().get(&webpage);
-        if let Some(ref cookie) = yt_cookie {
-            watch_req = watch_req.header(header::COOKIE, cookie);
-        }
-        if let Ok(resp) = watch_req.send().await
-            && resp.status().is_success()
-            && let Ok(html) = resp.text().await
-            && let Some(val) = extract_json_after_marker(&html, "ytInitialPlayerResponse = ")
-            && let Some(stream) = pick_best_audio_format(&val, &webpage)
-        {
-            return Ok(stream);
+        for candidate in attempts {
+            let cookie_header = candidate.as_ref().map(|c| c.value.as_str());
+            let mut cookie_failed_reason: Option<(String, i64)> = None;
+
+            for p in PLAYER_PROFILES {
+                let payload_str = format!(
+                    r#"{{"context":{{"client":{{"clientName":"{}","clientVersion":"{}"{}}}}},"videoId":"{}","contentCheckOk":true,"racyCheckOk":true}}"#,
+                    p.client_name, p.client_version, p.extra_client_json, video_id
+                );
+                let mut req = self
+                    .client()
+                    .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+                    .header(header::CONTENT_TYPE, "application/json")
+                    .header(header::USER_AGENT, p.user_agent)
+                    .header("X-YouTube-Client-Name", p.client_id_header)
+                    .header("X-YouTube-Client-Version", p.client_version);
+                if let Some(cookie) = cookie_header {
+                    req = req.header(header::COOKIE, cookie);
+                }
+                let res = req.body(payload_str).send().await;
+                let Ok(resp) = res else { continue };
+                if !resp.status().is_success() {
+                    let status_code = resp.status().as_u16();
+                    let msg = format!("{} HTTP {status_code}", p.name);
+                    if !last_err.contains("not a bot") && !last_err.contains("LOGIN_REQUIRED") {
+                        last_err = msg.clone();
+                    }
+                    if candidate.is_some()
+                        && let Some(cd) = classify_cookie_failure(Some(status_code), None)
+                    {
+                        cookie_failed_reason = Some((msg, cd));
+                        break;
+                    }
+                    continue;
+                }
+                let Ok(txt) = resp.text().await else { continue };
+                let Ok(val) = serde_json::from_str::<Value>(&txt) else {
+                    continue;
+                };
+                if let Some(mut stream) = pick_best_audio_format(&val, &webpage) {
+                    if let Some(ref c) = candidate {
+                        self.mark_cookie_ok(&c.id);
+                    }
+                    stream.user_agent = Some(p.user_agent.to_string());
+                    return Ok(stream);
+                }
+                if let Some(reason) = val
+                    .get("playabilityStatus")
+                    .and_then(|s| s.get("reason"))
+                    .and_then(Value::as_str)
+                {
+                    let msg = format!("{}: {reason}", p.name);
+                    last_err = msg.clone();
+                    if candidate.is_some()
+                        && let Some(cd) = classify_cookie_failure(None, Some(reason))
+                    {
+                        cookie_failed_reason = Some((msg, cd));
+                        break;
+                    }
+                }
+            }
+
+            // Watch HTML fallback (`ytInitialPlayerResponse`) for this cookie attempt.
+            if cookie_failed_reason.is_none() {
+                let mut watch_req = self.client().get(&webpage);
+                if let Some(cookie) = cookie_header {
+                    watch_req = watch_req.header(header::COOKIE, cookie);
+                }
+                if let Ok(resp) = watch_req.send().await
+                    && resp.status().is_success()
+                    && let Ok(html) = resp.text().await
+                    && let Some(val) =
+                        extract_json_after_marker(&html, "ytInitialPlayerResponse = ")
+                    && let Some(stream) = pick_best_audio_format(&val, &webpage)
+                {
+                    if let Some(ref c) = candidate {
+                        self.mark_cookie_ok(&c.id);
+                    }
+                    return Ok(stream);
+                }
+            }
+
+            if let (Some(c), Some((err_msg, cd))) = (candidate.as_ref(), cookie_failed_reason) {
+                self.mark_cookie_fail(&c.id, err_msg, cd);
+            }
         }
 
         // Optional Invidious fallback instances.
@@ -3028,6 +3358,81 @@ mod tests {
             validate_public_http_url_with_proxy("http://10.10.34.34/", true)
                 .await
                 .is_err()
+        );
+    }
+
+    #[test]
+    fn cookie_pool_parsing_failover_classification_and_cooldown_order() {
+        // Legacy single cookie
+        let single = parse_cookie_pool("SAPISID=aaa; SID=bbb");
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].label, "Primary Cookie");
+
+        // Separator-delimited multi-cookie paste
+        let multi = parse_cookie_pool("SAPISID=first; SID=1\n---\nSAPISID=second; SID=2");
+        assert_eq!(multi.len(), 2);
+        assert!(multi[0].value.contains("first"));
+        assert!(multi[1].value.contains("second"));
+
+        // JSON pool roundtrip preserves custom labels and IDs
+        let encoded = serialize_cookie_pool(&[
+            CookieEntry {
+                id: "ck_a".into(),
+                label: "Main Account".into(),
+                value: "SAPISID=111; SID=x".into(),
+            },
+            CookieEntry {
+                id: "ck_b".into(),
+                label: "Backup Account".into(),
+                value: "SAPISID=222; SID=y".into(),
+            },
+        ]);
+        let decoded = parse_cookie_pool(&encoded);
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].id, "ck_a");
+        assert_eq!(decoded[0].label, "Main Account");
+        assert_eq!(decoded[1].id, "ck_b");
+
+        // Error classification
+        assert!(classify_cookie_failure(Some(429), None).is_some());
+        assert!(classify_cookie_failure(Some(403), None).is_some());
+        assert!(
+            classify_cookie_failure(None, Some("Sign in to confirm you're not a bot")).is_some()
+        );
+        assert!(classify_cookie_failure(None, Some("LOGIN_REQUIRED")).is_some());
+        assert!(classify_cookie_failure(None, Some("Video unavailable")).is_none());
+
+        // Cooldown ordering skips failed primary and promotes healthy backup first.
+        let resolver = NativeResolver::from_env();
+        resolver.apply_config(None, Some(encoded), None, vec![], vec![]);
+        assert_eq!(
+            resolver
+                .ordered_cookie_candidates()
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ck_a", "ck_b"]
+        );
+        resolver.mark_cookie_fail("ck_a", "ANDROID_VR: not a bot".into(), 300);
+        assert_eq!(
+            resolver
+                .ordered_cookie_candidates()
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ck_b", "ck_a"]
+        );
+        let views = resolver.cookie_pool_views();
+        assert_eq!(views[0].health.state, "cooldown");
+        assert!(views[0].health.cooldown_secs_left > 0);
+        resolver.reset_cookie_health("ck_a");
+        assert_eq!(
+            resolver
+                .ordered_cookie_candidates()
+                .iter()
+                .map(|c| c.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ck_a", "ck_b"]
         );
     }
 }

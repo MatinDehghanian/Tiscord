@@ -256,6 +256,14 @@ impl MusicEngine {
         self.resolver.cookie_stats()
     }
 
+    pub fn cookie_pool_views(&self) -> Vec<crate::media_resolver::CookieEntryView> {
+        self.resolver.cookie_pool_views()
+    }
+
+    pub fn reset_cookie_health(&self, id: &str) {
+        self.resolver.reset_cookie_health(id);
+    }
+
     pub fn has_sc_override(&self) -> bool {
         self.resolver.has_sc_override()
     }

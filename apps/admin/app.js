@@ -548,8 +548,11 @@ async function configView(seq) {
 
       if (s.key === "TISCORD_YOUTUBE_COOKIE" && s.meta?.configured) {
         const health = el("div", null, "env-key-line");
+        if (s.meta.pool_count) {
+          health.append(pill(s.meta.pool_count + " cookie profile(s) in pool", "indigo"));
+        }
         health.append(
-          pill(s.meta.cookie_count + " cookies", "info"),
+          pill(s.meta.cookie_count + " keys", "info"),
           pill(s.meta.looks_authenticated ? "Authenticated" : "Basic cookies", s.meta.looks_authenticated ? "ok" : "warn"),
         );
         if (s.meta.auth_keys?.length) {
@@ -697,10 +700,12 @@ async function music(seq) {
   const stats = el("div", null, "stats");
   const ck = m.cookie || {};
   const px = m.proxy || {};
+  const poolCount = m.cookie_pool_count ?? (ck.configured ? 1 : 0);
+  const healthyCount = m.cookie_healthy_count ?? poolCount;
   stats.append(
     statBox("Resolver Engine", "Native Rust", "Zero Python / yt-dlp / ffmpeg"),
     statBox("Outbound Proxy", px.configured ? px.scheme.toUpperCase() : "Direct", px.configured ? px.endpoint_redacted : "No proxy configured"),
-    statBox("YouTube Cookie", ck.configured ? (ck.looks_authenticated ? "Authenticated" : "Basic") : "Not Set", ck.configured ? ck.cookie_count + " cookies (" + m.cookie_source + ")" : "Paste or upload below"),
+    statBox("YouTube Cookies", poolCount ? (healthyCount + " / " + poolCount + " Ready") : "Not Set", poolCount ? ("Failover pool (" + m.cookie_source + ")") : "Add cookies below"),
     statBox("Spotify API", m.spotify_secret_set ? "Official API" : "Embed Mode", m.spotify_secret_set ? "Client credentials ready" : "Key-free fallback active"),
     statBox("Fallbacks", (m.invidious_instances.length + m.piped_instances.length), m.invidious_instances.length + " Invidious · " + m.piped_instances.length + " Piped"),
     statBox("Disk Cache", fmtBytes(m.cache.total_bytes), m.cache.file_count + " files / " + fmtBytes(m.cache.limit_bytes)),
@@ -791,44 +796,114 @@ async function music(seq) {
   // Two-column Studio: Cookies on left, Providers & Cache on right
   const grid = el("div", null, "grid-2");
 
-  // --- YouTube Cookie Manager ---
+  // --- YouTube Cookie Failover Pool ---
   const cookieCard = el("article");
+  const pool = m.cookies || [];
   cookieCard.append(
-    el("h2", "YouTube / YT Music Cookie"),
-    el("p", "Fixes 'Sign in to confirm you're not a bot' and age/region blocks. Accepts raw Cookie header OR a Netscape cookies.txt export — auto-parsed and encrypted with AES-256-GCM."),
+    el("h2", "YouTube / YT Music Cookie Pool"),
+    el("p", "Add multiple account cookies for automatic failover. If one hits bot-check, HTTP 403/429, or LOGIN_REQUIRED, it cools down automatically and the resolver switches to the next healthy cookie (max 20, AES-256-GCM encrypted)."),
   );
   const health = el("div", null, "cookie-health");
-  if (ck.configured) {
+  if (pool.length) {
     health.append(
-      pill(ck.looks_authenticated ? "Authenticated Session" : "Basic Cookies Only", ck.looks_authenticated ? "ok" : "warn"),
+      pill(healthyCount + " / " + pool.length + " Ready", healthyCount > 0 ? "ok" : "warn"),
       pill("Source: " + m.cookie_source, "indigo"),
-      pill(ck.cookie_count + " cookies · " + fmtBytes(ck.byte_len), "info"),
+      pill(ck.cookie_count + " total keys · " + fmtBytes(ck.byte_len), "info"),
     );
-    if (ck.auth_keys?.length) {
-      health.append(el("small", "Detected auth tokens: " + ck.auth_keys.join(", "), "mono"));
-    }
   } else {
-    health.append(pill("No YouTube cookie configured", "warn"), el("small", "Add one to improve YouTube & YT Music reliability."));
+    health.append(pill("No YouTube cookies configured", "warn"), el("small", "Add one or more cookies to prevent throttling and enable auto-failover."));
   }
   cookieCard.append(health);
 
+  if (pool.length) {
+    const listBox = el("div", null, "track-list");
+    listBox.style.marginBottom = "14px";
+    pool.forEach((item, idx) => {
+      const h = item.health || {};
+      const st = item.stats || {};
+      const cardRow = el("div", null, "track-item");
+      cardRow.style.flexDirection = "column";
+      cardRow.style.alignItems = "stretch";
+      cardRow.style.gap = "6px";
+
+      const topLine = el("div", null, "controls-strip");
+      topLine.style.justifyContent = "space-between";
+      const left = el("div", null, "controls-strip");
+      left.append(
+        pill(idx === 0 ? "#1 Primary" : "#" + (idx + 1) + " Backup", idx === 0 ? "indigo" : ""),
+        el("strong", item.label),
+        pill(
+          h.state === "cooldown"
+            ? ("Cooldown " + Math.ceil((h.cooldown_secs_left || 0) / 60) + "m")
+            : h.state === "healthy" ? "Healthy" : "Untested",
+          h.state === "cooldown" ? "bad" : h.state === "healthy" ? "ok" : "",
+        ),
+        pill(st.looks_authenticated ? "Auth" : "Basic", st.looks_authenticated ? "ok" : "warn"),
+      );
+      topLine.append(left);
+
+      const detailText = st.cookie_count + " keys · " + fmtBytes(st.byte_len)
+        + " · ✓ " + (h.ok_count || 0) + " ok · ✕ " + (h.fail_count || 0) + " fail"
+        + (st.auth_keys?.length ? " · " + st.auth_keys.join(", ") : "");
+      const metaEl = el("small", detailText, "mono");
+
+      cardRow.append(topLine, metaEl);
+      if (h.last_error) {
+        cardRow.append(el("small", "Last error: " + h.last_error));
+      }
+
+      if (isOwner || canOperate) {
+        const btns = el("div", null, "controls-strip");
+        if (isOwner && idx > 0) {
+          action(btns, "↑ Make Primary", async () => {
+            await api("music/cookies/" + enc(item.id) + "/move", "POST", { dir: "top" });
+            notice(item.label + " moved to primary");
+            await render();
+          });
+        }
+        if (h.state === "cooldown" || h.fail_count > 0) {
+          action(btns, "Reset Health", async () => {
+            await api("music/cookies/" + enc(item.id) + "/reset-health", "POST", {});
+            notice("Health & cooldown reset for " + item.label);
+            await render();
+          });
+        }
+        if (isOwner) {
+          action(btns, "Remove", async () => {
+            await api("music/cookies/" + enc(item.id), "DELETE");
+            notice("Removed " + item.label + " from pool");
+            await render();
+          }, true);
+        }
+        if (btns.childElementCount) cardRow.append(btns);
+      }
+      listBox.append(cardRow);
+    });
+    cookieCard.append(listBox);
+  }
+
   if (isOwner) {
     const pasteForm = el("form");
+    const lblIn = el("input");
+    lblIn.placeholder = "Label (e.g. Account 1 - Main, Account 2 - Backup)";
+    lblIn.maxLength = 48;
     const area = el("textarea", null, "mono-area");
     area.placeholder = "Paste either:\n1) Raw header: SAPISID=...; __Secure-3PAPISID=...; SID=...\n2) Full Netscape cookies.txt contents";
-    area.style.minHeight = "128px";
-    pasteForm.append(el("label", "Paste cookie text (never shown back after saving)"), area);
+    area.style.minHeight = "110px";
+    pasteForm.append(
+      el("label", "Add cookie label (optional)"), lblIn,
+      el("label", "Add cookie text (appends to pool; never shown back)"), area,
+    );
     const pActs = el("div", null, "actions");
-    const saveCookieBtn = el("button", "Save & Apply Cookie");
-    pActs.append(saveCookieBtn);
-    if (m.cookie_source === "panel") {
-      const clearBtn = el("button", "Clear Panel Cookie", "danger btn-sm");
+    pActs.append(el("button", "Add Cookie to Pool"));
+    if (pool.length && m.cookie_source === "panel") {
+      const clearBtn = el("button", "Clear All Cookies", "danger btn-sm");
       clearBtn.type = "button";
       clearBtn.onclick = () => {
-        if (!confirm("Remove the stored YouTube cookie override?")) return;
+        if (!confirm("Remove ALL cookies from the pool?")) return;
         run(async () => {
           await api("music/cookie", "DELETE");
-          notice("YouTube cookie cleared");
+          notice("All cookies cleared");
           await render();
         });
       };
@@ -839,9 +914,10 @@ async function music(seq) {
       e.preventDefault();
       if (!area.value.trim()) { notice("Paste cookie data first.", true); return; }
       run(async () => {
-        await api("music/config", "PUT", { youtube_cookie: area.value });
+        await api("music/cookies", "POST", { label: lblIn.value.trim(), cookie: area.value });
+        lblIn.value = "";
         area.value = "";
-        notice("YouTube cookie saved and applied live!");
+        notice("Cookie added to failover pool!");
         await render();
       });
     };
@@ -849,29 +925,34 @@ async function music(seq) {
 
     cookieCard.append(el("hr", null, "sep"));
     const upForm = el("form");
-    const upLabel = el("label", "Or upload Netscape cookies.txt file");
+    const upNameIn = el("input");
+    upNameIn.placeholder = "Optional label (defaults to filename)";
+    upNameIn.maxLength = 48;
+    const upLabel = el("label", "Or upload Netscape cookies.txt file to pool");
     const fileInput = el("input");
     fileInput.type = "file";
     fileInput.accept = ".txt,.cookies,text/plain";
     upLabel.append(fileInput);
     const uActs = el("div", null, "actions");
-    uActs.append(el("button", "Upload cookies.txt", "secondary btn-sm"));
-    upForm.append(upLabel, uActs);
+    uActs.append(el("button", "Upload & Add to Pool", "secondary btn-sm"));
+    upForm.append(upNameIn, upLabel, uActs);
     upForm.onsubmit = e => {
       e.preventDefault();
       const file = fileInput.files?.[0];
       if (!file) { notice("Select a cookies.txt file first.", true); return; }
       run(async () => {
         const fd = new FormData();
+        if (upNameIn.value.trim()) fd.set("label", upNameIn.value.trim());
         fd.set("file", file);
-        await api("music/cookie/upload", "POST", fd);
-        notice("cookies.txt uploaded, parsed, and applied live!");
+        await api("music/cookies/upload", "POST", fd);
+        upNameIn.value = "";
+        notice("cookies.txt added to failover pool!");
         await render();
       });
     };
     cookieCard.append(upForm);
   } else {
-    cookieCard.append(el("p", "Only the Installation Owner can update or clear YouTube cookies."));
+    cookieCard.append(el("p", "Only the Installation Owner can add, reorder, or remove YouTube cookies."));
   }
   grid.append(cookieCard);
 
