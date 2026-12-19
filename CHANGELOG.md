@@ -4,6 +4,16 @@ All notable changes to Tiscord are documented in this file.
 
 ## [Unreleased]
 
+## [0.4.12] - 2026-12-19
+
+### Added
+- **Default `DJ` Role on Primary Hub (`seed.rs`, `0043_hub_dj_role.sql`)**: Added a hoisted `DJ` role (`#9b59b6`, `🎧`, `position: 25`, `PERM_MANAGE_MUSIC`) to newly seeded Primary Hubs and existing hubs via one-time migration (without overriding future deletions/renames), automatically wired into `music_settings.dj_role_id`.
+
+### Changed & Fixed
+- **Full In-App Server & Role Management for Primary Hub**: Removed the legacy chat-API lock (`hub_admin.rs`, `bots.rs`) and UI `is_primary` restrictions (`Shell.tsx`, `SettingsModal.tsx`) so owners and permitted members can manage Server Settings, Roles & Permissions, channels, invites, moderation, and bots directly inside the app for every server including the Main Server. Superadmin (`/admin/`) remains focused on Linux server/instance-level configuration, while deleting the active Primary Hub (`409 Conflict`) and editing instance-wide role quotas (`max_owned_servers`) remain safely guarded. Also fixed `transfer_ownership` (`governance.rs`) to verify ownership before rejecting self-transfer.
+- **Smooth Music Auto-Ducking**: Added a default `3s` release hold (`DUCK_RELEASE_DELAY_MS = 3000`) and smoothstep `500ms` fade-in/fade-out (`DUCK_FADE_MS = 500`, timer-driven so it completes even in background tabs) in `apps/ui/src/lib/music.ts`.
+- **Edit Profile & Activity Modal Scroll**: Fixed trapped nested scrolling in `.profile-layout` by extending `.ui-modal-body:has(> .profile-layout)` and flexing `.profile-layout > .set-pane` in `apps/ui/src/styles.css`.
+
 ## [0.4.11] - 2026-12-19 (Server)
 
 ### Fixed
